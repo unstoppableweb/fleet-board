@@ -1,15 +1,14 @@
 /* ---- Pull-request references ---------------------------------------------- */
 
-/* Shrinks well before the card ref (flex-shrink 100) down to the chip's minimum
-   plus "+N" (96px = 60 + 4 + "+31"), never below: "+N" is never clipped. */
+/* Scales minimum width with root font size (60 px at 16 px root for the
+   repo#number suffix) while wrapping inside .card-top so "+N" never clips. */
 .card-prs {
   display: flex;
   align-items: center;
   gap: var(--space-tight);
-  height: 18px;
-  flex: 0 100 auto;
-  min-width: 96px;
-  overflow: hidden;
+  flex: 0 1 auto;
+  min-width: min(3.75rem, 100%);
+  max-width: 100%;
 }
 
 .pr-chip {
@@ -48,22 +47,15 @@ a.pr-chip:focus-visible {
 /* On a card the chip truncates from the start, keeping `repo#number` visible. */
 .card-prs .pr-chip {
   display: block;
-  height: 18px;
   direction: rtl;
   text-align: left;
-  min-width: 60px;
-  max-width: 180px;
+  min-width: 0;
+  max-width: 7rem;
 }
 
 .card-prs .pr-chip.pr-more {
   flex: none;
   direction: ltr;
-  min-width: 0;
-}
-
-/* Without "+N" the single chip needs only its own minimum. */
-.card-prs:not(:has(.pr-more)) {
-  min-width: 60px;
 }
 
 .filter input[aria-invalid="true"] {

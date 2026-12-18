@@ -337,6 +337,7 @@ pub async fn admin_on_behalf_of_event_and_self_notice_contract(
         now: Timestamp(19),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let item = store
         .create_item(
@@ -360,6 +361,7 @@ pub async fn admin_on_behalf_of_event_and_self_notice_contract(
             &EventFilter {
                 boards: vec![board.id],
                 item: Some(item.id),
+                member: None,
             },
             20,
         )
@@ -410,9 +412,10 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     let parent = context_as(store.as_ref(), "watch-expiry-parent", 24).await?;
     let admin_ctx = WriteCtx {
         actor: ActorRef::LocalAdmin,
-        now: Timestamp(25),
+        now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let parent_id = actor_id(&parent)?;
     let delegate_input = NewAgent {
@@ -436,9 +439,10 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
             agent: AgentRef::from(&delegate),
             token_digest: digest,
         },
-        now: Timestamp(26),
+        now: admin_ctx.now,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&delegate_ctx, board.id).await?;
     store
@@ -447,17 +451,21 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     let expires_at = delegate
         .expires_at
         .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
-    store
+    assert_eq!(store.next_agent_expiry().await?, Some(expires_at));
+    let expired = store
         .expire_agents(
             &WriteCtx {
                 actor: ActorRef::LocalAdmin,
                 now: expires_at,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             10,
         )
         .await?;
+    assert_eq!(expired.value, vec![delegate.id]);
+    assert_eq!(store.next_agent_expiry().await?, None);
     assert_eq!(
         store
             .list_board_watches(delegate.id, PageRequest::first())

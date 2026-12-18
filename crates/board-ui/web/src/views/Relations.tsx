@@ -14,16 +14,17 @@ import { Button } from "../ui/Button";
 import type { AgentRef, ItemCard, MarkDuplicateResult, RelatedItem, Rpc } from "../api/types";
 import { MAX_RELATIONS } from "../api/types";
 import { itemHash } from "../route";
-import { parseTask, readRelatedItem, relatedRef, repointRefusal, type TypedTask } from "../relations";
+import { parseTask, pickedTaskRef, readRelatedItem, relatedRef, relationMembershipRefusal, repointRefusal, type TypedTask } from "../relations";
 import { conflictOwner, errorCode, errorReason, isNotMember, type ItemController } from "../store/itemController";
 import type { ItemPickerProps } from "./ItemPicker";
-import { looksLikeRef } from "./itemRef";
 import { withStyles } from "../lazyStyles";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
 import type { AddForm } from "./addForm";
 import { CloseIcon } from "../ui/icons";
+
+const looksLikeRef = (text: string): boolean => /^(?:#?\d+|[\w-]+#\d+)$/.test(text.trim());
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -35,6 +36,7 @@ export interface RelationsProps {
   adder: AddForm;
   /** This board's slug and id. */
   slug: () => string;
+  addressBoard?: string;
   boardId: string;
   /** Another board's slug, when known. */
   boardSlug: (board: string) => string | undefined;
@@ -91,6 +93,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [relateError, setRelateError] = createSignal<string | null>(null);
   const [marking, setMarking] = createSignal(false);
   const [markInput, setMarkInput] = createSignal("");
+  let markPicked: string | undefined;
   const [repoint, setRepoint] = createSignal(false);
   /** A refused mark in words, with the task to retry with when the refusal names one (a chain). */
   const [markError, setMarkError] = createSignal<{ text: string; retry?: { task: TypedTask; label: string } } | null>(null);
@@ -99,7 +102,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [picker, setPicker] = createSignal<PickerModule | undefined>(pickerModule);
   const [pickerFailed, setPickerFailed] = createSignal(false);
   let alive = true;
-  onCleanup(() => (alive = false));
+  /** The section, for the outside press and the focus that leaves it while an open waits for the picker. */
+  let section: HTMLElement | undefined;
+  /** The two buttons that open a form, to give the focus back to one when its open is cancelled. */
+  let relateButton: HTMLElement | undefined;
+  let markButton: HTMLElement | undefined;
+  /** Ends the open that waits for the picker, if one does. */
+  let stopWaiting: (() => void) | undefined;
+  onCleanup(() => {
+    alive = false;
+    stopWaiting?.();
+  });
   const preload = (): void => {
     if (picker() === undefined) loadPicker().then((module) => alive && setPicker(() => module), () => undefined);
   };
@@ -109,26 +122,76 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
    * viewer asked, so a form opened late does not take the focus from where the
    * viewer moved on to (as `addForm.openPolitely`).
    */
-  const withPicker = (open: (focused: boolean) => void): void => {
+  const withPicker = (open: (focused: boolean) => void, opener: HTMLElement | undefined): void => {
     setPickerFailed(false);
     if (picker() !== undefined) return open(true);
     const asked = document.activeElement;
+    // Until the picker is there, Escape, a press outside the section or focus leaving it cancels the open
+    // (as the due date's does), and a cancelled open never shows its form when the picker arrives.
+    stopWaiting?.();
+    let waiting = true;
+    let blurTimer = 0;
+    const inSection = (target: EventTarget | null): boolean => target instanceof Node && section?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") opener?.focus();
+    };
+    const done = (): void => {
+      waiting = false;
+      clearTimeout(blurTimer);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+      if (stopWaiting === done) stopWaiting = undefined;
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      done();
+      restoreFocus();
+    };
+    const onPress = (e: PointerEvent): void => {
+      if (inSection(e.target)) return;
+      done();
+      setTimeout(restoreFocus, 0);
+    };
+    const onFocusOut = (e: FocusEvent): void => {
+      if (e.relatedTarget instanceof Node && !inSection(e.relatedTarget)) done();
+      if (e.relatedTarget !== null || !inSection(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!waiting || inSection(document.activeElement)) return;
+        done();
+        restoreFocus();
+      }, 0);
+    };
+    stopWaiting = done;
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("focusout", onFocusOut, true);
     loadPicker().then(
       (module) => {
         if (!alive) return;
         setPicker(() => module);
+        if (!waiting) return;
+        done();
         open(document.activeElement === asked);
       },
-      () => alive && setPickerFailed(true),
+      () => {
+        // An open that was cancelled meanwhile shows no failure.
+        const live = waiting;
+        done();
+        if (alive && live) setPickerFailed(true);
+      },
     );
   };
   const toggleRelate = (): void => {
     if (adder.open()) return adder.toggle();
-    withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()));
+    withPicker((focused) => (focused ? adder.toggle() : adder.openPolitely()), relateButton);
   };
   const toggleMark = (): void => {
     if (marking()) return void setMarking(false);
-    withPicker(() => setMarking(true));
+    withPicker(() => setMarking(true), markButton);
   };
   const preloadOn = (el: HTMLElement): void => {
     el.addEventListener("pointerenter", preload);
@@ -174,17 +237,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const href = (item: { board_id: string; number: number }): string =>
     // Another board by its id, which survives a rename (the board view then
     // shows its current slug); the cached slug is only for the name.
-    itemHash(item.board_id === p.boardId ? p.slug() : item.board_id, "task", item.number);
+    itemHash(item.board_id === p.boardId ? (p.addressBoard ?? p.slug()) : item.board_id, "task", item.number);
   const typedName = (typed: TypedTask): string => (typed.number === 0 ? "that task" : typed.board === null ? `#${typed.number}` : `${typed.board}#${typed.number}`);
 
   /** Relates the task in the field, or a picked one (`text`). */
-  const relate = (e?: SubmitEvent, text?: string): void => {
+  const relate = (e?: SubmitEvent, text?: string, displayed?: string): void => {
     e?.preventDefault();
     // What the field showed: cleared on success only if nothing was typed since (it stays editable).
     const shown = relateInput();
     const submitted = text ?? shown;
     if (busy() || submitted.trim() === "") return;
-    const typed = parseTask(submitted, p.slug());
+    const typed = parseTask(submitted, p.slug(), p.addressBoard);
     if (typed === null) return void setRelateError("Enter a task, like #12 or board#12.");
     if (typed.board === null && typed.number === p.number) return void setRelateError("A task cannot be related to itself.");
     if (relations().related.length >= MAX_RELATIONS) return void setRelateError(`A task can have at most ${MAX_RELATIONS} related tasks.`);
@@ -195,7 +258,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         try {
           await p.controller.relate(typed.ref);
         } catch (error) {
-          refused = relateRefusal(error, typedName(typed), typed);
+          refused = relateRefusal(error, displayed ?? typedName(typed), typed);
           if (refused === null) throw error;
         }
       })
@@ -211,7 +274,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     if (errorCode(error) === "not_found") return `There is no task ${typed}.`;
     if (errorReason(error) === "too_many_relations") return `${typed} or this task already has ${String(details(error).limit ?? MAX_RELATIONS)} related tasks, the limit.`;
     if (errorCode(error) === "invalid_request") return error instanceof Error ? error.message : `${typed} cannot be related to this task.`;
-    if (isNotMember(error) && otherBoard(error, task)) return `Join ${task.board ?? "the other board"} to relate its tasks.`;
+    if (isNotMember(error) && otherBoard(error, task)) return relationMembershipRefusal(typed, "relate");
     return null;
   };
 
@@ -244,7 +307,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const mark = (e?: SubmitEvent, override?: TypedTask): void => {
     e?.preventDefault();
     if (busy()) return;
-    const typed = override ?? parseTask(markInput(), p.slug());
+    const typed = override ?? parseTask(markPicked ?? markInput(), p.slug(), p.addressBoard);
     if (typed === null) return void setMarkError({ text: "Enter the task this one duplicates, like #12 or board#12." });
     if (override === undefined && typed.board === null && typed.number === p.number) return void setMarkError({ text: "A task cannot duplicate itself." });
     const local = repointRefusal(typed, repoint(), p.crossBoard === true);
@@ -252,7 +315,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     setMarkError(null);
     setMarkDone(null);
     const owner = card()?.owner;
-    const target = typedName(typed);
+    const target = override === undefined && markPicked !== undefined ? markInput() : typedName(typed);
     let done: MarkDuplicateResult | null = null;
     let refused: ReturnType<typeof markError> = null;
     void p
@@ -269,6 +332,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         if (refused !== null) return void setMarkError(refused);
         if (done !== null) {
           setMarkDone(summary(done));
+          markPicked = undefined;
           setMarkInput("");
           setRepoint(false);
           setMarking(false);
@@ -303,7 +367,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     }
     if (errorCode(error) === "not_found") return { text: `There is no task ${typed}.` };
     if (errorCode(error) === "invalid_request") return { text: error instanceof Error ? error.message : `This task cannot be marked a duplicate of ${typed}.` };
-    if (isNotMember(error) && otherBoard(error, task)) return { text: `Join ${task.board ?? "the other board"} to mark a duplicate of its task.` };
+    if (isNotMember(error) && otherBoard(error, task)) return { text: relationMembershipRefusal(typed, "duplicate") };
     return null;
   };
 
@@ -359,7 +423,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   );
 
   return (
-    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section">
+    <section class="item-section" aria-labelledby="item-rel-head" data-testid="relations-section" ref={section}>
       <div class="section-head">
         <h3 id="item-rel-head">Relations</h3>
         <span class="spacer" />
@@ -368,6 +432,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
           size="sm"
           testid="relate-open"
           ref={(el) => {
+            relateButton = el;
             adder.button(el);
             preloadOn(el);
           }}
@@ -376,7 +441,17 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         >
           Relate…
         </Button>
-        <Button size="sm" testid="mark-duplicate" ref={preloadOn} aria-expanded={marking()} disabled={frozen()} onClick={toggleMark}>
+        <Button
+          size="sm"
+          testid="mark-duplicate"
+          ref={(el) => {
+            markButton = el;
+            preloadOn(el);
+          }}
+          aria-expanded={marking()}
+          disabled={frozen()}
+          onClick={toggleMark}
+        >
           Mark as duplicate of…
         </Button>
       </div>
@@ -431,12 +506,18 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
             statusName={statusName}
             value={markInput}
             onValue={(text) => {
+              markPicked = undefined;
               setMarkInput(text);
               setMarkError(null);
             }}
             // A pick fills the field: marking closes this task, so "Mark duplicate" (with its
             // "Move dependents" choice) still confirms it.
-            onPick={(ref, task) => setMarkInput(picked(ref, task))}
+            onPick={(ref, task) => {
+              const shown = picked(ref, task);
+              const submitted = pickedTaskRef(shown, task, p.boardId, p.addressBoard);
+              markPicked = submitted === shown ? undefined : submitted;
+              setMarkInput(shown);
+            }}
             invalid={markError() !== null}
             // Never while saving: a disabled field would drop the focus of a keyboard pick.
             disabled={frozen()}
@@ -494,7 +575,9 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
             onPick={(ref, task) => {
               if (busy()) return;
               if (task) setRelateInput("");
-              relate(undefined, picked(ref, task));
+              const shown = picked(ref, task);
+              const submitted = pickedTaskRef(shown, task, p.boardId, p.addressBoard);
+              relate(undefined, submitted, submitted === shown ? undefined : shown);
             }}
             invalid={relateError() !== null}
             // Never while saving: a disabled field would drop the focus of a keyboard pick.

@@ -39,6 +39,9 @@ validated_string!(
 /// still decodes a tombstone.
 pub const DELETED_COMMENT_TEXT: &str = "(deleted comment)";
 
+/// Text that replaces an earlier comment revision in a stored copy after a purge.
+pub const REMOVED_REVISION_TEXT: &str = "(earlier text removed)";
+
 impl CommentBody {
     /// Parses a body.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
@@ -95,6 +98,9 @@ pub struct Comment {
     /// The client surface it was written through; absent on older comments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::event::Surface>,
+    /// Caller session reported through `Board-Session`; absent when not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<String>,
     /// Number of edits; absent (0) for a comment never edited.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revision: u64,

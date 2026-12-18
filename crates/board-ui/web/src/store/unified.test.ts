@@ -1,9 +1,21 @@
 import { describe, expect, it } from "vitest";
 import type { Board, BoardView, Cursor, EventEnvelope, ItemCard, ItemId, MethodName, ParamsOf, Priority, Rpc, Status, StatusCategory, StatusId } from "../api/types";
 import { BoardController } from "./controller";
-import { applyServerPage, categoryOf, newServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, type ServerColumn, type UnifiedBoard } from "./unified";
+import { applyServerPage, categoryOf, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, type ServerColumn, type UnifiedBoard } from "./unified";
 
 // Two boards, each with its own controller and store, merged as the unified view does.
+
+it("invalidates the page generation while retaining the displayed range", () => {
+  const column = newServerColumn();
+  column.through = undefined;
+  column.loading = true;
+  const generation = column.generation;
+  resetServerColumn(column);
+  expect(column.generation).toBe(generation + 1);
+  expect(column.through).toBeUndefined();
+  expect(column.loading).toBe(false);
+  expect(serverHasMore(column)).toBe(true);
+});
 
 function board(id: string, slug: string): Board {
   return {
@@ -169,8 +181,11 @@ describe("the unified view's model", () => {
     expect(controllerA.store.columnIds(aActive.id)).not.toContain(a3.id);
     expect(ids()).toEqual(["tsk_3", "tsk_4"]);
 
+    page([other], 2, "p3");
+    expect(ids()).toEqual(["tsk_3", "tsk_4"]);
+
     // A live event raises a card neither page loaded above the last shown card: it shows.
-    const a5 = card(a.id, "tsk_5", aActive.id, "a7", "urgent", 2);
+    const a5: ItemCard = { ...card(a.id, "tsk_5", aActive.id, "a7", "urgent", 2), status_category: "active" };
     controllerA.applyEvent(event(3, a.id, "item_updated", { item: a5, fields: ["priority"] }));
     expect(ids()).toEqual(["tsk_5", "tsk_3", "tsk_4"]);
     // One lowered below it leaves the column until a page reaches it.
@@ -192,9 +207,20 @@ describe("the unified view's model", () => {
     expect(ids()).toEqual(["tsk_5", "tsk_6", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
     controllerA.applyEvent(event(5, a.id, "column_reranked", { status_id: aActive.id }));
     expect(ids()).toEqual(["tsk_5", "tsk_6", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
-    Object.assign(column, newServerColumn(column.generation + 1));
+    resetServerColumn(column);
+    page([other], 5, "p2");
+    expect(column.through).toBeNull();
+    expect(ids()).toEqual([]);
     page([{ ...a6, rank: "b1" }, { ...a5, rank: "b9" }, b4, { ...a3, priority: "low", version: 2, rank: "b5" }, { ...a1, rank: "b0" }, b2], 5);
     expect(controllerA.store.card(a5.id)?.rank).toBe("b9");
     expect(ids()).toEqual(["tsk_6", "tsk_5", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
+
+    resetServerColumn(column);
+    page([], 5);
+    const fresh = card(a.id, "tsk_10", aActive.id, "c0");
+    controllerA.applyEvent(event(6, a.id, "item_created", { item: fresh }));
+    expect(ids()).toContain(fresh.id);
+    expect(serverHasMore(column)).toBe(false);
+    expect(column.through).toBeUndefined();
   });
 });

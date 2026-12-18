@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
+import { authorize, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -432,20 +432,6 @@ test("an unknown role is read-only with Retry, a reset's failed role re-read too
   let failMembers = true;
   let refuseUpdate = false;
   let snapshots = 0;
-  // The board's first event stream is held, then answered 410 (a reset, the
-  // same store) when `reset()` is called; later connections pass.
-  let reset: () => void = () => undefined;
-  const resetting = new Promise<void>((resolve) => (reset = resolve));
-  let firstStream = true;
-  await page.route(
-    (url) => url.pathname === "/api/v1/events",
-    async (route) => {
-      if (!firstStream) return route.continue();
-      firstStream = false;
-      await resetting;
-      await route.fulfill({ status: 410, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "snapshot_required", message: "cursor expired", retryable: true } }) });
-    },
-  );
   await page.route("**/api/v1/rpc", async (route) => {
     const body = route.request().postData() ?? "";
     if (body.includes('"get_board_view"')) snapshots += 1;
@@ -459,6 +445,8 @@ test("an unknown role is read-only with Retry, a reset's failed role re-read too
       });
     } else await route.fallback();
   });
+  // The stream is held and short reads are blocked until end().
+  const stream = await holdBoardStream(page);
   await authorize(page, state);
   await page.goto(`${state.httpUrl}/#/b/${board}`);
   await expect(page.locator('[data-testid="membership-error"]')).toBeVisible({ timeout: 15_000 });
@@ -490,7 +478,7 @@ test("an unknown role is read-only with Retry, a reset's failed role re-read too
   await editor.fill(draft);
   failMembers = true;
   const before = snapshots;
-  reset();
+  stream.end();
   await expect.poll(() => snapshots).toBe(before + 1);
   await expect(settings).toHaveAttribute("data-access", "failed");
   await expect(settings).toHaveAttribute("data-editable", "false");

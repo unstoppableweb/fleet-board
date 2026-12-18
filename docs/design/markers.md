@@ -85,9 +85,10 @@ tone only for that state; a role like `admin` is `neutral`.
 
 ## Count
 
-- Beside a label (a column header, a tab): plain `--fg-quaternary` text,
-  the real number, proportional figures unless the stream updates it in
-  place.
+- In a column header: plain `--fg-tertiary` text with tabular figures.
+  On the column surface, contrast is 5.61:1 in light and 5.38:1 in dark.
+- Beside a tab label: plain `--fg-quaternary` text, proportional figures
+  unless the stream updates it in place.
 - On an icon (the inbox): a small tabular capsule, capped (`99+`).
   Neutral by default; unread uses the info tone.
 - A count the view knows is partial says so (`50+`, "Ordered among 50
@@ -109,6 +110,11 @@ roles.
 - A **label** chip leads with a dot in the label's own color (a
   data-driven custom property, [colors](colors.md#the-layer-rule)); the
   chip itself stays neutral.
+- A **task reference** in saved Markdown uses a same-tab link around a
+  static `Chip`. It shows a `StatusGlyph`, the current reference and title.
+  The link uses one filled circle and the name "Closed" for Done and Duplicate.
+  The title can truncate. The tooltip keeps the full redacted text. Tab moves
+  to the link. Enter follows it. A live update keeps focus on that occurrence.
 - `onClick` makes it an action (opens its picker); hover is instant.
 - `onRemove` adds a remove button named `Remove <label>`.
 - **Segments** (Linear's filter chip): `Status | is | In Progress | ×`.

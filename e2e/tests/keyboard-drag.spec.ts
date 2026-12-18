@@ -61,3 +61,38 @@ test("a keyboard drag survives its card scrolling out of the window: Escape canc
   expect((await getItem(state, reference)).item.status_id).toBe(queuedId);
   await expect(column(page, "Backlog").locator(".column-total")).toHaveAttribute("data-total", "40");
 });
+
+test("a keyboard drop below the loaded range of a column leaves the focus on that column", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "kbdrop");
+  const source = await createTask(state, board, "Keyboard drop source", { status: "Backlog" });
+  const reference = `${board}#${source.item.number}`;
+  // More tasks than one page of the Queued column: the column has a further page.
+  for (let batch = 0; batch < 5; batch += 1) {
+    await Promise.all(
+      Array.from({ length: 11 }, (_, index) =>
+        rpc(state, "create_item", { board, kind: "task", title: `Queued ${batch * 11 + index + 1}`, status: "Queued" }),
+      ),
+    );
+  }
+  await openBoard(page, state, board);
+  await expect(column(page, "Queued").locator(".column-total")).toHaveAttribute("data-total", "55");
+  await expect(column(page, "Queued").locator(".column-more")).toHaveCount(1);
+  const card = page.locator(`article.card[data-ref="${reference}"]`);
+
+  // Lift, move to the Queued column, go to the end of its loaded cards, and drop.
+  await card.focus();
+  await page.keyboard.press("Shift+Space");
+  await expect(card).toHaveClass(/lifted/);
+  await page.keyboard.press("ArrowRight");
+  for (let step = 0; step < 55; step += 1) await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Space");
+
+  // The card lies below the loaded range, so the column does not show it until a page covers it; the focus stays in the column.
+  const queuedId = await column(page, "Queued").getAttribute("data-status");
+  await expect.poll(async () => (await getItem(state, reference)).item.status_id).toBe(queuedId);
+  await expect(page.locator('section.column[data-status-name="Queued"]:focus-within')).toHaveCount(1);
+  // The page that covers the card brings it into the column.
+  await scrollColumn(page, "Queued", "bottom");
+  await expect(column(page, "Queued").locator(`article.card[data-ref="${reference}"]`)).toHaveCount(1);
+});

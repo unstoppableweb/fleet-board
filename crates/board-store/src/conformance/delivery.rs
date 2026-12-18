@@ -1,4 +1,8 @@
 //! Delivery contract cases: no subprocesses or network.
+//!
+//! A batch that a backend cannot read, or whose records it cannot write, is
+//! specific to the backend, so the shared maintenance cases cover sound
+//! batches only; each backend tests that rule with its own damage.
 use super::{CaseResult, context_as};
 use crate::{DeliveryOutcome, SendMessage, Store, WriteCtx};
 use board_core::{
@@ -12,6 +16,7 @@ fn admin(now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 fn channel() -> DeliveryChannelRegistration {
@@ -1073,7 +1078,13 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
             &admin(2),
             id,
             AgentPatch {
-                delivery_channels: Some(vec![channel(), channel(), channel()]),
+                delivery_channels: Some(vec![
+                    channel(),
+                    channel(),
+                    channel(),
+                    channel(),
+                    channel(),
+                ]),
                 ..AgentPatch::default()
             },
         )
@@ -1082,12 +1093,12 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
         .get_agent(&AgentLookup::Id(id))
         .await?
         .delivery_channels;
-    assert_eq!(channels.len(), 3);
+    assert_eq!(channels.len(), 5);
     for round in 0..3 {
         let now = 10 + round * 10;
         send(store.as_ref(), &at(&owner, now)).await?;
         let mut claimed = std::collections::BTreeSet::new();
-        for _ in 0..3 {
+        for _ in 0..5 {
             let batch = store
                 .claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
                 .await?
@@ -1097,7 +1108,7 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
                 .finish_delivery(&batch, DeliveryOutcome::Dead, Timestamp(now + 1))
                 .await?;
         }
-        assert_eq!(claimed.len(), 3);
+        assert_eq!(claimed.len(), 5);
     }
     let due = store
         .get_agent(&AgentLookup::Id(id))
@@ -1106,7 +1117,7 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
         .iter()
         .map(|channel| channel.next_probe_at)
         .collect::<Vec<_>>();
-    assert_eq!(due.len(), 3);
+    assert_eq!(due.len(), 5);
     assert!(due.iter().all(Option::is_some));
     let now = due[0]
         .ok_or_else(|| crate::StoreError::Internal("degraded channel has no probe time".into()))?
@@ -1114,16 +1125,18 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
     let mut claimers = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let store = Arc::clone(&store);
-        claimers.spawn(async move { store.claim_channel_probes(Timestamp(now), None, 3).await });
+        claimers.spawn(async move { store.claim_channel_probes(Timestamp(now), None, 2).await });
     }
     let mut claimed = std::collections::BTreeMap::<String, u32>::new();
     while let Some(result) = claimers.join_next().await {
         let probes = result.map_err(|error| crate::StoreError::Internal(error.to_string()))??;
+        // More channels are due than one caller asked for: no caller gets more.
+        assert!(probes.len() <= 2);
         for probe in probes {
             *claimed.entry(probe.channel.id).or_default() += 1;
         }
     }
-    assert_eq!(claimed.len(), 3);
+    assert_eq!(claimed.len(), 5);
     assert!(claimed.values().all(|count| *count == 1));
     Ok(())
 }
@@ -1194,6 +1207,11 @@ pub async fn delivery_outbox_contract(store: Arc<dyn Store>) -> CaseResult {
         .or(b)
         .ok_or_else(|| crate::StoreError::Internal("no batch".into()))?;
     assert_eq!(first.payload.message_ids.len(), 2);
+    // With digests off, the default, the payload
+    // keeps the shape it had before lanes: it has no `lane` key.
+    let shape = serde_json::to_value(&first.payload)
+        .map_err(|error| crate::StoreError::Internal(error.to_string()))?;
+    assert_eq!(shape.get("lane"), None, "a default-off payload has no lane");
     send(store.as_ref(), &ctx).await?;
     store
         .finish_delivery(
@@ -1422,6 +1440,24 @@ pub async fn delivery_batch_cap_contract(store: Arc<dyn Store>) -> CaseResult {
         first.payload.unread, 150,
         "the payload still counts everything"
     );
+    let stored = store
+        .delivery_batch(&first.channel.id, &first.key)
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("claimed batch missing".into()))?;
+    assert_eq!(stored.channel.id, first.channel.id);
+    assert_eq!(stored.key, first.key);
+    assert!(
+        store
+            .delivery_batch("chn_other", &first.key)
+            .await?
+            .is_none()
+    );
+    assert!(
+        store
+            .delivery_batch(&first.channel.id, "batch_other")
+            .await?
+            .is_none()
+    );
     store
         .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(4))
         .await?;
@@ -1465,6 +1501,212 @@ pub async fn delivery_batch_cap_contract(store: Arc<dyn Store>) -> CaseResult {
             .await?
             .is_none()
     );
+    Ok(())
+}
+
+async fn reclaim_notices(
+    store: &dyn Store,
+    agent: board_core::AgentId,
+) -> CaseResult<Vec<board_core::InboxEventBody>> {
+    Ok(store
+        .inbox_after(agent, &board_core::Cursor::start(store.store_id()), 500)
+        .await?
+        .into_iter()
+        .map(|event| event.body.clone())
+        .filter(|body| {
+            matches!(
+                body,
+                board_core::InboxEventBody::DeliveryMaybeStarted { .. }
+            )
+        })
+        .collect())
+}
+
+/// One maintenance pass reclaims the expired batches of two agents: each gets
+/// its own notice and its own channel error, and each batch is claimable again.
+pub async fn delivery_one_pass_reclaims_two_expired_batches(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{DeliveryFailureReason, InboxEventBody};
+
+    let store = store.as_ref();
+    let excluded = crate::ChannelExclusion::new();
+    let mut owners = Vec::new();
+    for (name, now) in [("reclaim-pass-first", 1), ("reclaim-pass-second", 2)] {
+        let owner = context_as(store, name, now).await?;
+        let id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+        store
+            .update_agent(
+                &admin(now),
+                id,
+                AgentPatch {
+                    delivery_channels: Some(vec![channel()]),
+                    ..AgentPatch::default()
+                },
+            )
+            .await?;
+        let ids = send_ids(store, &at(&owner, 3)).await?;
+        let batch = store
+            .claim_delivery(Timestamp(3), &excluded)
+            .await?
+            .ok_or_else(|| crate::StoreError::Internal("a queued batch is claimable".into()))?;
+        assert_eq!(batch.payload.message_ids, ids);
+        owners.push((id, batch));
+    }
+    store.maintain_deliveries(Timestamp(90_007)).await?;
+    for (id, batch) in &owners {
+        assert_eq!(
+            reclaim_notices(store, *id).await?,
+            [InboxEventBody::DeliveryMaybeStarted {
+                channel: batch.channel.id.clone(),
+                batch: batch.key.clone(),
+                attempt: batch.attempt,
+                message_ids: batch.payload.message_ids.clone(),
+            }]
+        );
+        let error = channel_for(store, batch.agent.id).await?.last_error;
+        assert_eq!(
+            error.map(|failure| failure.reason),
+            Some(DeliveryFailureReason::MaybeStarted)
+        );
+    }
+    for _ in &owners {
+        let retry = store
+            .claim_delivery(Timestamp(90_007), &excluded)
+            .await?
+            .ok_or_else(|| crate::StoreError::Internal("a reclaimed batch is claimable".into()))?;
+        assert_eq!(retry.attempt, 2);
+    }
+    Ok(())
+}
+
+/// Each reclaimed attempt writes one private notice and updates only a changed
+/// channel error, while preserving health and the consecutive-dead count.
+pub async fn delivery_lease_reclaim_notice_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{DeliveryFailure, DeliveryFailureReason, InboxEventBody};
+
+    let store = store.as_ref();
+    let owner = context_as(store, "reclaim-notice-owner", 1).await?;
+    let id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .update_agent(
+            &admin(2),
+            id,
+            AgentPatch {
+                delivery_channels: Some(vec![channel()]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    let excluded = crate::ChannelExclusion::new();
+    send(store, &at(&owner, 3)).await?;
+    let dead = store
+        .claim_delivery(Timestamp(3), &excluded)
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("a queued seed batch is claimable".into()))?;
+    store
+        .finish_delivery(&dead, DeliveryOutcome::Dead, Timestamp(4))
+        .await?;
+    read_inbox(store, &at(&owner, 5)).await?;
+
+    let message_ids = send_ids(store, &at(&owner, 6)).await?;
+    let mut batch = store
+        .claim_delivery(Timestamp(6), &excluded)
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("a queued batch is claimable".into()))?;
+    assert_eq!(batch.attempt, 1);
+    assert_eq!(batch.payload.message_ids, message_ids);
+    let mut health = channel_for(store, id).await?;
+    assert_eq!(health.state, DeliveryChannelState::Retrying);
+    assert!(health.last_error.is_none());
+    let reclaimed_at = Timestamp(90_007);
+    health.last_error = Some(DeliveryFailure::new(
+        DeliveryFailureReason::MaybeStarted,
+        reclaimed_at,
+    ));
+    let mut notices = Vec::new();
+    for (now, updates) in [(reclaimed_at, 1), (Timestamp(180_008), 0)] {
+        let before = store.head().await?;
+        store.maintain_deliveries(now).await?;
+        notices.push(InboxEventBody::DeliveryMaybeStarted {
+            channel: health.id.clone(),
+            batch: batch.key.clone(),
+            attempt: batch.attempt,
+            message_ids: message_ids.clone(),
+        });
+        assert_eq!(reclaim_notices(store, id).await?, notices);
+        assert_eq!(agent_updates(store, &before, id).await?, updates);
+        assert_eq!(channel_for(store, id).await?, health);
+
+        store.maintain_deliveries(now).await?;
+        assert_eq!(reclaim_notices(store, id).await?, notices);
+        assert_eq!(agent_updates(store, &before, id).await?, updates);
+
+        let retry = store.claim_delivery(now, &excluded).await?.ok_or_else(|| {
+            crate::StoreError::Internal("a reclaimed batch is immediately claimable".into())
+        })?;
+        assert_eq!(retry.key, batch.key);
+        assert_eq!(retry.attempt, batch.attempt + 1);
+        store
+            .finish_delivery(&batch, DeliveryOutcome::Delivered, now)
+            .await?;
+        assert!(store.delivery_is_current(&retry).await?);
+        assert_eq!(channel_for(store, id).await?, health);
+        assert_eq!(reclaim_notices(store, id).await?, notices);
+        assert_eq!(agent_updates(store, &before, id).await?, updates);
+        batch = retry;
+    }
+
+    store
+        .finish_delivery(&batch, DeliveryOutcome::Dead, Timestamp(180_009))
+        .await?;
+    assert_eq!(
+        channel_for(store, id).await?.state,
+        DeliveryChannelState::Retrying
+    );
+    send(store, &at(&owner, 180_010)).await?;
+    let third = store
+        .claim_delivery(Timestamp(180_010), &excluded)
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("a queued batch is claimable".into()))?;
+    store
+        .finish_delivery(&third, DeliveryOutcome::Dead, Timestamp(180_011))
+        .await?;
+    assert_eq!(
+        channel_for(store, id).await?.state,
+        DeliveryChannelState::Degraded
+    );
+
+    let inactive = context_as(store, "reclaim-notice-inactive", 180_012).await?;
+    let inactive_id = inactive.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .update_agent(
+            &admin(180_013),
+            inactive_id,
+            AgentPatch {
+                delivery_channels: Some(vec![channel()]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    send(store, &at(&inactive, 180_014)).await?;
+    let cancelled = store
+        .claim_delivery(Timestamp(180_014), &excluded)
+        .await?
+        .ok_or_else(|| {
+            crate::StoreError::Internal("an active channel can claim its batch".into())
+        })?;
+    assert_eq!(cancelled.agent.id, inactive_id);
+    store
+        .update_agent(
+            &admin(180_015),
+            inactive_id,
+            AgentPatch {
+                delivery_channels: Some(Vec::new()),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    store.maintain_deliveries(Timestamp(270_015)).await?;
+    assert_eq!(reclaim_notices(store, inactive_id).await?, Vec::new());
     Ok(())
 }
 
@@ -1757,13 +1999,63 @@ pub async fn delivery_last_error_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(stored.last_error, Some(other));
     assert_eq!(agent_updates(store.as_ref(), &before, owner_id).await?, 1);
 
-    // A retry without a failure keeps it; a delivery clears it.
+    // A retry after a process that may have started writes
+    // `last_error` = `maybe_started` and `delivery_maybe_started` with the
+    // attempt in one write, and the batch is retrying.
     let batch = store
         .claim_delivery(Timestamp(40), &crate::ChannelExclusion::new())
         .await?
+        .ok_or_else(|| crate::StoreError::Internal("maybe-started batch missing".into()))?;
+    let maybe = board_core::DeliveryFailure::new(
+        board_core::DeliveryFailureReason::MaybeStarted,
+        Timestamp(41),
+    );
+    store
+        .finish_delivery_with_failure(
+            &batch,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(50),
+            },
+            Some(maybe.clone()),
+            Timestamp(41),
+        )
+        .await?;
+    let stored = channel_for(store.as_ref(), owner_id).await?;
+    assert_eq!(stored.state, DeliveryChannelState::Retrying);
+    assert_eq!(stored.last_error, Some(maybe));
+    assert_eq!(store.delivery_counts().await?.get("retrying"), Some(&1));
+    let events = store
+        .inbox_after(owner_id, &board_core::Cursor::start(store.store_id()), 500)
+        .await?;
+    let started: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::InboxEventBody::DeliveryMaybeStarted {
+                channel: id,
+                batch: key,
+                attempt,
+                message_ids,
+            } => Some((id, key, *attempt, message_ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        started,
+        [(
+            &channel.id,
+            &batch.key,
+            batch.attempt,
+            &batch.payload.message_ids
+        )]
+    );
+
+    // A retry without a failure keeps it; a delivery clears it.
+    let batch = store
+        .claim_delivery(Timestamp(50), &crate::ChannelExclusion::new())
+        .await?
         .ok_or_else(|| crate::StoreError::Internal("third retry batch missing".into()))?;
     store
-        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(41))
+        .finish_delivery(&batch, DeliveryOutcome::Delivered, Timestamp(51))
         .await?;
     let stored = channel_for(store.as_ref(), owner_id).await?;
     assert_eq!(stored.state, DeliveryChannelState::Ok);
@@ -1882,6 +2174,77 @@ pub async fn delivery_last_error_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .ok_or_else(|| crate::StoreError::Internal("refused notice was not re-armed".into()))?;
     assert_eq!(rearmed.payload.message_ids, notice);
+
+    // A batch that goes dead after a process that may have started writes
+    // `delivery_maybe_started` (with the attempt) and `delivery_failed`
+    // together, and `last_error` = `maybe_started`.
+    let dead_owner = context_as(store.as_ref(), "maybe-dead-owner", 1).await?;
+    let dead_id = dead_owner
+        .actor
+        .id()
+        .ok_or(crate::StoreError::Unauthorized)?;
+    store
+        .update_agent(
+            &admin(2),
+            dead_id,
+            AgentPatch {
+                delivery_channels: Some(vec![self::channel()]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    send(store.as_ref(), &at(&dead_owner, 3_000)).await?;
+    let batch = store
+        .claim_delivery(Timestamp(3_000), &crate::ChannelExclusion::new())
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("dead maybe-started batch missing".into()))?;
+    let maybe = board_core::DeliveryFailure::new(
+        board_core::DeliveryFailureReason::MaybeStarted,
+        Timestamp(3_001),
+    );
+    store
+        .finish_delivery_with_failure(
+            &batch,
+            DeliveryOutcome::Dead,
+            Some(maybe.clone()),
+            Timestamp(3_001),
+        )
+        .await?;
+    assert_eq!(
+        channel_for(store.as_ref(), dead_id).await?.last_error,
+        Some(maybe)
+    );
+    let events = store
+        .inbox_after(dead_id, &board_core::Cursor::start(store.store_id()), 500)
+        .await?;
+    let of_batch: Vec<_> = events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::InboxEventBody::DeliveryMaybeStarted {
+                batch: key,
+                attempt,
+                message_ids,
+                ..
+            } if *key == batch.key => Some(("maybe_started", Some(*attempt), message_ids)),
+            board_core::InboxEventBody::DeliveryFailed {
+                batch: key,
+                message_ids,
+                ..
+            } if *key == batch.key => Some(("failed", None, message_ids)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        of_batch,
+        [
+            (
+                "maybe_started",
+                Some(batch.attempt),
+                &batch.payload.message_ids
+            ),
+            ("failed", None, &batch.payload.message_ids)
+        ]
+    );
 
     // An unknown channel is not found.
     assert!(matches!(

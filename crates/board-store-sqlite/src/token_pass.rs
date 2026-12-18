@@ -133,6 +133,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("deliveries", "channel_id", ID),
     ("deliveries", "message_id", ID),
     ("deliveries", "state", ENUM),
+    ("deliveries", "lane", ENUM),
     ("deliveries", "batch_key", HASH),
     ("deliveries", "batch_data", Json(21)),
     ("delivery_channels", "id", ID),
@@ -152,6 +153,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("events", "actor_parent", ID),
     ("events", "via", ENUM),
     ("events", "surface", ENUM),
+    ("events", "client_session", Special(25)),
     ("hook_cursors", "agent", ID),
     ("hook_cursors", "session", Special(25)),
     ("idempotency", "agent", ID),
@@ -197,9 +199,21 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("item_relations", "b", ID),
     ("item_relations", "data", Json(8)),
     ("item_relations", "created_by", ID),
+    ("favorites", "agent", ID),
+    ("favorites", "item", ID),
     ("item_subscribers", "item", ID),
     ("item_subscribers", "agent", ID),
     ("item_subscribers", "level", ENUM),
+    ("item_waits", "wait_id", ID),
+    ("item_waits", "item_id", ID),
+    ("item_waits", "board_id", ID),
+    ("item_waits", "agent_id", ID),
+    ("item_waits", "asker_id", ID),
+    ("item_waits", "state", ENUM),
+    ("item_waits", "question", Text(1)),
+    ("item_waits", "ended_by", ID),
+    ("item_waits", "ended_comment", ID),
+    ("item_waits", "data", Json(2)),
     ("items", "id", ID),
     ("items", "board_id", ID),
     ("items", "kind", ENUM),
@@ -268,6 +282,13 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("statuses", "role", ENUM),
     ("task_deps", "task", ID),
     ("task_deps", "depends_on", ID),
+    ("wiki_pages", "id", ID),
+    ("wiki_pages", "board_id", ID),
+    ("wiki_pages", "path", Special(27)),
+    ("wiki_pages", "markdown", Text(27)),
+    ("wiki_revisions", "page_id", ID),
+    ("wiki_revisions", "markdown", Text(27)),
+    ("wiki_vault_usage", "board_id", ID),
 ];
 
 /// The keys of `agents.data` (the stored agent record) that the place-17
@@ -496,8 +517,7 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
     if store_id.is_none() || !(1..=db::CURRENT_SCHEMA_VERSION).contains(&schema_version) {
         return Err(Refused::NotABoardDatabase);
     }
-    // Metadata alone is not a board database: every table that the place
-    // list names must exist.
+    // Metadata alone is not a board database: require the named tables for this schema.
     let mut tables = conn
         .prepare("SELECT name FROM sqlite_master WHERE type='table'")
         .map_err(unreadable)?
@@ -506,10 +526,15 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
         .collect::<rusqlite::Result<Vec<_>>>()
         .map_err(unreadable)?;
     tables.sort();
-    if !COLUMNS
-        .iter()
-        .all(|(table, ..)| tables.binary_search_by(|t| t.as_str().cmp(table)).is_ok())
-    {
+    if !COLUMNS.iter().all(|(table, ..)| {
+        tables
+            .binary_search_by(|name| name.as_str().cmp(table))
+            .is_ok()
+            || (schema_version < db::WIKI_SCHEMA_VERSION
+                && matches!(*table, "wiki_pages" | "wiki_revisions" | "wiki_vault_usage"))
+            || (schema_version < db::ITEM_WAITS_SCHEMA_VERSION && *table == "item_waits")
+            || (schema_version < db::FAVORITES_SCHEMA_VERSION && *table == "favorites")
+    }) {
         return Err(Refused::NotABoardDatabase);
     }
     // Model rule M2: every table by name, whatever its column types.
@@ -613,7 +638,7 @@ fn value_holds_token(text: &str, json: bool, place: (&str, &str)) -> bool {
     holds_token(text)
 }
 
-fn json_holds_token(value: &Value) -> bool {
+pub(crate) fn json_holds_token(value: &Value) -> bool {
     match value {
         // A string that is itself JSON (a stored payload) is read both ways.
         Value::String(text) => {

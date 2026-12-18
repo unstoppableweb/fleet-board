@@ -12,9 +12,11 @@ rules for each view: docs/agents/web.md.
 | Workspace's team list | Board picker | `#/` |
 | Team | Board (`slug`) | `#/b/<slug>` |
 | Team's issues, board layout | Task view | `#/b/<slug>` |
+| Team's issues, list layout | Switch layouts per board. List groups items by status and does not support drag. | `#/b/<slug>` |
 | Team's projects | Project view | `#/b/<slug>/projects` |
 | Issue, opened over the list | Item panel | `…/i/<number>` |
 | A view across teams | Unified view | `#/unified` |
+| Inbox / Triage: a list and the selected issue | Waiting on you view | `#/waiting`, `#/waiting/b/<board id>/i/<number>` (a link by `<slug>` is accepted) |
 | Team settings | Board settings, instructions, members | |
 
 Follow Linear's model where it fits: boards are teams with their own
@@ -37,7 +39,15 @@ Every view opens with one top bar, in this order:
 4. What concerns the viewer across boards: "Waiting on you", then the
    inbox.
 5. Who the tab is signed in as, or the "Not signed in" / "Reconnecting…"
-   chip.
+   chip. The signed-in chip opens My Activity only if the daemon lists
+   `activity.filters` in its manifest.
+
+My Activity shows the signed-in viewer's own actions across readable
+boards. It opens in the same side panel as board Activity. Board chips
+identify where actions occurred. Item links use the item's current
+location. Boards, Projects and action types narrow the feed. Older reads
+the next page. Window focus refreshes the feed. Escape closes the innermost
+control first. Closing the drawer returns focus to the signed-in chip.
 
 The top bar never recreates navigation the left nav already gives, and
 never adds a speculative utility. A view's own actions (New task, filters,
@@ -86,12 +96,60 @@ not load it.
 
 ## Unified view
 
-Tasks from every board the viewer can read, in fixed columns by status
-category. Each card shows its board chip in place of the ref's slug, and
-opens its normal item panel over this view. Like a Linear view across
+Tasks from every board the viewer can read, grouped by status category in
+either the Board or List layout (switched from the toolbar or with `v`, saved
+separately from per-board layouts; List requires server-ordered paging and is
+offered only when `board.unified_column` is present). Each card or row shows
+its board chip in place of the ref's slug, shows its own status name when it
+differs from the category title (kept visible and truncated on narrow list
+rows), and opens its normal item panel over this view without changing the
+layout or filters. List layout has no drag; closing a peek reveals or restores
+focus to the matching row or the layout control. Like a Linear view across
 teams, each board keeps its own workflow; the departure is that the order
-within a column is fixed (priority, then board, then rank), since rank is
+within a category is fixed (priority, then board, then rank), since rank is
 per board. Wording and keys match the board view.
+
+## Waiting on you view
+
+The items whose question waits on the viewer, from every board, in one
+list on the left (about 360 px, with its own scroll), and the selected item
+in the main panel (the item panel's `pane` layout). The top bar's "Waiting
+on you" opens it; its chevron opens the quick view (the dropdown) as
+before.
+
+- **Rows** show the title (one line, with an ellipsis), the ID in mono, who
+  asked, the age of the wait and, for a structured wait, "N questions". The
+  newest wait is first across all boards, up to the newest 500 waits
+  ("Showing the first 500." past the cap). A new wait comes in at the top.
+  The view hides sensitive text in the list and item panel.
+- **The selection opens the item at once** (Linear's Inbox). Stream events,
+  resets and list reads update the list only; a reset keeps the last rows,
+  the selection and the focus until the reread replaces them. The open pane
+  stays mounted so unsaved text, files and uploads are never dropped. When
+  the viewer answers, replies to, comments on or clears the open item, the
+  next visible row opens at the same scroll (else `#/waiting`) only when the
+  item's history shows that this action ended that exact wait, the whole
+  submission (its files too) has settled, and a list read that started after
+  it no longer lists the item. When another client ends or replaces the wait
+  or deletes the item, the open item stays in place with a note rather than
+  advancing automatically. A move to another board rebinds the pane to the
+  item there once nothing is unsaved; a restored store remounts it.
+- **Ended waits stay in the list**, dimmed, until Refresh, a reset's
+  reread or leaving the view. A server event for that exact wait marks it
+  "Answered" when the viewer ends it or "Cleared" when another actor
+  ends it. Row marks and pane advance share eight concurrent history reads.
+  A new wait on the item shows it waiting again. J/K, Home/End,
+  the count and the automatic advance skip marked rows.
+- **The item's properties** fold under its title when the pane is 900 px
+  wide or less, as the task page does on a window of that width.
+- **Project tabs** change the content of the pane. The waiting address,
+  selected row and list scroll stay in place.
+- **Below 768 px** there is one column: the list, or the selected item.
+  Back or Esc returns to the list, also while the address shows an item the
+  pane cannot open (loading, failed, or not waiting on the viewer).
+- **Departs from Linear:** the list holds waits on the viewer, not all
+  notifications (the inbox stays separate), and the panel header has no
+  Accept, Decline or Snooze: the wait's own form answers it.
 
 ## Item panel
 

@@ -5,6 +5,8 @@ pub mod board;
 pub mod hub;
 pub mod run;
 pub mod signal;
+pub mod startup_handoff;
+mod wiki;
 
 pub use attachments::{
     AttachmentLimits, AttachmentService, AttachmentUploaded, CollectionStats, UploadRequest,
@@ -13,6 +15,7 @@ pub use board::{
     Authenticated, Board, CredentialLock, DaemonMeta, map_store_error, store_error_class,
 };
 pub use hub::{EventHub, HubItem};
+pub use wiki::{WikiWriteMeta, WikiWriteTarget};
 
 mod inbox_hub;
 pub use inbox_hub::InboxHubItem;
@@ -45,18 +48,24 @@ pub mod test_support {
 
     use board_store::StoreError;
 
-    use crate::Board;
+    use crate::{Authenticated, Board};
 
     /// One-shot faults of one [`Board`].
     #[derive(Debug, Default)]
     pub struct Hooks {
         pub(crate) fail_revocation_read: AtomicBool,
         pub(crate) panic_after_commit: AtomicBool,
-        refuse_credential_change: AtomicBool,
+        refuse_credential_change: Mutex<Option<StoreError>>,
         skip_precommit_revocation: AtomicBool,
         fail_events_after: Mutex<Option<StoreError>>,
         fail_credential_check: Mutex<Option<StoreError>>,
         hold_change: Mutex<Option<ChangeHold>>,
+        hold_commit: Mutex<Option<ChangeHold>>,
+        hold_erase_start: Mutex<Option<ChangeHold>>,
+        sweep_clock_ms: std::sync::atomic::AtomicI64,
+        pub(crate) scope_inbox_reads: std::sync::atomic::AtomicUsize,
+        pub(crate) fail_inbox_scoping: AtomicBool,
+        fail_ledger_read: AtomicBool,
     }
 
     /// The pending signal and the release of [`hold_next_credential_change`].
@@ -66,6 +75,11 @@ pub mod test_support {
     );
 
     impl Hooks {
+        /// Takes the one-shot "the next post-commit ledger read fails" flag.
+        pub(crate) fn take_fail_ledger_read(&self) -> bool {
+            self.fail_ledger_read.swap(false, Ordering::SeqCst)
+        }
+
         /// Takes the one-shot "the next revocation read fails" flag.
         pub(crate) fn take_fail_revocation_read(&self) -> bool {
             self.fail_revocation_read.swap(false, Ordering::SeqCst)
@@ -76,9 +90,13 @@ pub mod test_support {
             self.panic_after_commit.swap(false, Ordering::SeqCst)
         }
 
-        /// Takes the one-shot "refuse the next credential change" flag.
-        pub(crate) fn take_refuse_credential_change(&self) -> bool {
-            self.refuse_credential_change.swap(false, Ordering::SeqCst)
+        /// Takes the error of the one-shot "refuse the next credential
+        /// change" hook, if one is set.
+        pub(crate) fn take_refuse_credential_change(&self) -> Option<StoreError> {
+            self.refuse_credential_change
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
         }
 
         /// Takes the one-shot "no pre-commit revocation flags" flag.
@@ -102,6 +120,27 @@ pub mod test_support {
                 .and_then(|mut slot| slot.take())
         }
 
+        /// The offset of the expiry sweep's clock, in milliseconds.
+        pub(crate) fn sweep_clock_ms(&self) -> i64 {
+            self.sweep_clock_ms.load(Ordering::SeqCst)
+        }
+
+        /// Takes the post-commit hold of the next credential change.
+        pub(crate) fn take_commit_hold(&self) -> Option<ChangeHold> {
+            self.hold_commit
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+        }
+
+        /// Takes the start hold of the next spawned request-triggered erase.
+        pub(crate) fn take_erase_start_hold(&self) -> Option<ChangeHold> {
+            self.hold_erase_start
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+        }
+
         /// Takes the error of the next credential check's store read.
         pub(crate) fn take_credential_check_error(&self) -> Option<StoreError> {
             self.fail_credential_check
@@ -109,6 +148,28 @@ pub mod test_support {
                 .ok()
                 .and_then(|mut slot| slot.take())
         }
+    }
+
+    pub fn refusal_reads(auth: &Authenticated) -> usize {
+        auth.credential.refusal_reads.load(Ordering::SeqCst)
+    }
+
+    /// How many store reads have scoped hosted inbox messages on `board`.
+    pub fn scope_inbox_reads(board: &Board) -> usize {
+        board.hooks().scope_inbox_reads.load(Ordering::SeqCst)
+    }
+
+    /// The next hosted inbox scoping read fails.
+    pub fn fail_next_inbox_scoping(board: &Board) {
+        board
+            .hooks()
+            .fail_inbox_scoping
+            .store(true, Ordering::SeqCst);
+    }
+
+    /// The next read of a request's own ledger row after its commit fails.
+    pub fn fail_next_ledger_read(board: &Board) {
+        board.hooks().fail_ledger_read.store(true, Ordering::SeqCst);
     }
 
     /// The next post-commit revocation read (`revoke_stale`) fails.
@@ -131,10 +192,18 @@ pub mod test_support {
     /// The store refuses the next credential change before any commit (as
     /// a failed precondition does): nothing changes.
     pub fn refuse_next_credential_change(board: &Board) {
-        board
-            .hooks()
-            .refuse_credential_change
-            .store(true, Ordering::SeqCst);
+        refuse_next_credential_change_with(
+            board,
+            StoreError::Invalid("test hook: the store refused the credential change".to_owned()),
+        );
+    }
+
+    /// The store refuses the next credential change with `error`, and
+    /// commits nothing.
+    pub fn refuse_next_credential_change_with(board: &Board, error: StoreError) {
+        if let Ok(mut slot) = board.hooks().refuse_credential_change.lock() {
+            *slot = Some(error);
+        }
     }
 
     /// The next credential change stops after it sets its revocation flags
@@ -154,6 +223,49 @@ pub mod test_support {
             *slot = Some((pending, released));
         }
         (reached, release)
+    }
+
+    /// The next spawned request-triggered erase pauses prior to its first
+    /// blob-lock poll until the returned sender sends or drops.
+    pub fn hold_next_erase_start(
+        board: &Board,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (pending, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        if let Ok(mut slot) = board.hooks().hold_erase_start.lock() {
+            *slot = Some((pending, released));
+        }
+        (reached, release)
+    }
+
+    /// The next credential change stops after its store commit, before its
+    /// post-commit reads and its revocation signal, until the returned
+    /// sender sends or drops. The returned receiver fires at the stop.
+    pub fn hold_next_credential_commit(
+        board: &Board,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (committed, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        if let Ok(mut slot) = board.hooks().hold_commit.lock() {
+            *slot = Some((committed, released));
+        }
+        (reached, release)
+    }
+
+    /// The expiry sweep reads its clock `offset` ahead of the real time;
+    /// the send checks keep the real time. So a test can show a clock that
+    /// steps back after a sweep, with no change of the system clock.
+    pub fn set_sweep_clock_offset(board: &Board, offset: std::time::Duration) {
+        board.hooks().sweep_clock_ms.store(
+            i64::try_from(offset.as_millis()).unwrap_or(i64::MAX),
+            Ordering::SeqCst,
+        );
     }
 
     /// The next credential change sets no revocation flag before its commit

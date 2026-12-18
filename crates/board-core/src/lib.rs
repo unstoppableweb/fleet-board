@@ -28,11 +28,13 @@ pub mod refs;
 mod schema;
 pub mod secret;
 pub mod signal;
+pub mod stats;
 pub mod status;
 pub mod text;
 pub mod time;
 pub mod urgency;
 pub mod wait;
+pub mod wiki;
 
 pub use agent::{
     ActorRef, Agent, AgentKind, AgentLookup, AgentName, AgentPatch, AgentRef, AgentState, Harness,
@@ -52,10 +54,11 @@ pub use conflict::ConflictReason;
 pub use cursor::{Cursor, EventTag, Seq};
 pub use error::CoreError;
 pub use event::{
-    ActivityKind, ActivityQuery, ActivityScope, ActivitySince, DescriptionRevision, Event,
-    EventBody, EventKind, EventVia, HandOffReason, ItemBoardPosition, ItemChange, ItemSnapshot,
-    LabelSnapshot, MoveReason, RelationChangeReason, ReleaseDetail, StatusSnapshot, Surface,
-    WaitingSnapshot,
+    ActivityFilters, ActivityKind, ActivityQuery, ActivityScope, ActivitySince,
+    DescriptionRevision, Event, EventBody, EventKind, EventVia, HandOffReason, ItemBoardPosition,
+    ItemChange, ItemSnapshot, LabelSnapshot, MAX_CLIENT_SESSION_BYTES, MoveReason,
+    RelationChangeReason, ReleaseDetail, StatusSnapshot, Surface, WaitingSnapshot,
+    is_valid_client_session, parse_client_session,
 };
 pub use field::{
     FieldFilter, FieldKey, FieldValue, FieldValueChange, ItemFields, LinkFilter,
@@ -70,22 +73,24 @@ pub use inbox::{
     InboxSettingsPatch, Message, MessageBody, MessageKind, MessageRef, MessageRemovalReason,
     MessageSubject, MessageSummary, Notification, NotificationChange, NotificationItemState,
     OverflowItemCount, Settings, SettingsPatch, SubscriptionSettings, SubscriptionSettingsPatch,
-    Topic, notifications, overflow_digest, overflow_digest_top,
+    Topic, notifications, overflow_digest, overflow_digest_counts, overflow_digest_top,
+    quoted_items,
 };
+pub use inbox::{HIDDEN_BOARD_NOTICE_BODY, HIDDEN_NOTICE_BODY, OVERFLOW_ITEMS_HEADING};
 pub use input::{
-    AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ItemPatch, ItemQuery, ItemSort, LabelPatch,
-    LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus, Position, Precondition,
-    ReleaseItem, RemoveSubscribers, SetOwner, SetSubscriptionLevel, SetWaiting, StatusMessage,
-    StatusPatch,
+    AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ClaimNextOwner, ItemPatch, ItemQuery,
+    ItemSort, LabelPatch, LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus,
+    Position, Precondition, ReleaseItem, RemoveSubscribers, SetOwner, SetSubscriptionLevel,
+    SetWaiting, StatusMessage, StatusPatch,
 };
 pub use item::{
     ClearedItemAssociations, ClearedRelation, CreatorLevel, DependencyRef, DependencyTransfer,
     Description, DueDate, DueMark, DuplicateOf, Estimate, ItemBoard, ItemBoardMoved,
     ItemBoardSource, ItemCard, ItemDetail, ItemId, ItemKey, ItemKind, ItemRelations, ItemTitle,
     Link, LinkKind, LinkTarget, NotRepointed, NotSubscribedRelation, OwnerFilter, Priority,
-    RelatedItem, Relation, RelationKind, RelationRecord, RelationRecordKind,
-    RelationSubscriberReason, RepointReason, SubscriptionLevel, SubscriptionRef, TitleQuery,
-    WaitingQuestion,
+    RefItem, RelatedItem, Relation, RelationKind, RelationRecord, RelationRecordKind,
+    RelationSubscriberReason, RepointReason, ResolvedRef, SubscriptionLevel, SubscriptionRef,
+    TitleQuery, WaitingQuestion,
 };
 pub use label::{Label, LabelAppliesTo, LabelCatalogEntry, LabelName, LabelRef};
 pub use mention::{
@@ -99,14 +104,20 @@ pub use rank::Rank;
 pub use refs::{BoardRef, ItemRef, PullRequestRef, RepoRef, StatusRef};
 pub use secret::holds_token;
 pub use signal::SignalPid;
+pub use stats::{Stats, StatsDay, StatsTruncated, StatsTruncation};
 pub use status::{Color, Status, StatusCategory, StatusName, StatusRole, default_statuses};
 pub use text::{Fingerprint, IdempotencyKey};
 pub use time::Timestamp;
-pub use urgency::{RecipientRole, Urgency, classify};
-pub use wait::{
-    ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitOption,
-    WaitQuestion, render_wait_answers, render_wait_questions, resolve_wait_answers,
+pub use urgency::{
+    DeliveryLane, DeliveryPrefs, DeliveryPrefsPatch, RecipientRole, Urgency, classify,
 };
+pub use wait::{
+    ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitCardEntry,
+    WaitClearKind, WaitOption, WaitQuestion, WaitRead, WaitState, WaitView,
+    normalize_wait_clear_reason, render_wait_answers, render_wait_questions, resolve_wait_answers,
+    wait_question_preview,
+};
+pub use wiki::{WikiLimits, WikiPath};
 
 /// Delivery channel configuration and safe notification payloads.
 pub mod delivery;

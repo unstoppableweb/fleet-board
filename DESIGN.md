@@ -55,7 +55,9 @@ When requirements compete, protect them in this order:
 - **Earn every surface.** Build hierarchy with placement, whitespace, type
   and alignment before adding a card, outline, shadow, badge or accent.
 - **Text is text.** Anything an agent wrote is rendered as text or through
-  the sanitising markdown renderer, never as HTML (docs/agents/web.md).
+  the sanitising markdown renderer, never as HTML in the board document.
+  One exception permits a complete HTML attachment in an isolated report
+  frame. Keep the label, warning and controls outside it ([content](docs/design/content.md)).
 - **The keyboard is a first-class input.** See "Keyboard" below.
 
 ## Keyboard

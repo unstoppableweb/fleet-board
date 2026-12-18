@@ -14,5 +14,8 @@
     "stylelint": "17.16.0",
     "typescript": "6.0.3",
     "typescript-eslint": "8.72.1"
+  },
+  "overrides": {
+    "minimatch": "11.0.8"
   }
 }

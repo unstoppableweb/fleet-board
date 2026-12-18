@@ -11,6 +11,7 @@ import { createMemo, createResource, createSignal, For, Match, onCleanup, Show, 
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
+import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member } from "../api/types";
 import { scaleOf } from "../estimate";
 import { countEdits, navigateAnyway, registerDraft } from "../navGuard";
@@ -23,6 +24,7 @@ import { redactText } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
 import { uid } from "../ui/ids";
 import { InstructionsText } from "./BoardView";
+import type { TaskRefScope } from "./ItemPanel";
 import { TokenNote } from "./TokenNote";
 import type { View } from "./bridge";
 import { DeliveryMark } from "./DeliveryMark";
@@ -31,10 +33,13 @@ import { PresenceDot, type PresenceUi } from "./Presence";
 import { LabelsSection, StatusesSection } from "./SettingsCatalog";
 import { busyState, Confirm, onReadOnly, READ_ONLY, ROLE_UNKNOWN, type SettingsCtx } from "./settingsKit";
 import "./panelStyles";
+import "./sidePanelStyles";
 
 export interface BoardSettingsProps {
+  refs: TaskRefScope;
   /** The route's section (`#/b/<slug>/settings/<section>`); "" or an unknown one shows General. */
   section: Accessor<string>;
+  hidden?: boolean;
   client: ApiClient;
   controller: BoardController;
   view: View;
@@ -360,7 +365,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
   );
 }
 
-function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; controller: BoardController; guarded: boolean; onUnauthorized: () => void }): JSX.Element {
+function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; controller: BoardController; guarded: boolean; onUnauthorized: () => void; refs: TaskRefScope }): JSX.Element {
   const [editing, setEditing] = createSignal(false);
   onReadOnly(props.ctx, () => setEditing(false));
   const stale = createMemo(() => {
@@ -380,7 +385,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
         when={editing()}
         fallback={
           <>
-            <InstructionsText text={props.board().instructions} />
+            <InstructionsText text={props.board().instructions} refs={props.refs} />
             <Show when={props.ctx.editable()}>
               <div class="editor-actions">
                 <span class="spacer" />
@@ -409,7 +414,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
             if (errorCode(e) === "conflict" && errorReason(e) === "not_a_member") {
               props.controller.refusedNotMember(mark);
               setEditing(false);
-              props.ctx.notify("Join this board to edit its instructions.");
+              props.ctx.notify(boardMembershipGuidance("Join this board to edit its instructions.", props.ctx.selfJoinAllowed, e));
               return;
             }
             props.ctx.notify(`Could not save the instructions: ${e instanceof Error ? e.message : "error"}`);
@@ -514,7 +519,9 @@ function Members(props: {
   return (
     <section class="settings-section" data-testid="settings-members" aria-labelledby="members-settings-title">
       <h3 id="members-settings-title">Members</h3>
-      <p class="muted">Admins change settings and instructions and can move any card. Agents join a board themselves, or when they are assigned, subscribed or mentioned.</p>
+      <p class="muted">Admins change settings and instructions and can move any card. {props.ctx.selfJoinAllowed
+        ? "Agents join a board themselves, or when they are assigned, subscribed or mentioned."
+        : "Agents cannot join this board themselves. Board administrators can grant access."}</p>
       <ol class="members" data-testid="settings-member-list">
         <For each={rows()}>
           {(member) => (
@@ -815,14 +822,18 @@ async function isMember(rpc: ApiClient["rpc"], board: string, agent: string): Pr
   return false;
 }
 
+export function settingsSnapshot(current: Board | null, held: Board | null): Board | null {
+  return current ?? held;
+}
+
 export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const controller = props.controller;
   const store = controller.store;
-  const board = createMemo(() => {
+  const board = createMemo<Board | null>((held) => {
     props.view.board();
-    return store.board();
-  });
-  const id = (): string => board()?.id ?? controller.boardRef;
+    return settingsSnapshot(store.board(), held);
+  }, null);
+  const id = (): string => controller.boardRef;
   const statuses = new StatusSets();
   const members = new MembersList(props.client.rpc, id());
   /** The board's former slugs (manifest `board.alias_release`), from `get_board` and the stream. */
@@ -842,7 +853,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
     props.client.rpc("get_board", { board: id() }).then(
       (info) => {
         // A read sent before a timeline reset is not applied: the reset's own read decides.
-        if (timeline !== store.timeline || cursorStoreId(info.cursor) !== store.storeId) return;
+        if (store.boardUnavailable || timeline !== store.timeline || cursorStoreId(info.cursor) !== store.storeId) return;
         statuses.applySet("task", info.task_statuses, info.cursor);
         statuses.applySet("project", info.project_statuses, info.cursor);
         if (formerSlugs !== null) {
@@ -879,8 +890,10 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
     // The members list makes the same choice: it forgets its seqs only in a new timeline.
     void members.refresh(store.timeline).catch(unauthorized);
   });
-  readSets();
-  void members.refresh(store.timeline).catch(unauthorized);
+  if (!props.hidden) {
+    readSets();
+    void members.refresh(store.timeline).catch(unauthorized);
+  }
   onCleanup(() => {
     offSets();
     offMembers();
@@ -896,6 +909,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
    */
   const access = createMemo((): "edit" | "read-only" | "checking" | "failed" => {
     props.view.board();
+    if (props.hidden || store.boardUnavailable) return "checking";
     const member = props.member();
     const admin = props.admin();
     if (member === false || admin === false || store.self === null) return "read-only";
@@ -909,6 +923,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   /** Access confirmed lost: open editors close and drafts are dropped. An unknown role is not this. */
   const lost = createMemo(() => access() === "read-only");
   const features = props.client.manifest?.features ?? [];
+  const selfJoinAllowed = allowsBoardSelfJoin(features);
 
   // Unsaved changes (M2): each section registers what it holds unsaved, with
   // the tab's draft registry (`navGuard.ts`) under the section's name. While
@@ -925,6 +940,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const issued = new WeakMap<object, number>();
   const ctx: SettingsCtx = {
     store,
+    selfJoinAllowed,
     view: props.view,
     statuses,
     board: id,
@@ -935,7 +951,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
     trackDirty,
     accept: (answer) => {
       // An answer to a request sent before a timeline reset is not applied (the reset's reads decide).
-      if (issued.get(answer) !== store.timeline) return false;
+      if (store.boardUnavailable || issued.get(answer) !== store.timeline) return false;
       if (cursorStoreId(answer.cursor) === store.storeId) return true;
       void controller.reset().catch(() => undefined);
       return false;
@@ -967,7 +983,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
           fail(READ_ONLY);
         } else if (errorCode(error) === "conflict" && errorReason(error) === "not_a_member") {
           controller.refusedNotMember(mark);
-          fail("Join this board to change its settings.");
+          fail(boardMembershipGuidance("Join this board to change its settings.", selfJoinAllowed, error));
         } else {
           // The rename cap and a former slug gone meanwhile, in words.
           const worded = errorReason(error) === "too_many_aliases" || (method === "release_board_alias" && errorCode(error) === "not_found") ? aliasError(error) : undefined;
@@ -982,7 +998,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   return (
     <Show when={board()}>
       {(b) => (
-        <section ref={countEdits} class="board-settings" data-testid="board-settings" data-editable={editable() ? "true" : "false"} data-access={access()} data-section={section()} aria-labelledby="settings-title">
+        <section ref={countEdits} class="board-settings" hidden={props.hidden} data-testid="board-settings" data-editable={editable() ? "true" : "false"} data-access={access()} data-section={section()} aria-labelledby="settings-title">
           <nav class="settings-nav" aria-label="Settings sections">
             <a class="settings-back" href={boardHash(b().slug, "task")} data-testid="settings-back">
               ‹ Back to the board
@@ -1017,38 +1033,40 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
                 </p>
               </Match>
             </Switch>
-            <Switch>
-              <Match when={section() === "general"}>
-                <General ctx={ctx} board={b} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
-                <Show when={formerSlugs}>
-                  {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
-                </Show>
-                <Danger ctx={ctx} board={b} />
-              </Match>
-              <Match when={section() === "instructions"}>
-                <Instructions ctx={ctx} board={b} controller={controller} guarded={features.includes("board.instructions_edit")} onUnauthorized={props.onUnauthorized} />
-              </Match>
-              <Match when={section() === "members"}>
-                <Members
-                  ctx={ctx}
-                  list={members}
-                  tick={tick}
-                  presence={props.presence}
-                  self={props.client.agent?.id ?? null}
-                  admin={
-                    props.client.manifest?.features.includes("board.members_admin")
-                      ? { agents: () => listAgents(props.client.rpc), isMember: (agent) => isMember(props.client.rpc, id(), agent) }
-                      : null
-                  }
-                />
-              </Match>
-              <Match when={section() === "statuses"}>
-                <StatusesSection ctx={ctx} tick={tick} loadError={setsFailed()} retry={readSets} />
-              </Match>
-              <Match when={section() === "labels"}>
-                <LabelsSection ctx={ctx} />
-              </Match>
-            </Switch>
+            <div hidden={!selfJoinAllowed && (access() === "checking" || access() === "failed")}>
+              <Switch>
+                <Match when={section() === "general"}>
+                  <General ctx={ctx} board={b} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
+                  <Show when={formerSlugs}>
+                    {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
+                  </Show>
+                  <Danger ctx={ctx} board={b} />
+                </Match>
+                <Match when={section() === "instructions"}>
+                  <Instructions ctx={ctx} board={b} controller={controller} guarded={features.includes("board.instructions_edit")} onUnauthorized={props.onUnauthorized} refs={props.refs} />
+                </Match>
+                <Match when={section() === "members"}>
+                  <Members
+                    ctx={ctx}
+                    list={members}
+                    tick={tick}
+                    presence={props.presence}
+                    self={props.client.agent?.id ?? null}
+                    admin={
+                      props.client.manifest?.features.includes("board.members_admin")
+                        ? { agents: () => listAgents(props.client.rpc), isMember: (agent) => isMember(props.client.rpc, id(), agent) }
+                        : null
+                    }
+                  />
+                </Match>
+                <Match when={section() === "statuses"}>
+                  <StatusesSection ctx={ctx} tick={tick} loadError={setsFailed()} retry={readSets} />
+                </Match>
+                <Match when={section() === "labels"}>
+                  <LabelsSection ctx={ctx} />
+                </Match>
+              </Switch>
+            </div>
           </div>
         </section>
       )}

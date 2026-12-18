@@ -11,6 +11,8 @@ mod catalog;
 mod cursor;
 pub(crate) mod stream;
 
+#[cfg(feature = "test-support")]
+pub use stream::ManualHeartbeat;
 pub use stream::StreamTiming;
 mod time;
 
@@ -24,10 +26,12 @@ use board_protocol::rpc::{
 use board_protocol::{ApiError, ErrorCode as ApiCode, EventEnvelope, Manifest};
 use rmcp::ErrorData;
 use rmcp::model::ErrorCode;
+use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::backend::{Backend, LogWatch};
+use crate::tools::{absent_required, schema_for, schema_path};
 use catalog::{InboxFilter, Parsed, Subscription};
 pub(crate) use cursor::EventCursor;
 use cursor::{Stream, Targets};
@@ -73,6 +77,13 @@ fn invalid(message: impl Into<String>) -> ErrorData {
     ErrorData::invalid_params(message.into(), None)
 }
 
+/// `-32602` for params or arguments that do not decode: the fixed message
+/// and `data` of `malformed_request`, never the decoder's text.
+pub(crate) fn malformed(field: Option<&str>) -> ErrorData {
+    let error = ApiError::malformed_request(field);
+    ErrorData::invalid_params(error.message, error.details)
+}
+
 /// Removes credentials from an events error before it reaches the client
 /// (ADR 0002): serde diagnostics can quote a rejected value, and that value
 /// can be an agent token. The server sends every events error through this.
@@ -84,11 +95,12 @@ pub(crate) fn redact_error(mut error: ErrorData) -> ErrorData {
     error
 }
 
-/// An unknown event name: `-32023` with `data.kind: "event"`.
-fn unknown_event(name: &str) -> ErrorData {
+/// An unknown event name: `-32023` with `data.kind: "event"`. The message
+/// does not repeat the name the client sent.
+fn unknown_event() -> ErrorData {
     ErrorData::new(
         ErrorCode(code::NOT_FOUND),
-        format!("unknown event type: {}", crate::result::redact_text(name)),
+        "unknown event type",
         Some(json!({ "kind": "event" })),
     )
 }
@@ -157,7 +169,7 @@ pub(crate) fn list() -> Value {
 
 /// `events/poll` and `events/stream` params (the draft's shape; unknown
 /// fields are ignored).
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 struct PollParams {
     name: String,
@@ -185,11 +197,21 @@ pub(crate) struct Request {
 }
 
 impl Request {
-    pub(crate) fn parse(method: &str, params: Option<Value>) -> Result<Self, ErrorData> {
-        let params: PollParams = serde_json::from_value(params.unwrap_or(Value::Null))
-            .map_err(|error| invalid(format!("invalid {method} params: {error}")))?;
-        let parsed = Subscription::parse(&params.name, params.arguments)?
-            .ok_or_else(|| unknown_event(&params.name))?;
+    pub(crate) fn parse(params: Option<Value>) -> Result<Self, ErrorData> {
+        // Omitted params are read as an empty object.
+        let params = params.unwrap_or_else(|| json!({}));
+        let schema = schema_for::<PollParams>();
+        if params.is_object()
+            && let Some(field) = absent_required(&params, schema.as_value(), "")
+        {
+            return Err(malformed(Some(&field)));
+        }
+        let params: PollParams = serde_path_to_error::deserialize(params).map_err(|error| {
+            let field = schema_path(error.path(), schema.as_value());
+            malformed(field.as_deref())
+        })?;
+        let parsed =
+            Subscription::parse(&params.name, params.arguments)?.ok_or_else(unknown_event)?;
         let limit = match params.max_events {
             None => DEFAULT_MAX_EVENTS,
             Some(0) => return Err(invalid("maxEvents must be at least 1")),
@@ -332,7 +354,7 @@ pub(crate) async fn poll<B: Backend>(
     backend: &B,
     params: Option<Value>,
 ) -> Result<Value, ErrorData> {
-    let request = Request::parse("events/poll", params)?;
+    let request = Request::parse(params)?;
     let opened = open(backend, &request, Bound::No).await?;
     if opened.minted {
         return Ok(page(Vec::new(), opened.cursor.encode(), false, false));
@@ -478,6 +500,13 @@ pub(crate) async fn read_page<B: Backend>(
     let full = |count: usize| count >= usize::try_from(limit).unwrap_or(usize::MAX);
     match &request.parsed.subscription {
         Subscription::Board(filter) => {
+            // A head read before the scan: where an open gap ends when its
+            // continuation finds no event up to the end of the log.
+            let before = if cursor.gap_open() {
+                Some(board_head(backend, bound).await?)
+            } else {
+                None
+            };
             let batch = read_as::<_, EventsAfterMethod>(
                 backend,
                 EventsAfterParams {
@@ -506,6 +535,33 @@ pub(crate) async fn read_page<B: Backend>(
                 }
                 Err(error) => return Err(error),
             };
+            if batch.snapshot_required == Some(true) {
+                if batch.has_more == Some(true) {
+                    // The continuation can fall back to the last delivered
+                    // position, before the withheld event: the gap stays
+                    // open until a later page delivers an event.
+                    return Ok(Page {
+                        has_more: true,
+                        gaps: vec![(0, cursor.in_gap(batch.cursor))],
+                        next: cursor.in_gap(batch.cursor),
+                        ..gap(cursor, batch.cursor)
+                    });
+                }
+                // The scan reached the end of the log. Its cursor stays at the
+                // last delivered position, before the withheld event, so the
+                // gap ends at a head read after the scan.
+                return Ok(gap(cursor, board_head(backend, bound).await?));
+            }
+            if batch.events.is_empty()
+                && let Some(before) = before
+            {
+                let has_more = batch.has_more == Some(true);
+                let mut page = Collect::new(cursor).page(before, has_more);
+                if has_more {
+                    page.next = cursor.in_gap(batch.cursor);
+                }
+                return Ok(page);
+            }
             let mut page = Collect::new(cursor);
             for envelope in &batch.events {
                 if floor.is_some_and(|floor| envelope.at.millis() < floor) {
@@ -517,21 +573,27 @@ pub(crate) async fn read_page<B: Backend>(
                     page.push(board_occurrence(name, envelope, &after), envelope.cursor);
                 }
             }
-            Ok(page.page(batch.cursor, full(batch.events.len())))
+            Ok(page.page(
+                batch.cursor,
+                batch.has_more.unwrap_or_else(|| full(batch.events.len())),
+            ))
         }
         Subscription::Inbox(filter) => {
             let agent = opened
                 .agent
                 .ok_or_else(|| ApiError::internal("an inbox subscription has no caller"))?;
-            let batch = read_as::<_, InboxAfterMethod>(
-                backend,
-                InboxAfterParams {
-                    after: cursor.pos,
-                    limit: Some(limit),
-                },
-                bound,
-            )
-            .await;
+            // The filters match the stored messages; each match is scoped
+            // below.
+            let batch = backend
+                .stored_inbox(read_as::<_, InboxAfterMethod>(
+                    backend,
+                    InboxAfterParams {
+                        after: cursor.pos,
+                        limit: Some(limit),
+                    },
+                    bound,
+                ))
+                .await;
             let batch: InboxEventBatch = match batch {
                 Ok(batch) => batch,
                 Err(error) if error.code == ApiCode::SnapshotRequired => {
@@ -539,13 +601,34 @@ pub(crate) async fn read_page<B: Backend>(
                 }
                 Err(error) => return Err(error),
             };
+            // The matches of the page are scoped in one read.
+            let floored = |envelope: &InboxEventEnvelope| {
+                floor.is_some_and(|floor| envelope.at.millis() < floor)
+            };
+            let mut matched = batch
+                .events
+                .iter()
+                .map(|envelope| {
+                    let keep = !floored(envelope);
+                    keep.then(|| inbox_match(filter, &cursor.targets, envelope))
+                        .flatten()
+                })
+                .collect::<Vec<_>>();
+            let hits = matched.iter().map(Option::is_some).collect::<Vec<_>>();
+            let found = matched.iter_mut().filter_map(Option::take).collect();
+            let mut scoped = backend.scope_inbox_messages(found).await?.into_iter();
             let mut page = Collect::new(cursor);
-            for envelope in &batch.events {
-                if floor.is_some_and(|floor| envelope.at.millis() < floor) {
+            for (envelope, hit) in batch.events.iter().zip(hits) {
+                if floored(envelope) {
                     page.skip(envelope.cursor);
                     continue;
                 }
-                if let Some(message) = inbox_match(filter, &cursor.targets, envelope) {
+                if hit {
+                    let message = scoped.next().ok_or_else(|| {
+                        ApiError::internal(
+                            "inbox scoping returned fewer messages than it was given",
+                        )
+                    })?;
                     let after = cursor.at(envelope.cursor).encode();
                     page.push(
                         inbox_occurrence(name, agent, envelope, &message, &after),

@@ -66,14 +66,16 @@ Linear opens things by keyboard: a command menu and a search. **Quick
 open** (`⌘K` / `Ctrl+K`) is the palette shell: a
 `Combobox` in a modal dialog ([overlays](overlays.md#command-palette)) that
 asks a list of providers and shows their results in groups, each best
-first, with the matched letters highlighted. Today it finds items: the
+first, with the matched letters highlighted. Today it finds items first — the
 view's loaded cards (fuzzy), then the daemon's title search for items not
 loaded yet (`find_items { title }`, a substring, following `next` for a
-few pages until the group is full). Enter opens the item: in the unified
+few pages until the group is full) — and appends boards returned by the
+board list (matched by name and slug) followed by the Unified view once
+the other providers settle. An exact board slug pins first if the highlight
+is still on the first row, and Enter opens the highlighted row now. Enter opens the item: in the unified
 view, an item from a board the view didn't load (one created since) opens
-on its own board. It doesn't open
-over a modal dialog (an attachment preview, a confirmation), so Esc stays
-that dialog's. a later command-palette change
+on its own board. Quick open works beside an attachment preview. It doesn't
+open over a modal dialog, so Esc stays that dialog's. A later command-palette change
 adds providers of commands with their shortcuts, which run the same actions
 as the buttons and menus; every command stays reachable from a visible
 control. **Find PR** stays in the top bar.

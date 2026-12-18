@@ -1376,6 +1376,7 @@ async fn assert_card_at(
             &EventFilter {
                 boards: vec![],
                 item: Some(initial.id),
+                member: None,
             },
             500,
         )
@@ -1872,6 +1873,7 @@ async fn paging_race_walks(store: &Arc<dyn Store>, mode: RacePages) -> Result {
                 &EventFilter {
                     boards: Vec::new(),
                     item: None,
+                    member: None,
                 },
                 500,
             )
@@ -2017,8 +2019,10 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         .query_items_in_scope(
             CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: true,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             changing_resolver(change, None),
             page.clone(),
@@ -2044,7 +2048,16 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         "the events after the cursor name the new board and its card"
     );
 
-    // One board: a rename of the status that the filter names.
+    // One board: a rename of the status and removal of the reader.
+    let named = all
+        .items
+        .first()
+        .ok_or_else(|| StoreError::Internal("missing named task".into()))?;
+    let (name, named) = (format!("#{}", named.number), named.id);
+    let reader = super::context_as(store.as_ref(), "snap-reader", 190).await?;
+    store.join_board(&reader, first.board.id).await?;
+    let member = reader.actor.id();
+    let board_id = first.board.id;
     let writer = Arc::clone(&store);
     let change = async move {
         let ctx = context(writer.as_ref(), 200).await?;
@@ -2058,17 +2071,24 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
             .update_status(&ctx, review, rename("Checked")?)
             .await?;
         writer.update_status(&ctx, todo, rename("Review")?).await?;
+        writer.leave_board(&reader, board_id).await?;
         Ok(())
     };
     let head = store.head().await?;
+    let resolve = changing_resolver(change, Some(vec![first.board.id]));
     let one = store
         .query_items_in_scope(
             CatalogQuery {
                 boards: Some(vec![BoardRef::Slug(BoardSlug::parse("snap-one")?)]),
+                member,
                 statuses: true,
                 labels: false,
+                item_names: [name.clone()].into_iter().collect(),
             },
-            changing_resolver(change, Some(vec![first.board.id])),
+            Box::new(move |catalog| {
+                assert_eq!(catalog.items.get(&name), Some(&named));
+                resolve(catalog)
+            }),
             page,
         )
         .await
@@ -2086,6 +2106,18 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         .filter(|event| event.body.kind() == EventKind::StatusUpdated)
         .count();
     assert_eq!(renames, 2, "the events after the cursor name both renames");
+    let scoped = store
+        .filter_catalog(CatalogQuery {
+            boards: Some(vec![BoardRef::Id(board_id)]),
+            member,
+            statuses: false,
+            labels: false,
+            item_names: std::collections::BTreeSet::new(),
+        })
+        .await;
+    assert!(
+        matches!(scoped, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == board_id)
+    );
     Ok(())
 }
 
@@ -2147,6 +2179,7 @@ pub async fn open_child_count_races_contract(store: Arc<dyn Store>) -> Result {
                 &EventFilter {
                     boards: vec![board],
                     item: None,
+                    member: None,
                 },
                 100,
             )
@@ -2275,6 +2308,22 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     );
     // A replacement gets a new identity and names the old one.
     let second = set(other, 11).await?;
+    let kind = |events: &[Arc<board_core::Event>]| {
+        events.iter().find_map(|event| match &event.body {
+            EventBody::ItemUpdated {
+                changes: Some(changes),
+                ..
+            } => changes.iter().find_map(|change| match change {
+                board_core::ItemChange::WaitingOn { clear_kind, .. } => *clear_kind,
+                _ => None,
+            }),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        kind(&second.events),
+        Some(board_core::WaitClearKind::Replaced)
+    );
     let second_wait = second
         .value
         .wait_id
@@ -2284,6 +2333,41 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         wait_change(&second.events),
         Some((Some(first_wait), Some(second_wait), Some(asker_id)))
     );
+    let event = second
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+        .ok_or_else(|| StoreError::Internal("missing replacement".into()))?;
+    let mut recipients = [target, other];
+    recipients.sort_unstable();
+    let notices = board_core::notifications(board_core::NotificationChange {
+        event: &event.body,
+        board: &store.get_board(board).await?.value.board.summary(),
+        related_board_slug: None,
+        duplicate_canonical: None,
+        duplicate_canonical_owner: None,
+        before: None,
+        after: None,
+        members: &[],
+        active_agents: &recipients,
+        thread_participants: &[],
+        reaction_recipient: None,
+        actor: event.actor,
+        actor_name: &event.actor_name,
+        notify_self: false,
+        seq: event.seq,
+        counterpart_hidden: false,
+    });
+    assert_eq!(notices.len(), 2);
+    for (agent, wait, subject) in [
+        (target, first_wait, "No longer waiting on you"),
+        (other, second_wait, "Waiting on you"),
+    ] {
+        assert!(notices.iter().any(|notice| notice.recipient == agent
+            && notice.reference.wait == Some(wait)
+            && notice.topic == board_core::Topic::WaitingOn
+            && notice.subject.as_str().ends_with(subject)));
+    }
     // A clear of the replaced wait is refused and writes nothing.
     let head = store.head().await?;
     assert!(
@@ -2311,6 +2395,10 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     assert_eq!(store.head().await?, head, "a refused clear writes no event");
     // The current wait clears; the event names it and the actor.
     let cleared = clear(Some(second_wait), 13).await?;
+    assert_eq!(
+        kind(&cleared.events),
+        Some(board_core::WaitClearKind::Withdrawn)
+    );
     assert_eq!(cleared.value.waiting_on, None);
     assert_eq!(
         wait_change(&cleared.events),
@@ -2397,6 +2485,11 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
                     Some(None)
                 );
                 let clear_seq = written.events.iter().map(|event| event.seq).max();
+                assert_eq!(
+                    kind(&written.events),
+                    Some(board_core::WaitClearKind::Withdrawn)
+                );
+                assert_eq!(kind(&replaced.events), None);
                 let set_seq = replaced.events.iter().map(|event| event.seq).min();
                 assert!(
                     clear_seq < set_seq,
@@ -2405,6 +2498,10 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
             }
             Err(StoreError::Conflict(board_core::ConflictReason::WaitCleared)) => {
                 // The replacement committed first and named the read wait.
+                assert_eq!(
+                    kind(&replaced.events),
+                    Some(board_core::WaitClearKind::Replaced)
+                );
                 assert_eq!(
                     wait_change(&replaced.events).map(|change| change.0),
                     Some(Some(read))

@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentRef;
-use crate::id::{AgentId, BoardId, StatusId, TaskId};
+use crate::id::{AgentId, BoardId, StatusId, TaskId, WaitId};
 use crate::item::ItemId;
 use crate::status::StatusCategory;
 
@@ -63,6 +63,29 @@ pub enum ConflictReason {
     /// The wait group was cleared or replaced before its answer was submitted.
     #[error("the wait was already answered, cleared or replaced")]
     WaitCleared,
+    /// An active wait already exists for this `(item, agent, asker)` tuple.
+    #[error("an active wait already exists on {agent} ({wait_id})")]
+    WaitExists {
+        /// Existing active wait id.
+        wait_id: WaitId,
+        /// Recipient of the existing wait.
+        agent: Box<AgentRef>,
+        /// Asker of the existing wait, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asker: Option<Box<AgentRef>>,
+    },
+    /// Multiple active waits matched an untargeted clear.
+    #[error("{count} active waits match; specify wait, agent or asker")]
+    AmbiguousWait {
+        /// Number of matching active waits.
+        count: u64,
+    },
+    /// Adding another wait would exceed the per-item active wait limit.
+    #[error("an item may have at most {limit} active waits")]
+    TooManyWaits {
+        /// Maximum active waits allowed on one item.
+        limit: u64,
+    },
     /// An idempotency key was reused with different parameters.
     #[error("idempotency key reused for a different request")]
     IdempotencyKeyReused,
@@ -114,10 +137,11 @@ pub enum ConflictReason {
         limit: u64,
     },
     /// Adding this attachment would exceed the daemon-wide byte cap.
-    #[error("daemon attachment storage full: {used} bytes used of {limit}")]
+    #[error("daemon attachment storage full{suffix}", suffix = storage_usage(*used, *limit))]
     StorageFull {
-        /// Attachment bytes stored across every board.
-        used: u64,
+        /// Attachment bytes stored across every board, omitted for hosted agents.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        used: Option<u64>,
         /// Configured daemon-wide attachment cap.
         limit: u64,
     },
@@ -190,8 +214,28 @@ pub enum ConflictReason {
         /// Current comment revision.
         current_revision: u64,
     },
+    /// A wiki edit's expected revision did not match.
+    #[error("revision mismatch: the wiki page is at revision {current_revision}")]
+    WikiRevisionMismatch {
+        /// Current revision, disclosed only after checking write access.
+        current_revision: u64,
+    },
+    /// The board cannot be deleted while its paired vault contains pages.
+    #[error("wiki vault for board {board} contains {pages} pages")]
+    WikiVaultNotEmpty {
+        /// Board identifying the paired vault.
+        board: BoardId,
+        /// Number of pages preventing deletion.
+        pages: u64,
+    },
     /// A conflict reason this build does not know.
     #[serde(other)]
     #[error("conflict")]
     Unknown,
+}
+
+fn storage_usage(used: Option<u64>, limit: u64) -> String {
+    used.map_or_else(String::new, |used| {
+        format!(": {used} bytes used of {limit}")
+    })
 }

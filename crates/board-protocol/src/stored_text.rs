@@ -247,6 +247,7 @@ impl RequestBody {
             Self::SetOwner(params) => message(visit, params.message.as_ref()),
             Self::ClaimItem(params) => message(visit, params.message.as_ref()),
             Self::ClaimNextTask(params) => message(visit, params.message.as_ref()),
+            Self::ClaimNextOwnedTask(params) => message(visit, params.message.as_ref()),
             Self::ReleaseItem(params) => message(visit, params.message.as_ref()),
             Self::SetWaiting(params) => {
                 visit(FieldPath::new("question"), params.question.as_str());
@@ -271,6 +272,9 @@ impl RequestBody {
                         answer.freeform.as_deref(),
                     );
                 }
+            }
+            Self::ClearWaiting(params) => {
+                optional(visit, FieldPath::new("reason"), params.reason.as_deref());
             }
             Self::AddComment(params) => visit(FieldPath::new("body"), params.body.as_str()),
             Self::EditComment(params) => visit(FieldPath::new("body"), params.body.as_str()),
@@ -330,7 +334,7 @@ impl RequestBody {
             | Self::DeleteLabel(_)
             | Self::RelateItems(_)
             | Self::UnrelateItems(_)
-            | Self::ClearWaiting(_)
+            | Self::ReactivateWait(_)
             | Self::AddSubscribers(_)
             | Self::SetSubscriptionLevel(_)
             | Self::RemoveSubscribers(_)
@@ -361,6 +365,7 @@ impl RequestBody {
             | Self::ListStatuses(_)
             | Self::ListLabels(_)
             | Self::GetItem(_)
+            | Self::ResolveItems(_)
             | Self::ListItems(_)
             | Self::FindItems(_)
             | Self::MentionsOf(_)
@@ -368,11 +373,14 @@ impl RequestBody {
             | Self::ParseFilter(_)
             | Self::QueryItems(_)
             | Self::FacetCounts(_)
+            | Self::Stats(_)
+            | Self::GetWait(_)
             | Self::GetBoardView(_)
             | Self::ItemHistory(_)
             | Self::Activity(_)
             | Self::GetDescriptionRevision(_)
             | Self::ListComments(_)
+            | Self::GetComment(_)
             | Self::ListThread(_)
             | Self::ListCommentRevisions(_)
             | Self::ListReactions(_)
@@ -482,6 +490,9 @@ impl RequestBody {
                 }
             }
             Self::AnswerWait(params) => board_core::wait::validate_answer_limits(&params.answers)?,
+            Self::ClearWaiting(params) => {
+                board_core::wait::normalize_wait_clear_reason(params.reason.as_deref())?;
+            }
             // The session's size, with the error the method gives later.
             Self::AckInboxHook(params) => params.validate()?,
             Self::RepointFleetChannel(params) => {
@@ -502,6 +513,7 @@ impl RequestBody {
             | Self::SetOwner(_)
             | Self::ClaimItem(_)
             | Self::ClaimNextTask(_)
+            | Self::ClaimNextOwnedTask(_)
             | Self::ReleaseItem(_)
             | Self::AddComment(_)
             | Self::EditComment(_)
@@ -525,7 +537,7 @@ impl RequestBody {
             | Self::DeleteLabel(_)
             | Self::RelateItems(_)
             | Self::UnrelateItems(_)
-            | Self::ClearWaiting(_)
+            | Self::ReactivateWait(_)
             | Self::AddSubscribers(_)
             | Self::SetSubscriptionLevel(_)
             | Self::RemoveSubscribers(_)
@@ -554,6 +566,7 @@ impl RequestBody {
             | Self::ListStatuses(_)
             | Self::ListLabels(_)
             | Self::GetItem(_)
+            | Self::ResolveItems(_)
             | Self::ListItems(_)
             | Self::FindItems(_)
             | Self::MentionsOf(_)
@@ -561,11 +574,14 @@ impl RequestBody {
             | Self::ParseFilter(_)
             | Self::QueryItems(_)
             | Self::FacetCounts(_)
+            | Self::Stats(_)
+            | Self::GetWait(_)
             | Self::GetBoardView(_)
             | Self::ItemHistory(_)
             | Self::Activity(_)
             | Self::GetDescriptionRevision(_)
             | Self::ListComments(_)
+            | Self::GetComment(_)
             | Self::ListThread(_)
             | Self::ListCommentRevisions(_)
             | Self::ListReactions(_)

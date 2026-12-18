@@ -7,7 +7,7 @@ use crate::attachment::Attachment;
 use crate::board::{BoardChange, BoardRole, BoardSlug, BoardSummary};
 use crate::comment::{Comment, ReactionName};
 use crate::cursor::{Cursor, EventTag, Seq};
-use crate::id::{AgentId, BoardId, CommentId, LabelId, ProjectId, StatusId, TaskId};
+use crate::id::{AgentId, BoardId, CommentId, LabelId, ProjectId, StatusId, TaskId, WikiPageId};
 use crate::input::StatusMessage;
 use crate::item::{ItemBoard, ItemCard, ItemId, ItemTitle, Priority, RelatedItem, Relation};
 use crate::label::{Label, LabelName};
@@ -46,6 +46,9 @@ pub struct Event {
     /// The client surface the write came through; absent on older events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<Surface>,
+    /// Caller session reported through `Board-Session`; absent when not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<String>,
     /// The board it concerns, absent for daemon-wide events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardId>,
@@ -59,6 +62,257 @@ pub struct Event {
     pub redacted: bool,
     #[serde(flatten)]
     pub body: EventBody,
+}
+
+impl Event {
+    /// Board access required to send this event, including boards named by
+    /// structured links and moves. Empty for daemon-wide events and private
+    /// dependency recounts.
+    #[must_use]
+    pub fn board_scope(&self) -> Vec<BoardId> {
+        self.body.board_scope(self.board)
+    }
+}
+
+impl EventBody {
+    /// Board access required to send this payload and its owning board.
+    #[must_use]
+    pub fn board_scope(&self, board: Option<BoardId>) -> Vec<BoardId> {
+        let Some(board) = board else {
+            return Vec::new();
+        };
+        let mut boards = vec![board];
+        if self.is_dependency_recount() {
+            let Self::ItemUpdated {
+                dependency_recount_boards,
+                ..
+            } = self
+            else {
+                return Vec::new();
+            };
+            if dependency_recount_boards.is_empty() {
+                return Vec::new();
+            }
+            boards.extend(dependency_recount_boards.iter().copied());
+        }
+        let changes = match self {
+            EventBody::ItemBoardChanged {
+                from, to, changes, ..
+            } => {
+                boards.extend([from.board_id, to.board_id]);
+                changes.as_slice()
+            }
+            EventBody::RelationsChanged { added, removed, .. } => {
+                boards.extend(
+                    added
+                        .iter()
+                        .chain(removed.iter())
+                        .map(|link| link.item.board_id),
+                );
+                &[]
+            }
+            EventBody::ItemMoved {
+                changes,
+                cleared_relation,
+                ..
+            }
+            | EventBody::ItemClaimed {
+                changes,
+                cleared_relation,
+                ..
+            }
+            | EventBody::ItemReleased {
+                changes,
+                cleared_relation,
+                ..
+            } => {
+                if let Some(relation) = cleared_relation {
+                    boards.push(relation.canonical.board_id);
+                    boards.extend(
+                        relation
+                            .repointed
+                            .iter()
+                            .flat_map(|link| [link.dependent.board_id, link.to.board_id]),
+                    );
+                }
+                changes.as_deref().unwrap_or_default()
+            }
+            EventBody::ItemCreated { changes, .. }
+            | EventBody::ItemUpdated { changes, .. }
+            | EventBody::CommentAdded { changes, .. }
+            | EventBody::CommentEdited { changes, .. } => changes.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        for change in changes {
+            match change {
+                ItemChange::ProjectId { from, to } | ItemChange::ParentId { from, to } => {
+                    boards.extend(
+                        from.iter()
+                            .chain(to.iter())
+                            .filter_map(|item| item.board.as_ref().map(|board| board.id)),
+                    );
+                }
+                ItemChange::Board { from, to } => boards.extend([from.board_id, to.board_id]),
+                ItemChange::Dependencies { added, removed }
+                | ItemChange::Dependents { added, removed } => {
+                    boards.extend(
+                        added
+                            .iter()
+                            .chain(removed.iter())
+                            .filter_map(|item| item.board.as_ref().map(|board| board.id)),
+                    );
+                }
+                ItemChange::Relations {
+                    added,
+                    removed,
+                    repointed,
+                } => {
+                    boards.extend(
+                        added
+                            .iter()
+                            .chain(removed.iter())
+                            .map(|link| link.item.board_id),
+                    );
+                    boards.extend(repointed.iter().map(|item| item.board_id));
+                }
+                _ => {}
+            }
+        }
+        if let Some(card) = self.card() {
+            boards.push(card.board_id);
+            boards.extend(card.duplicate_of.iter().map(|item| item.board_id));
+        }
+        match self {
+            EventBody::AttachmentAdded { attachment, .. }
+            | EventBody::AttachmentRemoved { attachment, .. } => boards.push(attachment.board_id),
+            EventBody::CommentAdded { comment, .. }
+            | EventBody::CommentEdited { comment, .. }
+            | EventBody::ThreadResolved { root: comment }
+            | EventBody::ThreadReopened { root: comment } => {
+                boards.extend(
+                    comment
+                        .attachments
+                        .iter()
+                        .map(|attachment| attachment.board_id),
+                );
+            }
+            _ => {}
+        }
+        boards.sort_unstable();
+        boards.dedup();
+        boards
+    }
+
+    /// Whether only the derived dependency counts changed.
+    #[must_use]
+    pub fn is_dependency_recount(&self) -> bool {
+        matches!(self, Self::ItemUpdated { fields, changes, dependency_recount_boards, .. }
+            if !dependency_recount_boards.is_empty()
+                || (!fields.is_empty()
+                    && fields.iter().all(|field| matches!(field.as_str(), "dep_count" | "open_deps"))
+                    && changes.as_ref().is_none_or(Vec::is_empty)))
+    }
+
+    /// Removes the dependency counts from the item card of this payload.
+    pub fn clear_dependency_counts(&mut self) {
+        let card = match self {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_mut(),
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
+        };
+        if let Some(card) = card {
+            card.dep_count = None;
+            card.open_deps = None;
+        }
+    }
+
+    fn card(&self) -> Option<&ItemCard> {
+        match self {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_ref(),
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
+        }
+    }
 }
 
 /// Authority that made a change on behalf of the recorded actor.
@@ -140,6 +394,32 @@ impl Surface {
             _ => Self::Unknown,
         }
     }
+}
+
+/// Maximum byte length accepted for a `Board-Session` value.
+pub const MAX_CLIENT_SESSION_BYTES: usize = 256;
+
+/// Returns whether `raw` is a valid caller session identifier for storage.
+///
+/// Accepts 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` and rejects any value
+/// that matches the agent token detector. Descriptive only: no access check
+/// reads it.
+#[must_use]
+pub fn is_valid_client_session(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_CLIENT_SESSION_BYTES
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && !crate::secret::holds_token(raw)
+}
+
+/// Parses a `Board-Session` value for storage, returning `None` when absent,
+/// malformed, or token-shaped.
+#[must_use]
+pub fn parse_client_session(raw: &str) -> Option<String> {
+    is_valid_client_session(raw).then(|| raw.to_owned())
 }
 
 /// Why ownership changed hands.
@@ -316,6 +596,24 @@ pub enum ItemChange {
         /// Structured answers recorded when the wait was answered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<Box<[crate::wait::ResolvedWaitAnswer]>>,
+        /// The wait is the same wait as before, brought back by
+        /// `reactivate_wait` (feature `wait.reactivate`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reactivated: bool,
+        /// The target of this wait expired; the wait stays active, and `from`
+        /// and `to` hold the same snapshot (feature `wait.target_expired`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        target_expired: bool,
+        /// How this wait ended, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_kind: Option<crate::wait::WaitClearKind>,
+        /// True when a third party deliberately cleared this wait with
+        /// `force: true` (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        forced: bool,
+        /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Free-form fields were set (with their previous value, absent for a
     /// new key) or unset (with the value they had).
@@ -437,12 +735,76 @@ pub enum ActivityKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityScope {
+    /// Every readable board.
+    AllBoards,
     /// Every item on a board.
     Board(BoardId),
     /// Items associated with a project.
     Project(ProjectId),
     /// One item.
     Item(ItemId),
+}
+
+/// Optional filters shared by activity readers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActivityFilters {
+    /// Authenticated caller for local continuation binding, not a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<AgentId>,
+    /// Actor whose events are included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AgentId>,
+    /// Boards included by the filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards: Option<Vec<BoardId>>,
+    /// Projects included by the filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ProjectId>>,
+}
+
+/// A source selector needs an identity or a valid account reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ActivitySourceError {
+    /// The caller has no identity for `me`.
+    #[error("source requires a signed-in identity")]
+    IdentityRequired,
+    /// The supplied reference has invalid syntax.
+    #[error("invalid activity source")]
+    Invalid,
+}
+
+impl ActivityFilters {
+    /// Resolves `me` without consulting a caller-supplied identity.
+    pub fn source_ref(
+        source: &str,
+        viewer: Option<AgentId>,
+    ) -> Result<crate::AgentLookup, ActivitySourceError> {
+        if source.trim() == "me" {
+            return viewer
+                .map(crate::AgentLookup::Id)
+                .ok_or(ActivitySourceError::IdentityRequired);
+        }
+        source.parse().map_err(|_| ActivitySourceError::Invalid)
+    }
+
+    /// Checks list lengths prior to reference resolution and deduplication.
+    pub fn validate_counts(
+        boards: Option<usize>,
+        projects: Option<usize>,
+    ) -> Result<(), crate::CoreError> {
+        for (field, count, max) in [
+            ("boards", boards, crate::limits::MAX_UNIFIED_BOARDS),
+            ("projects", projects, crate::limits::MAX_FILTER_VALUES),
+        ] {
+            if count.is_some_and(|count| !(1..=max).contains(&count)) {
+                return Err(crate::CoreError::invalid(
+                    field,
+                    format!("expected 1 to {max} values"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A validated activity-feed query passed to a store.
@@ -455,6 +817,31 @@ pub struct ActivityQuery {
     /// Lower bound for the event stream, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<ActivitySince>,
+    /// Source, board and project filters.
+    #[serde(default)]
+    pub filters: ActivityFilters,
+}
+
+impl ActivityQuery {
+    /// Checks bounds and gives equivalent queries one continuation key.
+    pub fn normalize(&mut self, page: &crate::PageRequest) -> Result<(), crate::CoreError> {
+        crate::PageRequest::new(Some(page.limit), None)?;
+        ActivityFilters::validate_counts(
+            self.filters.boards.as_ref().map(Vec::len),
+            self.filters.projects.as_ref().map(Vec::len),
+        )?;
+        if let Some(boards) = &mut self.filters.boards {
+            boards.sort_unstable();
+            boards.dedup();
+        }
+        if let Some(projects) = &mut self.filters.projects {
+            projects.sort_unstable();
+            projects.dedup();
+        }
+        self.kinds.sort_unstable_by_key(|kind| *kind as u8);
+        self.kinds.dedup();
+        Ok(())
+    }
 }
 
 /// Why an item changed status.
@@ -500,6 +887,20 @@ pub enum RelationChangeReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum EventBody {
+    /// A wiki page was created, without recording its path or text.
+    WikiPageCreated {
+        /// Stable page identity.
+        page_id: WikiPageId,
+        /// Initial revision.
+        revision: u64,
+    },
+    /// A wiki page's content changed, without recording its path or text.
+    WikiPageUpdated {
+        /// Stable page identity.
+        page_id: WikiPageId,
+        /// New current revision.
+        revision: u64,
+    },
     /// A board was created.
     BoardCreated {
         /// Event-safe board metadata, excluding instructions text.
@@ -663,6 +1064,9 @@ pub enum EventBody {
         /// activity details were introduced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changes: Option<Vec<ItemChange>>,
+        /// Boards involved in the dependency change that caused this recount.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dependency_recount_boards: Vec<BoardId>,
     },
     /// An item changed status or position.
     ItemMoved {
@@ -958,6 +1362,10 @@ pub enum EventBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    /// A wiki page was created.
+    WikiPageCreated,
+    /// A wiki page's content changed.
+    WikiPageUpdated,
     /// `board_created`
     BoardCreated,
     /// `board_updated`
@@ -1047,7 +1455,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every event kind understood by this build.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::BoardCreated,
         Self::BoardUpdated,
         Self::BoardDeleted,
@@ -1089,6 +1497,8 @@ impl EventKind {
         Self::CommentRevisionsPurged,
         Self::ReactionAdded,
         Self::ReactionRemoved,
+        Self::WikiPageCreated,
+        Self::WikiPageUpdated,
     ];
 
     /// Wire spelling.
@@ -1128,6 +1538,8 @@ impl EventKind {
             Self::ReactionAdded => "reaction_added",
             Self::ReactionRemoved => "reaction_removed",
             Self::AttachmentAdded => "attachment_added",
+            Self::WikiPageCreated => "wiki_page_created",
+            Self::WikiPageUpdated => "wiki_page_updated",
             Self::AttachmentRemoved => "attachment_removed",
             Self::LabelCreated => "label_created",
             Self::LabelUpdated => "label_updated",
@@ -1186,6 +1598,8 @@ impl EventBody {
             Self::ReactionAdded { .. } => EventKind::ReactionAdded,
             Self::ReactionRemoved { .. } => EventKind::ReactionRemoved,
             Self::AttachmentAdded { .. } => EventKind::AttachmentAdded,
+            Self::WikiPageCreated { .. } => EventKind::WikiPageCreated,
+            Self::WikiPageUpdated { .. } => EventKind::WikiPageUpdated,
             Self::AttachmentRemoved { .. } => EventKind::AttachmentRemoved,
             Self::LabelCreated { .. } => EventKind::LabelCreated,
             Self::LabelUpdated { .. } => EventKind::LabelUpdated,
@@ -1241,6 +1655,7 @@ mod tests {
             waiting_questions: None,
             wait_id: None,
             waiting_since: None,
+            waits: Vec::new(),
             status_category: None,
             rank: Rank::first(),
             owner: None,
@@ -1294,6 +1709,7 @@ mod tests {
                 open_task_count: None,
             },
             surface: None,
+            client_session: None,
             redacted: false,
         };
         let json = serde_json::to_value(&event).unwrap();
@@ -1390,6 +1806,11 @@ mod tests {
                 }),
                 comment: None,
                 answers: None,
+                reactivated: false,
+                target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             },
         ];
 
@@ -1424,6 +1845,7 @@ mod tests {
                 item: item.clone(),
                 fields: vec!["title".to_owned()],
                 changes: None,
+                dependency_recount_boards: Vec::new(),
             },
             EventBody::ItemClaimed {
                 item: item.clone(),
@@ -1535,5 +1957,76 @@ mod tests {
             };
             assert_eq!(reason, Some(HandOffReason::Unknown));
         }
+    }
+
+    #[test]
+    fn waiting_on_empty_answers_round_trips_as_empty_array() {
+        let raw = serde_json::json!({
+            "field": "waiting_on",
+            "from": null,
+            "to": null,
+            "answers": []
+        });
+        let decoded: ItemChange = serde_json::from_value(raw).unwrap();
+        let ItemChange::WaitingOn { answers, .. } = &decoded else {
+            panic!("expected waiting_on change");
+        };
+        assert_eq!(answers.as_deref(), Some(&[][..]));
+        let encoded = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(encoded.get("answers"), Some(&serde_json::json!([])));
+    }
+
+    #[test]
+    fn waiting_on_target_expired_round_trips_and_skips_false() {
+        let snapshot = WaitingSnapshot {
+            agent: AgentRef {
+                id: AgentId::new(),
+                name: AgentName::parse("expiring").unwrap(),
+                presence: None,
+            },
+            question: "Ready to ship?".to_owned(),
+            wait_id: None,
+            questions: None,
+            asker: None,
+        };
+        let expired = ItemChange::WaitingOn {
+            from: Some(snapshot.clone()),
+            to: Some(snapshot.clone()),
+            comment: None,
+            answers: None,
+            reactivated: false,
+            target_expired: true,
+            clear_kind: None,
+            forced: false,
+            reason: None,
+        };
+        let encoded = serde_json::to_value(&expired).unwrap();
+        assert_eq!(
+            encoded.get("target_expired"),
+            Some(&serde_json::json!(true))
+        );
+        assert!(encoded.get("reactivated").is_none());
+        assert_eq!(
+            serde_json::from_value::<ItemChange>(encoded).unwrap(),
+            expired
+        );
+
+        let active = ItemChange::WaitingOn {
+            from: None,
+            to: Some(snapshot),
+            comment: None,
+            answers: None,
+            reactivated: false,
+            target_expired: false,
+            clear_kind: None,
+            forced: false,
+            reason: None,
+        };
+        let encoded_active = serde_json::to_value(&active).unwrap();
+        assert!(encoded_active.get("target_expired").is_none());
+        assert_eq!(
+            serde_json::from_value::<ItemChange>(encoded_active).unwrap(),
+            active
+        );
     }
 }

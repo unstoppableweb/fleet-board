@@ -13,6 +13,24 @@ use crate::result;
 use crate::tools::{self, Kind, NEVER_EXPOSED, NOT_YET_EXPOSED};
 use crate::toolset::{Toolset, Toolsets};
 
+/// A `board_inbox_read` reply that is not a read result is an error, not an
+/// empty list; a reply that decodes, also with no messages, is unchanged.
+#[test]
+fn an_inbox_read_reply_of_the_wrong_type_is_an_error() {
+    let wrong = json!({ "messages": 5, "cursor": "x", "replayed": false });
+    let error = result::read_messages(wrong, None).unwrap_err();
+    assert_eq!(&*error.message, "invalid result for method `read_messages`");
+    let reply = board_protocol::ReadMessagesResult {
+        messages: Vec::new(),
+        cursor: board_core::Cursor::start(board_core::StoreId::new()),
+        inbox_cursor: None,
+        replayed: false,
+    };
+    let reply = serde_json::to_value(reply).unwrap();
+    let shown = result::read_messages(reply.clone(), None).unwrap();
+    assert_eq!(shown.structured_content, Some(reply));
+}
+
 #[test]
 fn every_method_is_one_tool_or_never_exposed() {
     let mut placed: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
@@ -73,6 +91,16 @@ fn the_default_toolset_is_core_and_toolsets_parse() {
 #[test]
 fn a_tool_is_listed_only_when_the_manifest_lists_its_method() {
     let mut manifest = Manifest::current();
+    assert!(tools::tool_names(Toolsets::ALL, &manifest).contains(&"board_item_find"));
+    manifest.methods.retain(|method| method != "find_items");
+    assert!(!tools::tool_names(Toolsets::ALL, &manifest).contains(&"board_item_find"));
+    assert!(tools::tool_names(Toolsets::ALL, &manifest).contains(&"board_task_claim_next_owned"));
+    manifest
+        .methods
+        .retain(|method| method != "claim_next_owned_task");
+    let names = tools::tool_names(Toolsets::ALL, &manifest);
+    assert!(!names.contains(&"board_task_claim_next_owned"));
+    assert!(names.contains(&"board_task_claim_next"));
     manifest
         .methods
         .retain(|method| method != "claim_next_task");
@@ -163,6 +191,10 @@ fn error_mapping_golden() {
         );
     }
     cases.insert(
+        "unsupported_store_gap".to_owned(),
+        json!({ "tool_result": result::from_error(ApiError::store_unsupported("wiki pages"), None).unwrap() }),
+    );
+    cases.insert(
         "not_found_with_unread".to_owned(),
         json!({ "tool_result": result::from_error(ApiError::new(ErrorCode::NotFound, "no such item"), Some(2)).unwrap() }),
     );
@@ -239,7 +271,10 @@ fn answer_wait_requires_wait() {
     }] {
         let error = spec.check(missing.as_object().unwrap()).unwrap_err();
         assert_eq!(error.code, ErrorCode::InvalidRequest);
-        assert!(error.message.contains("`wait`"), "{}", error.message);
+        assert!(
+            error.details == Some(json!({ "reason": "malformed_request", "field": "wait" })),
+            "details match: false"
+        );
     }
     let mut given = answer;
     given["wait"] = json!("wqt_00000000000000000000000000");
@@ -285,6 +320,34 @@ fn reply_to_needs_the_comment_threads_feature() {
     let root = json!({ "item": "web#1", "body": "yes", "reply_to": null });
     spec.check_features(root.as_object().unwrap(), &older)
         .unwrap();
+}
+
+/// The list is built from what the startup manifest and the manifest of the
+/// current connection both announce: a downgrade drops a method and a
+/// feature, and an upgrade adds neither.
+#[test]
+fn the_listed_manifest_keeps_what_both_manifests_announce() {
+    let without = |method: &str, feature: &str| {
+        let mut manifest = Manifest::current();
+        manifest.methods.retain(|name| name != method);
+        manifest.features.retain(|name| name != feature);
+        manifest
+    };
+    let feature = board_protocol::feature::COMMENT_IF_VERSION;
+    // Downgrade: the current connection lacks a method and a feature.
+    let listed = tools::listed_manifest(&Manifest::current(), &without("get_item", feature));
+    assert!(!listed.has_method("get_item"));
+    assert!(!listed.has_feature(feature));
+    assert!(!tools::tool_names(Toolsets::ALL, &listed).contains(&"board_item_get"));
+    assert!(listed.has_method("list_boards"));
+    // Upgrade: the startup manifest lacks them, the current connection has them.
+    let listed = tools::listed_manifest(&without("get_item", feature), &Manifest::current());
+    assert!(!listed.has_method("get_item"));
+    assert!(!listed.has_feature(feature));
+    assert!(!tools::tool_names(Toolsets::ALL, &listed).contains(&"board_item_get"));
+    // Same manifests: the list is as before.
+    let same = tools::listed_manifest(&Manifest::current(), &Manifest::current());
+    assert_eq!(same, Manifest::current());
 }
 
 /// `tools/list` offers `if_version` on `board_comment_add` only when the
@@ -837,8 +900,8 @@ mod served {
     }
 
     /// M2: an events validation error never echoes an agent token on
-    /// stdio (ADR 0002): serde diagnostics quote the rejected value, and
-    /// stdio has no HTTP response filter after the server.
+    /// stdio (ADR 0002): the error is the fixed decode error, and stdio has
+    /// no HTTP response filter after the server.
     #[tokio::test]
     async fn events_errors_never_echo_a_token() {
         let mut manifest = Manifest::current();
@@ -848,13 +911,29 @@ mod served {
         let mut client = start_full(manifest, false, false, None).await;
         let fake = "bat_ab12cd34ef56gh78";
         let cases = [
-            json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
-            json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
-            json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "maxEvents": fake }),
+                Some("maxEvents"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.board_event", "arguments": { "kinds": fake } }),
+                Some("kinds"),
+            ),
+            (
+                "events/poll",
+                json!({ "name": "fleet_board.inbox_message", "arguments": { "topics": fake } }),
+                Some("topics"),
+            ),
+            ("events/poll", json!({}), Some("name")),
+            ("events/stream", json!({}), Some("name")),
         ];
-        for (id, params) in (1_u64..).zip(cases) {
+        let fixed_message =
+            "the request does not match the method's schema; compare it with the schema";
+        for (id, (method, params, field)) in (1_u64..).zip(cases) {
             client
-                .send(json!({ "jsonrpc": "2.0", "id": id, "method": "events/poll", "params": params }))
+                .send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }))
                 .await;
             let reply = client.next(Duration::from_secs(5)).await;
             assert_eq!(reply["id"], id);
@@ -865,12 +944,29 @@ mod served {
                 "case {id}: an events error echoed a token"
             );
             assert!(
-                reply["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("<redacted>")),
-                "case {id}: the message was not the redacted diagnostic"
+                reply["error"]["message"] == fixed_message,
+                "case {id}: message matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["reason"] == "malformed_request",
+                "case {id}: reason matches: false"
+            );
+            assert!(
+                reply["error"]["data"]["field"].as_str() == field,
+                "case {id}: field matches: false"
             );
         }
+        assert!(
+            matches!(
+                crate::events::Request::parse(Some(json!(false))),
+                Err(error) if error.code.0 == -32602
+                    && error.message == fixed_message
+                    && error.data.as_ref().is_some_and(|data| {
+                        data["reason"] == "malformed_request" && data.get("field").is_none()
+                    })
+            ),
+            "non-object Events params: fixed reply without field: false"
+        );
     }
 
     /// A stalled unread refresh never holds a wait past its deadline: a
@@ -1256,8 +1352,13 @@ mod served {
                     })
                     .collect::<Result<_, _>>()?;
                 let cursor = events.last().map_or(after, |event| event.cursor);
-                serde_json::to_value(EventBatch { events, cursor })
-                    .map_err(|error| ApiError::internal(error.to_string()))
+                serde_json::to_value(EventBatch {
+                    snapshot_required: None,
+                    events,
+                    cursor,
+                    has_more: None,
+                })
+                .map_err(|error| ApiError::internal(error.to_string()))
             }
         }
 
@@ -2244,10 +2345,9 @@ fn event_cursors_are_bound_to_stream_agent_and_filter() {
 /// arrives, so a stream's live events never expire while it is open.
 #[test]
 fn the_max_age_floor_is_fixed_when_the_request_arrives() {
-    let request = crate::events::Request::parse(
-        "events/stream",
-        Some(json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 })),
-    )
+    let request = crate::events::Request::parse(Some(
+        json!({ "name": "fleet_board.board_event", "maxAgeMs": 1000 }),
+    ))
     .unwrap();
     let first = request.floor();
     // Wait until the clock moves (a condition, not a sleep).

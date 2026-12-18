@@ -16,9 +16,10 @@ import { withStyles } from "../lazyStyles";
 /**
  * A component whose code is `load()`ed the first time it renders; later
  * renders use the loaded one at once. `label` names it in the placeholder
- * and the error ("Loading the board activity…").
+ * and the error ("Loading the board activity…"). `preload()` starts the load
+ * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string): (props: P) => JSX.Element {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
@@ -35,9 +36,10 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
     );
     return pending;
   };
-  return (props: P): JSX.Element => {
+  const panel = (props: P): JSX.Element => {
     const [component, setComponent] = createSignal<Component<P> | undefined>(loaded);
     const [failed, setFailed] = createSignal(false);
+    const [shown, setShown] = createSignal(false);
     // Failed attempts in this panel; from the second on, Reload is offered.
     const [failures, setFailures] = createSignal(0);
     // A panel closed while its chunk loads ignores the answer.
@@ -58,7 +60,12 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
         },
       );
     };
-    if (loaded === undefined) attempt();
+    if (loaded === undefined) {
+      // Reserve space for the first 200 ms without showing or announcing text (docs/design/feedback.md).
+      const timer = setTimeout(() => setShown(true), 200);
+      onCleanup(() => clearTimeout(timer));
+      attempt();
+    }
     return (
       <Switch>
         {/* Called as Solid's createComponent does (untracked, the same props
@@ -82,11 +89,14 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
           </p>
         </Match>
         <Match when={!failed()}>
-          <p class="muted lazy-loading" role="status" data-testid="lazy-loading">
-            Loading {label}…
+          <p class="muted lazy-loading" role="status" data-testid={shown() ? "lazy-loading" : undefined}>
+            {shown() ? `Loading ${label}…` : ""}
           </p>
         </Match>
       </Switch>
     );
   };
+  // From a pointer over or focus on the control that opens it: no "Loading …" frame then.
+  panel.preload = (): void => void get().catch(() => undefined);
+  return panel;
 }

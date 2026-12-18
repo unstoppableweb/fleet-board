@@ -18,6 +18,22 @@ pub trait Backend: Send + Sync + 'static {
     /// The daemon's manifest: a tool is listed only when it lists the method.
     fn manifest(&self) -> &Manifest;
 
+    /// The manifest of the connection that the backend holds now.
+    /// `tools/list` offers a method or an argument only when this and
+    /// [`Backend::manifest`] both announce it. It never connects. The default
+    /// is [`Backend::manifest`].
+    fn current_manifest(&self) -> impl Future<Output = Manifest> + Send {
+        std::future::ready(self.manifest().clone())
+    }
+
+    /// Checks the resolved board selectors before a stream starts.
+    fn note_board_subscription(
+        &self,
+        _boards: &[BoardId],
+    ) -> impl Future<Output = Result<(), ApiError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Calls one method as the agent and returns its `result` unchanged.
     fn call(
         &self,
@@ -89,6 +105,28 @@ pub trait Backend: Send + Sync + 'static {
             let output = call.await;
             (output, self.unread_count().await)
         }
+    }
+
+    /// Runs a read so that its inbox messages are the stored ones, for a
+    /// caller that matches filters on them. A backend that scopes inbox
+    /// messages by the caller's current grants (hosted) must pair this with
+    /// [`Backend::scope_inbox_messages`] on every message that leaves. The
+    /// default (messages are never scoped) runs the read as it is.
+    fn stored_inbox<T: Send>(
+        &self,
+        read: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        read
+    }
+
+    /// Scopes the item names of stored inbox messages by the caller's
+    /// current grants, in one read, and returns them in the same order. The
+    /// default returns the messages as they are.
+    fn scope_inbox_messages(
+        &self,
+        messages: Vec<MessageSummary>,
+    ) -> impl Future<Output = Result<Vec<MessageSummary>, ApiError>> + Send {
+        std::future::ready(Ok(messages))
     }
 
     /// Brings the unread count up to date after an inline wait that ended by

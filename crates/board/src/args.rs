@@ -6,7 +6,7 @@ use board_core::{
     BoardRef, BoardRole, BoardSlug, Color, CommentId, Cursor, DueDate, Estimate, EstimateScale,
     FieldFilter, Harness, IdempotencyKey, ItemKey, ItemSort, ItemTitle, LabelAppliesTo, LabelName,
     LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
-    StatusName, StatusRef, Timestamp, WaitId,
+    StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use std::path::PathBuf;
@@ -31,6 +31,25 @@ pub(crate) struct Cli {
     pub idempotency_key: Option<IdempotencyKey>,
     #[command(subcommand)]
     pub command: Command,
+}
+
+/// Finds the command when Clap stops before it can record the subcommand.
+pub(crate) fn wiki_invocation() -> bool {
+    let mut args = std::env::args_os().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_encoded_bytes() {
+            // Root options that take a separate value.
+            b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
+                args.next();
+            }
+            b"wiki" => return true,
+            b"help" => return args.next().is_some_and(|subcommand| subcommand == "wiki"),
+            b"--" => return false,
+            [b'-', _, ..] => {}
+            _ => return false,
+        }
+    }
+    false
 }
 
 #[derive(Debug, Subcommand)]
@@ -106,6 +125,11 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Attach,
     },
+    /// List, read and edit pages in the board's wiki.
+    Wiki {
+        #[command(subcommand)]
+        command: Wiki,
+    },
     /// Run local-administrator operations.
     Admin {
         #[command(subcommand)]
@@ -135,7 +159,7 @@ pub(crate) enum Command {
     Mcp {
         /// Toolsets to list: `core` (default), `items`, `board_admin`, `agents`, or `all`.
         #[arg(long, global = true, default_value = "core")]
-        toolsets: board_mcp::Toolsets,
+        toolsets: String,
         #[command(subcommand)]
         command: Option<Mcp>,
     },
@@ -170,6 +194,7 @@ impl Command {
             Self::Label { .. } => "label",
             Self::Comment { .. } => "comment",
             Self::Attach { .. } => "attach",
+            Self::Wiki { .. } => "wiki",
             Self::Admin { .. } => "admin",
             Self::View { .. } => "view",
             Self::Watch { .. } => "watch",
@@ -237,6 +262,44 @@ pub(crate) struct Page {
     /// Opaque continuation token from the previous page.
     #[arg(long)]
     pub after: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+pub(crate) enum Wiki {
+    /// List wiki pages in path order.
+    List {
+        #[command(flatten)]
+        page: Page,
+    },
+    /// Read the exact Markdown at a vault-relative path.
+    Read { path: String },
+    /// Create a page at an unused vault-relative path.
+    Create {
+        path: String,
+        /// Read Markdown from a file or '-' for stdin.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Replace a page's Markdown by page ID.
+    Update {
+        page_id: WikiPageId,
+        /// Current revision of the page.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_revision: u64,
+        /// Read Markdown from a file or '-' for stdin.
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Add Markdown at the end of the page at a vault-relative path.
+    Append {
+        path: String,
+        /// Current revision of the page.
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..))]
+        expected_revision: u64,
+        /// Read Markdown from a file or '-' for stdin.
+        #[arg(long)]
+        file: PathBuf,
+    },
 }
 
 /// `board task query` and `board project query`.
@@ -638,10 +701,11 @@ pub(crate) enum Task {
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<std::time::Duration>,
     },
-    /// Submit one structured answer set and clear the active wait.
+    /// Submit one structured answer set as the recipient. A recipient clear,
+    /// comment or reopened duplicate also permits a late answer.
     Answer {
         item: String,
-        /// Expected wait id; omitted uses the current wait from the item snapshot.
+        /// Expected wait id. Omitted: the wait of the task card, or, when the task has no active wait, its latest end if eligible.
         #[arg(long)]
         wait: Option<WaitId>,
         /// Read JSON answers from a file or '-' for stdin; omit for a TTY prompt.
@@ -725,8 +789,16 @@ pub(crate) enum Task {
     Unrelate { a: String, b: String },
     /// Atomically claim the next eligible task; exit 6 when empty.
     Next {
+        /// Assign an unowned task to this agent (default: the caller).
         #[arg(long)]
         owner: Option<AgentLookup>,
+        /// Move the next task you already own, without changing its claim age.
+        #[arg(long, conflicts_with = "owner")]
+        mine: bool,
+        /// Source task status (repeatable). The default is all Queued-category
+        /// task columns. If none exist, use the Backlog-category column named
+        /// Backlog, with a case-insensitive match. If neither default exists,
+        /// pass --from.
         #[arg(long)]
         from: Vec<StatusRef>,
         #[arg(long)]
@@ -891,20 +963,37 @@ pub(crate) enum Item {
     // clap lists a required group before the positionals, which read as
     // `<--clear|AGENT> <ITEM>`; state the parser's order instead.
     #[command(
-        group(ArgGroup::new("waiting-action").required(true).args(["clear", "question", "questions"])),
-        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear"
+        group(ArgGroup::new("waiting-action").required(true).args(["clear", "reactivate", "question", "questions"])),
+        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear\n       board task ask [OPTIONS] <ITEM> --reactivate [--wait WAIT_ID]"
     )]
     Ask {
         item: String,
-        /// Clear the current wait instead of setting or replacing it.
-        #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
+        /// Clear as the recipient without answering, or withdraw as the asker.
+        /// Others, including administrators, need force. This command does
+        /// not offer force.
+        #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
+        /// Reactivate a wait after a recipient clear, a comment or reopening
+        /// a duplicate. Only the asker or a local administrator can reactivate
+        /// a withdrawal. Selecting the active wait changes nothing.
+        #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
+        reactivate: bool,
         /// With `--clear`: clear only this wait (the card's `wait_id`);
-        /// another wait or no wait is a conflict (`wait_cleared`).
-        #[arg(long, requires = "clear", value_name = "WAIT_ID")]
+        /// another wait or no wait is a conflict (`wait_cleared`). With
+        /// `--reactivate`: re-activate only this wait.
+        #[arg(
+            long,
+            value_name = "WAIT_ID",
+            conflicts_with_all = ["agent", "question", "questions"]
+        )]
         wait: Option<board_core::WaitId>,
+        /// With `--clear`: clear only when the item still has this version. A
+        /// stale version is `conflict/version_mismatch` and nothing changes.
+        /// It works with or without `--wait`.
+        #[arg(long, value_name = "VERSION", requires = "clear")]
+        if_version: Option<u64>,
         /// Active agent expected to respond.
-        #[arg(required_unless_present_any = ["clear", "questions"])]
+        #[arg(required_unless_present_any = ["clear", "reactivate", "questions"])]
         agent: Option<AgentLookup>,
         /// Question for the agent; '-' reads stdin.
         #[arg(requires = "agent", conflicts_with = "questions")]
@@ -1238,6 +1327,9 @@ pub(crate) enum Comment {
         /// Add the comment only if the item is still at this version.
         #[arg(long)]
         if_version: Option<u64>,
+        /// Allow mention notices and automatic subscriptions only for board members.
+        #[arg(long)]
+        mentions_members_only: bool,
         /// Accepted for compatibility with existing scripts and hidden from
         /// help: it still sends `kind: progress`, which nothing shows.
         #[arg(long, hide = true)]
@@ -1253,7 +1345,17 @@ pub(crate) enum Comment {
         item: String,
         #[command(flatten)]
         page: Page,
+        /// Read the newest N comments (1 to 500), in creation order. Keep this flag to page to older comments.
+        #[arg(
+            long,
+            value_name = "N",
+            conflicts_with = "limit",
+            value_parser = clap::value_parser!(u32).range(1..=i64::from(board_core::limits::MAX_PAGE_LIMIT))
+        )]
+        last: Option<u32>,
     },
+    /// Show one comment by its exact ID.
+    Show { comment: CommentId },
     /// Resolve one comment thread.
     Resolve {
         root: CommentId,
@@ -1326,7 +1428,7 @@ const COMMENT_DELETE_HELP: &str = "Delete a comment and remove its text from the
 
 The comment's author, a board admin or the local administrator (`--admin`) can delete a comment. The comment stays as a tombstone (who deleted it, and when), so a thread keeps its replies. In one write, the delete removes the text from the comment, its saved revisions, its mentions and reactions, the stored events, the stored results of idempotency keys and the inbox notices, and it removes the comment's attachments.
 
-A delete cannot remove copies that already left boardd: events that clients already received, webhook, exec and fleet deliveries already sent, and message text already shown to an agent. An item or board delete clears its comments in the same way. A delete cannot remove the subject and body of a direct message that an agent sent, also when the message is about a deleted item: boardd has no message delete, so treat a secret in a direct message as leaked. It cannot remove a reply's quote of the comment, a file that another comment also uses, older backups (the board.db.pre-<version>.bak that an upgrade wrote, board backup output), the 7-day fingerprint of a keyed request or a keyed attachment upload (which can confirm a guess of the text, the file name or the file), or bytes that the file system keeps. A pasted secret is leaked once read: rotate it (board agent rotate-token for an agent token) even after the delete. A retryable unavailable answer means that the comment is deleted but a file that only it used could not be erased yet: run the same command again.";
+A delete cannot remove copies that already left boardd: events that clients already received, webhook, exec and fleet deliveries already sent, and message text already shown to an agent. An item or board delete clears its comments in the same way. A delete cannot remove the subject and body of a direct message that an agent sent, also when the message is about a deleted item: boardd has no message delete, so treat a secret in a direct message as leaked. It cannot remove a reply's quote of the comment, a file that another comment also uses, older backups (the board.db.pre-<version>.bak that an upgrade wrote, board backup output), the 7-day fingerprint of a keyed request or a keyed attachment upload (which can confirm a guess of the text, the file name or the file), or bytes that the file system keeps. A pasted secret is leaked once read: rotate it (board agent rotate-token for an agent token) even after the delete. After a retryable unavailable answer, run the same command again with the same --idempotency-key, if you gave one.";
 
 /// The long help of `board comment purge-revisions`.
 const COMMENT_PURGE_HELP: &str = "Remove a comment's saved earlier texts and keep its current text.
@@ -1342,7 +1444,9 @@ pub(crate) enum Attach {
         files: Vec<PathBuf>,
         #[arg(long)]
         comment: Option<CommentId>,
-        /// Override the filename (only valid with one file).
+        /// Override the base name for one file, e.g. docs/report.pdf.
+        /// The daemon rewrites the name on upload. With attachment.paths,
+        /// the result includes the folder path alongside the flat name.
         #[arg(long)]
         name: Option<String>,
         /// Declare the Content-Type (only valid with one file).
@@ -1360,12 +1464,18 @@ pub(crate) enum Attach {
         page: Page,
     },
     /// Download one attachment.
+    ///
+    /// Without -o, a terminal saves only the safe file name in the
+    /// current directory. A leading dot becomes an underscore. Existing
+    /// files are not overwritten. A pipe receives the bytes on stdout.
     Get {
         attachment: AttachmentId,
         #[arg(short = 'o', value_name = "PATH")]
         output: Option<PathBuf>,
     },
     /// Remove one attachment.
+    ///
+    /// Without --idempotency-key, it sends the fixed key `attach-rm:<attachment>`.
     Rm {
         attachment: AttachmentId,
         #[arg(long)]
@@ -1434,6 +1544,9 @@ pub(crate) enum Agent {
         /// Print the secret token explicitly for use in another environment.
         #[arg(long)]
         print_token: bool,
+        /// Do not write a credential file; print the token once.
+        #[arg(long)]
+        no_save: bool,
     },
     /// List a page of registered agents.
     List {
@@ -1472,6 +1585,15 @@ pub(crate) enum Agent {
         /// Remove all delivery channels (requires confirmation or --yes).
         #[arg(long, conflicts_with = "deliver")]
         clear_delivery: bool,
+        /// Digest period for routine notices, such as 30m (60s through 24h), or off.
+        #[arg(long, value_name = "DURATION|off", value_parser = parse_digest)]
+        digest: Option<u32>,
+        /// Topics delivered at once, comma-separated; an empty value clears the list.
+        #[arg(long, value_name = "TOPIC,...", value_parser = parse_topics)]
+        immediate: Option<Topics>,
+        /// Topics that may wait for the digest, comma-separated; an empty value clears the list.
+        #[arg(long, value_name = "TOPIC,...", value_parser = parse_topics)]
+        digest_topics: Option<Topics>,
     },
     /// Probe one or all of an agent's configured delivery channels.
     TestDelivery {
@@ -1491,6 +1613,9 @@ pub(crate) enum Agent {
         /// Print the new secret token; required when no local credential exists.
         #[arg(long)]
         print_token: bool,
+        /// Print the new token once and remove any saved copy of the replaced token.
+        #[arg(long)]
+        no_save: bool,
     },
     /// Disable an agent as local administrator, preserving its history.
     Disable {
@@ -1625,12 +1750,44 @@ pub(crate) enum Settings {
 /// protocol announces.
 fn parse_topic(raw: &str) -> Result<board_core::Topic, String> {
     match serde_json::from_value::<board_core::Topic>(serde_json::Value::String(raw.to_owned())) {
-        Ok(board_core::Topic::Unknown) | Err(_) => Err(format!(
+        Ok(board_core::Topic::Unknown | board_core::Topic::WaitRequested) | Err(_) => Err(format!(
             "expected {}",
             board_protocol::handshake::TOPICS.join(", ")
         )),
         Ok(topic) => Ok(topic),
     }
+}
+
+/// A comma-separated topic list (`board agent update --immediate`).
+#[derive(Debug, Clone)]
+pub(crate) struct Topics(pub(crate) Vec<board_core::Topic>);
+
+/// An empty value is an empty list (it clears the preference).
+fn parse_topics(raw: &str) -> Result<Topics, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|topic| !topic.is_empty())
+        .map(parse_topic)
+        .collect::<Result<_, _>>()
+        .map(Topics)
+}
+
+/// A digest period: `off` (0), or a whole-second duration from 60s through 24h.
+fn parse_digest(raw: &str) -> Result<u32, String> {
+    if raw == "off" {
+        return Ok(0);
+    }
+    let duration = parse_duration(raw)?;
+    u32::try_from(duration.as_secs())
+        .ok()
+        .filter(|secs| {
+            duration.subsec_nanos() == 0
+                && (board_core::urgency::DIGEST_SECS_MIN..=board_core::urgency::DIGEST_SECS_MAX)
+                    .contains(secs)
+        })
+        .ok_or_else(|| {
+            "digest must be off or a whole-second duration from 60s through 24h".to_owned()
+        })
 }
 
 pub(crate) fn parse_duration(raw: &str) -> Result<std::time::Duration, String> {
@@ -1728,5 +1885,43 @@ mod inbox_tests {
         }
         assert!(Cli::try_parse_from(["board", "inbox", "read", "--unread"]).is_ok());
         assert!(Cli::try_parse_from(["board", "inbox", "mark-read", "--all"]).is_ok());
+    }
+
+    #[test]
+    fn ask_wait_flag_conflicts_with_setting_a_new_wait() {
+        let wait = board_core::WaitId::new().to_string();
+        for args in [
+            vec![
+                "board", "task", "ask", "web#1", "alice", "q?", "--wait", &wait,
+            ],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "alice",
+                "--questions",
+                "q.json",
+                "--wait",
+                &wait,
+            ],
+            vec!["board", "task", "ask", "web#1", "--wait", &wait],
+        ] {
+            assert!(Cli::try_parse_from(args).is_err());
+        }
+        for args in [
+            vec!["board", "task", "ask", "web#1", "--clear", "--wait", &wait],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "--reactivate",
+                "--wait",
+                &wait,
+            ],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
     }
 }

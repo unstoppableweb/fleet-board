@@ -150,7 +150,7 @@ export type LinkToken = { token: string } | "invalid" | null;
  * Strips every `token=` parameter from the address bar, fragment and query,
  * in each spelling `linkToken.ts` recognises, so none lands in history or a
  * screenshot, without storing anything: the caller decides whether to adopt
- * it (`keepToken`), after the unsaved-changes prompt and the
+ * it (`keepTokenIf`), after the unsaved-changes prompt and the
  * ask-before-switch rule. Never throws.
  */
 export function stripToken(): LinkToken {
@@ -176,8 +176,8 @@ export function stripToken(): LinkToken {
 /**
  * Runs `write` (a read and a write of the stored token, together) under the
  * one same-origin Web Lock every tab's token writes take, so another tab's
- * write never falls between this one's read and write (PR #93 review run 3:
- * localStorage has no compare-and-set). Without Web Locks it runs at once.
+ * write never falls between this one's read and write (localStorage has no
+ * compare-and-set). Without Web Locks it runs at once.
  */
 function underTokenLock(write: () => void): void {
   const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -191,17 +191,15 @@ function underTokenLock(write: () => void): void {
 /** The Web Lock every write of the stored token takes. */
 const TOKEN_LOCK = "board.token";
 
-/** What one of this tab's queued writes does: store a token, or remove a rejected one if it is still stored. */
-type TokenEffect = { keep: string } | { drop: string };
+/** What one of this tab's queued writes does: remove a rejected token if it is still stored. */
+type TokenEffect = { drop: string };
 
 /**
  * This tab's own writes queued on the lock, oldest first, each removed when
  * it lands (one lock grants in request order), so a read right after a write
  * sees it at once. A read applies them, in order, to what storage holds now:
- * a token another tab stores meanwhile stays visible unless a queued
- * `keepToken` will overwrite it, and a queued forget hides only its own
- * rejected token, so a link still asks before it replaces another tab's
- * token (PR #93 review run 5).
+ * a queued forget hides only its own rejected token, so a link still asks
+ * before it replaces another tab's token.
  */
 const pending: TokenEffect[] = [];
 
@@ -217,15 +215,11 @@ function pendingWrite(effect: TokenEffect, write: () => void): void {
   });
 }
 
-/** Stores an adopted token in localStorage (scoped to this origin, so to this daemon's port); a no-op when storage is unusable. */
-export function keepToken(token: string): void {
-  pendingWrite({ keep: token }, () => stored((store) => store.setItem(TOKEN_KEY, token), undefined));
-}
-
 /**
- * Stores `token` only if storage holds nothing, `token` itself, or still
- * `expected` (what it held when the caller decided), as one step under the
- * token lock: a token another tab stored meanwhile is never overwritten.
+ * Stores `token` only if storage holds nothing or still `expected` (what it
+ * held when the caller decided), as one step under the token lock: a token
+ * another tab stored meanwhile is never overwritten, and a token that is
+ * already stored is not written again.
  * Nothing stored counts too (this tab's own forget of a rejected token may
  * land in between, and storing over nothing overwrites no one).
  */
@@ -233,7 +227,7 @@ export function keepTokenIf(expected: string | null, token: string): void {
   underTokenLock(() =>
     stored((store) => {
       const current = store.getItem(TOKEN_KEY) || null;
-      if (current === null || current === token || current === expected) store.setItem(TOKEN_KEY, token);
+      if (current !== token && (current === null || current === expected)) store.setItem(TOKEN_KEY, token);
     }, undefined),
   );
 }
@@ -242,8 +236,7 @@ export function keepTokenIf(expected: string | null, token: string): void {
 export function storedToken(): string | null {
   let value = stored((store) => store.getItem(TOKEN_KEY) || null, null);
   for (const effect of pending) {
-    if ("keep" in effect) value = effect.keep;
-    else if (value === effect.drop) value = null;
+    if (value === effect.drop) value = null;
   }
   return value;
 }
@@ -269,28 +262,7 @@ export function forgetToken(rejected: string): void {
   );
 }
 
-/**
- * At most the first `maxBytes` of a response body, typed like the response:
- * reading stops, and the rest of the stream is cancelled, once that many
- * bytes have arrived, so a preview never fetches a whole large file.
- */
-async function readHead(response: Response, body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Blob> {
-  const reader = body.getReader();
-  const parts: Uint8Array[] = [];
-  let read = 0;
-  try {
-    while (read < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const part = value.byteLength > maxBytes - read ? value.subarray(0, maxBytes - read) : value;
-      parts.push(part);
-      read += part.byteLength;
-    }
-  } finally {
-    void reader.cancel().catch(() => undefined);
-  }
-  return new Blob(parts as BlobPart[], { type: response.headers.get("Content-Type") ?? "" });
-}
+export type AttachmentReader = (response: Response) => Promise<Blob>;
 
 export class ApiClient {
   readonly token: string;
@@ -343,8 +315,9 @@ export class ApiClient {
    */
   readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
+    const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
-      this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true);
+      this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
     if (!RETRY_BUSY_METHODS.has(method)) return once();
     for (let attempt = 0; ; attempt += 1) {
       try {
@@ -390,12 +363,11 @@ export class ApiClient {
    * Downloads an attachment's bytes with the bearer header (never a token in
    * a URL); the caller makes an object URL of the Blob and revokes it.
    */
-  async downloadAttachment(id: string, signal?: AbortSignal, maxBytes?: number): Promise<Blob> {
+  async downloadAttachment(id: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob> {
     const response = await this.send(`${PATH_ATTACHMENTS}/${encodeURIComponent(id)}/content`, { method: "GET", headers: this.headers(), signal });
     if (response.ok) {
       try {
-        if (maxBytes !== undefined && response.body !== null) return await readHead(response, response.body, maxBytes);
-        return await response.blob();
+        return await (read ? read(response) : response.blob());
       } catch (error) {
         throw unreachable(error);
       }
@@ -403,7 +375,7 @@ export class ApiClient {
     throw this.failure(response, await readJson(response));
   }
 
-  private async send(path: string, init: RequestInit): Promise<Response> {
+  private async send(path: string, init: RequestInit, readUnread = true): Promise<Response> {
     this.sentCount += 1;
     const number = this.sentCount;
     let response: Response;
@@ -413,12 +385,12 @@ export class ApiClient {
       throw unreachable(error);
     }
     const unread = response.headers?.get("X-Board-Unread");
-    if (unread != null && /^\d+$/.test(unread)) this.onUnread?.(Number(unread), number);
+    if (readUnread && unread != null && /^\d+$/.test(unread)) this.onUnread?.(Number(unread), number);
     return response;
   }
 
-  private async request<T>(path: string, init: RequestInit, envelope: boolean): Promise<T> {
-    const response = await this.send(path, init);
+  private async request<T>(path: string, init: RequestInit, envelope: boolean, readUnread = true): Promise<T> {
+    const response = await this.send(path, init, readUnread);
     const body = await readJson(response);
     if (envelope && isRecord(body) && body.ok === true) return body.result as T;
     if (!envelope && response.ok && body !== null) return body as T;

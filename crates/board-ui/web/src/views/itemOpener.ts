@@ -8,6 +8,7 @@
 // pointer and the focus's return load right after the view mounts
 // (`itemOpenerKeys.ts`).
 import { createComputed, createSignal, getOwner, on, onCleanup, onMount, runWithOwner, untrack, type Accessor } from "solid-js";
+import type { Drawer } from "./Topbar";
 
 /** An item a view can open: its key (unique in the view) and the navigation to it. */
 export interface Openable {
@@ -21,12 +22,15 @@ export type ItemLayout = "page" | "peek";
 export interface PageWalk {
   key: Accessor<string | null>;
   order: () => Iterable<string>;
+  /** Keep the selected row for stepping but hide its ordinal. */
+  anchorOnly?: Accessor<boolean>;
   card: (id: string) => Openable | undefined;
   open: (item: Openable) => void;
 }
 
 export interface OpenerOptions {
   root: () => HTMLElement | undefined;
+  drawer: Accessor<Drawer>;
   /** The open item's key, null when none is open. */
   openKey: Accessor<string | null>;
   /** The item a card (its `data-task` id) opens. */

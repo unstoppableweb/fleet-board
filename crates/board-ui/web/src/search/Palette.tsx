@@ -1,20 +1,15 @@
-// The quick-open palette (docs/design/overlays.md, "Command
-// palette"): a Combobox in a modal dialog on the spotlight layer, opened with
-// ⌘K / Ctrl+K. It asks every provider (`providers.ts`) for results as the user
-// types and lists them in groups, in the providers' order, each best first:
-// the view's loaded cards (fuzzy), then the daemon's title search for cards
-// not loaded yet. Arrows, Home and End move the current row while focus stays
-// in the field; Enter or a click runs it (opening the item); Esc closes the
-// palette and focus returns to what opened it. A provider that fails leaves
-// the others' results; a later command-palette change adds providers of commands and places. Lazy:
-// only its shortcut is in the first load.
+// Quick-open palette (`⌘K` / `Ctrl+K`; docs/design/overlays.md): lists
+// loaded cards and daemon title search first, then appends boards and Unified
+// once other providers settle. An exact board slug pins first if the highlight
+// is still on the first row. Enter opens the highlighted row now (with no row
+// it does nothing); Esc closes and returns focus to the opener. Lazy chunk.
 import { createEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
 import { SearchIcon } from "../ui/icons";
 import { prepare } from "./fuzzy";
-import { loadedCards, titleSearch, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
+import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
 import { redactText } from "../safeLinks";
 import "../ui/field.css";
 import "../ui/dialog.css";
@@ -37,7 +32,7 @@ export function arrange(groups: ReadonlyArray<readonly PaletteResult[]>): Palett
   return groups.map((results) => {
     const group = results.filter((result) => !seen.has(result.id));
     for (const result of group) seen.add(result.id);
-    return [...group].sort((a, b) => b.score - a.score);
+    return [...group].sort((a, b) => Number(b.pinFirst === true) - Number(a.pinFirst === true) || b.score - a.score);
   });
 }
 
@@ -49,7 +44,13 @@ export function Palette(props: PaletteProps): JSX.Element {
   /** Providers still answering the current query (the daemon's title search). */
   const [pending, setPending] = createSignal(0);
   const [api, setApi] = createSignal<MenuListApi | undefined>(undefined);
-  const providers = props.providers({ loadedCards, titleSearch });
+  const life = new AbortController();
+  onCleanup(() => life.abort());
+  const providers = props.providers({
+    loadedCards,
+    titleSearch,
+    boards: (providerId, client, signal) => boards(providerId, client, signal ?? life.signal),
+  });
   /**
    * What each row runs, by id. Kept across queries (an id is one item, whichever
    * answer named it), so a late answer for an older query can't strand a row.
@@ -66,24 +67,56 @@ export function Palette(props: PaletteProps): JSX.Element {
   document.addEventListener("focusin", onFocusIn);
   onCleanup(() => document.removeEventListener("focusin", onFocusIn));
 
-  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>): void => {
+  const atFirst = (): boolean => {
+    const first = rows()[0];
+    if (first === undefined) return true;
+    const list = api();
+    const active = list?.activeId();
+    return active === undefined || active === `${list?.listId}-${encodeURIComponent(first.id)}`;
+  };
+  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>, allowPin: boolean): void => {
+    const arranged = arrange(groups);
     const next: MenuItem[] = [];
-    arrange(groups).forEach((group, index) => {
+    const push = (result: PaletteResult, group: string, groupLabel?: string): void => {
+      results.set(result.id, result);
+      // Titles are agent-written: shown with no sign-in token. The matched
+      // spans index the title as written, so a redacted one shows none.
+      const label = redactText(result.label);
+      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group, groupLabel, title: label, testid: "palette-result" });
+    };
+    let promoted: string | undefined;
+    if (allowPin) {
+      let hasEarlier = false;
+      for (let index = 0; index < arranged.length; index += 1) {
+        const group = arranged[index] ?? [];
+        const hit = group.find((result) => result.pinFirst === true);
+        if (hit !== undefined) {
+          if (hasEarlier) {
+            promoted = hit.id;
+            push(hit, "pinned", providers[index]?.label);
+          }
+          break;
+        }
+        if (group.length > 0) hasEarlier = true;
+      }
+    }
+    arranged.forEach((group, index) => {
+      const groupLabel = providers[index]?.label;
       for (const result of group) {
-        results.set(result.id, result);
-        // Titles are agent-written: shown with no sign-in token. The matched
-        // spans index the title as written, so a redacted one shows none.
-        const label = redactText(result.label);
-        next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group: String(index), title: label, testid: "palette-result" });
+        if (result.id === promoted) continue;
+        push(result, String(index), groupLabel);
       }
     });
     setRows(next);
+    if (promoted !== undefined) api()?.first();
   };
-  // Each query: the synchronous providers (the loaded cards) answer at once; a
-  // provider with a pause (the daemon) is asked after it, and its group joins
-  // the list when it answers, if the query is still the current one. A
-  // failing provider leaves the others' rows.
+  // Each query: synchronous and debounced primary providers run first; trailing
+  // providers (boards and Unified) join once every other provider has settled.
+  // A failing provider leaves the others' rows.
   let generation = 0;
+  onCleanup(() => {
+    generation += 1;
+  });
   createEffect(
     on(query, (q) => {
       generation += 1;
@@ -93,46 +126,70 @@ export function Palette(props: PaletteProps): JSX.Element {
         setRows([]);
         return;
       }
-      const groups: PaletteResult[][] = providers.map(() => []);
-      const later: Array<{ index: number; provider: PaletteProvider }> = [];
-      providers.forEach((provider, index) => {
-        if ((provider.debounceMs ?? 0) > 0) {
-          later.push({ index, provider });
-          return;
-        }
-        try {
-          const answer = provider.search(q);
-          if (answer instanceof Promise) {
-            later.push({ index, provider: { id: provider.id, search: () => answer } });
-          } else groups[index] = [...answer];
-        } catch {
-          groups[index] = [];
-        }
-      });
-      publish(groups);
-      setPending(later.length);
-      if (later.length === 0) return;
       // A newer query (or closing) aborts this one's requests.
       const abort = new AbortController();
       onCleanup(() => abort.abort());
-      const timer = setTimeout(() => {
-        for (const { index, provider } of later) {
-          Promise.resolve()
-            .then(() => provider.search(q, abort.signal))
-            .then(
-              (answer) => {
-                if (mine !== generation) return;
-                groups[index] = [...answer];
-                publish(groups);
-              },
-              () => undefined,
-            )
-            .finally(() => {
-              if (mine === generation) setPending((n) => Math.max(0, n - 1));
-            });
+      const groups: PaletteResult[][] = providers.map(() => []);
+      const debounced: Array<{ index: number; provider: PaletteProvider }> = [];
+      const trailing: Array<{ index: number; provider: PaletteProvider }> = [];
+      let primaryLeft = 0;
+      const ask = (index: number, provider: PaletteProvider, onDone: () => void): boolean => {
+        try {
+          const answer = provider.search(q, abort.signal);
+          if (answer instanceof Promise) {
+            answer
+              .then((list) => {
+                if (mine === generation) groups[index] = [...list];
+              }, () => undefined)
+              .finally(() => {
+                if (mine === generation) onDone();
+              });
+            return true;
+          }
+          groups[index] = [...answer];
+        } catch {
+          groups[index] = [];
         }
-      }, Math.max(0, ...later.map(({ provider }) => provider.debounceMs ?? 0)));
-      onCleanup(() => clearTimeout(timer));
+        return false;
+      };
+      const runTrailing = (): void => {
+        let left = 0;
+        for (const { index, provider } of trailing) {
+          if (
+            ask(index, provider, () => {
+              setPending((n) => Math.max(0, n - 1));
+              if ((left -= 1) === 0) publish(groups, atFirst());
+            })
+          ) left += 1;
+          else setPending((n) => Math.max(0, n - 1));
+        }
+        if (left === 0) publish(groups, atFirst());
+      };
+      const donePrimary = (): void => {
+        publish(groups, false);
+        setPending((n) => Math.max(0, n - 1));
+        if ((primaryLeft -= 1) === 0 && trailing.length > 0) runTrailing();
+      };
+      providers.forEach((provider, index) => {
+        if (provider.afterSettled === true) trailing.push({ index, provider });
+        else if ((provider.debounceMs ?? 0) > 0) debounced.push({ index, provider });
+        else if (ask(index, provider, donePrimary)) primaryLeft += 1;
+      });
+      primaryLeft += debounced.length;
+      publish(groups, false);
+      setPending(primaryLeft + trailing.length);
+      if (primaryLeft === 0) {
+        if (trailing.length > 0) runTrailing();
+        return;
+      }
+      if (debounced.length > 0) {
+        const timer = setTimeout(() => {
+          for (const { index, provider } of debounced) {
+            if (!ask(index, provider, donePrimary)) donePrimary();
+          }
+        }, Math.max(0, ...debounced.map(({ provider }) => provider.debounceMs ?? 0)));
+        onCleanup(() => clearTimeout(timer));
+      }
     }),
   );
   const run = (item: MenuItem): void => {
@@ -154,6 +211,7 @@ export function Palette(props: PaletteProps): JSX.Element {
         api()?.last();
         break;
       case "Enter":
+        // Enter opens the highlighted row now; with no row it does nothing.
         api()?.pick();
         break;
       case "Escape":
@@ -168,7 +226,7 @@ export function Palette(props: PaletteProps): JSX.Element {
     e.preventDefault();
     e.stopPropagation();
   };
-  const emptyText = (): string => (query().trim() === "" ? "Type a title, a number (#12) or a label" : pending() > 0 ? "Searching…" : "No matches");
+  const emptyText = (): string => (query().trim() === "" ? "Type a task, board, number (#12) or label" : pending() > 0 ? "Searching…" : "No matches");
   return (
     <Portal>
       <div class="ui-scrim palette-scrim" onPointerDown={(e) => {
@@ -211,9 +269,9 @@ export function Palette(props: PaletteProps): JSX.Element {
             items={rows()}
             label="Results"
             mode="listbox"
-            maxItems={60}
+            maxItems={providers.length * PROVIDER_LIMIT}
             emptyText={emptyText()}
-            footer={pending() > 0 && rows().length > 0 ? () => <span data-testid="palette-searching">Searching other tasks…</span> : undefined}
+            footer={pending() > 0 && rows().length > 0 ? () => <span data-testid="palette-searching">Searching…</span> : undefined}
             api={(next) => setApi(() => next)}
             onSelect={run}
             onClose={() => props.onClose()}

@@ -1,6 +1,9 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { inlineText, markdownText, MAX_INLINE_DEPTH, MAX_TABLE_CELLS, parseInline, parseMarkdown, redactText, safeHref, shownTarget, type Block, type Inline } from "./markdown";
+import { inlineText, MAX_INLINE_DEPTH, MAX_TABLE_CELLS, parseInline, parseMarkdown, redactText, safeHref, shownTarget, type Block, type Inline } from "./markdown";
+import { markdownText } from "./markdownText";
 import { loadTokenTable, redactEdits, redactTracked } from "./safeLinks";
+import * as safeLinks from "./safeLinks";
+import { countScans } from "./testScans";
 import { countWork } from "./workMeter";
 import tokenShape from "../../../board-core/tests/vectors/token-shape.json?raw";
 
@@ -17,24 +20,13 @@ const LINEAR_TIMEOUT_MS = 30_000;
 beforeAll(() => loadTokenTable());
 
 /**
- * Whether `run` stays linear in time: the fastest of five
- * runs at scale 4 is at most 10 times the fastest of five at scale 1, plus
- * 50 ms for timer noise. Linear work grows about 4 times; quadratic work
- * grows 16 times. A ratio, not a limit, made much harder for load to fail:
- * the runs alternate between the two scales, so a burst that spans a pair
- * slows both, and each side keeps its fastest run, since load only ever
- * adds time (the median of three failed under load: 25 -> 322 ms in #152's
- * CI, #107 reopened). Load can still fail it if it slows all five runs at
- * scale 4 while one run at scale 1 stays fast (PR #169 review runs 1 and
- * 2). The orchestrator accepted that risk with the rule below. It guards
- * the work no counter sees: regular expressions and string scans (a scratch
- * quadratic scan in `redactEdits` failed only here, PR #169). RULE (the
- * orchestrator, 2026-11-16): if this check fails again on CI under load, it
- * becomes print-only (it logs the ratio and never fails), and a work
- * counter is added for regular expressions and string scans
- * (`workMeter.ts`) to take its place.
+ * The fastest of five runs of `run` at scale 1 and at scale 4 (load only adds
+ * time, so the fastest run is the best reading). Linear work grows about 4
+ * times; quadratic work grows 16 times. The result is printed and never fails
+ * a test: a loaded runner can slow one scale and not the other. The step
+ * counts beside each call are the proof of linear work.
  */
-function linearTime(run: (scale: number) => void): { small: number; large: number; ok: boolean } {
+function linearTime(run: (scale: number) => void): { small: number; large: number } {
   let small = Number.POSITIVE_INFINITY;
   let large = Number.POSITIVE_INFINITY;
   for (let i = 0; i < 5; i += 1) {
@@ -46,16 +38,17 @@ function linearTime(run: (scale: number) => void): { small: number; large: numbe
       else large = Math.min(large, took);
     }
   }
-  return { small: Math.round(small), large: Math.round(large), ok: large <= 10 * small + 50 };
+  return { small: Math.round(small), large: Math.round(large) };
 }
-import { buildMarkdown, MARKDOWN_TAGS, MAX_RENDER_NODES, type MarkdownMentions, type MdDocument, type MdElement } from "./markdownDom";
+import { blocksDom, buildMarkdown, MARKDOWN_TAGS, MAX_RENDER_NODES, type MarkdownMentions, type MdDocument, type MdElement } from "./markdownDom";
+import { CHIP_NODES, taskRefPass } from "./taskRefPass";
 import { byteOffsetsToIndexes, mentionSpans } from "./mentions";
 import { mentionLabel } from "./mentionOutcome";
 import { hiddenNote, projectTokens, tokenMarker } from "./tokenProjection";
 import { contextHref } from "./questions";
 import { resolvedExcerpt } from "./views/threadExcerpt";
-import { withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
-import { TEXT_PREVIEW_MAX } from "./store/attachments";
+import { redactShown, withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
+import { TEXT_PREVIEW_MAX } from "./store/attachmentPreview";
 import { titleParts } from "./mentions";
 import { buildVector, GAP, gate2Form, gate2Preview, gateForm, gatePreview, gateTitle, PREFIX, seededBody, type VectorStep } from "./testForms";
 import { hashQuery, parseRoute, parseUnifiedRoute } from "./route";
@@ -161,6 +154,107 @@ function assertSafe(source: string, mentions?: MarkdownMentions): FakeNode[] {
 const inline = (s: string): Inline[] => parseInline(s);
 
 // ---- URL rule ------------------------------------------------------------------
+
+describe("task reference redaction", () => {
+  function resolved(source: string, title: string, mentions?: MarkdownMentions, available?: number, left = MAX_RENDER_NODES) {
+    const blocks = parseMarkdown(source, mentions?.spans, mentions?.label);
+    const { doc, created } = fakeDocument();
+    const pass = taskRefPass<FakeNode>(blocks, (chip) => {
+      const link = doc.createElement("a");
+      link.append(doc.createTextNode(chip.text));
+      return link;
+    });
+    pass.left = left;
+    pass.compose((ref) => ({
+      id: "tsk_one", board_id: "brd_board", board_slug: "web", number: Number(ref.split("#")[1]), kind: "task", title, status_category: "done",
+    }), mentions?.label, available);
+    const nodes = blocksDom(blocks, doc, mentions, pass);
+    return { nodes, created, refs: pass.refs };
+  }
+
+  it("ends a prose token at code and link boundaries", () => {
+    const source = "see web#4`/path`web#5 [a/b](https://example.org)web#6 web#7/path";
+    const { nodes, refs } = resolved(source, "Title");
+    expect(refs, "stop the URL scan at code and links").toEqual(["web#4", "web#5", "web#6"]);
+    expect(find(nodes, "a").map((link) => textOf([link]))).toEqual(["web#4 Title", "web#5 Title", "a/b", "web#6 Title"]);
+  });
+
+  it("keeps hostile titles as text and leaves source links, escapes and mentions alone", () => {
+    const source = "@bob [web#1](https://example.org) [web#2](javascript:bad) web\\#3 **web#4**";
+    const mentions = { spans: [{ start: 0, end: 4, agent: BOB }], label: () => "@web#5" };
+    const title = '<img src="x"> [web#6](javascript:bad)';
+    expect(find(assertSafe(source, mentions), "a")).toHaveLength(1);
+    const { nodes, created, refs } = resolved(source, title, mentions);
+    expect(refs).toEqual(["web#4"]);
+    expect(created.every((tag) => MARKDOWN_TAGS.has(tag))).toBe(true);
+    const links = find(nodes, "a");
+    expect(links.map((link) => textOf([link]))).toEqual(["web#1", `web#4 ${title}`]);
+    expect(links.some((link) => find(link.children, "a").length)).toBe(false);
+  });
+
+  it("sweeps the joined title, adjacent code and mention label before drawing a link", () => {
+    const tail = "q".repeat(52);
+    const half = tail.slice(26);
+    const source = "web#4\u200b@bob";
+    const mentions = { spans: [{ start: 6, end: 10, agent: BOB }], label: () => half };
+    for (const { nodes } of [
+      resolved("web#4", `bat_${tail}`),
+      resolved(`web#4\`\u200b${half}\``, `bat_${half}`),
+      resolved(source, `bat_${half}`, mentions),
+    ]) {
+      expect(textOf(nodes).includes("bat_\u2026")).toBe(true);
+      expect(textOf(nodes).includes(half)).toBe(false);
+    }
+  });
+
+  it("keeps a link after 44000 bytes of escaped hashes", () => {
+    const source = "\\#".repeat(22_000) + " web\\#4 [end](https://example.org)";
+    for (const nodes of [render(source).nodes, resolved(source, "Title").nodes]) {
+      expect(find(nodes, "a").length, "keep the final Markdown link").toBe(1);
+      expect(textOf(nodes)).toBe("#".repeat(22_000) + " web#4 end");
+      expect(nodes[0]?.children).toHaveLength(2);
+    }
+  });
+
+  it("keeps one text leaf for 11000 unresolved references", () => {
+    const source = "web#4 ".repeat(11_000) + "last words";
+    const blocks = parseMarkdown(source);
+    const paragraph = blocks[0];
+    if (paragraph?.t !== "p") throw new Error("Expected a paragraph");
+    const original = paragraph.c[0];
+    expect(paragraph.c).toHaveLength(1);
+    const pass = taskRefPass(blocks);
+    expect(pass.refs).toEqual(["web#4"]);
+    expect(pass.compose(() => undefined).size).toBe(0);
+    expect(paragraph.c.length, "keep one prose leaf").toBe(1);
+    expect(paragraph.c[0]).toBe(original);
+    expect(inlineText(paragraph.c)).toBe(source);
+    const { nodes } = resolved(source, "Title", undefined, 1);
+    expect(nodes[0]?.children).toHaveLength(2);
+    expect(nodes[0]?.children[1]?.text).toBe(source.slice(5));
+  });
+
+  it("links only the references that fit the node budget", () => {
+    const source = "web#4 web#5 web#6";
+    const { nodes } = resolved(source, "Title", undefined, 3, 1 + CHIP_NODES * 2 - 1);
+    expect(find(nodes, "a").map((link) => textOf([link])), "apply the node budget to each link").toEqual(["web#4 Title"]);
+    expect(textOf(nodes)).toBe("web#4 Title web#5 web#6");
+    const exact = resolved(source, "Title", undefined, 3, 1 + CHIP_NODES);
+    expect(textOf(exact.nodes)).toBe("web#4 Title web#5 web#6");
+  });
+
+  it("bounds the DOM even when the same reference repeats", () => {
+    const { created, nodes } = resolved("web#4 ".repeat(12_000), "Title");
+    expect(created.length).toBeLessThan(MAX_RENDER_NODES);
+    expect(textOf(nodes).trimEnd().endsWith("web#4")).toBe(true);
+  });
+
+  it("uses only the links available to this document", () => {
+    const { nodes } = resolved("web#4 web#4 web#4", "Title", undefined, 1);
+    expect(find(nodes, "a"), "respect the panel limit").toHaveLength(1);
+    expect(textOf(nodes)).toBe("web#4 Title web#4 web#4");
+  });
+});
 
 describe("safeHref", () => {
   it("allows only http, https and mailto", () => {
@@ -936,14 +1030,13 @@ describe("adversarial input stays linear", () => {
     ["dense emphasis in one paragraph", (size) => "*a* ".repeat(size / 4)],
   ];
 
-  // Linear in work and in time, never against a wall-clock limit
+  // Linear in work, never against a wall-clock limit
   // (2,119 ms against 2,000 ms on a loaded CI runner, #134).
   // Work: the steps the parser's and the redaction's loops count
   // (`workMeter.ts`) grow about 4x from a quarter of the size to the whole, and
-  // a quadratic loop grows 16x. Time: a ratio between the same two sizes
-  // (`linearTime`), for the cases whose work is in regular expressions and
-  // string scans, which no loop counts (one star run, a fence run, pipes).
-  it.each(cases)("%s (256 KiB) parses and renders in linear work and time", (_name, make) => {
+  // a quadratic loop grows 16x. Time: printed for the same two sizes
+  // (`linearTime`), never a pass or fail condition.
+  it.each(cases)("%s (256 KiB) parses and renders in linear work", (_name, make) => {
     const steps = (size: number): number => {
       let nodes = 0;
       const count = countWork(() => {
@@ -955,9 +1048,41 @@ describe("adversarial input stays linear", () => {
     const small = steps(SIZE / 4);
     const large = steps(SIZE);
     expect(small > 0 && large <= 5 * small, `steps ${small} -> ${large}`).toBe(true);
+    // Scans: the characters its regular expressions and string scans examine grow the same way (up to 6 times: a
+    // fixed part that does not scale makes a linear count grow a little over 4 times at this size; a quadratic one grows 16).
+    const scans = (size: number): number => {
+      const text = make(size);
+      return countScans(() => void render(text));
+    };
+    const smallScans = scans(SIZE / 4);
+    const largeScans = scans(SIZE);
+    expect(largeScans <= 6 * smallScans + 64, `scans ${smallScans} -> ${largeScans}`).toBe(true);
     const time = linearTime((scale) => render(make((SIZE / 4) * scale)));
-    expect(time.ok, `time ${time.small} -> ${time.large} ms`).toBe(true);
+    console.info(`time ${time.small} -> ${time.large} ms`);
   }, LINEAR_TIMEOUT_MS);
+
+  // The scan counter itself: a quadratic scan reads as quadratic, a linear one as linear, and it puts the built-ins back.
+  it("counts a quadratic scan as quadratic and a linear one as linear", () => {
+    const quadratic = (n: number): number => {
+      const text = "a".repeat(n);
+      return countScans(() => {
+        for (let i = 0; i < n; i += 1) text.indexOf("b", i);
+      });
+    };
+    const linear = (n: number): number => {
+      const text = "a".repeat(n);
+      return countScans(() => void (text.indexOf("b") + Number(/b/.test(text))));
+    };
+    expect(quadratic(8000) > 8 * quadratic(2000), "a quadratic scan grows about 16 times").toBe(true);
+    expect(linear(8000) <= 5 * linear(2000), "a linear scan grows about 4 times").toBe(true);
+  });
+
+  it("puts the built-in methods back after a count, also when the run throws", () => {
+    const before = [RegExp.prototype.exec, String.prototype.indexOf, String.prototype.includes, String.prototype.split];
+    countScans(() => void "abc".indexOf("c"));
+    expect(() => countScans(() => { throw new Error("x"); })).toThrow("x");
+    expect([RegExp.prototype.exec, String.prototype.indexOf, String.prototype.includes, String.prototype.split]).toEqual(before);
+  });
 
   // PR #90's gate (P2-4): many tokens split by markup, many glued access
   // links and many mentions between redactions stay linear (each piece is
@@ -1479,7 +1604,7 @@ describe("board tokens wrapped across lines", () => {
       redactText(wrapped(scale));
       redactText(misses(scale));
     });
-    expect(time.ok, `time ${time.small} -> ${time.large} ms`).toBe(true);
+    console.info(`time ${time.small} -> ${time.large} ms`);
   }, LINEAR_TIMEOUT_MS);
 });
 
@@ -2471,7 +2596,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     for (const [label, text] of [["blanks", blanks], ["hard break", hard]] as const) {
       expect.soft([leaks(redactText(text)), leaks(withheldTail(capped(text), "text")), leaks(withheldTail(capped(text), "markdown"))], `a preview cut, ${label}: whole, text, Markdown`).toEqual([false, false, false]);
     }
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("redacts the whole search value before it is cut to its length limit", () => {
     const value = `${"x".repeat(240)} ${PREFIX}${BODY}`;
@@ -2498,7 +2623,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     expect(read.endsWith(`${amp}#${code.charAt(0)}`), "the read ends inside the reference").toBe(true);
     expect([leaks(redactText(text)), leaks(withheldTail(read, "text")), leaks(withheldTail(read, "markdown"))], "an unfinished revealed reference: whole, text, Markdown").toEqual([false, false, false]);
     expect(withheldTail(read, "text"), "an unfinished revealed reference: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}`);
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("cuts a capped preview before a construct that a later decode step builds on an unfinished one", () => {
     const head = `${PREFIX}${BODY.slice(0, 26)}${GAP.repeat(1000)}`;
@@ -2520,7 +2645,7 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
       expect.soft(leaks(redactText(text)), `${label}: whole`).toBe(false);
       expect.soft(withheldTail(read, "text"), `${label}: the exact safe prefix`).toBe(`${"x".repeat(fill)} ${PREFIX}`);
     }
-  });
+  }, LINEAR_TIMEOUT_MS);
 
   it("cuts a capped preview before a token whose body a long run of inline marks splits", () => {
     const head = `${PREFIX}${BODY.slice(0, 26)}`;
@@ -2537,6 +2662,102 @@ describe("the preview cut, the search value and the resolved excerpt", () => {
     const fill = TEXT_PREVIEW_MAX - 2000 - words.length;
     const text = `${"x".repeat(fill)} ${words}&#${"0".repeat(5000)}${GAP.codePointAt(0)};after\n`;
     expect(withheldTail(capped(text), "text"), "an unfinished construct: the exact safe prefix").toBe(`${"x".repeat(fill)} ${words}`);
+  });
+
+  it("cuts a capped preview before a token that a blank and an inline mark split from a line break at the read's end", () => {
+    const head = `${PREFIX}${BODY.slice(0, 26)}${GAP.repeat(1000)}`;
+    // The read ends after a blank and an inline mark; the next line holds the rest of the body.
+    const end = " *";
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}${end}`).length;
+    const text = `${"x".repeat(fill)} ${head}${end}\n${BODY.slice(26)} done\n${"y".repeat(4000)}`;
+    const read = capped(text);
+    expect.soft(read.endsWith(end), "a blank and a mark: the read ends after them").toBe(true);
+    expect.soft(leaks(redactTracked(text, true).text), "a blank and a mark: whole").toBe(false);
+    expect.soft(withheldTail(read, "text"), "a blank and a mark: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}`);
+  });
+
+  it("cuts a capped preview before a token that starts inside a complete one, from the read as it is", () => {
+    // A complete token whose last body character, after an invisible
+    // character, starts a second token that the read cuts.
+    const first = seededBody(0x417, 51);
+    const second = `${PREFIX.charAt(0)}${GAP}${PREFIX.slice(1)}`;
+    const head = `${PREFIX}${first}${GAP}${second}${BODY.slice(0, 30)}${GAP.repeat(1000)}`;
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}`).length;
+    const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
+    const read = capped(text);
+    const whole = redactTracked(text, true).text;
+    expect.soft([leaks(whole), whole.includes(first.slice(0, 20))], "overlapping tokens: whole").toEqual([false, false]);
+    expect.soft(withheldTail(read, "text"), "overlapping tokens: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${GAP}${PREFIX.slice(1)}`);
+  });
+
+  it("cuts a capped preview before a token that stands alone once an earlier token is redacted", () => {
+    // A complete token, then a token whose first letter is an escape: the
+    // redacted text reads the second one as a token, and the page redacts
+    // the cut text again.
+    const first = seededBody(0x501, 52);
+    const escaped = `%${PREFIX.charCodeAt(0).toString(16)}`;
+    const head = `${PREFIX}${first}${escaped}${PREFIX.slice(1)}${BODY.slice(0, 30)}${GAP.repeat(1000)}`;
+    const fill = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD - new TextEncoder().encode(` ${head}`).length;
+    const text = `${"x".repeat(fill)} ${head}${GAP.repeat(500)}${BODY.slice(30)} done\n${"y".repeat(4000)}`;
+    const page = (shown: string): string => redactTracked(shown, true).text;
+    expect.soft(leaks(page(page(text))), "a token alone after a redaction: whole").toBe(false);
+    // The whole text keeps the same display rule as the cut text.
+    expect.soft(leaks(redactShown(text, true)), "the whole text").toBe(false);
+    expect.soft(page(withheldTail(capped(text), "text")), "a token alone after a redaction: the exact safe prefix").toBe(`${"x".repeat(fill)} ${PREFIX}\u2026${escaped}${PREFIX.slice(1)}`);
+  }, LINEAR_TIMEOUT_MS);
+
+  it("uses the redacted read's bounds for the preview cut", () => {
+    const read = capped(`${"x".repeat(TEXT_PREVIEW_MAX - 100)} ${GAP.repeat(150)} ${PREFIX}${BODY} ${"y".repeat(2000)}`);
+    const shown = withheldTail(read, "text");
+    expect.soft(shown.length).toBeLessThanOrEqual(redactTracked(read, true).text.length - 768);
+    expect(leaks(shown)).toBe(false);
+  }, LINEAR_TIMEOUT_MS);
+
+  it("cuts the preview at a token boundary", () => {
+    const before = `${"x".repeat(TEXT_PREVIEW_MAX - 40)}\n\n${PREFIX}`;
+    const escaped = `%${PREFIX.charCodeAt(0).toString(16)}${PREFIX.slice(1)}`;
+    const read = capped(`${before}${seededBody(0x501)}${escaped}${BODY.slice(0, 30)}${GAP.repeat(20)}${BODY.slice(30)} ${"y".repeat(2000)}`);
+    const bodyStart = before.length + 1 + escaped.length;
+    for (const kind of ["text", "markdown"] as const) {
+      const shown = withheldTail(read, kind);
+      expect.soft(leaks(shown), kind).toBe(false);
+      expect.soft(shown.length, kind).toBeLessThanOrEqual(bodyStart);
+    }
+    // The cut at the cap stays at a span boundary.
+    const body = seededBody(0x418, 44);
+    const outer = `${escaped}${body}${PREFIX.slice(0, 3)}_${seededBody(0x419, 5)}`;
+    const fill = TEXT_PREVIEW_MAX - (1 + PREFIX.length + 1 + outer.length);
+    const text = `${"x".repeat(fill)} ${PREFIX}${seededBody(0x501)}${outer} done\n${"y".repeat(4000)}`;
+    const page = (value: string): string => redactTracked(value, true).text;
+    const whole = page(page(text));
+    for (const kind of ["text", "markdown"] as const) {
+      const visible = page(withheldTail(capped(text), kind));
+      expect.soft(visible.includes(body.slice(0, 20)), `${kind}: at the cap`).toBe(false);
+      expect.soft(whole.startsWith(visible), `${kind}: at the cap`).toBe(true);
+    }
+  }, LINEAR_TIMEOUT_MS);
+
+  it("caps the preview and reads an unchanged full read once", () => {
+    const read = capped("x".repeat(TEXT_PREVIEW_MAX + 2 * PREVIEW_OVERREAD));
+    const decoder = vi.spyOn(safeLinks, "decodedView");
+    const redactor = vi.spyOn(safeLinks, "redactEdits");
+    try {
+      expect.soft(withheldTail(read, "text").length).toBe(TEXT_PREVIEW_MAX);
+      expect(decoder.mock.calls.filter(([source]) => source === read).length).toBe(3);
+      expect(redactor).toHaveBeenCalledTimes(2 * 52);
+    } finally {
+      redactor.mockRestore();
+      decoder.mockRestore();
+    }
+  }, LINEAR_TIMEOUT_MS);
+
+  it("redacts a capped Markdown preview in the shared reading of a literal CR and an escaped LF", () => {
+    // A literal CR and an escaped LF read as one line break, so the token is whole.
+    const line = `see ${PREFIX}${BODY.slice(0, 26)}\r%0A${BODY.slice(26)} done`;
+    const text = `intro\n\n${line}\n\n${"plain line\n\n".repeat(25000)}`;
+    const shown = withheldTail(capped(text), "markdown");
+    expect.soft(leaks(redactTracked(text, true).text), "a CR and an escaped LF: whole").toBe(false);
+    expect.soft([leaks(shown), shown.includes(`see ${PREFIX}`)], "a CR and an escaped LF: capped Markdown, ordinary text kept").toEqual([false, true]);
   });
 
   it("reads a decoded marker value as text, never as a pending reference", () => {

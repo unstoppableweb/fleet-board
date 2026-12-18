@@ -167,6 +167,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
                 now: actor.now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             inactive_id,
         )
@@ -1594,6 +1595,7 @@ pub async fn related_items_contract(store: Arc<dyn Store>) -> CaseResult {
                     scope: ActivityScope::Item(a.id),
                     kinds: vec![ActivityKind::Relations],
                     since: None,
+                    filters: board_core::ActivityFilters::default(),
                 },
                 PageRequest::first(),
             )
@@ -1617,6 +1619,18 @@ pub async fn related_items_contract(store: Arc<dyn Store>) -> CaseResult {
 /// real add/remove deltas and the durable transfer record.
 #[doc(hidden)]
 pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(dependency_repoints(store, true)).await
+}
+
+/// The repoint contract without its inbox checks.
+#[doc(hidden)]
+pub async fn duplicate_dependency_repoint_without_inbox_contract(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    Box::pin(dependency_repoints(store, false)).await
+}
+
+async fn dependency_repoints(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
     let actor = context(store.as_ref(), 40).await?;
     let board = make_board(&store, "duplicate-dependencies", 41).await?;
     let duplicate = make_item(&store, board.board.id, None, "duplicate blocker", 42)
@@ -1657,7 +1671,9 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
             Precondition::default(),
         )
         .await?;
-    store.mark_read(&reblocked_subscriber, None).await?;
+    if inbox {
+        store.mark_read(&reblocked_subscriber, None).await?;
+    }
     let marked = store
         .mark_duplicate(
             &actor,
@@ -1677,14 +1693,16 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(detail.dependencies[0].id, super::task_id(canonical.id)?);
     assert_eq!(detail.card.open_deps, Some(1));
     assert_eq!(detail.card.dep_count, Some(1));
-    assert_eq!(
-        unread_count(store.as_ref(), reblocked_subscriber_id, Topic::DepsCleared).await?,
-        0,
-        "the open canonical keeps the dependent blocked after the complete mark"
-    );
+    if inbox {
+        assert_eq!(
+            unread_count(store.as_ref(), reblocked_subscriber_id, Topic::DepsCleared).await?,
+            0,
+            "the open canonical keeps the dependent blocked after the complete mark"
+        );
+    }
     assert!(marked.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -1802,7 +1820,7 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(store.get_item(dedupe.id).await?.value.dependencies.len(), 1);
     assert!(dedupe_result.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dedupe.id && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
                     ItemChange::Dependencies { added, removed }
@@ -2079,7 +2097,9 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
             Precondition::default(),
         )
         .await?;
-    store.mark_read(&reblocked_subscriber, None).await?;
+    if inbox {
+        store.mark_read(&reblocked_subscriber, None).await?;
+    }
     store
         .mark_duplicate(
             &actor,
@@ -2101,10 +2121,12 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
             .open_deps,
         Some(0)
     );
-    assert_eq!(
-        unread_count(store.as_ref(), reblocked_subscriber_id, Topic::DepsCleared).await?,
-        1
-    );
+    if inbox {
+        assert_eq!(
+            unread_count(store.as_ref(), reblocked_subscriber_id, Topic::DepsCleared).await?,
+            1
+        );
+    }
 
     let cross_board = make_board(&store, "duplicate-dependency-cross-board", 49).await?;
     let cross_canonical = make_item(
@@ -2401,6 +2423,30 @@ pub async fn duplicate_permission_and_races_contract(store: Arc<dyn Store>) -> C
                     precondition: Precondition::default(),
                 },
             )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { board: denied }))
+            if denied == canonical_board.board.id
+    ));
+    // The local administrator acting for a nonmember of the canonical's
+    // board is refused as that agent.
+    let attributed = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: actor
+                .actor
+                .as_agent()
+                .ok_or(StoreError::Unauthorized)?
+                .clone(),
+        },
+        ..actor.clone()
+    };
+    let unmarked = MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: Precondition::default(),
+    };
+    assert!(matches!(
+        store
+            .mark_duplicate(&attributed, source_duplicate.id, target_canonical.id, unmarked)
             .await,
         Err(StoreError::Conflict(ConflictReason::NotAMember { board: denied }))
             if denied == canonical_board.board.id

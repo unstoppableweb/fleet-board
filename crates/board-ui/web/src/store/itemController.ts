@@ -2,13 +2,15 @@
 // history pages, the board's statuses (for names), and the writes the panel
 // offers. Events come from the board view's stream (`applyEvent`).
 // Framework-agnostic and unit-tested.
-import { type AgentRef, type Attachment, type AttachmentWritten, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
-import { errorCode, errorReason } from "../api/client";
+import { type AgentRef, type Attachment, type AttachmentWritten, type BoardId, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
+import { errorCode, errorReason, type AttachmentReader } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
+import { notifyDraftsChanged } from "../navGuard";
 
 export const COMMENT_PAGE = 50;
+export const PROJECT_COMMENT_PAGE = 100;
 /**
  * Items remembered for the dependency rows (events during a read, and
  * dependencies the item's own events added): a task's dependency limit.
@@ -16,6 +18,7 @@ export const COMMENT_PAGE = 50;
  */
 export const MAX_DEPENDENCY_WATCH = 64;
 export const HISTORY_PAGE = 100;
+export const PROJECT_HISTORY_PAGE = 200;
 export const ATTACHMENT_PAGE = 100;
 /** Events held while the item is loading (they are replayed onto it, idempotently). */
 export const MAX_PENDING = 2000;
@@ -26,8 +29,7 @@ const RECOVERY_MAX_MS = 30_000;
 /** The upload and download routes (`ApiClient`); only given when the daemon has the `attachments` feature. */
 export interface AttachmentTransport {
   upload(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten>;
-  /** The bytes, or at most the first `maxBytes` of them (the rest is never read). */
-  download(id: string, signal?: AbortSignal, maxBytes?: number): Promise<Blob>;
+  download(id: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob>;
 }
 
 /** A file to upload: a `File` (its name) or a Blob with one. */
@@ -50,6 +52,13 @@ export interface ItemControllerOptions {
   clearTimer?: (handle: unknown) => void;
   /** The attachment routes; absent: the daemon has no `attachments` feature (nothing is listed). */
   attachments?: AttachmentTransport;
+  /** Hosted item reads use the same not_found for a missing item and a missing board grant. */
+  requiresGrant?: boolean;
+  /** The containing board is unavailable, even if the item has not been read again. */
+  writesBlocked?: () => boolean;
+  /** Override page sizes (default: 50/100 for tasks, 100/200 for projects). */
+  commentPage?: number;
+  historyPage?: number;
 }
 /** Board events that change a status set's names. */
 const STATUS_EVENTS = new Set(["status_created", "status_updated", "status_deleted", "statuses_reordered"]);
@@ -193,12 +202,12 @@ export interface TypedDependency {
  * `slug`) or `ops#12` (a task of the board `ops`), as the item ref
  * `update_item` takes, `<board-slug>#12`; null when it is not one.
  */
-export function dependencyRef(input: string, slug: string): TypedDependency | null {
+export function dependencyRef(input: string, slug: string, addressBoard = slug): TypedDependency | null {
   const match = /^(?:([^\s#]+)#|#)?(\d{1,15})$/.exec(input.trim());
   if (match === null) return null;
   const number = Number(match[2]);
   if (!Number.isSafeInteger(number) || number <= 0) return null;
-  const board = match[1] ?? slug;
+  const board = match[1] === undefined || match[1] === slug ? addressBoard : match[1];
   return { ref: `${board}#${number}`, slug: board, number };
 }
 
@@ -296,6 +305,7 @@ export interface TitleBase {
 }
 
 export interface Related {
+  board_id: BoardId;
   number: number;
   title: string;
 }
@@ -351,7 +361,13 @@ export class ItemController {
   private historyError: unknown = null;
   private attachmentsError: unknown = null;
   private readonly transport: AttachmentTransport | undefined;
+  private readonly commentPage: number | undefined;
+  private readonly historyPage: number | undefined;
+  private uploading = 0;
   private failedLoad: unknown = null;
+  private revalidation = false;
+  private readonly requiresGrant: boolean;
+  private readonly writesBlocked: (() => boolean) | undefined;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
   private depsRefresh: "idle" | "running" | "again" = "idle";
   /**
@@ -386,22 +402,36 @@ export class ItemController {
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.transport = options.attachments;
+    this.requiresGrant = options.requiresGrant ?? false;
+    this.writesBlocked = options.writesBlocked;
+    this.commentPage = options.commentPage;
+    this.historyPage = options.historyPage;
+  }
+
+  private commentLimit(): number {
+    return this.commentPage ?? (this.store.card?.kind === "project" ? PROJECT_COMMENT_PAGE : COMMENT_PAGE);
+  }
+
+  private historyLimit(): number {
+    return this.historyPage ?? (this.store.card?.kind === "project" ? PROJECT_HISTORY_PAGE : HISTORY_PAGE);
   }
 
   /** Whether the daemon offers attachments (the panel shows their section and controls). */
   get attachmentsEnabled(): boolean { return this.transport !== undefined; }
+  /** Files of this controller still uploading; draft watchers hear when it is back to 0. */
+  get uploadCount(): number { return this.uploading; }
   get attachmentsLoading(): boolean { return this.attachmentsEpoch === this.epoch; }
   /** The last attachment page request's failure, until a retry succeeds. */
   get attachmentsFailed(): unknown { return this.attachmentsError; }
 
   get isDisposed(): boolean { return this.disposed; }
-  get isLoaded(): boolean { return this.loaded; }
   /**
-   * The error that stopped the first load (`not_found` for a missing item),
+   * The error that stopped the first load or made a hosted item unavailable,
    * until a load succeeds. Subscribers of the store are notified when it is
    * set and when it clears.
    */
   get loadError(): unknown { return this.failedLoad; }
+  get revalidating(): boolean { return this.revalidation; }
   get commentsLoading(): boolean { return this.commentsEpoch === this.epoch; }
   get historyLoading(): boolean { return this.historyEpoch === this.epoch; }
   /** The last comment page request's failure, until a retry succeeds. */
@@ -432,6 +462,20 @@ export class ItemController {
     this.settleReload();
   }
 
+  /** Invalidates reads and blocks writes until a fresh item load succeeds. */
+  suspendForRevalidation(): void {
+    this.epoch += 1;
+    this.loaded = false;
+    this.revalidation = true;
+    this.pending = [];
+    this.pendingOverflowed = false;
+    this.recoveryOwed = false;
+    if (this.recoveryTimer !== null) this.clearTimer(this.recoveryTimer);
+    this.recoveryTimer = null;
+    if (this.reloadPending) this.endReloadPending();
+    else this.store.touch();
+  }
+
   statusName(id: string): string | undefined {
     return this.statusNames.get(id)?.name;
   }
@@ -456,9 +500,10 @@ export class ItemController {
    * gone marks it deleted; one that finds another store marks this
    * controller `replaced`. A reload that fails otherwise keeps the old
    * timeline (its lists keep paging, or offer Retry) and rejects; so does
-   * a first load (its error is `loadError`).
+   * a first load (its error is `loadError`). Returns true when this load
+   * installs a fresh timeline.
    */
-  async load(): Promise<void> {
+  async load(): Promise<true | void> {
     if (this.disposed) return;
     const epoch = ++this.epoch;
     const first = !this.everLoaded;
@@ -498,20 +543,28 @@ export class ItemController {
         if (!recover) this.endReloadPending();
       }
       this.everLoaded = true;
+      const hadError = this.failedLoad !== null;
+      this.failedLoad = null;
       if (!recover) {
         // This read started after any earlier overflow and lost nothing itself.
         this.recoveryOwed = false;
         this.recoveryFailures = 0;
-      }
-      if (this.failedLoad !== null) {
-        this.failedLoad = null;
-        this.store.touch();
-      }
-      if (!recover) this.replayPending();
+        if (this.revalidation || hadError) {
+          this.revalidation = false;
+          this.store.touch();
+        }
+        this.replayPending();
+      } else if (hadError) this.store.touch();
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (!first) this.endReloadPending();
-      if (first) {
+      if (this.requiresGrant && errorCode(error) === "not_found") {
+        this.markUnavailable(error);
+        throw error;
+      }
+      // Keep grant guidance if a retry fails for a different reason.
+      if (this.requiresGrant && errorCode(this.failedLoad) === "not_found") throw error;
+      if (first || this.revalidation) {
         this.failedLoad = error;
         this.store.touch();
         if (this.recoveryOwed) this.scheduleRecovery();
@@ -538,6 +591,15 @@ export class ItemController {
     }
     void this.loadStatuses();
     this.ensurePages();
+    return true;
+  }
+
+  private markUnavailable(error: unknown): void {
+    this.epoch += 1;
+    this.loaded = false;
+    this.recoveryOwed = false;
+    this.failedLoad = error;
+    this.store.touch();
   }
 
   /** Reads the item again after an overflow whose read failed: 1 s doubling to 30 s, until one succeeds. */
@@ -708,9 +770,9 @@ export class ItemController {
   }
 
   /**
-   * Requests the next comment page (the first one when none is loaded).
-   * Never rejects: a failure is kept in `commentsFailed` for a retry. A
-   * request from before a reload neither blocks nor applies.
+   * Requests the next (older) comment page (the newest page when none is
+   * loaded). Never rejects: a failure is kept in `commentsFailed` for a
+   * retry. A request from before a reload neither blocks nor applies.
    */
   async loadMoreComments(): Promise<void> {
     const list = this.store.comments;
@@ -721,20 +783,20 @@ export class ItemController {
     this.commentsError = null;
     this.store.touch();
     try {
-      const after = list.after;
-      const page = await this.call("list_comments", { item: id, limit: COMMENT_PAGE, after });
-      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyCommentsPage(page, after);
+      const after = list.next;
+      const page = await this.call("list_comments", { item: id, limit: this.commentLimit(), newest_first: true, ...(after === undefined ? {} : { after }) });
+      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyCommentsPage(page);
     } catch (error) {
       if (epoch === this.epoch && !this.disposed) this.commentsError = error;
     } finally {
       if (this.commentsEpoch === epoch) this.commentsEpoch = -1;
       this.store.touch();
     }
-    // Live comments overflowed while it paged: the completing page is read again.
-    if (epoch === this.epoch && list.repeating && this.commentsError === null) void this.loadMoreComments();
+    // Live comments overflowed before the first page landed: read the first page again.
+    if (epoch === this.epoch && list.reread && this.commentsError === null) void this.loadMoreComments();
   }
 
-  /** Requests the next history page; like `loadMoreComments`, never rejects. */
+  /** Requests the next (older) history page; like `loadMoreComments`, never rejects. */
   async loadMoreHistory(): Promise<void> {
     const list = this.store.history;
     const id = this.store.id;
@@ -742,19 +804,33 @@ export class ItemController {
     const epoch = this.epoch;
     this.historyEpoch = epoch;
     this.historyError = null;
+    const after = list.next;
     this.store.touch();
     try {
-      const after = list.after;
-      const page = await this.call("item_history", { item: id, limit: HISTORY_PAGE, after });
-      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyHistoryPage(page, after);
+      const page = await this.call("item_history", { item: id, limit: this.historyLimit(), newest_first: true, ...(after === undefined ? {} : { after }) });
+      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyHistoryPage(page);
     } catch (error) {
-      if (epoch === this.epoch && !this.disposed) this.historyError = error;
+      if (epoch === this.epoch && !this.disposed) {
+        if (after !== undefined && errorCode(error) === "snapshot_required") list.reset();
+        this.historyError = error;
+      }
     } finally {
       if (this.historyEpoch === epoch) this.historyEpoch = -1;
       this.store.touch();
     }
-    // Live events overflowed while it paged: the completing page is read again.
-    if (epoch === this.epoch && list.repeating && this.historyError === null) void this.loadMoreHistory();
+    // Live events overflowed before the first page landed: read the first page again.
+    if (epoch === this.epoch && list.reread && this.historyError === null) void this.loadMoreHistory();
+  }
+
+  /**
+   * Requests the next older page of history, and of comments too when the
+   * comment list still has older pages (`next`). Each list keeps its own
+   * in-flight guard and error state.
+   */
+  async loadOlder(): Promise<void> {
+    const tasks: Promise<void>[] = [this.loadMoreHistory()];
+    if (this.store.comments.next !== undefined) tasks.push(this.loadMoreComments());
+    await Promise.all(tasks);
   }
 
   /** Requests the next attachment page (the item's and its comments'); like `loadMoreComments`, never rejects. */
@@ -782,9 +858,9 @@ export class ItemController {
    * Reads one attachment by id (a link to one beyond the loaded pages, or a
    * replayed upload) and
    * adds it when it belongs to this item and was not removed. Never
-   * rejects; resolves whether the attachment is known now.
+   * rejects. Only a not_found on the same timeline confirms a missing file.
    */
-  async fetchAttachment(attachment: string): Promise<boolean> {
+  async fetchAttachment(attachment: string): Promise<boolean | "missing"> {
     const set = this.store.attachments;
     if (set.has(attachment)) return true;
     if (this.transport === undefined || this.disposed || this.store.id === null || set.wasRemoved(attachment)) return false;
@@ -798,16 +874,16 @@ export class ItemController {
       set.add([got.attachment]);
       this.store.touch();
       return true;
-    } catch {
-      return false;
+    } catch (error) {
+      return epoch === this.epoch && errorCode(error) === "not_found" ? "missing" : false;
     }
   }
 
   /**
    * Uploads files one after another to the item, or to one of its comments.
-   * A failure does not stop the rest: the outcome names what attached and
-   * what failed (with its error). Each answer is applied on the timeline the
-   * upload was sent in; its event dedups by id. A file with its own `key`
+   * The outcome names what attached and what failed, including files left
+   * unsent when access changes. Each answer applies on its upload's timeline.
+   * Its event dedups by id. A file with its own `key`
    * sends it, so a send again of the same file replays the first upload; a
    * replayed answer is read again by id (`fetchAttachment`), since the
    * attachment may be removed since then.
@@ -817,19 +893,20 @@ export class ItemController {
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
     const outcome: UploadOutcome = { attached: [], failed: [] };
+    this.uploading += files.length;
     for (const file of files) {
-      if (this.disposed) {
-        outcome.failed.push({ name: file.name, error: new Error("the item is closed") });
-        continue;
-      }
       const timeline = this.timelineCount;
       try {
+        this.requireId(true);
         const result = await transport.upload({ item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) }, file.blob, this.abort.signal);
         if (result.replayed) void this.fetchAttachment(result.attachment.id);
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
       } catch (error) {
         outcome.failed.push({ name: file.name, error });
+      } finally {
+        this.uploading -= 1;
+        if (this.uploading === 0) notifyDraftsChanged();
       }
     }
     return outcome;
@@ -844,11 +921,11 @@ export class ItemController {
   }
 
   /** An attachment's bytes (bearer header; the caller makes and revokes the object URL). */
-  downloadAttachment(attachment: string, signal?: AbortSignal, maxBytes?: number): Promise<Blob> {
+  downloadAttachment(attachment: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob> {
     if (this.transport === undefined || this.disposed) return Promise.reject(new Error("the item panel is closed"));
     // Closing the panel aborts it too.
     const both = signal === undefined ? this.abort.signal : typeof AbortSignal.any === "function" ? AbortSignal.any([signal, this.abort.signal]) : signal;
-    return this.transport.download(attachment, both, maxBytes);
+    return this.transport.download(attachment, both, read);
   }
 
   /**
@@ -890,12 +967,13 @@ export class ItemController {
       // Never sent from a pending reload: wait for it to settle; if it adopted
       // a new timeline, the user reviews the current text first.
       if (this.reloadPending) await this.reloadSettled;
+      if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
       if (base.timeline !== this.timelineCount) {
         if (this.store.textStale) await this.repull();
         return { ok: false, conflict: true, reason: "reloaded" };
       }
       const id = this.store.id;
-      if (this.disposed || id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
+      if (id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, description: draft, if_version: version });
@@ -910,7 +988,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.disposed) return { ok: false, conflict: false, error };
+        if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         if (this.store.description !== base.text || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
         version = this.store.descriptionVersion;
@@ -937,9 +1015,10 @@ export class ItemController {
     let version = base.version;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (this.reloadPending) await this.reloadSettled;
+      if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
       if (base.timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
       const id = this.store.id;
-      if (this.disposed || id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
+      if (id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, title: draft, if_version: version });
@@ -954,7 +1033,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.disposed) return { ok: false, conflict: false, error };
+        if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         const card = this.store.card;
         if (card === null || card.title !== base.title || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
@@ -973,7 +1052,7 @@ export class ItemController {
   async setPriority(priority: Priority, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("update_item", { item: id, priority, if_version: ifVersion }, key);
+    const result = await this.call("update_item", { item: id, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -988,7 +1067,7 @@ export class ItemController {
   async setEstimate(estimate: number | null, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("update_item", { item: id, estimate, if_version: ifVersion }, key);
+    const result = await this.call("update_item", { item: id, estimate, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1001,7 +1080,7 @@ export class ItemController {
   async setDue(due: string | null, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("update_item", { item: id, due, if_version: ifVersion }, key);
+    const result = await this.call("update_item", { item: id, due, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1020,7 +1099,7 @@ export class ItemController {
   async setStatus(status: string, key: string, ifVersion: number): Promise<ItemCard> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("move_item", { item: id, to: { status, position: "top" }, if_version: ifVersion }, key);
+    const result = await this.call("move_item", { item: id, to: { status, position: "top" }, if_version: ifVersion }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1096,7 +1175,7 @@ export class ItemController {
     const pending = this.store.addPendingReply(root, body, author, Date.now());
     let result: CommentWritten;
     try {
-      result = await this.callKeyed("add_comment", { item: id, body, kind: "comment", reply_to: root }, key);
+      result = await this.call("add_comment", { item: id, body, kind: "comment", reply_to: root }, undefined, { idempotency_key: key });
     } catch (error) {
       const posted = this.store.threads.posted(pending.key);
       this.store.dropPendingReply(pending.key);
@@ -1116,13 +1195,13 @@ export class ItemController {
    */
   async resolveThread(root: string, answer: string | undefined, key: string): Promise<void> {
     this.requireId();
-    await this.callKeyed("resolve_thread", answer === undefined ? { root } : { root, answer }, key);
+    await this.call("resolve_thread", answer === undefined ? { root } : { root, answer }, undefined, { idempotency_key: key });
   }
 
   /** Reopens the thread of `root`; shown from its `thread_reopened` event, like a resolve. */
   async reopenThread(root: string, key: string): Promise<void> {
     this.requireId();
-    await this.callKeyed("reopen_thread", { root }, key);
+    await this.call("reopen_thread", { root }, undefined, { idempotency_key: key });
   }
 
   /**
@@ -1133,15 +1212,16 @@ export class ItemController {
    * call.
    */
   wantThread(root: string): void {
-    if (this.disposed || this.reloadPending || this.store.threadComplete(root)) return;
+    const idle = () => this.reloadPending || this.unavailable;
+    if (idle() || this.store.threadComplete(root)) return;
     this.reader ??= import("./threadReader").then(
       (m) =>
         new m.ThreadReader({
           store: this.store,
           epoch: () => this.epoch,
-          idle: () => this.disposed || this.reloadPending,
+          idle,
           list: async (params) => {
-            const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.requireId() }));
+            const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.requireId(), newest_first: true }));
             return this.sameStore(page.cursor) ? page : undefined;
           },
           setTimer: this.setTimer,
@@ -1159,11 +1239,10 @@ export class ItemController {
    * carries it as its idempotency key, so a retry of the same draft (a lost
    * answer) posts one comment and replays the first answer.
    */
-  async addComment(body: string, kind: "comment" | "progress", key?: string): Promise<CommentWritten> {
-    const id = this.requireId();
+  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
+    const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
     const timeline = this.timelineCount;
-    const params = { item: id, body, kind };
-    const result = await (key === undefined ? this.call("add_comment", params) : this.callKeyed("add_comment", params, key));
+    const result = await (key === undefined ? this.call("add_comment", params) : this.call("add_comment", params, undefined, { idempotency_key: key }));
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
   }
@@ -1270,17 +1349,19 @@ export class ItemController {
   async answerWait(wait: string, answers: WaitAnswer[], key: string): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const result = await this.callKeyed("answer_wait", { item: id, wait, answers }, key);
+    const result = await this.call("answer_wait", { item: id, wait, answers }, undefined, { idempotency_key: key });
     if (!this.current(timeline)) return;
     this.written(result.item, timeline);
     this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
   }
 
   /** Clears the wait (`clear_waiting`); nothing changes when the item is not waiting. */
-  async clearWaiting(): Promise<void> {
+  /** Clears the wait: the given wait (`wait.identity`) and version, else the held version. */
+  async clearWaiting(target?: { wait?: string; version?: number }): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("clear_waiting", { item: id })).item, timeline);
+    const version = target === undefined ? this.store.card?.version : target.version;
+    this.written((await this.call("clear_waiting", { item: id, ...(target?.wait === undefined ? {} : { wait: target.wait }), ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */
@@ -1351,7 +1432,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const message = move.message?.trim();
-    const result = await this.callKeyed(
+    const result = await this.call(
       "move_item_board",
       {
         item: id,
@@ -1361,7 +1442,8 @@ export class ItemController {
         ...(message ? { message } : {}),
         if_version: move.ifVersion,
       },
-      key,
+      undefined,
+      { idempotency_key: key },
     );
     if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyWritten(result.item);
     return result;
@@ -1426,12 +1508,12 @@ export class ItemController {
     }
   }
 
-  /** The number and title of another item (the project or parent), cached. */
+  /** The board, number and title of another item (the project or parent), cached. */
   relatedItem(id: string): Promise<Related | null> {
     let found = this.related.get(id);
     if (!found) {
       found = this.call("get_item", { item: id }).then(
-        (result) => ({ number: result.item.number, title: result.item.title }),
+        (result) => ({ board_id: result.item.board_id, number: result.item.number, title: result.item.title }),
         () => null,
       );
       this.related.set(id, found);
@@ -1440,14 +1522,14 @@ export class ItemController {
   }
 
   /**
-   * Re-pulls the item for its newer description and links. Resolves true
-   * when the read answered and applies (the card is then at least as new as
-   * the read).
+   * Applies a full item read and returns the exact detail it read, or false if
+   * it could not apply it. The held card may already be newer than the read.
+   * With `rethrow`, a failed read rejects with its error instead of false.
    */
-  async repull(): Promise<boolean> {
+  async repull(rethrow = false): Promise<ItemDetail | false> {
     const id = this.store.id;
     // A pending reload reads the item anyway (and replays what it missed).
-    if (this.disposed || this.reloadPending || id === null) return false;
+    if (this.reloadPending || this.unavailable || id === null) return false;
     const epoch = this.epoch;
     const start = this.depTick;
     this.detailReads += 1;
@@ -1457,13 +1539,17 @@ export class ItemController {
       if (epoch !== this.epoch || !this.sameStore(result.cursor)) return false;
       this.store.applyDetail(result.item, result.cursor);
       adopted = true;
-      return true;
+      return result.item;
     } catch (error) {
       if (epoch === this.epoch && errorCode(error) === "not_found") {
-        // Deleted meanwhile (ids are never reused): final, as its event would be.
-        this.store.markDeleted();
-        this.dispose();
+        if (this.requiresGrant) this.markUnavailable(error);
+        else {
+          // Deleted meanwhile (ids are never reused): final, as its event would be.
+          this.store.markDeleted();
+          this.dispose();
+        }
       }
+      if (rethrow) throw error;
       return false;
     } finally {
       this.settleDetailRead(start, adopted);
@@ -1549,11 +1635,15 @@ export class ItemController {
     return !this.disposed && timeline === this.timelineCount;
   }
 
-  /** The item to write to; refuses while the panel is closed or a reload is pending. */
-  private requireId(): string {
+  private get unavailable(): boolean {
+    return this.disposed || this.revalidation || this.failedLoad !== null || !!this.writesBlocked?.();
+  }
+
+  /** An upload already in progress can continue through an ordinary reload. */
+  private requireId(duringReload = false): string {
     const id = this.store.id;
-    if (this.disposed || id === null) throw new Error("the item is closed");
-    if (this.reloadPending) throw new ReloadPendingError();
+    if (id === null || this.unavailable) throw new Error("the item is closed");
+    if (!duringReload && this.reloadPending) throw new ReloadPendingError();
     return id;
   }
 
@@ -1582,14 +1672,10 @@ export class ItemController {
     }
   }
 
-  private call: Rpc = (method, params) => {
+  private call: Rpc = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the item panel is closed"));
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, this.abort.signal, meta);
   };
 
-  /** `call`, with an idempotency key in the request's `meta`. */
-  private callKeyed<M extends MethodName>(method: M, params: ParamsOf<M>, key: string): Promise<ResultOf<M>> {
-    if (this.disposed) return Promise.reject(new Error("the item panel is closed"));
-    return this.rpc(method, params, this.abort.signal, { idempotency_key: key });
-  }
+
 }

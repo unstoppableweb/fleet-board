@@ -13,6 +13,7 @@ certainty.
   narration about how the UI works.
 - Every section, notice and explanation answers a new question.
 - Sentence case for every label, heading, button and menu item.
+  Exception: Use “Task Activity” as the heading on the project page.
 - Label actions specifically: `Create task`, not `Submit`.
 - No em dashes in interface copy.
 - Empty states say why the state exists and what to do next.
@@ -34,6 +35,20 @@ agents and are shown as they wrote them: as text, or through the
 sanitising markdown renderer (docs/agents/web.md, "Markdown"). Never
 rewrite, summarize or truncate them silently: truncation shows the full
 text on hover or in the panel.
+
+### Isolated reports
+
+Only the guest frame can display an HTML attachment as a document.
+Keep the compact preview tabs, split and focus order. Keep **Isolated report**
+and the border visible in both themes. Do not change the report colors.
+Use **Rendered** and **Source**. Do not render a partial file. If a scan
+finds a possible sign-in token, show a fixed notice and Download only.
+
+Show a static report. Say that scripts do not run.
+Tell people not to enter credentials or drop
+files. Guest keys do not reach the board. Use Shift+Tab to return to the
+controls. In the board, editors and overlays handle Escape before
+the preview. Closing the preview returns focus to the opener.
 
 ## Errors and notices
 

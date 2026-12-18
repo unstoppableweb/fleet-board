@@ -8,8 +8,8 @@
 //! it answers, as `/api/v1/rpc` does. The agent's call and wait caps are
 //! shared across its requests.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{self, StatusCode, header};
@@ -29,9 +29,10 @@ use board_protocol::rpc::{
     ListInboxMethod, ListInboxParams, ListStatusesMethod, ListStatusesParams, Method,
 };
 use board_protocol::{
-    ApiError, ErrorCode, InboxEventEnvelope, Manifest, Request, RequestBody, RequestMeta,
+    ApiError, ErrorCode, EventEnvelope, InboxEventEnvelope, Manifest, Request, RequestBody,
+    RequestMeta,
 };
-use board_store::EventFilter;
+use board_store::{EventFilter, VisibilityScope};
 use futures::StreamExt as _;
 use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -43,7 +44,10 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
-use super::{LastCheck, api_error, needs_credential_recheck, wait_revoked, wait_shutdown};
+use super::{
+    LastCheck, ReplyKind, api_error, needs_credential_recheck, percent_decode_utf8,
+    release_deadline, wait_revoked, wait_shutdown,
+};
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -202,9 +206,16 @@ impl McpLimits {
         Some((registration, token))
     }
 
+    /// The token of the agent's own call with this request id, if it runs.
+    fn token(&self, agent: AgentId, id: RequestId) -> Option<CancellationToken> {
+        self.calls()
+            .get(&(agent, id))
+            .map(|(_, token)| token.clone())
+    }
+
     /// Cancels the agent's own call with this request id, if it runs.
     fn cancel(&self, agent: AgentId, id: RequestId) {
-        if let Some((_, token)) = self.calls().get(&(agent, id)) {
+        if let Some(token) = self.token(agent, id) {
             token.cancel();
         }
     }
@@ -249,7 +260,22 @@ pub(crate) async fn serve(
     request: http::Request<Body>,
     hold: Option<crate::test_support::Hold>,
 ) -> Response {
-    redact_response(serve_request(board, limits, auth, request, hold).await).await
+    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+    let calls = Arc::new(Calls::default());
+    let reply = serve_request(board, limits, auth, request, hold, Arc::clone(&calls)).await;
+    let mut response = redact_response(reply).await;
+    if hosted {
+        let check = calls.release();
+        response.extensions_mut().insert(LastCheck::Hosted {
+            kind: check.kind.unwrap_or(ReplyKind::Global),
+            item_deletes_watched: check.item_deletes_watched == Some(true),
+            deadline: Some(check.deadline.unwrap_or_else(release_deadline)),
+            noted: calls.generation(),
+            visibility: check.visibility.clone(),
+            own: check.own,
+        });
+    }
+    response
 }
 
 async fn serve_request(
@@ -258,6 +284,7 @@ async fn serve_request(
     auth: Authenticated,
     request: http::Request<Body>,
     hold: Option<crate::test_support::Hold>,
+    calls: Arc<Calls>,
 ) -> Response {
     let declared = request
         .headers()
@@ -280,6 +307,7 @@ async fn serve_request(
     // Read the body (within the cap, also when chunked) to route a
     // cancellation to the call it names, then hand it to rmcp unchanged.
     let (parts, body) = request.into_parts();
+    let client_session = crate::client_session(&parts.headers);
     // Uploads are admitted within caps, read within a deadline, and end at
     // once on a revoked token or a daemon shutdown, so a stalled upload can
     // neither exhaust the daemon nor hold its shutdown.
@@ -288,10 +316,26 @@ async fn serve_request(
             "at most {MAX_AGENT_UPLOADS} request bodies per agent and {MAX_DAEMON_UPLOADS} in all may upload at once"
         )));
     };
+    if let Some(hold) = &hold {
+        hold.at_body_read().await;
+    }
+    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+    // Hosted, only a confirmed revocation ends the body read. A pending or
+    // unknown credential change does not: the reply's release decision
+    // answers it.
+    let refusal = async {
+        let revoked = "the agent token was revoked during the request";
+        if hosted {
+            wait_confirmed_revocation(&auth).await;
+        } else {
+            wait_revoked(auth.revoked.clone()).await;
+        }
+        flag_refusal(&auth, revoked)
+    };
     let read = tokio::select! {
         biased;
-        () = wait_revoked(auth.revoked.clone()) => {
-            return refused(flag_refusal(&auth, "the agent token was revoked during the request"));
+        error = refusal => {
+            return refused_before_dispatch(&auth, error);
         }
         () = wait_shutdown(board.shutdown_receiver()) => {
             return api_error(ApiError::unavailable("the board daemon is shutting down", true));
@@ -328,8 +372,9 @@ async fn serve_request(
     let mut cancels = None;
     let mut events_stream = false;
     if let Ok(Value::Object(message)) = serde_json::from_slice::<Value>(&bytes) {
-        events_stream = message.get("method").and_then(Value::as_str) == Some("events/stream");
-        match message.get("method").and_then(Value::as_str) {
+        let method = message.get("method").and_then(Value::as_str);
+        events_stream = method == Some("events/stream");
+        match method {
             // A poll is cancellable too (ADR 0002, "M2 Events").
             Some("tools/call" | "events/poll") => {
                 // The typed id, as rmcp reads it (`1.0` is `1`), so the
@@ -359,8 +404,15 @@ async fn serve_request(
                 {
                     // The credential may have been revoked while the body
                     // was read: a revoked token cancels nothing.
-                    if let Err(error) = board.still_valid(&auth).await {
-                        return refused(error);
+                    if let Some(hold) = &hold {
+                        hold.at_store_check().await;
+                    }
+                    // A hosted cancel meets a pending change at the release
+                    // decision, which waits for the change.
+                    if let Err(error) = board.still_valid(&auth).await
+                        && !(hosted && error == board_daemon::board::credential_change_pending())
+                    {
+                        return refused_before_dispatch(&auth, error);
                     }
                     cancels = Some(id);
                 }
@@ -378,9 +430,7 @@ async fn serve_request(
     let agent = auth.agent.id;
     // The cancellation's credential, for its last check before its effect.
     let canceller = cancels.is_some().then(|| auth.clone());
-    // What the calls did, for the reply's last check (ARCHITECTURE §5, the
-    // `/mcp` JSON reply).
-    let calls = Arc::new(Calls::default());
+    let hosted_stream = events_stream && hosted;
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -404,7 +454,11 @@ async fn serve_request(
         credential_wait: limits.credential_wait,
         hold: hold.clone(),
         calls: Arc::clone(&calls),
+        hosted,
+        hosted_stream,
         unread,
+        client_session,
+        wake_scan: Mutex::new(None),
     };
     // Built per request: the server is bound to this request's agent.
     let backend = Mutex::new(Some(backend));
@@ -437,8 +491,14 @@ async fn serve_request(
         if let Some(hold) = &hold {
             hold.at_cancel().await;
         }
-        // The 202 goes out only when the cancel took effect.
-        if let Err(error) =
+        // The 202 confirms acceptance of the cancellation request. Hosted,
+        // the request guard runs the effect under the release decision that
+        // hands off the 202.
+        if hosted {
+            if let Some(token) = limits.token(agent, id) {
+                response.extensions_mut().insert(CancelEffect(token));
+            }
+        } else if let Err(error) =
             apply_cancel(canceller, hold.as_ref(), || limits.cancel(agent, id)).await
         {
             return refused(error);
@@ -449,14 +509,20 @@ async fn serve_request(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
-    // A first-run write's reply gets no last check: a committed write must
-    // not get a retryable error (ARCHITECTURE §5).
-    if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
-        response.extensions_mut().insert(LastCheck::Mcp {
-            generation: calls.generation(),
-            replay: calls.replayed.load(Ordering::Relaxed),
-            pending: calls.pending.load(Ordering::Relaxed),
-        });
+    if !hosted
+        && response.status() == StatusCode::OK
+        && json
+        && !calls.wrote.load(Ordering::Relaxed)
+    {
+        let check = match calls.generation() {
+            Some(before) if calls.replayed.load(Ordering::Relaxed) => LastCheck::Replay(before),
+            Some(before) => LastCheck::Reply(before),
+            None => LastCheck::Credential,
+        };
+        response.extensions_mut().insert(check);
+        if calls.pending.load(Ordering::Relaxed) {
+            response.extensions_mut().insert(Pending);
+        }
     }
     let streamed = response
         .headers()
@@ -464,6 +530,11 @@ async fn serve_request(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if streamed && events_stream {
+        let gate = if hosted_stream {
+            gate.with_calls(calls, agent)
+        } else {
+            gate
+        };
         response.map(|body| gate.wrap(Body::new(body)))
     } else {
         response.map(Body::new)
@@ -528,22 +599,55 @@ async fn apply_cancel(
 /// Whether a credential that expires at `expires_at` has expired now (the
 /// test of the daemon's `credential_active`: active while
 /// `expires_at > now`).
-fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
+pub(crate) fn expired(expires_at: Option<board_core::Timestamp>) -> bool {
     expires_at.is_some_and(|at| at.millis() <= board_core::Timestamp::now().millis())
 }
 
-/// The credential checks of a last check, with no await and no wait: a
-/// change that became unknown since the authentication, or a pending change
-/// (the retryable pending-change answer at once), the revocation flag
-/// ([`Authenticated::refusal`]), and the expiry.
+fn refused_before_dispatch(auth: &Authenticated, error: ApiError) -> Response {
+    refused(if expired(auth.agent.expires_at) {
+        ApiError::unauthorized("the agent credential expired")
+    } else {
+        error
+    })
+}
+
+/// The credential checks of the last check, with no await.
 pub(crate) fn credential_refusal(auth: &Authenticated) -> Option<ApiError> {
-    if auth.credential.unknowns() != auth.unknowns {
-        return Some(board_daemon::board::credential_change_pending());
-    }
-    auth.refusal().or_else(|| {
+    let (refused, pending) = credential_answers(auth);
+    refused.or(pending)
+}
+
+/// The credential answers of a check, from one read of the revocation flag
+/// (`Authenticated::refusal`).
+pub(crate) fn credential_answers(auth: &Authenticated) -> (Option<ApiError>, Option<ApiError>) {
+    let (revoked, pending) = match auth.refusal() {
+        Some(refusal) if refusal.code == ErrorCode::Unauthorized => (Some(refusal), None),
+        other => (None, other),
+    };
+    let refused = revoked.or_else(|| {
         expired(auth.agent.expires_at)
             .then(|| ApiError::unauthorized("the agent credential expired"))
-    })
+    });
+    let pending = if auth.credential.unknowns() == auth.unknowns {
+        pending
+    } else {
+        Some(board_daemon::board::credential_change_pending())
+    };
+    (refused, pending)
+}
+
+#[derive(Clone)]
+pub(super) struct Pending;
+
+/// The cancel of a hosted `notifications/cancelled`: the request guard ends
+/// the call when its release decision allows the 202.
+#[derive(Clone)]
+pub(super) struct CancelEffect(CancellationToken);
+
+impl CancelEffect {
+    pub(super) fn run(&self) {
+        self.0.cancel();
+    }
 }
 
 /// Ends when a credential that expires at `expires_at` has expired (never
@@ -653,6 +757,7 @@ pub(crate) struct EgressGate {
     wait: std::time::Duration,
     /// The redaction generation's `finished` count before the handler ran.
     noted: u64,
+    calls: Option<(Arc<Calls>, AgentId)>,
     store: Arc<dyn board_store::Store>,
     /// A test's hold on the frames before the checks below; `None` in
     /// production.
@@ -680,9 +785,15 @@ impl EgressGate {
             credential,
             wait,
             noted: store.redaction_generation().finished,
+            calls: None,
             store,
             hold,
         }
+    }
+
+    fn with_calls(mut self, calls: Arc<Calls>, agent: AgentId) -> Self {
+        self.calls = Some((calls, agent));
+        self
     }
 
     pub(crate) fn wrap(self, body: Body) -> Body {
@@ -693,6 +804,7 @@ impl EgressGate {
             unknowns,
             wait,
             noted,
+            calls,
             store,
             hold,
         } = self;
@@ -711,6 +823,7 @@ impl EgressGate {
                 let checkpoint = checkpoint.clone();
                 let revoked = revoked.clone();
                 let store = Arc::clone(&store);
+                let calls = calls.clone();
                 async move {
                     // One decision while this frame holds the lock alone; the
                     // guard drops at the end of this block, before the frame
@@ -718,24 +831,78 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
-                    let Some(_decision) = credential.decide(wait).await else {
-                        return (frame, Verdict::End);
+                    // One budget for every wait of this frame: its grant
+                    // watch registration, its credential decisions and its
+                    // waits on a pending grant end.
+                    let deadline = tokio::time::Instant::now() + wait;
+                    let membership = if let Some((calls, agent)) = &calls
+                        && let Some(selected) = calls.event_boards.get()
+                    {
+                        let check = recheck_event_frame(
+                            store.as_ref(),
+                            *agent,
+                            selected,
+                            frame.as_deref().unwrap_or_default(),
+                        );
+                        let Some(watch) = tokio::time::timeout_at(deadline, check)
+                            .await
+                            .ok()
+                            .flatten()
+                        else {
+                            return (frame, Verdict::End);
+                        };
+                        Some(watch)
+                    } else {
+                        None
                     };
-                    if let Some(hold) = &checkpoint {
-                        hold.at_decision().await;
-                    }
-                    if credential.unknowns() != unknowns {
-                        return (frame, Verdict::End);
-                    }
-                    // The redaction boundary (ARCHITECTURE "Buffered
-                    // copies"): no await from here (the redaction and the
-                    // credential checks) to the hand-off to hyper, so the
-                    // frame leaves in the poll that checked it.
-                    if store.redaction_generation().started != noted {
-                        #[cfg(feature = "test-support")]
-                        ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return (frame, Verdict::End);
-                    }
+                    let stream_watch = calls
+                        .as_ref()
+                        .and_then(|(calls, _)| calls.stream_watch.get())
+                        .and_then(Option::as_ref);
+                    let _decision = loop {
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            return (frame, Verdict::End);
+                        }
+                        let Some(decision) = credential.decide(left).await else {
+                            return (frame, Verdict::End);
+                        };
+                        if let Some(hold) = &checkpoint {
+                            hold.at_decision().await;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return (frame, Verdict::End);
+                        }
+                        if credential.unknowns() != unknowns {
+                            return (frame, Verdict::End);
+                        }
+                        // The redaction boundary (ARCHITECTURE "Buffered
+                        // copies"): no await from here (the redaction and the
+                        // credential checks) to the hand-off to hyper, so the
+                        // frame leaves in the poll that checked it.
+                        if store.redaction_generation().started != noted {
+                            #[cfg(feature = "test-support")]
+                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (frame, Verdict::End);
+                        }
+                        let Some(watch) = [membership.as_ref(), stream_watch]
+                            .into_iter()
+                            .flatten()
+                            .find(|watch| !watch.is_open())
+                        else {
+                            break decision;
+                        };
+                        // A pending grant end: wait for its outcome without
+                        // the decision, within the frame's budget, then
+                        // decide and check again. A committed end or the end
+                        // of the budget ends the stream; a rollback lets the
+                        // frame go on to a new decision.
+                        drop(decision);
+                        let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
+                        if !matches!(settled, Ok(false)) {
+                            return (frame, Verdict::End);
+                        }
+                    };
                     let keep = match &frame {
                         Ok(bytes) => {
                             (!*revoked.borrow() && !expired(expires_at)) || ends_the_stream(bytes)
@@ -756,6 +923,47 @@ impl EgressGate {
                 std::future::ready((verdict == Verdict::Keep).then_some(frame))
             });
         Body::from_stream(frames)
+    }
+}
+
+async fn recheck_event_frame(
+    store: &dyn board_store::Store,
+    agent: AgentId,
+    selected: &[BoardId],
+    frame: &[u8],
+) -> Option<Arc<board_store::ReadWatch>> {
+    let mut boards = selected.to_vec();
+    for line in std::str::from_utf8(frame).ok()?.lines() {
+        let Some(data) = line
+            .strip_prefix("data:")
+            .map(str::trim_start)
+            .filter(|data| !data.is_empty())
+        else {
+            continue;
+        };
+        let message: Value = serde_json::from_str(data).ok()?;
+        if message.get("method").and_then(Value::as_str) == Some("notifications/events/event") {
+            let envelope: EventEnvelope =
+                serde_json::from_value(message.get("params")?.get("data")?.clone()).ok()?;
+            let scope = envelope.body().ok()??.board_scope(envelope.board);
+            if scope.is_empty() {
+                return None;
+            }
+            boards.extend(scope);
+        }
+    }
+    boards.sort_unstable();
+    boards.dedup();
+    let watch = store
+        .watch_visibility(VisibilityScope::grants(agent, &boards))
+        .await
+        .ok()?;
+    if boards.is_empty()
+        || store.board_memberships(agent, &boards).await.ok()?.len() == boards.len()
+    {
+        Some(watch)
+    } else {
+        None
     }
 }
 
@@ -825,6 +1033,27 @@ fn flag_refusal(auth: &Authenticated, revoked: &'static str) -> ApiError {
         Some(error) if error.code == ErrorCode::Unauthorized => ApiError::unauthorized(revoked),
         Some(error) => error,
         None => board_daemon::board::credential_change_pending(),
+    }
+}
+
+/// Waits for a confirmed revocation of `auth`, and never ends for a pending
+/// change, an unknown outcome or a closed signal.
+async fn wait_confirmed_revocation(auth: &Authenticated) {
+    let confirmed = || {
+        auth.refusal()
+            .is_some_and(|error| error.code == ErrorCode::Unauthorized)
+    };
+    let mut flag = auth.revoked.clone();
+    loop {
+        if *flag.borrow_and_update() && confirmed() {
+            return;
+        }
+        if flag.changed().await.is_err() {
+            if confirmed() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
     }
 }
 
@@ -932,23 +1161,25 @@ fn toolsets(uri: &http::Uri) -> Result<Toolsets, ApiError> {
         return Ok(Toolsets::default());
     };
     let mut found = None;
+    let mut repeated = false;
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode_utf8(key).ok_or_else(|| ApiError::malformed_request(None))?;
         if key == "toolsets" {
-            if found.is_some() {
-                return Err(ApiError::invalid_request("give toolsets once"));
-            }
-            found = Some(value.replace("%2C", ",").replace("%2c", ","));
+            repeated |= found.replace(value).is_some();
         }
+    }
+    if repeated {
+        return Err(ApiError::malformed_request(Some("toolsets")));
     }
     match found {
         None => Ok(Toolsets::default()),
         // The error never repeats the value: a query can carry anything.
-        Some(list) => list.parse::<Toolsets>().map_err(|_| {
-            ApiError::invalid_request(
-                "toolsets: give a comma-separated list of core, items, board_admin, agents or all",
-            )
-        }),
+        Some(list) => list
+            .replace("%2C", ",")
+            .replace("%2c", ",")
+            .parse::<Toolsets>()
+            .map_err(|_| ApiError::malformed_request(Some("toolsets"))),
     }
 }
 
@@ -966,20 +1197,128 @@ struct HttpBackend {
     hold: Option<crate::test_support::Hold>,
     /// What this request's calls did, for its reply's last check.
     calls: Arc<Calls>,
+    hosted: bool,
+    hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+    /// Caller session reported through `Board-Session` on this `/mcp` request.
+    client_session: Option<String>,
+    /// The last private position of this stream's wake scan, with the watch,
+    /// the grant snapshot and the grant watch it scans for.
+    wake_scan: Mutex<Option<WakeScan>>,
 }
 
-/// What the calls of one `/mcp` request did: a keyed replay, a write (a
-/// first-run mutation, or a failed mutation, which can follow its commit)
-/// whose reply gets no last check, and the oldest redaction generation
-/// noted before a read of the reply's data.
+/// One read of a wake scan, as a test hears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeRead {
+    /// The log watch's own position.
+    pub after: board_core::Cursor,
+    /// The position that the read starts after.
+    pub from: board_core::Cursor,
+    /// What the read found.
+    pub outcome: WakeOutcome,
+}
+
+/// What one read of a wake scan found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// No row for the caller before the read's deadline: the read gives a
+    /// private position.
+    Stopped,
+    /// A row for the caller.
+    Found,
+    /// No row for the caller up to the end of the log.
+    End,
+    /// An error.
+    Failed,
+}
+
+impl WakeOutcome {
+    fn of(read: &Result<board_store::EventScan, board_store::StoreError>) -> Self {
+        match read {
+            Ok(page) if !page.events.is_empty() => Self::Found,
+            Ok(page) if page.continuation.is_some() => Self::Stopped,
+            Ok(_) => Self::End,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
+/// A saved wake scan position.
+struct WakeScan {
+    /// The log watch of the scan.
+    watch: LogWatch,
+    /// The caller's grant snapshot at the start of the scan.
+    grants: Option<HashSet<BoardId>>,
+    /// Registered before that snapshot: an end of any grant of the caller
+    /// that commits after it marks it pending before that commit.
+    revoked: Option<Arc<board_store::ReadWatch>>,
+    /// The private position of a scan stopped at its deadline, or the head
+    /// read before a scan that reached the end of the log.
+    position: board_core::Cursor,
+}
+
+impl WakeScan {
+    /// The saved position, for a scan of `watch` with `grants` and no grant
+    /// of the caller ended since the saved scan started.
+    fn resume(
+        &self,
+        watch: &LogWatch,
+        grants: Option<&HashSet<BoardId>>,
+    ) -> Option<board_core::Cursor> {
+        let ended = self
+            .revoked
+            .as_ref()
+            .is_some_and(|revoked| !revoked.is_open());
+        (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
+    }
+}
+
+#[derive(Debug, Default)]
+struct Release {
+    kind: Option<ReplyKind>,
+    /// Whether every checked call of the request watches item deletes.
+    item_deletes_watched: Option<bool>,
+    deadline: Option<tokio::time::Instant>,
+    visibility: Vec<Arc<board_store::ReadWatch>>,
+    own: Option<board_core::Seq>,
+}
+
+impl Release {
+    /// Drops the watches and the item-delete flag of the reads so far.
+    fn forget_reads(&mut self) {
+        self.visibility.clear();
+        self.item_deletes_watched = None;
+    }
+
+    /// Keeps the watches of a matched inbox message. The reads before the
+    /// match end with it when none of them ended before the watch of the
+    /// matched item registered.
+    fn hand_off(
+        &mut self,
+        watch: Arc<board_store::ReadWatch>,
+        item_watch: Option<Arc<board_store::ReadWatch>>,
+    ) {
+        if item_watch.is_none() || self.visibility.iter().all(|read| read.is_open()) {
+            self.forget_reads();
+        }
+        self.visibility.push(watch);
+        self.visibility.extend(item_watch);
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Calls {
     replayed: std::sync::atomic::AtomicBool,
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
+    release: Mutex<Release>,
+    event_boards: OnceLock<Vec<BoardId>>,
+    /// The caller's grants and item moves, watched for the whole of a hosted
+    /// stream that reads the inbox. Set before the stream's first scoping
+    /// read.
+    stream_watch: tokio::sync::OnceCell<Option<Arc<board_store::ReadWatch>>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
     /// when the change has ended since.
@@ -992,12 +1331,50 @@ impl Default for Calls {
             replayed: std::sync::atomic::AtomicBool::default(),
             wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
+            release: Mutex::default(),
+            event_boards: OnceLock::new(),
+            stream_watch: tokio::sync::OnceCell::new(),
             pending: std::sync::atomic::AtomicBool::default(),
         }
     }
 }
 
 impl Calls {
+    fn release(&self) -> std::sync::MutexGuard<'_, Release> {
+        self.release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        *self.release().deadline.get_or_insert_with(release_deadline)
+    }
+
+    fn include(&self, check: LastCheck) {
+        if let LastCheck::Hosted {
+            kind,
+            deadline,
+            noted,
+            visibility,
+            own,
+            item_deletes_watched,
+        } = check
+        {
+            let mut release = self.release();
+            release.item_deletes_watched =
+                Some(release.item_deletes_watched.unwrap_or(true) && item_deletes_watched);
+            if let Some(before) = noted {
+                self.note(before);
+            }
+            if kind != ReplyKind::Global {
+                release.kind = Some(kind);
+            }
+            release.deadline = release.deadline.or(deadline);
+            release.visibility.extend(visibility);
+            release.own = own;
+        }
+    }
+
     /// Notes a pending-change refusal of one of this request's checks.
     fn note_refusal(&self, error: &ApiError) {
         if *error == board_daemon::board::credential_change_pending() {
@@ -1012,9 +1389,13 @@ impl Calls {
 
     /// The reads from here on hold the reply's data: a wait's earlier
     /// reads are not in its result, so a delete during a long wait does
-    /// not refuse a result that it read after that delete.
+    /// not refuse a result that it read after that delete, and their
+    /// watches end no reply.
     fn restart(&self) {
         self.floor.store(u64::MAX, Ordering::Relaxed);
+        let mut release = self.release();
+        release.deadline = None;
+        release.forget_reads();
     }
 
     /// The generation that the reply's last check compares; `None` for a
@@ -1026,6 +1407,28 @@ impl Calls {
             noted => Some(noted),
         }
     }
+}
+
+/// Whether a restart clears the item-delete flag that an earlier check set.
+#[cfg(feature = "test-support")]
+pub(crate) fn restart_clears_item_deletes() -> bool {
+    let calls = Calls::default();
+    calls.release().item_deletes_watched = Some(true);
+    calls.restart();
+    calls.release().item_deletes_watched.is_none()
+}
+
+/// Whether the hand-off of a matched inbox message clears the item-delete
+/// flag that the reads before it set.
+#[cfg(feature = "test-support")]
+pub(crate) fn hand_off_clears_item_deletes() -> bool {
+    let calls = Calls::default();
+    calls.release().item_deletes_watched = Some(true);
+    let open = || Arc::new(board_store::ReadWatch::default());
+    calls.release().visibility.push(open());
+    calls.release().hand_off(open(), Some(open()));
+    let release = calls.release();
+    release.item_deletes_watched.is_none() && release.visibility.len() == 2
 }
 
 /// Clears the reply's data reads when a wait is dropped before it ends
@@ -1048,7 +1451,49 @@ impl Drop for ReadsUnlessEnded<'_> {
     }
 }
 
+/// Runs `read` within `by`: `unavailable`, retryable, when it ends later.
+/// A timeout polls its future first: a result that came past `by` is no
+/// result.
+async fn within<T>(
+    by: tokio::time::Instant,
+    read: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    match tokio::time::timeout_at(by, read).await {
+        Ok(read) if tokio::time::Instant::now() < by => read,
+        _ => Err(ApiError::unavailable("the read ran out of time", true)),
+    }
+}
+
 impl HttpBackend {
+    /// The saved position of this stream's wake scan.
+    fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<WakeScan>> {
+        self.wake_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A hosted watch for `scope`, within the reply's deadline.
+    async fn hosted_watch(
+        &self,
+        scope: &VisibilityScope,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        self.hosted_watch_by(scope, self.calls.deadline()).await
+    }
+
+    /// A hosted watch for `scope`, within `by`.
+    async fn hosted_watch_by(
+        &self,
+        scope: &VisibilityScope,
+        by: tokio::time::Instant,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        let actor = self.auth.actor();
+        within(
+            by,
+            super::watch_hosted(&self.board, &actor, false, Some(scope)),
+        )
+        .await
+    }
+
     /// A typed read through [`Backend::call`].
     async fn read<M: Method>(&self, params: M::Params) -> Result<M::Result, ApiError> {
         let body = serde_json::from_value(json!({ "method": M::NAME, "params": params }))
@@ -1090,10 +1535,17 @@ impl HttpBackend {
             }
             result = wait => result,
         };
+        if self.hosted {
+            self.calls.deadline();
+        }
         if result.is_ok()
             && let Some(hold) = &self.hold
         {
             hold.at_wait_check().await;
+        }
+        if self.hosted {
+            reads.ended();
+            return result;
         }
         let result = recheck(&self.board, &self.auth, result).await;
         if let Err(error) = &result {
@@ -1113,18 +1565,57 @@ impl HttpBackend {
             },
         };
         let store_id = self.board.store().store_id();
-        loop {
+        let mut moves = None;
+        // The cursor of the last event that the wait read.
+        let mut resume = cursor;
+        'streams: loop {
+            // A watch on item moves covers the hand-off of a message, up to
+            // the registration of its item watch. It opens before the
+            // stream does. A committed end of it, while no message matched,
+            // opens a new watch and a new stream from `resume`. A failed
+            // registration does not leave the old watch in the reply's reads.
+            self.calls.restart();
+            moves = self.watch_item_moves(moves).await?;
             let stream = self
                 .board
-                .inbox_stream_tagged(self.auth.agent.id, Some(cursor));
+                .inbox_stream_tagged(self.auth.agent.id, Some(resume));
             futures::pin_mut!(stream);
             let reset = loop {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                match stream.next().await {
+                // A watch that ended does not cover the events that the
+                // stream holds: the wait opens a new watch and a new stream.
+                if let Some(watch) = &moves {
+                    if !watch.is_open() {
+                        continue 'streams;
+                    }
+                    self.calls.release().visibility.push(Arc::clone(watch));
+                }
+                if self.hosted
+                    && let Some(hold) = &self.hold
+                {
+                    hold.at_stream_read().await;
+                }
+                let next = match moves.clone() {
+                    None => stream.next().await,
+                    Some(watch) => {
+                        tokio::select! {
+                            biased;
+                            () = watch.ended() => continue 'streams,
+                            next = stream.next() => next,
+                        }
+                    }
+                };
+                match next {
                     Some((generation, InboxHubItem::Event(event))) => {
+                        // A move may have ended the watch while the event was
+                        // read: drop it and read it again on a new stream.
+                        if moves.as_ref().is_some_and(|watch| !watch.is_open()) {
+                            continue 'streams;
+                        }
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
+                        resume = envelope.cursor;
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =
                             envelope.body()
                             && filters.matches(&message)
@@ -1144,6 +1635,9 @@ impl HttpBackend {
                     None => break false,
                 }
             };
+            // The answers below hold no stored data: the stream's watch
+            // ends no reply.
+            self.calls.restart();
             if !reset {
                 return Err(ApiError::unavailable(
                     "the inbox stream ended before a message arrived",
@@ -1163,9 +1657,33 @@ impl HttpBackend {
                         cursor: at,
                     });
                 }
-                (None, at) => cursor = at,
+                (None, at) => {
+                    cursor = at;
+                    resume = at;
+                }
             }
         }
+    }
+
+    /// Adds an open item move watch to the reply's reads: `held` when it is
+    /// open, else a new one. `None` when the request is not hosted.
+    async fn watch_item_moves(
+        &self,
+        held: Option<Arc<board_store::ReadWatch>>,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        if !self.hosted {
+            return Ok(None);
+        }
+        let watch = if let Some(watch) = held.filter(|watch| watch.is_open()) {
+            Some(watch)
+        } else {
+            let items = board_store::ItemVisibility::AllItemMoves;
+            let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+            // Its own bound: the reply deadline starts at the match.
+            self.hosted_watch_by(&scope, release_deadline()).await?
+        };
+        self.calls.release().visibility.extend(watch.clone());
+        Ok(watch)
     }
 
     /// Resolves the filters to ids once, so a later rename cannot change what
@@ -1217,8 +1735,12 @@ impl HttpBackend {
         &self,
         filters: &InboxFilters,
     ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
-        self.calls.restart();
-        let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
+        self.calls.floor.store(u64::MAX, Ordering::Relaxed);
+        // The filters match the stored messages: the caller scopes the one
+        // that it returns.
+        let mut page = self
+            .stored_inbox(self.read::<ListInboxMethod>(filters.params(None)))
+            .await?;
         let cursor = page.cursor;
         loop {
             if let Some(message) = page
@@ -1232,7 +1754,7 @@ impl HttpBackend {
                 return Ok((None, cursor));
             };
             page = self
-                .read::<ListInboxMethod>(filters.params(Some(next)))
+                .stored_inbox(self.read::<ListInboxMethod>(filters.params(Some(next))))
                 .await?;
         }
     }
@@ -1264,9 +1786,9 @@ impl HttpBackend {
                 .iter()
                 .any(|status| status.board == observed.board && name_matches(&status.name, wanted))
         {
-            return Err(ApiError::invalid_request(format!(
-                "unknown task status `{wanted}` on this board"
-            )));
+            return Err(ApiError::invalid_request(
+                "unknown task status on this board",
+            ));
         }
         loop {
             if observed.meets(&target.condition) {
@@ -1832,9 +2354,67 @@ pub async fn recheck<T>(
     result
 }
 
+impl HttpBackend {
+    /// Registers the watch of a hosted stream that reads the inbox, once,
+    /// before the stream's first inbox read. A failed registration leaves
+    /// the cell empty, so the next read tries again.
+    async fn ensure_stream_watch(&self) -> Result<(), ApiError> {
+        let actor = self.auth.actor();
+        let by = release_deadline();
+        let watch = self
+            .calls
+            .stream_watch
+            .get_or_try_init(|| super::watch_hosted(&self.board, &actor, false, None));
+        match tokio::time::timeout_at(by, watch).await {
+            Ok(Ok(_)) if tokio::time::Instant::now() < by => Ok(()),
+            Ok(Err(error)) => Err(super::stream_start_error(error)),
+            _ => Err(ApiError::unavailable("the read ran out of time", true)),
+        }
+    }
+}
+
 impl Backend for HttpBackend {
     fn manifest(&self) -> &Manifest {
         &self.manifest
+    }
+
+    async fn note_board_subscription(&self, boards: &[BoardId]) -> Result<(), ApiError> {
+        if self.hosted_stream {
+            let filter = self
+                .board
+                .event_filter(boards.to_vec(), &self.auth.actor())
+                .await?;
+            let _ = self.calls.event_boards.set(filter.boards);
+        }
+        Ok(())
+    }
+
+    fn stored_inbox<T: Send>(
+        &self,
+        read: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        Board::with_stored_inbox(read)
+    }
+
+    async fn scope_inbox_messages(
+        &self,
+        messages: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, ApiError> {
+        let actor = self.auth.actor();
+        if self.hosted_stream {
+            self.ensure_stream_watch().await?;
+            if let Some(hold) = &self.hold {
+                hold.at_stream_scope().await;
+            }
+        }
+        let scope = self.board.scope_inbox_summaries(&actor, messages);
+        // A poll's reads end at the reply's deadline, as in `call`.
+        if self.hosted && !self.hosted_stream {
+            return tokio::time::timeout_at(self.calls.deadline(), scope)
+                .await
+                .map_err(|_| ApiError::unavailable("the read ran out of time", true))?;
+        }
+        scope.await
     }
 
     async fn call(
@@ -1856,11 +2436,9 @@ impl Backend for HttpBackend {
         let mut value = serde_json::to_value(&body)
             .map_err(|error| ApiError::internal(format!("encode request: {error}")))?;
         board_core::strip_agent_presence(&mut value);
-        let body: RequestBody = serde_json::from_value(value)
-            .map_err(|error| ApiError::invalid_request(format!("invalid request: {error}")))?;
+        let body: RequestBody =
+            serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
-        self.calls
-            .note(self.board.store().redaction_generation().finished);
         let request = Request {
             body,
             meta: RequestMeta {
@@ -1868,13 +2446,46 @@ impl Backend for HttpBackend {
                 on_behalf_of: None,
             },
         };
+        if self.hosted_stream && matches!(request.body, RequestBody::ListInbox(_)) {
+            // The head read of a live inbox stream scopes its result: the
+            // stream's watch comes first.
+            Box::pin(self.ensure_stream_watch()).await?;
+            if let Some(hold) = &self.hold {
+                hold.at_inbox_head_read().await;
+            }
+        }
+        if self.hosted && !self.hosted_stream {
+            let identity = super::Identity(Some(self.auth.clone()));
+            let dispatch = Box::pin(super::dispatch_checked(
+                &self.board,
+                &identity,
+                self.hold.as_ref(),
+                board_core::Surface::Mcp,
+                self.client_session.as_deref(),
+                request,
+            ));
+            let (result, check) = if mutates {
+                dispatch.await
+            } else {
+                tokio::time::timeout_at(self.calls.deadline(), dispatch)
+                    .await
+                    .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
+            };
+            if let Some(check) = check {
+                self.calls.include(check);
+            }
+            return result;
+        }
+        self.calls
+            .note(self.board.store().redaction_generation().finished);
         // `dispatch` is a large future: box it once here, not in every caller.
         // Every write records the client surface it came through
         // (ARCHITECTURE §5 "Client surface"): here, `mcp`.
-        let result = Box::pin(self.board.dispatch_from(
+        let result = Box::pin(self.board.dispatch_from_session(
             request,
             &self.auth.actor(),
             Some(board_core::Surface::Mcp),
+            self.client_session.clone(),
         ))
         .await;
         let reread = needs_credential_recheck(mutates, &result);
@@ -1901,11 +2512,76 @@ impl Backend for HttpBackend {
     }
 
     async fn unread_count(&self) -> Option<u64> {
-        self.unread.read(&self.board, self.auth.agent.id).await
+        let read = self.unread.read(&self.board, self.auth.agent.id);
+        if !self.hosted {
+            return read.await;
+        }
+        let by = self.calls.deadline();
+        if tokio::time::Instant::now() >= by {
+            return None;
+        }
+        tokio::time::timeout_at(by, read).await.ok().flatten()
     }
 
     async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
-        self.while_valid(self.inbox_match(filter)).await
+        // The registrations are part of the wait, so a deadline or a cancel
+        // before they end drops the reads of the wait.
+        let matching = async {
+            let mut visibility = None;
+            if self.hosted {
+                if let Some(hold) = &self.hold {
+                    hold.at_wait_watch().await;
+                }
+                // The agent and its grants for the wait's lifetime: a delete
+                // or a move of an unrelated item does not end the wait.
+                let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
+                visibility = self.hosted_watch(&scope).await?;
+            }
+            let mut matched = self.inbox_match(filter).await?;
+            // The release decision watches the matched message's item.
+            let item = matched.message.reference.as_ref().and_then(|r| r.item);
+            let mut item_watch = None;
+            if let Some(item) = item.filter(|_| visibility.is_some()) {
+                if let Some(hold) = &self.hold {
+                    hold.at_item_watch().await;
+                }
+                // A duplicate or move notice is scoped with its other tasks
+                // too, so a move of any task ends the watch.
+                let items = match matched.message.topic {
+                    Some(Topic::Duplicate | Topic::Board) => {
+                        board_store::ItemVisibility::AllItemMoves
+                    }
+                    _ => board_store::ItemVisibility::Items(vec![item]),
+                };
+                let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+                item_watch = self.hosted_watch(&scope).await?;
+            }
+            // The message gives its item names for the caller's current
+            // grants, read after the item watch registered.
+            if self.hosted {
+                let actor = self.auth.actor();
+                let message = matched.message;
+                let scoping = async {
+                    if let Some(hold) = &self.hold {
+                        hold.at_scope_read().await;
+                    }
+                    self.board.scope_inbox_summary(&actor, message).await
+                };
+                matched.message = within(self.calls.deadline(), scoping).await?;
+            }
+            Ok((visibility, matched, item_watch))
+        };
+        // The watch from before the wait opened guards a matched message. A
+        // timeout, a cancel or an error holds no board data: the wait drops
+        // the watches of its reads and keeps no watch.
+        let (visibility, matched, item_watch) = self.while_valid(matching).await?;
+        let Some(watch) = visibility else {
+            return Ok(matched);
+        };
+        let mut release = self.calls.release();
+        release.kind = Some(ReplyKind::Read);
+        release.hand_off(watch, item_watch);
+        Ok(matched)
     }
 
     async fn task_wait(
@@ -1913,12 +2589,14 @@ impl Backend for HttpBackend {
         target: TaskWaitTarget,
         missed: MissedFlag,
     ) -> Result<TaskWaitEnd, ApiError> {
+        self.board.require_unscoped_read(&self.auth.actor())?;
         self.while_valid(self.task_match(target, missed)).await
     }
 
     async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {
         // The hub is pull-based: a stream that waits here, or that stops
         // reading, never holds up a writer or another subscriber.
+        let key = watch.clone();
         let moved = match watch {
             LogWatch::Board {
                 after,
@@ -1931,18 +2609,140 @@ impl Backend for HttpBackend {
                 // that commits after that read is in the feed (R3-D03). A
                 // lagged feed wakes the stream, and its budgeted page read
                 // catches up.
-                let filter = EventFilter { boards, item };
+                let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
+                filter.item = item;
                 let mut feed = self.board.store().feed();
-                match self
-                    .board
-                    .store()
-                    .events_after_budgeted(&after, &filter, 1)
-                    .await
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_grants().await;
+                }
+                // Registered before the grant snapshot, so a later end of a
+                // grant sets it before the end commits.
+                let revoked = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .watch_visibility(VisibilityScope::grants(member, &[]))
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                let mut grants = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .board_memberships(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                // A scan that stops at its deadline inside withheld rows goes
+                // on from its private position: the stream wakes only for a
+                // row that it can read. The stream keeps the position, and
+                // the wake after a heartbeat resumes the scan there while the
+                // grant snapshot is the same and no grant of the caller ended.
+                // Any other wake starts the scan again at the watch's own
+                // position.
+                let saved = self
+                    .wake_scan()
+                    .as_ref()
+                    .and_then(|scan| scan.resume(&key, grants.as_ref()));
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_scan().await;
+                }
+                // A hosted scan reads the head before its first read. Every
+                // event that commits after this head read is after the head,
+                // so a later scan that starts at the head reads it. A failed
+                // head read gives no head.
+                let head = if filter.member.is_some() {
+                    self.board.store().head().await.ok()
+                } else {
+                    None
+                };
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_after_head().await;
+                }
+                let mut position = saved.unwrap_or(after);
+                let read = loop {
+                    let read = self
+                        .board
+                        .store()
+                        .events_after_page(&position, &filter, 1)
+                        .await;
+                    if let Some(hold) = &self.hold {
+                        hold.wake_read(WakeRead {
+                            after,
+                            from: position,
+                            outcome: WakeOutcome::of(&read),
+                        });
+                    }
+                    match &read {
+                        Ok(board_store::EventScan {
+                            events,
+                            continuation: Some(next),
+                            ..
+                        }) if events.is_empty() => {
+                            position = *next;
+                            *self.wake_scan() = Some(WakeScan {
+                                watch: key.clone(),
+                                grants: grants.clone(),
+                                revoked: revoked.clone(),
+                                position,
+                            });
+                        }
+                        // The cache does not hold the saved position: the
+                        // scan starts again at the watch's own position.
+                        Err(board_store::StoreError::SnapshotRequired) if position != after => {
+                            position = after;
+                            *self.wake_scan() = None;
+                        }
+                        _ => break read,
+                    }
+                };
+                // A scan that reads every row up to the end of the log keeps
+                // the head as its position, when the head is not before the
+                // durable position that the scan resumed after. That
+                // position is never before the watch's own.
+                if let Ok(page) = &read
+                    && page.events.is_empty()
+                    && page.continuation.is_none()
+                    && let Some(head) = head
+                    && head.store_id == page.durable_after.store_id
+                    && head.seq >= page.durable_after.seq
                 {
-                    Ok(events) if events.is_empty() => loop {
+                    *self.wake_scan() = Some(WakeScan {
+                        watch: key.clone(),
+                        grants: grants.clone(),
+                        revoked: revoked.clone(),
+                        position: head,
+                    });
+                }
+                match read {
+                    Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {
-                            Ok(event) if wakes(&filter, &event) => break true,
-                            Ok(_) => {}
+                            Ok(event) if filter.matches_access_loss(&event) => break true,
+                            Ok(event) => {
+                                if let Some(grants) = &mut grants {
+                                    filter.update_grants(grants, &event);
+                                    if event.board.is_none_or(|board| !grants.contains(&board)) {
+                                        continue;
+                                    }
+                                    if event.body.is_dependency_recount() {
+                                        let scope = event.board_scope();
+                                        if scope.is_empty()
+                                            || !scope.iter().all(|board| grants.contains(board))
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if wakes(&filter, &event) {
+                                    break true;
+                                }
+                            }
                             Err(board_store::FeedError::Lagged(_)) => break true,
                             Err(board_store::FeedError::Closed) => break false,
                         }

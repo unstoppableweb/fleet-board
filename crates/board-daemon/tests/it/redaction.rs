@@ -28,6 +28,7 @@ async fn agent(store: &dyn Store, name: &str, digest: u8) -> TestResult<WriteCtx
                 now: Timestamp(1),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -51,6 +52,7 @@ async fn agent(store: &dyn Store, name: &str, digest: u8) -> TestResult<WriteCtx
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -145,6 +147,7 @@ async fn event_streams_reload_payloads_buffered_across_a_delete() -> TestResult 
     let filter = EventFilter {
         boards: Vec::new(),
         item: None,
+        member: None,
     };
 
     // Replay: the page holds the secret behind an earlier event.
@@ -303,6 +306,7 @@ async fn sse_live_queue_reloads_events_queued_before_a_delete() -> TestResult {
     let filter = EventFilter {
         boards: vec![board_id],
         item: None,
+        member: None,
     };
     let start = Cursor::start(store.store_id());
     let matching = store.events_after(&start, &filter, 500).await?.len();

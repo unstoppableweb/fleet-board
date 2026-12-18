@@ -75,7 +75,7 @@ export function TitleEditor(p: TitleEditorProps): JSX.Element {
       });
   };
   const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.isComposing) return;
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === "Enter") {
       e.preventDefault();
       save();

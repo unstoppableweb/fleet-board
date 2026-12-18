@@ -42,6 +42,11 @@ test("a click opens the task page with a sticky gutter; J/K walk the filtered vi
   await page.getByTestId("page-copy-branch").click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${board}-${tasks[2].item.number}-match-two`);
 
+  // Comments render oldest to newest, with the composer below the feed.
+  await expect(panel(page).getByTestId("comment-body").first()).toHaveText("Comment 0");
+  await expect(panel(page).getByTestId("comment-body").last()).toHaveText("Comment 59");
+  expect((await panel(page).getByTestId("feed").boundingBox())!.y).toBeLessThan((await panel(page).getByTestId("comment-form").boundingBox())!.y);
+
   // Restore the first revision of the description.
   await openFeedGroups(page);
   const toggles = page.getByTestId("revision-toggle");
@@ -106,8 +111,14 @@ test("a thread takes a reply, resolves with an answer and reopens; a second sess
   await joinBoard(state, board, agent);
   const task = await createTask(state, board, "threaded task");
   const ref = `${board}#${task.item.number}`;
-  const root = (await rpc(state, "add_comment", { item: ref, body: "Which cache do we use?" }, agent)).comment;
-  const first = (await rpc(state, "add_comment", { item: ref, body: "The LRU one.", reply_to: root.id }, agent)).comment;
+  const peer = await createTask(state, board, "Cache policy");
+  const target = `${board}#${peer.item.number}`;
+  const description = `See **${target}**.`;
+  const question = `Which cache do we use? ${target}`;
+  const answer = `The LRU one. ${target}`;
+  await rpc(state, "update_item", { item: ref, description });
+  const root = (await rpc(state, "add_comment", { item: ref, body: question }, agent)).comment;
+  const first = (await rpc(state, "add_comment", { item: ref, body: answer, reply_to: root.id }, agent)).comment;
   const url = `${boardUrl(state, board)}/i/${task.item.number}`;
   await authorize(page, state);
   await page.goto(url);
@@ -117,12 +128,23 @@ test("a thread takes a reply, resolves with an answer and reopens; a second sess
   await other.goto(url);
   const thread = (p: Page) => panel(p).locator(`[data-testid="comment"][data-id="${root.id}"]`);
   const replies = (p: Page) => thread(p).locator('[data-testid="thread-reply"]');
+  const links = (view: Page) => panel(view).locator("a.md-ref-chip");
   for (const p of [page, other]) {
     await expect(panel(p)).toHaveAttribute("data-layout", "page", { timeout: 15_000 });
     // The reply is under its root, never an entry of its own.
     await expect(replies(p)).toHaveText([/The LRU one\./]);
     await expect(panel(p).locator('[data-testid="comment"]')).toHaveCount(1);
+    await expect(links(p)).toHaveText(Array(3).fill(`${target} Cache policy`));
   }
+  const link = panel(page).getByTestId("item-description").getByRole("link");
+  await link.focus();
+  await rpc(state, "update_item", { item: target, title: "Eviction policy" });
+  for (const view of [page, other]) {
+    await expect(links(view)).toHaveText(Array(3).fill(`${target} Eviction policy`));
+  }
+  await expect(link).toBeFocused();
+  await expect(link).toHaveAccessibleName(new RegExp(`^${target}, .+: Eviction policy$`));
+  expect((await getItem(state, ref)).item.description).toBe(description);
 
   // Reply from the composer: shown once in this session, and live in the other.
   await thread(page).getByTestId("thread-reply-open").click();
@@ -133,7 +155,8 @@ test("a thread takes a reply, resolves with an answer and reopens; a second sess
     await expect(thread(p).getByTestId("thread-reply-pending")).toHaveCount(0);
   }
   const listed = async () => (await rpc(state, "list_comments", { item: ref })).items as Array<Record<string, unknown>>;
-  expect((await listed()).filter((c) => c.reply_to === root.id).map((c) => c.body)).toEqual(["The LRU one.", "Agreed, LRU."]);
+  expect((await listed()).filter((c) => c.reply_to === root.id).map((c) => c.body)).toEqual([answer, "Agreed, LRU."]);
+  expect((await listed()).find((entry) => entry.id === root.id)?.body).toBe(question);
 
   // Resolve with the first reply as the answer: one line, by whom, the answer kept in view.
   await replies(page).first().getByTestId("thread-resolve-with").click();
@@ -167,6 +190,8 @@ test("a thread takes a reply, resolves with an answer and reopens; a second sess
   await expect(replies(page)).toHaveText([/The LRU one\./, /Agreed, LRU\./, /Closing the loop\./]);
   await expect(panel(page).locator('[data-testid="comment"]')).toHaveCount(2);
   await second.close();
+  await link.press("Enter");
+  await expect(page).toHaveURL(`${boardUrl(state, board)}/i/${peer.item.number}`);
 });
 
 test("the Sub-tasks block: three sub-tasks from the keyboard, then the ring and the card chip follow a child's move live", async ({ page }) => {

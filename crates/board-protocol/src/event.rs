@@ -32,6 +32,10 @@ pub struct EventEnvelope {
     /// `event.surface`): `cli`, `web`, `mcp`, `hook` or `api`; absent on older events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<board_core::Surface>,
+    /// Caller session reported through `Board-Session` (feature
+    /// `event.client_session`); absent when not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<String>,
     /// Board affected, absent for daemon-wide events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardId>,
@@ -66,12 +70,31 @@ impl EventEnvelope {
             actor_parent: event.actor_parent,
             via: event.via,
             surface: event.surface,
+            client_session: event.client_session.clone(),
             board: event.board,
             item: event.item,
             kind: event.body.kind().as_str().to_owned(),
             redacted: event.redacted,
             data,
         }
+    }
+
+    /// Projects an authorized hosted event without historical dependency totals.
+    pub fn from_hosted_event(store_id: StoreId, event: &Event) -> Self {
+        let mut envelope = Self::from_event(store_id, event);
+        if let Some(card) = envelope.data.get_mut("item").and_then(Value::as_object_mut) {
+            card.remove("dep_count");
+            card.remove("open_deps");
+            envelope.data["dependency_counts_omitted"] = Value::Bool(true);
+        }
+        if let Some(fields) = envelope
+            .data
+            .get_mut("fields")
+            .and_then(Value::as_array_mut)
+        {
+            fields.retain(|field| !matches!(field.as_str(), Some("dep_count" | "open_deps")));
+        }
+        envelope
     }
 
     /// Decodes a known event body, returning None for unknown future kinds.

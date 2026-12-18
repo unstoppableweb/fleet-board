@@ -299,6 +299,11 @@ async fn next_inbox_item(state: &mut InboxState) -> Option<Result<ClientInboxEve
             if let Some(Ok(frame)) = body.incoming.frame().await {
                 if let Ok(data) = frame.into_data() {
                     state.pending_messages.extend(state.parser.feed(&data));
+                    if state.parser.overflowed() {
+                        state.disconnect();
+                        state.terminal = true;
+                        return Some(Err(super::message_too_large()));
+                    }
                 }
             } else {
                 state.disconnect();

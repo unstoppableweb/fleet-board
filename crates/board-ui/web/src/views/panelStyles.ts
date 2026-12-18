@@ -5,8 +5,7 @@
 // it before the panel renders (no unstyled flash).
 import "../styles/activity.css";
 import "../styles/attachments.css";
-import "../styles/inbox-panel.css";
-import "../styles/board-settings-page.css";
+import "../styles/markdown.css";
+import "../styles/mentions.css";
 import "../styles/item-prs.css";
 import "../styles/item-detail.css";
-import "../styles/create-form.css";

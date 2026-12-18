@@ -9,6 +9,7 @@ import { PresenceDot, type PresenceUi } from "./Presence";
 import { ago } from "../time";
 import type { InboxUi } from "./Inbox";
 import "./panelStyles";
+import "./sidePanelStyles";
 import { redactText } from "../safeLinks";
 
 const TOPIC: Record<Topic, string> = {

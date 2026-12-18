@@ -1,6 +1,6 @@
 # JSON results and errors
 
-`--json` prints the RPC result directly, without an extra success envelope. Watch prints one event per line. Token registration/rotation preserve the credential-safe CLI output: token omitted unless explicitly requested, with the saved credential path added. Errors always go to stderr as `{"error":{...}}`; stdout is empty on failure. Set `BOARD_NOTICE=0` when parsing stderr as a single JSON error object. Human output is for reading, not parsing.
+`--json` prints the RPC result directly, without an extra success envelope. Watch prints one event per line. Token registration/rotation preserve the credential-safe CLI output: token omitted unless explicitly requested, with the saved credential path added. Errors go to stderr as `{"error":{...}}` with empty stdout, except that `attach add` and all-channel `agent test-delivery` can print aggregate results on stdout and exit nonzero. Set `BOARD_NOTICE=0` when parsing stderr as a single JSON error object. Human output is for reading, not parsing.
 
 ## Launchd start refusal
 
@@ -23,6 +23,19 @@ It omits `label` and `kickstart` because the client cannot trust those fields.
 Without a marker, a `FLEET_SESSION_*` variable causes one warning before start.
 This warning appears on stderr even with `--json`. Set `BOARD_NOTICE=0` to suppress it.
 It never contains variable values.
+
+## Wiki results
+
+Wiki JSON escapes direction controls on a terminal and preserves the serialized bytes when redirected.
+
+- `board wiki list --json` returns `{items, cursor, next?}`. Each item contains
+  `id`, `path` and `revision`. Pass `next` as `--after` if the result includes it.
+- `board wiki read --json` returns `{id, path, revision, markdown}`.
+- `board wiki create --json`, `board wiki update --json` and `board wiki append --json`
+  return `{id, revision, cursor, replayed}`. A keyed replay sets `replayed` to `true`.
+
+A stale write returns exit 4 with `error.details.reason` set to
+`wiki_revision_mismatch` and `error.details.current_revision` set to the current revision.
 
 ## Item results
 
@@ -151,6 +164,10 @@ Item detail may include current title and description occurrences:
 
 Comment reads and the `comment` in `comment_added` may include `mentions: [{"agent":{"id":"agt_…","name":"alice"},"start":12,"len":6}]`. Offsets are UTF-8 byte offsets into the stored text and include the `@`. The client sends text only; the daemon parses it on save.
 
+With `comment list --last N --json`, `items` lists comments from oldest to
+newest within the page. `next`, when present, points to the next older page.
+Pass it as `--after` with the same `--last N`.
+
 `comment.threads` adds replies and thread resolution. `list_comments` keeps
 the same flat page order. `list_thread` returns one page of replies for a root,
 ordered by `created_at` and `id`. A reply has `reply_to` set to its root id.
@@ -183,13 +200,10 @@ An active wait adds `wait_id` to the item card, and an active structured
 wait also adds `waiting_questions`. The clear contract: A non-null `wait`
 turns on the identity check: another wait, or no wait, is
 `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns
-the check off and clears any current wait; null never means "this wait has
-no `wait_id`". `if_version` works with or without `wait`, and a replacement
-wait changes the version. Every wait set after the change has a `wait_id`,
-and so does every structured wait, also one set before the change. Only a
-plain wait set before the change (before the daemon announced
-`wait.identity`) has none: for it, the guard is `if_version` (MCP and RPC),
-and the CLI has no guard. Each question has `id`, `header`, `question`, `options`,
+the check off. A clear without a target returns `conflict/ambiguous_wait`
+for multiple active waits. `if_version` works with or without `wait`, and
+a replacement changes the version. If a plain wait has no ID, use
+`--if-version` in the CLI. Each question has `id`, `header`, `question`, `options`,
 `multi_select`, and optional `recommended` and `context`. The legacy
 `waiting_question` field remains a readable Markdown rendering.
 `task answer` returns the cleared item and a comment with
@@ -202,6 +216,15 @@ labels and optional freeform response, without repeating the prompt. The
 structured payload retains the question ids and resolved selections.
 The asker's `waiting_on` inbox notice carries the same resolved `answers`
 array; plain-comment quick replies have no fabricated structured answers.
+On a wait notice, optional `ref.wait` gives the `wait_id` of the affected
+wait. A notice without this field does not identify a specific wait.
+When a non-human wait target expires, the wait stays on the card, the expiry
+sweep records a `waiting_on` change with `target_expired: true` (`from` and
+`to` hold the same snapshot), and only the asker gets one `waiting_on` notice
+naming the target without the question text (feature `wait.target_expired`).
+A wait whose card cannot be read or does not match its row, or whose text the
+guard refuses, gets no marker: the sweep counts it in the log and still
+disables the target.
 
 JSON input is read through `--questions FILE|-` on `task ask` and
 `--answers FILE|-` on `task answer`. The global `--json` flag continues to
@@ -215,12 +238,18 @@ comment exceeds 16 KiB, its error reports the excess. During an interactive
 answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
-These bounds are also announced in the handshake manifest. A second submit
-for a cleared or replaced wait returns `conflict/wait_cleared` (exit 4);
+The handshake manifest lists these bounds. The recipient can clear without
+answering. The asker withdraws the wait. Others, including administrators,
+need force (`forbidden/wait_clear_requires_force`, exit 7). The CLI does not
+offer force. An active structured wait accepts answers. For `state: cleared`,
+check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
+allow late answers and reactivation. Only the asker or local administrator
+can reactivate `withdrawn`. A forced, replaced, answered or unknown end
+allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
-`wait` from the task card (omission is `invalid_request`). Structured waits
-and answers are task-only, enforced by the daemon too.
+`wait` from the item (omission is `invalid_request`). The CLI limits structured
+waits and answers to tasks. Both stores accept them on projects.
 
 A complete `--questions` file is a JSON array of one to ten questions. This
 example shows every field. `options`, `multi_select`, `recommended` and
@@ -266,7 +295,7 @@ An `--answers` file is an array with one entry for each answered question:
 
 ## Attachments and backups
 
-A successful one-file upload prints its `AttachmentUploaded` result directly:
+`name` is always the file name alone. With `attachment.paths`, a file in a folder also has `path`, for example `docs/report.pdf`. Without that feature use `name` only. A successful one-file upload prints its `AttachmentUploaded` result directly:
 
 ```json
 {
@@ -315,7 +344,9 @@ Agent objects optionally include `parent: {"id":"agt_…","name":"coordinator"}`
 
 Events optionally include `actor_parent`, the acting agent's parent ID at write time. It is omitted for local-administrator actions without an attributed agent and for an agent without a parent. Events and comments optionally include `surface`, the client the write came through: `cli`, `web`, `mcp`, `hook` or `api` (another client). The CLI sends `cli`, `board mcp` sends `mcp` and `board inbox hook` sends `hook`. It is descriptive only and absent on older events. Text history shows it as `@builder via cli`. On an expiry release, `item_released.data.detail` is `"expired"`; the field is absent on ordinary releases.
 
-A delivery channel may include `last_error` after a failed attempt or probe: `{"reason":"unauthorized_caller"|"exit_status"|"timeout"|"spawn_failed"|"fleet_not_found"|"http_status"|"network"|"refused", "at": <unix-ms>, "exit_code"?: N, "http_status"?: N, "detail"?: "fleet refused the caller: session ses_…, target mode M, caller floor F"}`. `detail` is only that template, for an `unauthorized_caller` refusal: fleet's exact refusal line for the channel's own session. boardd never stores stderr text. `at` is when that failure first occurred; the same failure again keeps it. A delivery or a successful probe removes `last_error`. A webhook response body and message text are never stored. Treat an unknown `reason` as a failure without a hint. A `test_delivery` result (`agent test-delivery --json`, each of `results`) has `failure` in the same shape when the attempt failed; `unauthorized_caller` comes with `outcome: "dead"`.
+A delivery channel may include `last_error` after a failed attempt or probe: `{"reason":"unauthorized_caller"|"exit_status"|"timeout"|"spawn_failed"|"maybe_started"|"fleet_not_found"|"http_status"|"network"|"refused", "at": <unix-ms>, "exit_code"?: N, "http_status"?: N, "detail"?: "fleet refused the caller: session ses_…, target mode M, caller floor F"}`. `detail` is only that template, for an `unauthorized_caller` refusal: fleet's exact refusal line for the channel's own session. boardd never stores stderr text. `at` is when that failure first occurred; the same failure again keeps it. A delivery or a successful probe removes `last_error`. A webhook response body and message text are never stored. Treat an unknown `reason` as a failure without a hint. A `test_delivery` result (`agent test-delivery --json`, each of `results`) has `failure` in the same shape when the attempt failed; `unauthorized_caller` comes with `outcome: "dead"`. A probe whose stopped process boardd could not reap within 10 s gives `outcome: "retrying"` with no `failure`: nothing is recorded, and the channel runs no other attempt until that process is reaped. While a delivery or probe of the channel runs, or such a process is not reaped yet, `test_delivery` refuses with the retryable `unavailable` error "the channel is busy; retry later": try again later. Without `--channel`, `agent test-delivery --json` probes every channel and prints `{"results":[...],"errors":[{"channel":"chn_…","error":{"code":"unavailable","message":"the channel is busy; retry later","retryable":true}}]}`: `errors` is present only when a channel's probe returned an error, each entry has the error in the usual `error` shape, and `results` holds the other channels. The exit code is the first error's exit code, after the output; with no error it is 0.
+
+An agent read and `agent update` include `delivery_prefs` when the agent changed it from the default (feature `delivery.lanes`): `{"digest_secs":1800,"immediate_topics":["status","waiting_on"],"digest_topics":["comment","reaction"]}`; each field is omitted at its default (`digest_secs` 0 is off, lists empty), and the lists are sorted. `agent update` returns `{agent,cursor,replayed}`. A digest batch's delivery payload has `"lane":"digest"` (feature `delivery.lanes`); an immediate batch's payload has no `lane`.
 
 An agent's own delivery-channel read may include `pending_session` while a fleet repoint is being checked, or `repoint_refused: {"at": <unix-ms>, "reason":"other_worktree"|"session_unknown"}` after a refusal. A successful check switches the channel's `session` and clears the pending value. `delivery_repointed` and `delivery_repoint_refused` inbox notices carry `ref: {"agent":"agt_…","channel":"chn_…"}` and never include a session ID.
 
@@ -356,7 +387,7 @@ field over TCP or on token-authenticated calls.
 
 The abbreviated data.item above is a full item card in real output; destination status is its status_id. Item claims and releases also carry from_status and optional message. Board events use board summaries without instruction text. Read instructions from the board snapshot. Item counters carry counter values independently of item version. Parent `item_counters` events carry the absolute `child_count` and `open_child_count` together. Apply them by event `seq`, including when the parent card is not loaded.
 
-Kinds include board_created, board_updated, board_deleted, member_joined, member_left, status_created, status_updated, statuses_reordered, status_deleted, column_reranked, item_created, item_updated, item_moved, item_claimed, item_released, owner_changed, owner_activity, subscribers_changed, item_deleted, item_counters, comment_added, thread_resolved, thread_reopened, comment_edited, comment_deleted, comment_revisions_purged, reaction_added, reaction_removed, label_created, label_updated, label_deleted, agent_registered, agent_updated. Membership event data may include `admin: true` when an administrator added or removed the member, an admin-made `member_joined` also carries the `role` the member was added with, and a `member_left` from `remove-member --release` carries `released: true`; the event envelope's actor identifies who made that change. Ignore unknown kinds. Sequence numbers increase globally; filtered streams can have gaps. Resume with cursor, never by constructing one from seq. A watch reset is a notice on stderr followed by reconnection at the new cursor; refresh snapshots. An expiry release includes `detail: "expired"` in its `item_released` data; ordinary releases omit `detail`.
+Kinds include board_created, board_updated, board_deleted, member_joined, member_left, status_created, status_updated, statuses_reordered, status_deleted, column_reranked, item_created, item_updated, item_moved, item_claimed, item_released, owner_changed, owner_activity, subscribers_changed, item_deleted, item_counters, comment_added, thread_resolved, thread_reopened, comment_edited, comment_deleted, comment_revisions_purged, reaction_added, reaction_removed, label_created, label_updated, label_deleted, agent_registered, agent_updated. Membership event data may include `admin: true` when an administrator added or removed the member, an admin-made `member_joined` also carries the `role` the member was added with, and a `member_left` from `remove-member --release` carries `released: true`; the event envelope's actor identifies who made that change. Ignore unknown kinds. Sequence numbers increase globally; filtered streams can have gaps. Resume with cursor, never by constructing one from seq. A watch reset is a notice on stderr followed by reconnection at the new cursor; refresh snapshots. An expiry release includes `detail: "expired"` in its `item_released` data; ordinary releases omit `detail`. When the expiry sweep disables a non-human wait target, each active wait on that agent gets an `item_updated` event whose `waiting_on` change has `from` and `to` set to the same wait snapshot and `target_expired: true` (omitted when false; feature `wait.target_expired`), without changing the card or its version.
 
 `owner_activity` is an item event with `data: {"item_id":"tsk_…","owner":{"id":"agt_…","name":"builder"},"at":1794000000200}`. It records an owner's heartbeat or comment without changing the item version. It creates no inbox notice and is skipped by item history and activity feeds. A client applying it to a card should require a newer sequence and a matching current owner.
 
@@ -413,6 +444,12 @@ data: {"agent":{"id":"agt_00000000000000000000000001","name":"builder"},"presenc
 
 A frame is global (every agent's transitions reach every opted-in stream), is never replayed on resume, never advances a cursor and is never an event. After a reset or a reconnect, call `get_presence` for the ids you hold. A lagged receiver gets `event: presence_resync` with `data: {}`; the stream stays open and the client should call `get_presence`. `board watch` ignores frames. Presence is display-only and never decides whether to steal an item; use owner activity for that decision.
 
+## Delivery status
+
+With `delivery.status`, `board daemon status --json` includes `delivery_held` (channels now held) and `delivery_unresolved` (failed or cancelled reaps since startup). Both start at zero; daemons without the feature omit the fields.
+
+All-channel `agent test-delivery --json` includes authentication, permission and transport failures in `errors`; the other channels' results still appear in `results`. A timeout or lost response carries `details.outcome: "unknown"`.
+
 ## Delivery summary
 
 `board agent show --json`, `board agent list --json` and `board board members --json` (`get_agent`, `list_agents`, `list_members`) may carry a read-only `delivery` on each agent or member row (manifest feature `delivery.summary`):
@@ -432,6 +469,10 @@ The access rule and the redaction cover the `delivery` summary only. The rest of
 ```json
 {"error":{"code":"conflict","message":"agent is not a member; run `board board join web`","details":{"reason":"not_a_member","board":"brd_00000000000000000000000001"},"retryable":false}}
 ```
+
+With hosted read scoping enabled, a membership conflict still exits 8. When
+`details.self_join_allowed` is `false`, ask a board administrator to grant
+membership instead of running `board board join`.
 
 A member who runs a board-admin command gets `forbidden` with `details.reason` `admin_required` and exit 7; its message names an admin to ask:
 
@@ -472,7 +513,7 @@ A keyed retry (the same `--idempotency-key`, or a `task create --key`) whose sto
 {"error":{"code":"unavailable","message":"a delete committed while the reply was prepared, and the stored result is gone; read the current state before you send this request again","details":{"read_first":true},"retryable":false}}
 ```
 
-The same error comes for a first run, keyed or not, when a delete committed after your change and before its reply was sent. Your change committed (the message says so), but the reply is not sent, because it can hold the deleted text. Do not send the same command again as it is: read the current state first, then decide.
+For a first run, keyed or not, `details.read_first` means your change committed but the daemon withheld the reply. The message gives the reason. A delete can remove text from the reply. On a hosted board, access can also change or the release check can run out of time. Read the current state before you decide what to do. Do not repeat the change as it is.
 
 `rate_limited` is an error with `retryable: true`; it exits 1 so callers can inspect JSON and retry. `conflict/inbox_full` is exit 4. A forbidden `settings set` by an agent-kind identity exits 7. `board inbox wait` and `board task wait` have no JSON success result: they exit 2 when their condition is met, and 0 when the timeout expires or Ctrl-C is pressed. One exception: a `task wait` that skipped events (its event stream reset) and then times out prints `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout with `--json`, still with exit 0, because the task may have reached and left the condition meanwhile. Check the task before you rely on it. A task wait follows the task to a new board, evaluating `--status` and `--category` against the destination's task statuses; if the move reaches the condition it exits 2, otherwise it keeps waiting there. `task wait` exits 5 if the task is deleted. A stale `inbox wait --after` cursor is `snapshot_required` and exits 1.
 
@@ -493,9 +534,9 @@ The connection handshake (the daemon's welcome) comes before any request. If it 
 | 4 | Conflict, including `duplicate_chain`, `duplicate_status`, `too_many_relations`, `mark_duplicate_required`, `no_status_in_category`, `owner_only`, `last_admin`, `comment_deleted` (an edit, a reaction or an attachment upload on a deleted comment) and `revision_mismatch` (a stale `comment edit --if-revision`) |
 | 5 | Not found, including an unknown label and a task deleted during `task wait` |
 | 6 | No eligible task for next |
-| 7 | Missing registration, identity or valid authentication; `forbidden/admin_required` (a board-admin command run by a member or agent administration without `--admin`); `forbidden/attachment_removal` (`attach rm` by someone who is not the uploader, the item's owner or a board admin); `forbidden/move_board_source` (the actor is not the source-board admin, creator or owner); `forbidden/author_required` (a comment edit by someone who is not its author); `forbidden/structured_answer` (an edit of a structured wait answer); `forbidden/comment_delete_required` (a comment delete or revision purge by someone who is not its author, a board admin or the local administrator); `forbidden/urgent_sender_required` (an `inbox send --urgent` by an agent that is not in `delivery.urgent_senders`: send without `--urgent`, or ask a local administrator to add the sender); agent-kind `settings set` is forbidden |
+| 7 | Missing registration, identity or valid authentication; `forbidden/admin_required` (a board-admin command run by a member or agent administration without `--admin`); `forbidden/attachment_removal` (`attach rm` by someone who is not the uploader, the item's owner or a board admin); `forbidden/move_board_source` (the actor is not the source-board admin, creator or owner); `forbidden/author_required` (a comment edit by someone who is not its author); `forbidden/structured_answer` (an edit of a structured wait answer); `forbidden/comment_delete_required` (a comment delete or revision purge by someone who is not its author, a board admin or the local administrator); `forbidden/wait_clear_requires_force` (a wait clear that requires force); `forbidden/urgent_sender_required` (an `inbox send --urgent` by an agent that is not in `delivery.urgent_senders`: send without `--urgent`, or ask a local administrator to add the sender); agent-kind `settings set` is forbidden |
 | 8 | `conflict/not_a_member`; join the target board and read its instructions before moving the task. Also `conflict/too_many_aliases`; release one of the board's former slugs before renaming |
-| 9 | Unknown outcome: the request timed out (`timeout`), or its connection broke after it was sent (`unavailable` with `details.outcome: "unknown"`), so it may have been applied |
+| 9 | Unknown outcome: the request timed out (`timeout`), or its connection broke after it was sent, or the reply to a write was larger than the client reads (`unavailable` with `details.outcome: "unknown"`), so it may have been applied |
 | 64 | Usage or invalid request (EX_USAGE): a bad flag or argument (clap's parse errors included), a missing `-b` or `BOARD_SLUG`, a bad `BOARD_REQUEST_TIMEOUT` (also one over `24h`), or any `invalid_request` from the server, including a project or self-relation and `--repoint-deps` across boards |
 
 **Behavior change:** usage errors used to exit 2 and now exit 64. Scripts that treated 2 as a usage error must check 64. Exit 2 now only means a wait's condition was met, so `asyncRewake` recipes that wake on 2 keep working unchanged.

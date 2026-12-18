@@ -27,6 +27,9 @@ pub enum ItemSort {
     Rank,
     /// Least recently active owners first, with unowned items last.
     Activity,
+    /// Oldest active wait first for the queried recipient (`find_items { waiting_on }`).
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    Waiting,
 }
 
 #[expect(
@@ -488,14 +491,23 @@ pub struct ClaimItem {
     pub reopen: bool,
 }
 
-/// Filters and owner for atomically claiming the next task.
+/// Which tasks a next-task claim can select.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClaimNextOwner {
+    /// Select an unowned task and assign it to this agent.
+    Unowned(AgentId),
+    /// Select a task already owned by the authenticated caller.
+    Mine,
+}
+
+/// Filters and ownership mode for atomically claiming the next task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClaimNext {
     /// Board to claim from.
     pub board: BoardId,
-    /// Agent becoming the owner.
-    pub owner: AgentId,
-    /// Eligible source statuses; empty selects every queued task status.
+    /// Ownership mode for candidate selection.
+    pub owner: ClaimNextOwner,
+    /// Eligible source statuses; empty uses queued statuses or the named Backlog fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from: Vec<StatusId>,
     /// Destination active status; absent selects the first active status.
@@ -727,6 +739,12 @@ impl ItemQuery {
             return Err(CoreError::invalid(
                 "owner_state",
                 "must be active or disabled",
+            ));
+        }
+        if self.sort == ItemSort::Waiting {
+            return Err(CoreError::invalid(
+                "sort",
+                "waiting sort requires find_items with waiting_on",
             ));
         }
         if self.kind == ItemKind::Project

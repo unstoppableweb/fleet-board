@@ -2,13 +2,15 @@
    board-settings-page.css, loaded with `BoardSettings.tsx`) ---- */
 
 .toolbar[hidden],
-.board[hidden] {
+.board[hidden],
+.board-settings[hidden] {
   display: none;
 }
 
 .gear {
-  font-size: var(--text-s);
-  line-height: 1;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
   text-decoration: none;
 }
 

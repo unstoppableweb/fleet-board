@@ -25,6 +25,7 @@ use std::sync::Arc;
 
 use board_core::{
     BoardId, DELETED_COMMENT_TEXT, DeliverySummary, EventBody, InboxEvent, ItemId, Message,
+    inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT},
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
@@ -38,12 +39,6 @@ use crate::{
 pub(crate) const DELETED_ITEM_TITLE: &str = "(deleted item)";
 /// The name that a deleted board's stored copies show.
 pub(crate) const DELETED_BOARD_NAME: &str = "(deleted board)";
-/// The text that replaces a wait question, a move message, and the subject
-/// and body of a notice about a deleted item.
-pub(crate) const DELETED_ITEM_TEXT: &str = "(deleted item)";
-/// The subject and body of a notice about a deleted board.
-pub(crate) const DELETED_BOARD_TEXT: &str = "(deleted board)";
-
 /// Fields next to a deleted item or comment that come from its text: the
 /// mention outcome of a keyed add or edit result.
 const TEXT_SIBLINGS: &[&str] = &[
@@ -393,6 +388,7 @@ impl Removal {
                 if map.contains_key("sha256")
                     && (self.is_item(map.get("item_id")) || self.is_comment(map.get("comment_id")))
                 {
+                    changed |= map.remove("path").is_some();
                     for (key, safe) in [
                         ("name", attachments::DELETED_ATTACHMENT_NAME),
                         ("content_type", attachments::DELETED_ATTACHMENT_TYPE),
@@ -402,7 +398,9 @@ impl Removal {
                     }
                 }
                 // A waiting-on change that a deleted comment answered.
-                if self.is_comment(map.get("comment")) && map.remove("answers").is_some() {
+                if self.is_comment(map.get("comment"))
+                    && crate::comment_edits::clear_event_answers(map)
+                {
                     changed = true;
                 }
                 // A notice about a deleted item, comment or board, or its
@@ -892,8 +890,9 @@ impl Removal {
         let mut changed = 0;
         for (agent, key, result) in found {
             let mut value: Value = db::decode(&result)?;
-            let scrubbed = self.scrub_copy(conn, &mut value)?;
-            if self.mark_tombstones(&mut value, deletion) | scrubbed {
+            let payload = crate::hosted::payload(&mut value);
+            let scrubbed = self.scrub_copy(conn, payload)?;
+            if self.mark_tombstones(payload, deletion) | scrubbed {
                 conn.prepare_cached("UPDATE idempotency SET result=? WHERE agent=? AND key=?")
                     .map_err(db::error)?
                     .execute(params![db::encode(&value)?, agent, key])
@@ -1215,24 +1214,24 @@ impl Removal {
 
     /// Records each blob file that no remaining attachment uses, for the
     /// daemon to erase (as a comment delete does), owned by this delete.
+    /// The delete also owns pending erasures for attachments, comments and
+    /// items it removes. It does not take records from other items or boards.
     fn record_blob_erasures(&self, m: &Mutation<'_>) -> Result<()> {
         let keys = self.blob_keys.iter().cloned().collect::<Vec<_>>();
-        let used = attachments::keys_referenced(m.conn, &keys)?;
-        for key in keys.iter().filter(|key| !used.contains(key.as_str())) {
-            m.conn
-                .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
-                .map_err(db::error)?
-                .execute(params![key, m.ctx.now.0])
-                .map_err(db::error)?;
-            // The source column holds the deleted item or board id here.
-            m.conn
-                .prepare_cached(
-                    "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
-                )
-                .map_err(db::error)?
-                .execute(params![key, self.source])
-                .map_err(db::error)?;
-        }
+        // Use the deleted item or board id as the source.
+        attachments::record_unused_erasures(m, &keys, &[self.source.as_str()])?;
+        m.conn
+            .prepare_cached(
+                "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) \
+                 SELECT key,?1 FROM blob_erasure_sources \
+                 WHERE comment_id IN (SELECT value FROM json_each(?2))",
+            )
+            .map_err(db::error)?
+            .execute(params![
+                self.source,
+                id_array(self.items.iter().chain(&self.comments))
+            ])
+            .map_err(db::error)?;
         Ok(())
     }
 }
@@ -1330,7 +1329,13 @@ fn scrub_item_object(map: &mut Map<String, Value>) -> bool {
             changed |= link.remove("title").is_some();
         }
     }
-    for key in ["waiting_question", "waiting_questions", "mentions"] {
+    for key in [
+        "waiting_question",
+        "waiting_questions",
+        "waits",
+        "active_waits",
+        "mentions",
+    ] {
         changed |= map.remove(key).is_some();
     }
     changed
@@ -1424,6 +1429,9 @@ fn scrub_change(map: &mut Map<String, Value>) -> bool {
         }
         "waiting_on" => {
             changed |= map.remove("answers").is_some();
+            if map.contains_key("reason") {
+                changed |= set_string(map, "reason", DELETED_ITEM_TEXT);
+            }
             for key in ["from", "to"] {
                 if let Some(Value::Object(waiting)) = map.get_mut(key) {
                     changed |= set_string(waiting, "question", DELETED_ITEM_TEXT);

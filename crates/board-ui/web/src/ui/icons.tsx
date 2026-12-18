@@ -25,6 +25,7 @@ export const MoreIcon = (): JSX.Element => svg(<><circle cx="3.5" cy="8" r="1.25
 export const InboxIcon = (): JSX.Element => svg(<path d="M2.25 9.5l1.6-5.25h8.3l1.6 5.25v3.25h-11.5zM2.25 9.5h3.5l.75 1.5h3l.75-1.5h3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />);
 export const WaitingIcon = (): JSX.Element => svg(<><circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M8 4.75V8l2.25 1.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" /></>);
 export const SearchIcon = (): JSX.Element => svg(<><circle cx="7" cy="7" r="4.25" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M10.25 10.25l3.25 3.25" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></>);
+export const GearIcon = (): JSX.Element => svg(<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.2" /><circle cx="8" cy="8" r="4.6" /><path d="M8 1.5v1.8m0 9.4v1.8M1.5 8h1.8m9.4 0h1.8M3.4 3.4l1.3 1.3m6.6 6.6l1.3 1.3m0-9.2l-1.3 1.3m-6.6 6.6l-1.3 1.3" /></g>, 14);
 export const BoardsIcon = (): JSX.Element => svg(<><rect x="2.25" y="2.25" width="4.5" height="11.5" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" /><rect x="9.25" y="2.25" width="4.5" height="7" rx="1" fill="none" stroke="currentColor" stroke-width="1.4" /></>);
 
 /** The task page's header: previous and next, and the copy actions. */

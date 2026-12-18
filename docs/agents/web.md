@@ -21,7 +21,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/api/` | `types.ts` (wire types, protocol 4, snake_case as serialized), `client.ts` (token, `hello`'s signed-in agent and manifest, `rpc`, `ApiError`, the `X-Board-Unread` hook, `uploadAttachment` and `downloadAttachment`), `sse.ts` (fetch-based SSE parser and reconnecting stream, for the board stream and the private inbox stream) |
 | `crates/board-ui/web/src/store/` | `board.ts` (normalised store of one board view: one item kind, the label catalog, the signed-in agent's membership, the task view's project list) and `controller.ts` (snapshot, events, paging, optimistic moves, membership reads, `join_board`): framework-agnostic, unit-tested; `inbox.ts` (the signed-in agent's loaded messages, read state and unread count) and `inboxController.ts` (`list_inbox` paging, `inbox_counts`, private stream events, `read_messages`, `mark_read`, sender names, ref links), unit-tested the same way; `item.ts` (one item's card, description and links, comments and history, with the version and seq rules below) and `itemController.ts` (`get_item`, comment and history paging, the panel's writes, description revisions), unit-tested; `feed.ts` (the panel's activity feed: history and comments merged, see "Activity history" below) and `threads.ts` (comment threads: replies by root, resolutions by seq, pending replies; see "Comment threads") with `threadReader.ts` (a long task's thread reads: comment pages first, then `list_thread`; a lazy chunk) and `activity.ts` (the board activity panel's `activity` paging, kind filter and live events), unit-tested; `attachments.ts` (one item's attachments by id with tombstones, sizes, the preview allowlist, removal and refusal wording; see "Attachments" below); `agents.ts` (`list_agents` for the pickers); `waiting.ts` (the "Waiting on you" feed: `find_items { waiting_on }`, its re-reads and board slugs); `members.ts` (`list_members` pages for the Members panel and the settings page, role changes by seq) and `statuses.ts` (the settings page's status sets of both kinds, by seq, with the optimistic reorder; see "Board settings"), unit-tested in `board.test.ts` |
 | `crates/board-ui/web/src/navGuard.ts`, `views/prompts.ts` | the tab's draft registry (see "Unsaved drafts"), the confirmed-leave pass and the history positions App gives each entry; App's two questions, one lazy chunk: the switch question (`TokenSwitch.tsx`) and the unsaved-changes question (`UnsavedPrompt.tsx`) |
-| `crates/board-ui/web/src/route.ts` | hash routes: `#/b/<slug>` (a board's task view), `#/b/<slug>/projects` (its project view), either followed by `/i/<number>` (that item's detail panel over the view), `#/b/<slug>/settings[/<section>]` (the board settings page, over the task view's key), anything else the board picker |
+| `crates/board-ui/web/src/route.ts` | hash routes: `#/b/<slug>` (a board's task view), `#/b/<slug>/projects` (its project view), either followed by `/i/<number>` (that item's detail panel over the view), `#/b/<slug>/settings[/<section>]` (the board settings page, over the task view's key), `#/unified[/b/<slug>/i/<number>]` (the unified view), `#/waiting[/b/<slug>/i/<number>]` (the "Waiting on you" view and its selected item), anything else the board picker |
 | `crates/board-ui/web/src/markdown.ts`, `markdownDom.ts` | the markdown parser (a tree, never HTML) and the DOM builder (`createElement`/`createTextNode` only); see "Markdown" below |
 | `crates/board-ui/web/src/safeLinks.ts` (with `tokenEntities.ts`, generated), `tokenProjection.ts`, `copyRedaction.ts`, `views/TokenNote.tsx` | sign-in token redaction: `safeHref`, `redactText` and the one scanner's edits (entry); the editors' projection with its markers and note (lazy, with the editors); the page's copy and cut handler (entry); see "CSP and security constraints" |
 | `crates/board-ui/web/src/mentions.ts`, `mentionOutcome.ts`, `mentionNotes.ts`, `mentionSuggest.ts`, `views/MentionField.tsx` | mention offsets (bytes to string indexes) and stale-span checks (entry, for rendering); the chip label and the "notes to show" check (item panel); the save notes (loaded on demand); autocomplete ranking and insertion (with the lazy list); the `@` autocomplete field; see "Mentions in the panel" |
@@ -37,6 +37,8 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings`, `LeftNav` (the left nav, mounted once a view shows with no item open) and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
+| `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
+| `crates/board-ui/web/src/views/BoardActivity.tsx`, `ActivityFilters.tsx` | One lazy drawer serves board Activity and My Activity. My Activity sends `all_boards: true` and `source: "me"`. The pickers send IDs in `boards` and `projects`. Without `activity.filters`, the UI hides My Activity and sends no personal request. |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
@@ -66,7 +68,9 @@ scripts/ui-screenshots.sh "$PWD/target/ui-shots"   # board.png (task view), boar
     # item-cross-board-deps.png, item-cross-board-deps-dark.png,
     # item-subscription-level.png, item-subscription-level-dark.png,
     # waiting-on-you.png, item-waiting.png, waiting-on-you-dark.png,
-    # item-waiting-dark.png, item-attachments.png, item-comment-files.png,
+    # item-waiting-dark.png, waiting-view.png, waiting-view-dark.png,
+    # waiting-view-narrow.png, waiting-view-narrow-item.png,
+    # item-attachments.png, item-comment-files.png,
     # item-attachments-dark.png, item-comment-files-dark.png,
     # item-attachment-preview.png and item-attachment-preview-dark.png,
     # item-comment-mention-menu.png, item-comment-mention.png, both with -dark,
@@ -153,28 +157,74 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total ≤ 288 KB** (`UI_TOTAL_BUDGET_KB`, 294,912 B): all JS and CSS in
-  `dist/`, lazy chunks included. Lazy chunks are also listed on their own.
+- **Total at most 333,066 B** (about 325.3 KB) covers all JS and CSS in
+  `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
+  KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The UI
-  budget plan (agreed by the orchestrator 2026-11-15) set
-  it to 288 KB in one step for Linear Visual Parity's phases 2 and 3, with
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
+  current cap is main's CI-measured total after the description editor font
+  change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
+  plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
+  total after the Task Activity focus change (311,450 B), plus 124 B for the
+  Jump to newest slot, plus 100 B of room. The one before that (311,631 B) was
+  main's
+  CI-measured total after Quick open boards (311,370 B), plus 161 B for the
+  Unified View page bound, plus 100 B of room. The one before that
+  (311,470 B) was main's CI-measured total after the sub-task
+  breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
+  open, plus 100 B of room. The one before that (310,591 B) was main's
+  CI-measured total after the
+  theme token change
+  (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
+  100 B of room. The one before that (310,452 B) was main's CI-measured total
+  after the hosted board grant
+  recovery (310,317 B), plus 35 B for the theme token contrast change, plus
+  100 B of room. The one before that (310,417 B) was main's CI-measured total
+  after the hosted event and history
+  follow-ups (308,880 B), plus 1,437 B for hosted board grant recovery in
+  multi-board views, plus 100 B of room. The one before that (308,980 B) was
+  main's total after the Jump to newest control (308,122 B), plus 758 B for
+  the hosted event and history follow-ups, plus 100 B of room. The one before
+  that (308,222 B) was main's total after the hosted unavailable states
+  (307,417 B), plus 705 B for the Jump to newest control, plus 100 B of room.
+  The one before that (307,517 B) was main's
+  total (305,297 B), plus the CI-measured increase for hosted unavailable
+  states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
+  picker cancel, plus 100 B of room. The cap before that (305,146 B) was
+  main's total after the wait marks (305,095 B), minus 49 B
+  that the caret fix saves, plus 100 B of room. The one before that (305,195 B)
+  was 303,177 B, plus 1,918 B for the wait marks, plus 100 B of room. The cap
+  before that (303,277 B) allowed 315 B above the cap before that (302,862 B),
+  plus 100 B of room. That one used the 2026-12-11 main measurement
+  (294,429 B), plus the measured increase of the "Waiting on you" view
+  (8,333 B), plus 100 B of room. Before it, the UI
+  budget plan (agreed by the orchestrator 2026-11-15) set it to 288 KB in
+  one step for Linear Visual Parity's phases 2 and 3, with
   main at 231,132 B (first load 69,487 B, a typical task open 154,751 B).
   A trim pass found no saving that keeps every surface's load: no module is
   in two chunks, and merging the shared lazy chunks (Markdown, the menu
   kit, mentions, the mention field) made the inbox, the create form, board
   settings or the palette load 19 to 36 KB more, since no two of them have
   the same importers; so `vite.config.ts` merges none. It
-  is measured again before phase 4, and each raise goes to the orchestrator
-  first. Earlier: the owner set 144 KB on 2026-11-13 (from 120 KB); the
+  is measured again before phase 4, and each raise follows the cap rule
+  below. Earlier: the owner set 144 KB on 2026-11-13 (from 120 KB); the
   lead then raised it to 160, 168, 184, 192, 208 and 240 KB as features
   landed. The first load is the limit to watch: the
   entry trim took it from 77,218 B to 69,564 B on main at
   a3815df (see "Entry trim" below), and lazy-loading the Markdown renderer
   (PR #90) took it down to 63,877 B on main at 9b42151. The
   design lint and its ratchet are never traded for budget.
+
+**Setting the total cap** (orchestrator, 2026-12-12). A PR sets the total cap to
+main's CI-measured total when the PR is queued, plus the PR's own
+CI-measured increase, plus 100 B of room. It does so in its own small
+commit after it merges main, in the three places that carry the number:
+`scripts/check-ui-budget.sh`, `docs/ARCHITECTURE.md` and this guide. Post the
+three numbers on the task. Use the CI numbers, not a local build. Ask the
+orchestrator first only when the PR's own increase is over 1,500 B or when
+the PR changes the first-load or the largest-lazy-chunk cap.
 
 **Icons** (`web/public/`, linked from `index.html`) are separate requests
 that the browser makes after the page, so the budget, which counts JS and
@@ -226,7 +276,28 @@ board activity panel
 (`BoardActivity.tsx` with `store/activity.ts`), the description revision
 diff (`RevisionDiff.tsx` with `diff.ts`), the "Waiting on you" list
 (`WaitingList.tsx`; the header button, its count and the feed stay in the
-entry), the Members panel (`Members.tsx` with `store/members.ts`; the
+entry), the "Waiting on you" view (`WaitingView.tsx` with
+`store/triage.ts` and `waiting-view.css`, loaded on `#/waiting`; it mounts
+the item panel's chunk in its `pane` layout keyed by the item, its board and
+its store generation, reads the newest 500 waits in `WaitingPages`
+(`query_items`, `waiting:@me`, `waiting_desc`, tasks and projects), and
+updates the list without unmounting or replacing the open pane on stream
+events, resets or external changes—a reset keeps the last rows, and there is
+no automatic advance after an external change, so an item whose wait ends
+elsewhere or that is deleted stays open with its note, while the viewer's
+own answer, reply, comment or Clear advances to the next visible row only
+on proof from the item's history that it ended that exact wait, once its
+writes and uploads settle and a list read that started after them lands.
+For rows that leave the list, the view runs up to eight item history reads at
+a time, shared with the proof of the viewer's own write, and queues the rest,
+including boards whose panels never opened. A newer clear event
+with the row's wait ID supplies its mark. The viewer's event shows
+"Answered" and another actor's event shows "Cleared". A failed history read
+drops the row. Refresh or a stream reset drops marks on the next successful
+read that started after it. During an inbox reset before a paged
+read has completed, the list drops its feed fallback and shows its loading
+state until a post-reset paged read lands (pre-reset feed reads never publish).
+The route and the header's split entry stay in the entry, and the feed keeps one page), the Members panel (`Members.tsx` with `store/members.ts`; the
 presence dots and cache stay in the entry), the board settings page
 (`BoardSettings.tsx` with `SettingsCatalog.tsx`, `settingsKit.tsx` and
 `store/statuses.ts`, loaded on the header's gear or a settings address;
@@ -279,27 +350,34 @@ the board activity panel both use (`Activity`: the history rows and
 `modulePreload: { polyfill: false }`, and per-chunk CSS (`cssCodeSplit:
 true`): the entry stylesheet carries what the first screen draws (the
 `styles.css` index and the entry's kit rules), and each lazy chunk brings
-the stylesheets its modules import. The lazy panels' surface rules
-(`activity.css`, `attachments.css`, `inbox-panel.css`,
-`board-settings-page.css`, and the item panel's pull-request and
-dependency rules, `item-prs.css`) come in through `views/panelStyles.ts`, which
-every lazy panel that draws them imports, so the bundler emits them once,
-as a shared `panelStyles` stylesheet. Vite's preload fetches a chunk's CSS
-with its JS and waits for it, so a panel never renders unstyled; the CSS is
-a same-origin `<link>` under `default-src 'self'`. The Find PR menu's rules load with it (`find-pr-menu.css`, imported by
-`FindPrMenu.tsx`). A lazy panel that draws
-these surfaces must import `./panelStyles` (the "lazy panels" smoke in
-`board.spec.ts` checks that a rule from each arrives). Vite's preload skips a
-stylesheet that is already linked, a failed link included, so every dynamic
-import goes through `withStyles` (`src/lazyStyles.ts`; `lazyPanel` does),
-which first links each failed stylesheet again, once for all callers, and
-waits for it; otherwise a retried chunk would render unstyled. Only lint-clean rules
-move between stylesheets (the ratchet counts per file); `markdown.css`
-stays in the entry stylesheet while the instructions panel renders
-Markdown there, its `.md` rules after `toolbar.css`'s
-`.instructions-text`. `dist/index.html` references only the entry script
-and the entry stylesheet: nothing is preloaded, and the lazy chunks are
-never preloaded.
+the stylesheets its modules import. The lazy panels' surface rules split
+across two shared style modules so each surface loads only its own CSS:
+`views/panelStyles.ts` carries `activity.css`, `attachments.css`,
+`markdown.css`, `mentions.css`, `item-prs.css`, and `item-detail.css` for
+the item panel, board activity, markdown, and mention editors;
+`views/sidePanelStyles.ts` carries `board-settings-page.css`,
+`inbox-panel.css`, and `create-form.css` for `BoardSettings.tsx`,
+`InboxPanel.tsx`, and `CreateItemForm.tsx`, keeping those rules out of the
+task panel load. Vite's preload fetches a chunk's CSS with its JS and waits
+for it, so a panel never renders unstyled; the CSS is a same-origin `<link>`
+under `default-src 'self'`. The Find PR menu's rules load with it
+(`find-pr-menu.css`, imported by `FindPrMenu.tsx`), and the board empty-filter
+summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
+draws these surfaces must import `./panelStyles` or `./sidePanelStyles` (the
+"lazy panels" smoke in `board.spec.ts` checks that a rule from each arrives).
+Vite's preload skips a stylesheet that is already linked, a failed link
+included, so every dynamic import goes through `withStyles`
+(`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
+stylesheet again, once for all callers, and waits for it; otherwise a retried
+chunk would render unstyled. Only lint-clean rules move between stylesheets
+(the ratchet counts per file). `dist/index.html` references only the entry
+script and the entry stylesheet: nothing is preloaded, and the lazy chunks
+are never preloaded.
+
+The task panel loads `attachments.css` for the file list, chips and Attach button.
+Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The split,
+tab bar and viewer styles load when the first file opens; the task keeps only
+the click bridge and the empty preview slot on its usual path.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
@@ -458,10 +536,10 @@ load them. `ItemPanel` 39,780 B -> **35,488 B**. New chunks: `Dependencies`
 2,631 B, `ItemFields` 2,325 B and `capped` 2,291 B (the item picker, the
 combobox and `capped.tsx`, shared by Relations and Dependencies). Relations
 loads `capped` on a typical open, and `TokenNote` now loads with the Fields
-section only. The shell imports the menu kit (`ui/Menu`) only for the
-chunk graph. Without it, the bundler splits `Popover` out of the `Menu`
-chunk, and each preload list in the entry names one more file (+35 B on
-the first load). First load 69,581 B -> 69,585 B: the difference comes
+section only. The shell then imported the menu kit (`ui/Menu`) only for
+the chunk graph (until the lazy due picker below). Without it, the bundler
+splits `Popover` out of the `Menu` chunk, and each preload list in the
+entry names one more file (+35 B on the first load). First load 69,581 B -> 69,585 B: the difference comes
 from the hashed chunk names in the entry's preload lists, and with the
 hashes masked the entry is 4 B smaller. Total 254,275 B -> **257,189 B**.
 The typical task open 161,251 B -> **158,646 B** (25 files on both).
@@ -503,6 +581,20 @@ files). `ItemPanel` 35,854 B -> **35,493 B**; `Relations` 4,105 B ->
 4,637 B; `capped` 2,297 B -> 408 B (`capped.tsx` only); new chunks
 `ItemPicker` 2,082 B and `QuestionSummary` 842 B (+ its 733 B stylesheet).
 First load 70,255 B -> 70,247 B. Total 260,262 B -> 261,438 B.
+
+Lazy due picker (the UI budget plan, measured against main at 86f53856): the
+menu kit (`ui/Menu`, `ui/Popover`, `menuFilter.ts` and their stylesheets)
+leaves the task open. The due picker's popover (`DuePopover`) moves into
+the lazy `DuePicker` chunk, and `DependenciesShell.tsx` no longer imports
+`ui/Menu`. The Relations, Dependencies and due pickers load the kit with
+their own chunk, and their buttons start that load on pointer-enter or
+focus (`lazyPanel`'s `preload` for the due button), so a picker opens with
+no "Loading …" frame. `item-detail.css` carries the icon primitive's base
+rule (`.ui-icon`), which the panel got from `popover.css` before.
+`Popover` is now a chunk of its own (the due picker needs only it). The
+typical task open 163,175 B -> **156,222 B** (-6,953 B; 21 files). First
+load 75,016 B -> 75,098 B; `ItemPanel` 36,177 B -> 36,217 B; total
+274,944 B -> 276,090 B.
 
 History of the first load: about 34 KB before the item panel; 50 KB with
 it (phase 9); 54 KB with pull-request references; 61 KB with activity
@@ -549,7 +641,7 @@ No component library, no CSS framework, no runtime dependency besides
 
 ## CSP and security constraints
 
-Every UI response carries
+Every board UI response except the fixed report shell carries
 `Content-Security-Policy: default-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'`,
 `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. Consequences:
 
@@ -565,9 +657,16 @@ Every UI response carries
 - No cookies. The token is a human agent's (ARCHITECTURE §9): it comes
   from the `#token=` fragment of `board web --as <human>`, lives in
   `localStorage` (`board.token`) and is sent as `Authorization: Bearer`
-  with `Board-Protocol: 2` on every request, including the `fetch`-based
+  with `Board-Protocol: 4` on every request, including the `fetch`-based
   event stream (no `EventSource`). The header shows the agent `hello`
   resolved it to (display name, else name, and kind).
+- Across tabs, the UI keeps at most four SSE requests open per origin. The
+  same limit covers board and inbox feeds. Extra feeds read events from their
+  cursor about once per second and check for a free slot every five seconds.
+  A failed stream releases its slot and reads from the same cursor. The UI
+  aborts a short read or a wait for SSE headers after five seconds. An open
+  stream that sends no bytes for 30 seconds (two heartbeats) has failed.
+  Polling feeds refresh presence every 15 seconds.
 - **A `#token=` link never switches identity on its own**.
   Every token parameter leaves the address at once (`stripToken`, before
   anything else reads it; `linkToken.ts` finds them in the fragment and
@@ -597,19 +696,20 @@ Every UI response carries
   one), the tab signed out, with the "isn't valid" notice (
   #79's case of the listener's origin with nothing stored). Such a token is
   stored only once that `hello` names a human, and only compare-and-set
-  (`keepTokenIf`): over nothing, over itself, or, after the viewer chose
-  Sign in, over the token stored then. An adoption without asking (the
+  (`keepTokenIf`): over nothing or, after the viewer chose Sign in, over
+  the token stored then; a token that is already stored is not written
+  again. An adoption without asking (the
   tab's own link included) never replaces another token, so a token another
   tab stored meanwhile is never overwritten;
   until then a `hello` that failed some other way leaves the tab checking,
-  with no views. Every write of the stored token (`keepToken`,
-  `keepTokenIf`, `forgetToken`) takes one same-origin Web Lock
+  with no views. Every write of the stored token (`keepTokenIf`,
+  `forgetToken`) takes one same-origin Web Lock
   (`navigator.locks`, `board.token`), so another tab's write never falls
   between a read and a write (localStorage has no compare-and-set). App
   writes no token without a compare: a write decided from a read outside
   the lock could land over another tab's newer token. Until
   its queued writes land, the tab reads storage through them (a queued
-  store shows its token; a queued forget hides only its rejected token), so
+  forget hides only its rejected token), so
   a token another tab stores meanwhile still makes a link ask. For a signed-in tab
   storage is never the reference after that (another tab may have stored
   another token); a signed-out tab checks it so another tab's stored token
@@ -1067,6 +1167,36 @@ Every UI response carries
   below. Label and status colors are accepted only as CSS hex and set as
   custom properties through the CSSOM.
 
+## Task references in saved Markdown
+
+Signed-in views enable references with `item.resolve_refs`.
+Saved descriptions, comments and thread replies use the item scope.
+The instructions panel, join prompt and settings read view use the board scope.
+Editors, drafts, previews, wait questions, structured answers and feed excerpts
+keep the original text. No write uses the rendered DOM.
+
+`views/Markdown.tsx` checks the raw text before loading `views/TaskRefChips.tsx`
+and its CSS. A normal open loads neither file. The initial render uses ordinary
+Markdown. `taskRefPass.ts` scans the sanitized tree. It accepts `slug#number`
+in one prose leaf. It skips code, mentions, escapes, links and URL-like runs.
+Each document supplies at most 50 distinct strings. For a hit, the renderer
+sweeps the whole run again with the current reference, space and title in
+reading order. It redacts the link name and tooltip too. It charges each chip
+against the Markdown node limit. Source links still require `safeHref`.
+
+`store/taskRefs.ts` keeps up to 2,000 active strings per panel in memory.
+It sends 1 to 100 distinct strings per `resolve_items` call. It uses only
+the exact reply row. An alias never inherits access from another spelling.
+An omission or read error leaves plain text. The link uses the current slug
+on the same board and the stable board ID across boards or in an ID route.
+
+Events invalidate entries by sequence and item ID. A move or deletion hides
+the link. The panel rejects a read that a newer event overtook.
+A reload, blocked panel, identity change or store change discards the stored reads.
+Focus, visibility and a 30-second visible timer refresh foreign references,
+aliases and misses. Hosted panels recheck all entries on these triggers.
+The last document releases the listeners, timer and outstanding request.
+
 ## Unsaved drafts
 
 Every editor holding a draft that a move or a session switch would drop
@@ -1129,8 +1259,8 @@ Discard. A session change (a switch, a 401, a heal) closes it without going
 on, and so does any navigation App carries out meanwhile (`moveTo`): a
 leave a newer move made moot is dropped, never carried out late by a
 question that loads after it. When the switch question opens over it, the
-keys are the topmost question's (`modalStack.ts`). It is portalled onto the modal layer after any open dialog (the create
-form, an attachment preview) and takes the keys first, as the switch
+keys are the topmost question's (`modalStack.ts`). It is portalled onto the modal layer after any open dialog (such as the create
+form) and takes the keys first, as the switch
 question does. This follows Linear, which asks before an unsaved comment is
 left. Closing or reloading the tab with any registered draft unsaved gets
 the browser's `beforeunload` warning (App's, for every editor and the
@@ -1227,18 +1357,18 @@ activity feed (history with values and comments interleaved by time; see
   obligation stays until a read that started after the overflow succeeds:
   any read that fails meanwhile (the recovering one included) schedules a
   retry with backoff (1 s doubling to 30 s).
-- **Live entries held while a list pages.** Comments and history events
-  arriving before a list's last page is in are held (at most 1,000) and
-  merged when it completes. None is ever evicted: past that limit the held
-  ones are dropped, and the page that would complete the list is read again
-  from the same position (it now includes them) before the list completes.
+- **Live entries held before the first page.** Each list buffers up to 1,000
+  live entries until its first page arrives. If the buffer overflows, the
+  list drops the buffered entries and requests the first page again without a
+  page token. After the first page loads, the list shows incoming entries as
+  they arrive while older pages remain available.
 - **A failed first load** shows "Could not load this item." (or "There is
   no item #n") with a Retry (`item-retry`). The error is the controller's
   `loadError`: any later successful load (Retry, or the board's reload)
   clears it and shows the item.
 - **Reload pending.** While a reload's `get_item` is in flight
   (`data-reloading`, "Refreshing…"), nothing starts from the old timeline:
-  no page request (Newer comments, Later events, Retry are disabled and the
+  no page request ("Load older", Retry are disabled and the
   controller ignores them), no re-pull, and no write (the controls are
   disabled; the controller refuses with `reload_pending`). A description
   save started then waits for the reload to settle: adopted, the user
@@ -1256,15 +1386,20 @@ activity feed (history with values and comments interleaved by time; see
   and reload and on every status event; only the latest answer applies.
 - **Failed pages.** A failed comment or history page shows "Could not load
   the …" with a Retry (`comments-error`, `history-error`), never a
-  Loading that does not end. "Later activity" (`feed-more`) pages the
-  history.
+  Loading that does not end. "Load older" (`feed-more`, above the feed)
+  pages older history and comments (tasks: 100 events / 50 comments;
+  projects: 200 events / 100 comments; the project page's "Task Activity"
+  list uses 200 and renders oldest to newest with "Load older" above).
 - Rules (`store/item.ts`): the card applies by strictly newer version
   (`owner_active_at` by seq, see Owner activity); the description and links are versioned separately (events do not carry them:
   an `item_updated` naming them re-pulls `get_item`, adopted only when
   newer); the comment count by `seq`; comments are deduplicated by id in
-  creation order, history by `seq`. Both page forward (oldest first), so a
-  live comment or event is held until the last page is in. `item_deleted`
-  closes the panel with a toast.
+  creation order, history by `seq`. The client always sends
+  `newest_first: true` with no feature check (the UI ships with its
+  daemon) and pages backward to older items while rendering oldest to
+  newest (chat order), so a live comment or event is held until the first
+  page lands and inserts at once thereafter.
+  `item_deleted` closes the panel with a toast.
 - Description edit: the editor starts from the held text and **that text's
   own version** (`editBase`), never the card's: an `item_updated` naming the
   description advances the card before the re-pull brings the text, and an
@@ -1341,8 +1476,8 @@ results).
   event's `at` is not monotonic in seq under concurrent writes, so time never
   reorders them. An entry without a seq (a list-only comment) is placed by
   time, after the last sequenced entry whose `at` is at or before its
-  `created_at` (several in one place by `(created_at, id)`). While the history is still paging, list comments newer
-  than its last loaded event are held back; with no history page in (loading
+  `created_at` (several in one place by `(created_at, id)`). While the history is still paging (newest first), list comments older
+  than its oldest loaded event (`min at`) are held back; with no history page in (loading
   or failed) the comments show alone. `item_counters` and `owner_activity`
   (liveness) are not shown, and neither is an `item_updated` whose `changes` are only a subscribers set
   (it echoes the `subscribers_changed` of the same change, which shows it
@@ -1698,7 +1833,9 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   task.
 - **Preview** (`AttachmentPreview.tsx`, a lazy chunk): a
   click on an attachment's name in the section or on a comment's chip
-  opens a lightbox over the panel (`attachment-preview-dialog`). The kind
+  opens a split preview beside the task (`attachment-preview`). The task
+  keeps the full list. Only files opened by the viewer or a link become tabs.
+  The task stays editable. Tab moves freely between the two panes. The kind
   is judged by the stored `content_type` and the response's, never the
   name (`previewKind`): the raster allowlist (`image/png`, `image/jpeg`,
   `image/gif`, `image/webp`) as an `<img>` from a `blob:` URL, fitted to
@@ -1717,8 +1854,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   pretty-printed when the whole file parses and the result stays within
   1 MB and 64 levels (the printer counts its output as it builds it and
   stops at the cap, so a file built to expand shows as it is); `text/plain`, `text/csv`,
-  `text/x-log` as a text node in monospace; anything else (SVG and HTML
-  included) offers its download. Text keeps the first 256 KB, and reads
+  `text/x-log` as a text node in monospace. See the isolated report exception
+  below. Other types offer Download. Text keeps the first 256 KB, and reads
   1 KB more so a token across the cut is read whole: the text read is
   redacted in both readings, then its last 768 characters are withheld
   (the longest form the scanner accepts, percent-encoded with a break, is
@@ -1730,10 +1867,14 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   nothing), and it also comes before any token that the read ends inside
   (`openToken`, `views/previewCut.ts`: the redactor itself decides, on the
   text's tail with a probe for each length of missing body after it, in a
-  window that each reading counts in its own view, so the cut never
-  shows part of what it would hide, however long the invisible runs or the
-  indentation are; the #148 gate, gate G5), so a token that the
-  read itself cuts is never shown, not even in part (PR #106 gate); Markdown
+  window whose start and end each reading takes from its own view, so the
+  cut never shows part of what it would hide, however long the invisible
+  runs or the indentation are), so a token that the read itself cuts is
+  never shown, not even in part. The text
+  is redacted as it was read, and the cut comes before any token that the
+  read ends inside both as the read reads it (mapped into the redacted
+  text) and as the redacted text reads it; the earlier cut wins. Markdown
+  line endings are unified to LF after the redaction, and Markdown
   is cut right after the last blank line before that point, so no paragraph
   is cut in two: a construct that markup makes (a link, a code span,
   emphasis) never crosses a blank line, so one that would cross the cut,
@@ -1743,17 +1884,26 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   between, and a CRLF (in a link title, say) is never one (PR #127 re-check
   2). With no blank line before that point, nothing is shown; "Show all"
   renders it whole
-  (`downloadAttachment(…, maxBytes)` cancels the stream once it has them;
+  (`readHead` in the lazy preview cancels the stream once it has them;
   the browser may already hold one more network chunk, about 1 MB at most,
   but no more is read) and says so, with "Show all" up to 2 MB. Actions: View raw (markdown and JSON),
-  Copy link, Download, Close. Keys: Esc closes the preview only and focus
-  returns to the opener; ← and → step through the group (a comment's
-  files, or the section's list); Tab stays inside. The address shows the
+  Copy link, Download, Close all tabs. Hover, focus or press File information
+  for the name, type, size, uploader, date and position among open tabs.
+  On a tab, ← and → cycle through the strip. Home and End select the first
+  and last tabs. Delete or the tab's close button closes one file. Closing
+  the selected tab selects its right neighbor, or the left one at the end.
+  Closing the last tab or pressing Esc closes the preview and returns focus
+  to the opener. Editors and overlays handle Esc first. The address shows the
   open file (`…/i/<n>/a/<att_…>`, `withAttachment`), so a copied link or a
   reload reopens it, even for an attachment beyond the loaded pages (read
   alone with `get_attachment`); following another attachment's address on
   the same item switches the preview. The object URL is revoked and the fetch aborted when
-  the preview closes or steps.
+  the preview closes or changes tabs. Switching tasks clears the tabs.
+  Drag the divider or focus it and use the arrow keys (16 px per step).
+  Home and End set the limits. Enter or a double-click resets the size.
+  The preview spans 360–960 px and leaves at least 480 px for the task.
+  Below 900 px of available width it sits under the task. Only the wide
+  width is saved locally, in `fleet-board.attachment-preview-width`.
 - **Section** (`AttachmentsSection`, below Links; `attachments-section`,
   `data-count`): every attachment of the item and its comments in upload
   order (`list_attachments`, 100 a page, "More attachments"): the name
@@ -1770,7 +1920,7 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   The panel's write rules apply: disabled and refused while a reload's read
   is pending, an answer applied only on the timeline it was sent in.
 - **Comments**: each comment shows its attachments as chips (a click
-  downloads). The comment form's Attach picks up to 20 files, shown as
+  opens a preview tab). The comment form's Attach picks up to 20 files, shown as
   removable chips; Post adds the comment first, then uploads each file with
   `X-Board-Comment`, and reports which did not attach.
 - **Reconciliation** (`store/attachments.ts`, `item.ts`): attachments never
@@ -1783,13 +1933,85 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   add (a later page may remove it). The count (`attachment_count`, the
   item's own plus its comments') applies by seq, on the card (the board's
   counter map) and in the panel. A reload empties the set and its
-  tombstones and lists again; a reset reloads the board as before.
+  tombstones and requests the first page. Open tabs keep the file name
+  and type. The preview checks each missing ID with `get_attachment`.
+  A removal event or a `not_found` response closes that tab. A failed
+  connection does not. Only current metadata enables the viewer and actions.
 - **Activity**: `attachment_added`/`_removed` read "attached report.pdf
   (to a comment)" / "removed the attachment report.pdf" with a `file-chip`
   part, in the panel feed and the board activity panel, whose Files filter
   (`attachments` kind) is offered only with the feature.
 - **Card**: a paperclip count (`data-attachments`) when `attachment_count`
   is above 0.
+
+### Isolated HTML reports
+
+`views/report.ts` and `store/attachmentPreview.ts` load only with
+`AttachmentPreview.tsx`. Keep them out of the task and board entry. The
+preview passes its capped reader to `downloadAttachment`. The client
+authenticates the request and handles errors before it calls the reader.
+**Check for HTML** reads a generic binary
+attachment through the authenticated client, up to the declared size plus
+one byte. A plain text candidate uses its existing Blob. Check the MIME
+essence and exact length. Require UTF-8 without NUL, at most 262,144 bytes,
+and a leading HTML doctype or `html` tag. Never infer HTML from a name.
+If a plain text file fails the format or markup checks or the reference
+table is unavailable, use its normal redacted text preview, including
+the size limit and **Show all**. For a binary file, ask for a page
+reload if the table is unavailable.
+
+Wait for the entity table. Scan source with `redactShown`. The fixed shell
+in `crates/board-http/src/attachment-viewer.html` uses `DOMParser` to read
+a complete document with scripts off, as in the guest. For a quirks-mode
+document, require the same tree in standards mode. Check the original tree.
+Resolve destinations against the shell URL. Check the URL and its first
+percent decoding. Permit HTTP, HTTPS and fragments for navigation.
+In the board, check bounded text, attribute and URL groups separately
+and joined. Never insert the results into the board DOM.
+For images, accept literal base64 PNG, JPEG, GIF and WebP data URLs in
+markup and CSS. Apply `imageInfo` and `imageBudgetProblem` before display.
+Use checked Source and Download for embedded fonts, audio, video,
+unsupported image formats and unsupported CSS URL syntax.
+Show Source only after both checks pass. Otherwise use a fixed notice.
+The shell checks up to 262,144 nodes and 262,144 attributes. This allows
+large tables within the file limit. For unsupported markup or a depth
+greater than 128, show checked source instead of rendering. If a limit
+stops the checks, withhold Source. Offer Retry only for temporary failures.
+Keep Download original with a redacted name. Copy link uses the redacted
+board URL. Neither action reads the guest. Keep the Markdown renderer unchanged.
+
+The credential scan reads text in document order. Author CSS can reorder
+or join text in the rendered view, so the scan does not cover text that
+only appears after layout.
+The credential scan reads the text of the report and two default views of
+it (as loaded, and with disclosure content shown). Author CSS, combined
+disclosure states and the browser's own widgets can place text next to
+other text in ways the scan does not follow, so the scan does not cover
+text that only appears after such layout or state changes. The report
+shows only text its author wrote; the frame holds no token.
+The board cannot scan generated pixels or
+control native guest copies.
+
+Each render uses a fresh shell, random challenge and private channel. Send
+only the challenge with `*`. Bind the port to that shell and close it on
+failure, replacement or disposal. Author CSS works without scripts.
+Never change a live sandbox. The guest has no
+message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
+
+Report scripts do not run. The guest always has an empty sandbox attribute.
+Only the fixed shell has a script grant for the private channel. Chromium
+sent WebRTC UDP packets from the interactive test guest. Script support
+requires stronger isolation and a probe with zero UDP arrivals.
+Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
+`token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
+ICE traffic. Check the exact list of static CSP failures separately. Count
+responses, unknown failures and pending requests as possible egress.
+Reject all guest traffic. The local scratch probe serves a separate test
+page to measure interactive UDP.
+Also check DNS and speculative loads in a controlled
+network. A passing HTTP test alone does not prove zero packets.
+Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
+part of the UI budget. Do not change the first-load or task-open limits.
 
 ## Task relations
 
@@ -2075,25 +2297,35 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): who is waited on, who asked (`waiting_by`), when, the question;
   Clear
-  (`clear_waiting`); "Ask…" (an agent picker without the signed-in human,
-  a question, `set_waiting`; asking again replaces the wait). A question
+  (`clear_waiting` with the shown wait's id under `wait.identity` and the item
+  version at the press; the button belongs to the shown question, so a press
+  begun before a replacement clears nothing); "Ask…" (an agent picker
+  without the signed-in human, a question, `set_waiting`; asking again
+  replaces the wait). A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
   is a comment: the waited-on agent's comment clears the wait in the same
-  transaction, and its `item_updated` updates the card.
+  transaction, and its `item_updated` updates the card. When a structured
+  wait ends, the recipient's open panel keeps a dismissible status. It keeps
+  the old questions read-only only if they have an unsent answer draft.
 - **Quick reply** (`waiting-reply`, `WaitingSection.tsx`): directly below
   the highlight when the wait is on the signed-in agent, a markdown box
   (`waiting-reply-text`) whose Reply (`waiting-reply-post`) or Ctrl/Cmd+Enter
-  posts a normal comment through `ItemController.addComment` with an
-  idempotency key per draft (`draftKey.ts`, unit-tested; the draft is the
-  text and the question it answers: a retry of the same draft after a
-  failure replays rather than posting twice, while edited text or a
-  replaced question gets a fresh key). A question replaced under a draft
-  is said (`waiting-reply-status`, `data-changed`) and the text kept. The
-  box is read-only while posting and once posted, so nothing typed then is
-  lost; it says "Posted" and clears, and the highlight and the box go when
-  the clearing event updates the card.
+  posts a text-only comment through the lazy `store/quickReply.ts`. Use
+  the normal comment box to reply with files. Quick reply requires the
+  daemon's `comment.if_version` feature and sends the exact version of
+  the item read that verified the draft's wait. If the panel already
+  holds a newer version, it reads the item again first. A changed question
+  or confirmed version conflict keeps the draft and settles its key;
+  the panel applies the full item read and returns focus to the editor.
+  The editor stays mounted and read-only during the write and clears on
+  success. It is also read-only while a reload is pending. If the answer
+  is lost, sending the same draft while its wait still passes preflight
+  resends the first attempt's exact params (its text and version) with
+  the same key, never a version ahead of the read that verified it. Once the wait closes, the panel does not resend;
+  the draft stays read-only and removable. A replacement wait gets an
+  empty editor with its own undo history.
 - **History** (`history.ts`): a wait asked or asked again is the row
   `waiting on @x` with the question as `Described.question`; the item
   feed shows it like a comment (`wait-entry`: the asker as `@name` like a
@@ -2539,10 +2771,9 @@ panel's chunk carries it; the model and its rules are `richText.ts`.
   `aria-expanded`, `aria-activedescendant` and the box's label (no
   `aria-multiline`, which ARIA does not allow on a combobox); Enter is a
   newline, Ctrl/Cmd+Enter posts (both boxes). The comment box posts with
-  one idempotency key per draft (`DraftKey`), as the quick reply does, so
-  a retry after a lost answer replays rather than duplicating. While the
-  panel is frozen for a reload, Ctrl/Cmd+Enter does nothing, as the
-  disabled Post button.
+  one idempotency key per draft (`DraftKey`), so a retry after a lost
+  answer replays rather than duplicating. While the panel is frozen for a
+  reload, Ctrl/Cmd+Enter does nothing, as the disabled Post button.
 - Input methods: a key with `isComposing` or keyCode 229 is the input
   method's, and an Enter within 500 ms of `compositionend` (Safari's
   commit Enter for a CJK conversion) is swallowed, so a confirmed
@@ -2848,10 +3079,11 @@ decisions:
   of the ref's slug. Opening a card shows its normal item panel over this
   view, at `#/unified/b/<slug>/i/<n>`; closing it returns to `#/unified`.
 - **Data:** each board keeps its own `BoardController` and store, loaded
-  with `get_board_view`. Once every board has loaded, each column asks
-  `get_unified_column { category, boards?, limit: 50, after? }` (`boards`
-  only while the Board filter picks some, at most 200), and near its end the
-  next page. A page's cards go to their boards' stores like fetched items
+  with `get_board_view`. Columns page `get_unified_column { category, boards?,
+  limit: 50, after? }` (up to 200 named boards). Local mode waits for every
+  board and names only explicit subsets. Hosted mode pages as boards load,
+  names ready IDs for explicit selections and resets on first snapshots too.
+  A page's cards go to their boards' stores like fetched items
   (`applyForeignCards`: strictly newer versions, or an equal version
   carrying a fresh rank for a card whose rank a `column_reranked` made
   stale; a card past a loaded column's range is held, not placed), and the
@@ -2915,10 +3147,27 @@ decisions:
   A deliberate departure: no manual ordering within a unified column, since
   rank is per board, so the order is fixed (priority, then board, then
   rank).
+- **Board and List layouts:** a Board / List toggle in the toolbar and the
+  `v` shortcut switch between the six category columns and the lazy
+  `GroupedList` (`ListView.tsx`, shared with per-board list view without
+  faking a single `BoardCtx`). List requires server-ordered paging
+  (`board.unified_column`): when that feature is absent, the toggle and `v`
+  shortcut are not offered and Unified stays in Board layout. The layout and
+  collapsed category groups are saved separately in `localStorage`
+  (`board.view.unified`). Route, filters, server paging (`Load more` / `Retry`
+  per category group) and the item opener stay outside the layout switch; an
+  open peek stays open across layout switches, and closing a peek reveals or
+  restores focus to the matching row or to the active layout control. List rows
+  show the board chip, owning-board labels and owning status note when it
+  differs from the category title (kept visible and truncated below 768 px),
+  filter their links through `egressText`, and disable drag.
 - **Tests:** `store/unified.test.ts` (category mapping, the cross-board merge
   and order, an event on one board updating only its card, the drop targets,
   and the server order: held cards up to `through`, merged by version, live
-  changes across it), and `board.spec.ts` ("unified: …": two boards, the
+  changes across it), `list-view.spec.ts` (per-board list and unified
+  board/list switch with filter preservation, open peek and focus return),
+  `security.spec.ts` (unified list row links redact a token-shaped search
+  query), and `board.spec.ts` ("unified: …": two boards, the
   Board filter, a drag that moves a card to its board's status, a refused
   drop, the panel; and the daemon's order with an urgent card past a
   board's first page). The daemon side is the store conformance case
@@ -2940,8 +3189,8 @@ Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
 rows that stay open while picking) for Labels (led by their dot) and
 Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
-and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are
-in `styles/create-form.css`, loaded with it through `views/panelStyles.ts`.
+and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
+`styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
 answer replays the first item, and a draft edited after a failure gets a new
 key. The answer's card is merged by version and the `item_created` event

@@ -1,5 +1,8 @@
 //! Real HTTP/1.1 transport tests over both listeners, with isolated databases.
 
+#[path = "http/wiki_write.rs"]
+mod wiki_write;
+
 use std::{
     error::Error,
     net::SocketAddr,
@@ -109,6 +112,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::Events,
             Some(gate),
+            false,
         ))
     }
 
@@ -124,6 +128,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::EventsTuned(tuning),
             Some(gate),
+            false,
         ))
     }
 
@@ -202,6 +207,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::Off,
             Some(gate),
+            false,
         ))
     }
 
@@ -211,7 +217,15 @@ impl Harness {
         bind: &str,
         mcp: McpMode,
     ) -> TestResult<Self> {
-        Self::start_gated(attachment_max_bytes, presence_window, bind, mcp, None).await
+        Self::start_gated(
+            attachment_max_bytes,
+            presence_window,
+            bind,
+            mcp,
+            None,
+            false,
+        )
+        .await
     }
 
     async fn start_gated(
@@ -220,6 +234,28 @@ impl Harness {
         bind: &str,
         mcp: McpMode,
         egress: Option<Arc<board_http::test_support::EgressGate>>,
+        hosted_read_scope: bool,
+    ) -> TestResult<Self> {
+        Self::start_configured(
+            attachment_max_bytes,
+            presence_window,
+            bind,
+            mcp,
+            egress,
+            board_core::WikiLimits::default(),
+            hosted_read_scope,
+        )
+        .await
+    }
+
+    async fn start_configured(
+        attachment_max_bytes: Option<u64>,
+        presence_window: Option<Duration>,
+        bind: &str,
+        mcp: McpMode,
+        egress: Option<Arc<board_http::test_support::EgressGate>>,
+        wiki_limits: board_core::WikiLimits,
+        hosted_read_scope: bool,
     ) -> TestResult<Self> {
         let temp = tempfile::Builder::new()
             .prefix("fb-http-")
@@ -244,6 +280,9 @@ impl Harness {
             Some(window) => Board::with_presence_window(store, meta, window),
             None => Board::new(store, meta),
         };
+        if hosted_read_scope {
+            board = board.with_hosted_read_scope(true);
+        }
         let upload_admitted = UploadHold::default();
         if let Some(max_bytes) = attachment_max_bytes {
             let blobs = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
@@ -266,6 +305,7 @@ impl Harness {
         }
         let board = Arc::new(
             board
+                .with_wiki_limits(wiki_limits)
                 .with_mcp_http(matches!(
                     mcp,
                     McpMode::On(_) | McpMode::Events | McpMode::EventsTuned(_)
@@ -407,6 +447,23 @@ impl Harness {
     /// An RPC on the socket with one `Board-Client` header per
     /// value in `clients`.
     async fn rpc_from(&self, clients: &[&str], value: Value) -> TestResult<(StatusCode, Value)> {
+        self.rpc_with_headers(clients, &[], value).await
+    }
+
+    async fn rpc_with_sessions(
+        &self,
+        sessions: &[&str],
+        value: Value,
+    ) -> TestResult<(StatusCode, Value)> {
+        self.rpc_with_headers(&["cli"], sessions, value).await
+    }
+
+    async fn rpc_with_headers(
+        &self,
+        clients: &[&str],
+        sessions: &[&str],
+        value: Value,
+    ) -> TestResult<(StatusCode, Value)> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/api/v1/rpc")
@@ -414,6 +471,9 @@ impl Harness {
             .header("Content-Type", "application/json");
         for client in clients {
             request = request.header("Board-Client", *client);
+        }
+        for session in sessions {
+            request = request.header("Board-Session", *session);
         }
         let response = self
             .uds(request.body(Full::new(Bytes::from(serde_json::to_vec(&value)?)))?)
@@ -530,6 +590,50 @@ async fn next_message(
         Err("SSE ended without a message".into())
     })
     .await?
+}
+
+/// An SSE body read frame by frame, keeping the messages of one chunk.
+struct Frames {
+    body: Incoming,
+    parser: SseParser,
+    queued: std::collections::VecDeque<Value>,
+}
+
+impl Frames {
+    fn new(body: Incoming) -> Self {
+        Self {
+            body,
+            parser: SseParser::new(),
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Every frame up to and including the first one of `kind`.
+    async fn read_through(&mut self, kind: &str) -> TestResult<Vec<Value>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut read = Vec::new();
+            loop {
+                while let Some(data) = self.queued.pop_front() {
+                    let done = data["kind"] == kind;
+                    read.push(data);
+                    if done {
+                        return Ok(read);
+                    }
+                }
+                let Some(frame) = self.body.frame().await else {
+                    return Err("SSE ended before the frame".into());
+                };
+                if let Ok(bytes) = frame?.into_data() {
+                    for message in self.parser.feed(&bytes) {
+                        if !message.data.is_empty() {
+                            self.queued.push_back(serde_json::from_str(&message.data)?);
+                        }
+                    }
+                }
+            }
+        })
+        .await?
+    }
 }
 
 /// The raw `presence_resync` blocks (each message's text up to its blank
@@ -728,6 +832,64 @@ async fn activity_and_history_rpc_work_over_uds_and_loopback_tcp() -> TestResult
     );
     assert!(!history.to_string().contains(token_like));
 
+    // Caller session: `Board-Session` records one valid non-token identifier on
+    // events and comments; malformed, overlong, token-like or duplicate headers
+    // are dropped and never enter storage.
+    let too_long = "s".repeat(257);
+    for (sessions, body) in [
+        (&["ses_valid_1.a-b"][..], "valid session"),
+        (&["bad space"], "space session"),
+        (&[too_long.as_str()], "long session"),
+        (&[token_like], "token session"),
+        (&["ses_one", "ses_two"], "duplicate session"),
+        (&[], "no session"),
+    ] {
+        let (status, added) = harness
+            .rpc_with_sessions(
+                sessions,
+                json!({"method":"add_comment","params":{"item":task_id,"body":body}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "add_comment failed for {body}");
+        let expected = if body == "valid session" {
+            json!("ses_valid_1.a-b")
+        } else {
+            Value::Null
+        };
+        assert_eq!(
+            added["result"]["comment"]
+                .get("client_session")
+                .cloned()
+                .unwrap_or(Value::Null),
+            expected,
+            "unexpected comment client_session for {body}"
+        );
+    }
+    let (status, history) = harness
+        .rpc(json!({"method":"item_history","params":{"item":task_id}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "item_history failed");
+    let comment_sessions: Vec<Value> = history["result"]["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|event| event["kind"] == "comment_added")
+        .map(|event| event.get("client_session").cloned().unwrap_or(Value::Null))
+        .collect();
+    assert_eq!(
+        comment_sessions,
+        [
+            json!("ses_valid_1.a-b"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+        ]
+    );
+    assert!(!history.to_string().contains(token_like));
+
     harness.finish().await
 }
 
@@ -741,6 +903,7 @@ async fn hello_mutations_conflicts_and_idempotent_results() -> TestResult {
     let hello: Welcome = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     assert_eq!(hello.protocol, 4);
     assert!(hello.manifest.has_method("claim_next_task"));
+    assert!(hello.manifest.has_method("claim_next_owned_task"));
     let (status, _) = h
         .rpc(json!({"method":"create_board","params":{"slug":"web"}}))
         .await?;
@@ -818,6 +981,141 @@ async fn hello_mutations_conflicts_and_idempotent_results() -> TestResult {
     h.finish().await
 }
 
+struct V4Attachment {
+    id: board_core::AttachmentId,
+    name: String,
+}
+
+impl V4Attachment {
+    fn decode(value: &Value) -> TestResult<Self> {
+        let name: String = serde_json::from_value(value["name"].clone())?;
+        if name.contains(['/', '\\'])
+            || name.len() > 255
+            || name.trim() != name
+            || name.chars().all(|ch| ch == '.')
+            || name.chars().any(|ch| {
+                ch.is_control()
+                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("v4 requires a flat attachment name".into());
+        }
+        Ok(Self {
+            id: serde_json::from_value(value["id"].clone())?,
+            name,
+        })
+    }
+}
+
+#[tokio::test]
+async fn v4_reads_folder_attachments_and_live_events() -> TestResult {
+    let harness = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&harness, "flat-attachments").await?;
+    let after = harness.board.store().head().await?;
+    let mut stream = harness
+        .uds(get(&format!("/api/v1/events?after={after}&protocol=4"))?)
+        .await?
+        .into_body();
+    let response = harness
+        .uds(upload_request(
+            &item,
+            "docs%2Freport.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?)
+        .await?;
+    let upload: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let uploaded = &upload["result"]["attachment"];
+    let id = uploaded["id"].as_str().ok_or("missing attachment")?;
+    let (_, list) = harness
+        .rpc(json!({"method":"list_attachments","params":{"item":item}}))
+        .await?;
+    let (_, metadata) = harness
+        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+        .await?;
+    let download = harness
+        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+        .await?;
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''report.txt"
+    );
+    assert_eq!(
+        download.into_body().collect().await?.to_bytes().as_ref(),
+        b"x"
+    );
+    let mut parser = SseParser::new();
+    let live: EventEnvelope =
+        serde_json::from_str(&next_message(&mut stream, &mut parser).await?.data)?;
+    assert_eq!(live.kind, "attachment_added");
+    let copies = [
+        &list["result"]["items"][0],
+        &metadata["result"]["attachment"],
+        &live.data["attachment"],
+        uploaded,
+    ];
+    let decoded = copies.map(V4Attachment::decode);
+    assert!(
+        decoded.iter().all(Result::is_ok),
+        "v4 list, get, live event and upload must decode flat names: {:?}",
+        copies.map(|value| &value["name"])
+    );
+    for (old, wire) in decoded.into_iter().zip(copies) {
+        let old = old?;
+        assert_eq!(old.id.to_string(), id);
+        assert_eq!(old.name, "report.txt");
+        assert_eq!(wire["path"], "docs/report.txt");
+    }
+    harness
+        .rpc(json!({"method":"delete_attachment","params":{"attachment":id}}))
+        .await?;
+    let removed: EventEnvelope =
+        serde_json::from_str(&next_message(&mut stream, &mut parser).await?.data)?;
+    assert_eq!(removed.kind, "attachment_removed");
+    assert_eq!(removed.data["attachment"], *uploaded);
+    drop(stream);
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn legacy_invisible_attachment_has_a_visible_download_header() -> TestResult {
+    let harness = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&harness, "legacy-download").await?;
+    let response = harness
+        .uds(upload_request(
+            &item,
+            "legacy.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?)
+        .await?;
+    let upload: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let id = upload["result"]["attachment"]["id"]
+        .as_str()
+        .ok_or("missing attachment")?;
+    assert_eq!(
+        board_store_sqlite::test_support::Connection::open(harness.temp.path().join("board.db"))?
+            .execute("UPDATE attachments SET name=? WHERE id=?", ["\u{034f}", id])?,
+        1
+    );
+    let download = harness
+        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+        .await?;
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''attachment",
+        "legacy invisible leaf needs a visible download header"
+    );
+    let (_, metadata) = harness
+        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+        .await?;
+    assert_eq!(metadata["result"]["attachment"]["name"], "\u{034f}");
+    drop(download);
+    harness.finish().await
+}
+
 #[tokio::test]
 async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let harness = Harness::start_with_attachments(1024).await?;
@@ -825,7 +1123,7 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let cases: &[(&str, &str, &[u8])] = &[
         ("page.html", "text/html", b"<html><script>x</script></html>"),
         (
-            "report%22%0A%C3%A9.svg",
+            "docs%2Freport%22%3B%0A%C3%A9.svg",
             "image/svg+xml",
             b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
         ),
@@ -882,6 +1180,18 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
         assert!(!disposition.contains('"'));
         assert!(!disposition.contains('\n'));
         if name.contains("report") {
+            assert_eq!(
+                disposition, "attachment; filename*=UTF-8''report%22%3B%C3%A9.svg",
+                "download header must encode only the final segment"
+            );
+            assert_eq!(
+                result["result"]["attachment"]["name"], "report\";é.svg",
+                "v4 header metadata needs a flat name"
+            );
+            assert_eq!(
+                result["result"]["attachment"]["path"],
+                "docs/report\";é.svg"
+            );
             assert!(disposition.contains("%22"));
             assert!(disposition.contains("%C3%A9.svg"));
             assert!(!disposition.contains("é"));
@@ -1021,6 +1331,87 @@ async fn attachment_authentication_and_size_limits_cover_both_transports() -> Te
     assert_eq!(refused["error"]["details"]["reason"], "quota_exceeded");
     assert_eq!(file_count(&sha256)?, published_before);
     assert_eq!(file_count(&staging)?, staged_before);
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_report_shell() -> TestResult {
+    const PATH: &str = "/attachment-viewer/v1";
+    const SHELL: &[u8] = include_bytes!("../src/attachment-viewer.html");
+    let harness = Harness::start().await?;
+    let direct = harness.tcp(PATH, &[]).await?;
+    assert_eq!(direct.status(), StatusCode::OK);
+    let headers = direct.headers();
+    assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["x-dns-prefetch-control"], "off");
+    assert_eq!(
+        headers["content-security-policy"],
+        concat!(
+            "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ",
+            "connect-src 'none'; form-action 'none'; ",
+            "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'"
+        )
+    );
+    assert_eq!(
+        headers["permissions-policy"],
+        concat!(
+            "camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), ",
+            "payment=(), usb=(), serial=(), hid=(), bluetooth=(), display-capture=(), ",
+            "fullscreen=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), ",
+            "midi=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), ",
+            "web-share=(), xr-spatial-tracking=()"
+        )
+    );
+    for method in ["GET", "HEAD", "POST"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{PATH}?file=ignored"))
+            .header("Host", harness.address.to_string())
+            .header("Authorization", "invalid")
+            .header("Cookie", "ignored=yes")
+            .header("If-None-Match", "*")
+            .body(Full::new(Bytes::new()))?;
+        let reply = send(TcpStream::connect(harness.address).await?, request).await?;
+        for (name, value) in headers {
+            if name != "date" && name != "content-length" {
+                assert_eq!(&reply.headers()[name], value);
+            }
+        }
+        for key in [
+            "set-cookie",
+            "access-control-allow-origin",
+            "x-board-unread",
+        ] {
+            assert!(!reply.headers().contains_key(key));
+        }
+        if method == "POST" {
+            assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(reply.headers()["allow"], "GET, HEAD");
+        } else {
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["content-length"], headers["content-length"]);
+            let body = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), if method == "HEAD" { &[] } else { SHELL });
+        }
+    }
+    let bad = Request::builder()
+        .uri(PATH)
+        .header("Host", "invalid.example")
+        .body(Full::new(Bytes::new()))?;
+    let refused = send(TcpStream::connect(harness.address).await?, bad).await?;
+    assert_eq!(refused.status(), StatusCode::MISDIRECTED_REQUEST);
+    let near = harness.tcp("/attachment-viewer/v1/extra", &[]).await?;
+    assert_eq!(near.headers()["x-frame-options"], "DENY");
+    let body = direct.into_body().collect().await?.to_bytes();
+    assert_eq!(body.as_ref(), SHELL);
+    let shell = std::str::from_utf8(&body)?;
+    assert!(shell.contains("\"complex\""));
+    assert!(shell.contains("\"limit\""));
     harness.finish().await
 }
 
@@ -1333,6 +1724,515 @@ async fn malformed_rpc_media_type_and_unknown_method() -> TestResult {
     h.finish().await
 }
 
+/// What a rejected request's reply must carry: a fixed text, a stable code
+/// and `details.reason`, and no part of the rejected input.
+enum Refusal {
+    /// An RPC, upload or event-stream error envelope, with `details.field`.
+    Api(u16, Option<&'static str>),
+    /// An unknown RPC method: `unsupported`, 501.
+    Method,
+    /// An MCP tool execution error, with `details.field`.
+    Tool(Option<&'static str>),
+    /// An MCP JSON-RPC `-32602` error, with `data.field`.
+    JsonRpc(Option<&'static str>),
+    /// An MCP JSON-RPC `-32601` error for an undecodable tool call.
+    Protocol,
+    /// A tokenless call on TCP: 401 before any decode.
+    Unauthorized,
+}
+
+/// Every surface that decodes a request answers a rejected body, header,
+/// query or argument with the fixed reply, which holds no part of the input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
+    // Attachments on, for the upload rows; MCP and MCP Events on.
+    let h = Box::pin(Harness::start_inner(
+        Some(1024),
+        None,
+        "127.0.0.1:0",
+        McpMode::Events,
+    ))
+    .await?;
+    let item = create_item(&h, "web").await?;
+    // Built at run time: no reply may repeat any of it.
+    let marker = format!("decode-marker-{}", std::process::id());
+    let token = guard_token("plain");
+    let rpc = |tcp: bool, body: String| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/v1/rpc")
+            .header("Content-Type", "application/json");
+        builder = if tcp {
+            builder.header("Host", h.address.to_string())
+        } else {
+            builder.header("Host", "localhost")
+        };
+        Ok((tcp, builder.body(Full::new(Bytes::from(body)))?))
+    };
+    let upload = |headers: &[(&str, &str)]| -> TestResult<(bool, Request<Full<Bytes>>)> {
+        let mut builder = Request::builder()
+            .method("PUT")
+            .uri("/api/v1/attachments")
+            .header("Host", "localhost")
+            .header("Content-Length", "1");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        for (name, value) in [
+            ("X-Board-Attachment-Name", "note.txt"),
+            ("Content-Type", "text/plain"),
+        ] {
+            if !headers.iter().any(|(given, _)| *given == name) {
+                builder = builder.header(name, value);
+            }
+        }
+        Ok((false, builder.body(Full::new(Bytes::from_static(b"x")))?))
+    };
+    // Params of the wrong type.
+    let create = |params: &str| json!({"method":"create_item","params":params}).to_string();
+    let bad_item = format!("{marker}#!");
+    let bad_key = format!("{marker} !");
+    let bad_owner = format!("{marker}!!");
+    let bad_escape = format!("{marker}%zz");
+    let bad_utf8 = format!("{marker}%FF");
+    let mut non_ascii = marker.as_bytes().to_vec();
+    non_ascii.push(0xff);
+    let mut upload_non_ascii = upload(&[("X-Board-Item", &item)])?;
+    upload_non_ascii.1.headers_mut().insert(
+        "x-board-attachment-name",
+        http::HeaderValue::from_bytes(&non_ascii)?,
+    );
+    let mut http_rows = vec![
+        (
+            "rpc syntax",
+            rpc(
+                false,
+                format!(r#"{{"method":"create_board","params":{{"slug":"{marker}"#),
+            )?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc value",
+            rpc(false, create(&marker))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc token",
+            rpc(false, create(&token))?,
+            Refusal::Api(400, None),
+        ),
+        (
+            "rpc tokenless tcp",
+            rpc(true, create(&marker))?,
+            Refusal::Unauthorized,
+        ),
+        (
+            "rpc method",
+            rpc(false, json!({"method":marker,"params":{}}).to_string())?,
+            Refusal::Method,
+        ),
+        (
+            "upload missing item",
+            upload(&[])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload duplicate item",
+            upload(&[("X-Board-Item", &item), ("X-Board-Item", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload non-ASCII name",
+            upload_non_ascii,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload item",
+            upload(&[("X-Board-Item", &bad_item)])?,
+            Refusal::Api(400, Some("X-Board-Item")),
+        ),
+        (
+            "upload comment",
+            upload(&[("X-Board-Item", &item), ("X-Board-Comment", &marker)])?,
+            Refusal::Api(400, Some("X-Board-Comment")),
+        ),
+        (
+            "upload key",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Idempotency-Key", &bad_key),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Idempotency-Key")),
+        ),
+        (
+            "upload owner",
+            upload(&[("X-Board-Item", &item), ("X-Board-If-Owner", &bad_owner)])?,
+            Refusal::Api(400, Some("X-Board-If-Owner")),
+        ),
+        (
+            "upload type",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &marker)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload duplicate type",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("Content-Type", "text/plain"),
+                ("Content-Type", "text/html"),
+            ])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload type without subtype",
+            upload(&[("X-Board-Item", &item), ("Content-Type", &token)])?,
+            Refusal::Api(400, Some("Content-Type")),
+        ),
+        (
+            "upload name escape",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_escape),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "upload name utf8",
+            upload(&[
+                ("X-Board-Item", &item),
+                ("X-Board-Attachment-Name", &bad_utf8),
+            ])?,
+            Refusal::Api(400, Some("X-Board-Attachment-Name")),
+        ),
+        (
+            "inbox query",
+            (
+                false,
+                get(&format!("/api/v1/inbox/events?after={bad_escape}"))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query escape",
+            (false, get(&format!("/api/v1/events?after={bad_escape}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events query utf8",
+            (false, get(&format!("/api/v1/events?after={bad_utf8}"))?),
+            Refusal::Api(400, None),
+        ),
+        (
+            "events protocol query utf8",
+            (
+                false,
+                get(&format!("/api/v1/events?protocol=%{:02X}", u8::MAX))?,
+            ),
+            Refusal::Api(400, None),
+        ),
+    ];
+    for (param, value) in [
+        ("board", format!("{marker}!")),
+        ("item", format!("{marker}%23x")),
+    ] {
+        http_rows.push((
+            if param == "board" {
+                "events board"
+            } else {
+                "events item"
+            },
+            (
+                false,
+                get(&format!("/api/v1/events?{param}={value}&protocol=4"))?,
+            ),
+            Refusal::Api(400, Some(if param == "board" { "board" } else { "item" })),
+        ));
+    }
+    for (label, id) in [("download id", &marker), ("download id utf8", &bad_utf8)] {
+        http_rows.push((
+            label,
+            (false, get(&format!("/api/v1/attachments/{id}/content"))?),
+            Refusal::Api(400, Some("id")),
+        ));
+    }
+    let mut replies = Vec::new();
+    for (label, (tcp, request), refusal) in http_rows {
+        let response = if tcp {
+            send(TcpStream::connect(h.address).await?, request).await?
+        } else {
+            h.uds(request).await?
+        };
+        let status = response.status().as_u16();
+        let bytes = if response.headers().get(http::header::CONTENT_TYPE)
+            == Some(&http::HeaderValue::from_static("text/event-stream"))
+        {
+            Bytes::new()
+        } else {
+            response.into_body().collect().await?.to_bytes()
+        };
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        replies.push((label, status, bytes, body, refusal));
+    }
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "PUT /api/v1/attachments HTTP/1.1\r\nHost: {}\r\nAuthorization: {}\r\n\
+         X-Board-Item: {item}\r\nX-Board-Attachment-Name: note.txt\r\n\
+         Content-Type: text/plain\r\nContent-Length: {marker}\r\nConnection: close\r\n\r\n",
+        h.address, h.bearer,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    let reply = String::from_utf8_lossy(&reply);
+    let (headers, body) = reply
+        .split_once("\r\n\r\n")
+        .ok_or("HTTP/1 content length: complete headers: false")?;
+    assert!(
+        headers.starts_with("HTTP/1.1 400 "),
+        "HTTP/1 content length: status 400: false"
+    );
+    assert!(
+        !headers.to_ascii_lowercase().contains("application/json")
+            && serde_json::from_str::<Value>(body).is_err(),
+        "HTTP/1 content length: JSON envelope absent: false"
+    );
+    let mut stream = TcpStream::connect(h.address).await?;
+    let raw = format!(
+        "GET /api/v1/events?after={bad_escape} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+        h.address,
+    );
+    tokio::io::AsyncWriteExt::write_all(&mut stream, raw.as_bytes()).await?;
+    let mut reply = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut stream, &mut reply).await?;
+    assert!(
+        reply.starts_with(b"HTTP/1.1 401 "),
+        "events query without a token: status 401: false"
+    );
+    let tool = |arguments: Value| mcp_call(1, "board_item_create", &arguments);
+    let poll = |params: Value| mcp_events(1, "events/poll", &params);
+    let malformed_call = |arguments: &str| {
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+            "params":{"name":"board_item_create","arguments":arguments}})
+    };
+    for (label, message, refusal) in [
+        (
+            "mcp value",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":marker})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp token",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":token})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp unknown argument",
+            tool(json!({"board":"web","kind":"task","title":"t",marker.as_str():1})),
+            Refusal::Tool(None),
+        ),
+        (
+            "mcp missing required argument",
+            mcp_call(
+                1,
+                "board_item_query",
+                &json!({"all_boards":true,marker.as_str():1}),
+            ),
+            Refusal::Tool(Some("filter")),
+        ),
+        (
+            "mcp missing title",
+            tool(json!({"board":"web","kind":"task"})),
+            Refusal::Tool(Some("title")),
+        ),
+        (
+            "mcp missing link target",
+            tool(json!({"board":"web","kind":"task","title":"t","links":[{"kind":"url"}]})),
+            Refusal::Tool(Some("links[0].target")),
+        ),
+        (
+            "mcp map key",
+            tool(json!({"board":"web","kind":"task","title":"t","fields":{marker.as_str():1}})),
+            Refusal::Tool(Some("fields")),
+        ),
+        (
+            "mcp idempotency key",
+            tool(json!({"board":"web","kind":"task","title":"t","idempotency_key":bad_key})),
+            Refusal::Tool(Some("idempotency_key")),
+        ),
+        (
+            "mcp position variant type",
+            mcp_call(
+                1,
+                "board_item_move",
+                &json!({"item":item,"to":{"status":"Queued","position":{"before":[marker]}}}),
+            ),
+            Refusal::Tool(Some("to.position.before")),
+        ),
+        (
+            "events arguments",
+            poll(json!({"name":"fleet_board.board_event","arguments":{"boards":marker}})),
+            Refusal::JsonRpc(Some("boards")),
+        ),
+        (
+            "events params",
+            poll(json!({"name":"fleet_board.board_event","maxEvents":marker})),
+            Refusal::JsonRpc(Some("maxEvents")),
+        ),
+        (
+            "mcp call params",
+            malformed_call(&marker),
+            Refusal::Protocol,
+        ),
+        ("mcp call token", malformed_call(&token), Refusal::Protocol),
+    ] {
+        let reply = h.mcp(true, Some(&h.token), &message).await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            refusal,
+        ));
+    }
+    for (label, path, field) in [
+        (
+            "mcp duplicate toolsets",
+            format!("/mcp?toolsets=core&toolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp encoded duplicate toolsets",
+            format!("/mcp?toolsets=core&%74oolsets={marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp invalid toolsets",
+            format!("/mcp?toolsets=core,{marker}"),
+            Some("toolsets"),
+        ),
+        (
+            "mcp toolsets query key utf8",
+            format!("/mcp?{bad_utf8}=1"),
+            None,
+        ),
+    ] {
+        let reply = h
+            .mcp_send(McpRequest {
+                path: &path,
+                token: Some(&h.token),
+                message: Some(&mcp_list(1)),
+                ..McpRequest::default()
+            })
+            .await?;
+        replies.push((
+            label,
+            reply.status.as_u16(),
+            reply.bytes,
+            reply.body,
+            Refusal::Api(400, field),
+        ));
+    }
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    let token_body = &GUARD_BODY.as_bytes()[..20];
+    // Every row runs; a failure names each wrong row and check, never a body.
+    let mut wrong = Vec::new();
+    for (label, status, bytes, body, refusal) in replies {
+        if label == "mcp encoded duplicate toolsets"
+            && bytes.windows(b"core".len()).any(|part| part == b"core")
+        {
+            wrong.push(format!("{label}: holds the first value"));
+        }
+        if bytes
+            .windows(marker.len())
+            .any(|part| part == marker.as_bytes())
+        {
+            wrong.push(format!("{label}: holds the marker"));
+        }
+        if bytes
+            .windows(token_body.len())
+            .any(|part| part.eq_ignore_ascii_case(token_body))
+        {
+            wrong.push(format!("{label}: holds the token body"));
+        }
+        let (code, error, details, field) = match refusal {
+            Refusal::Api(want, field) => {
+                if status != want {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                (
+                    body["error"]["code"] == "invalid_request",
+                    &body["error"],
+                    &body["error"]["details"],
+                    field,
+                )
+            }
+            Refusal::Method => {
+                if status != 501 || body["error"]["code"] != "unsupported" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["error"]["message"] != "unsupported method" {
+                    wrong.push(format!("{label}: message"));
+                }
+                continue;
+            }
+            Refusal::Protocol => {
+                if status != 200 {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                if body["jsonrpc"] != "2.0"
+                    || body["id"] != 1
+                    || body.get("result").is_some()
+                    || body["error"]["code"] != -32601
+                    || !body["error"]["message"].is_string()
+                {
+                    wrong.push(format!("{label}: JSON-RPC error"));
+                }
+                continue;
+            }
+            Refusal::Unauthorized => {
+                if status != 401 || body["error"]["code"] != "unauthorized" {
+                    wrong.push(format!("{label}: status {status}"));
+                }
+                continue;
+            }
+            Refusal::Tool(field) => {
+                let error = &body["result"]["structuredContent"]["error"];
+                (
+                    body["result"]["isError"] == true && error["code"] == "invalid_request",
+                    error,
+                    &error["details"],
+                    field,
+                )
+            }
+            Refusal::JsonRpc(field) => (
+                body["error"]["code"] == -32602,
+                &body["error"],
+                &body["error"]["data"],
+                field,
+            ),
+        };
+        if !code {
+            wrong.push(format!("{label}: code"));
+        }
+        if error["message"] != fixed_message {
+            wrong.push(format!("{label}: message"));
+        }
+        if details["reason"] != "malformed_request" {
+            wrong.push(format!("{label}: reason"));
+        }
+        let field_matches = match field {
+            Some(name) => details.get("field") == Some(&Value::from(name)),
+            None => details.get("field").is_none(),
+        };
+        if !field_matches {
+            wrong.push(format!("{label}: field"));
+        }
+    }
+    assert!(wrong.is_empty(), "wrong rows: {wrong:?}");
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     let h = Harness::start().await?;
@@ -1399,6 +2299,3285 @@ async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ack, json!({"ok":true,"result":{}}));
     tokio::time::timeout(Duration::from_secs(5), idle).await???;
+    h.finish().await
+}
+
+async fn event_test_boards(h: &Harness, slugs: &[&str]) -> TestResult<String> {
+    let (status, registration) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let token = registration["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?;
+    for &slug in slugs {
+        h.create_fixture_board(slug).await?;
+        if slug != "hidden" {
+            let (status, _) = h
+                .rpc_as(
+                    false,
+                    None,
+                    json!({"method":"add_member","params":{"board":slug,"agent":"event-reader"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    Ok(token.to_owned())
+}
+
+async fn event_test_write(h: &Harness, slug: &str) -> TestResult<String> {
+    let (status, result) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":slug,"title":"Event test item"}})).await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(result["result"]["cursor"]
+        .as_str()
+        .ok_or("missing cursor")?
+        .to_owned())
+}
+
+async fn assert_event_reset(body: &mut Incoming) -> TestResult<board_core::Cursor> {
+    let message = next_message(body, &mut SseParser::new()).await?;
+    assert_eq!(message.event.as_deref(), Some("reset"));
+    assert_eq!(message.id, None);
+    let data: Value = serde_json::from_str(&message.data)?;
+    let cursor: board_core::Cursor = serde_json::from_value(data["cursor"].clone())?;
+    assert_eq!(data, json!({"reason":"snapshot_required","cursor":cursor}));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+    Ok(cursor)
+}
+
+#[tokio::test]
+async fn local_sse_selector_order_limits_and_item_deduplication() -> TestResult {
+    use board_store_sqlite::test_support::{
+        AuthAction, AuthContext, Authorization, on_every_reader,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let h = Harness::start().await?;
+    let first = create_item(&h, "select").await?;
+    event_test_write(&h, "select").await?;
+    let probe = Arc::new((AtomicBool::new(false), AtomicUsize::new(0)));
+    let observer = probe.clone();
+    on_every_reader(&h.sqlite, move |conn| {
+        let observer = observer.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = ctx.action
+            {
+                match (table_name, column_name) {
+                    ("events", _) if observer.0.load(Relaxed) => return Authorization::Deny,
+                    ("items", "id") => {
+                        observer.1.fetch_add(1, Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    let path = format!(
+        "/api/v1/events?item=select%231&item=select%232&item=SELECT%231&after={}.0.0",
+        h.board.store().store_id()
+    );
+    let reply = h.uds(get(&path)?).await?;
+    let message = next_message(&mut reply.into_body(), &mut SseParser::new()).await?;
+    assert_eq!(serde_json::from_str::<Value>(&message.data)?["item"], first);
+    assert_eq!(probe.1.load(Relaxed), 2);
+
+    let malformed = h.uds(get("/api/v1/events?item=&board=missing")?).await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&malformed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(error["error"]["details"]["field"], "item");
+    let missing = h
+        .uds(get("/api/v1/events?item=select%23999&board=")?)
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let error: Value = serde_json::from_slice(&missing.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], "not_found");
+    assert_eq!(error["error"]["message"], "item not found");
+
+    probe.0.store(true, Relaxed);
+    for selector in ["board=select&", "item=select%231&"] {
+        let path = format!("/api/v1/events?{}", selector.repeat(201));
+        let reply = h.uds(get(&path)?).await?;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{selector}");
+        let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_authorize_boards_before_items() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let after = h.board.store().head().await?;
+    let expected = json!({"code":"not_found","message":"board not found","retryable":false});
+    for (boards, expected) in [
+        (vec!["GRANTED", "granted"], StatusCode::OK),
+        (vec!["missing"; 201], StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/api/v1/events?board={}", boards.join("&board="));
+        assert_eq!(h.tcp(&path, &auth).await?.status(), expected);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({
+                    "method":"events_after","params":{"after":after,"boards":boards}
+                }),
+            )
+            .await?;
+        assert_eq!(status, expected);
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(reply["error"]["code"], "invalid_request");
+        }
+    }
+    for board in ["hidden", "missing"] {
+        let malformed = h
+            .tcp(&format!("/api/v1/events?board={board}&board="), &auth)
+            .await?;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let reply: Value =
+            serde_json::from_slice(&malformed.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"]["details"]["field"], "board");
+        let response = h
+            .tcp(
+                &format!("/api/v1/events?item=granted%23999&board=granted&board={board}"),
+                &auth,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"], expected);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({
+                    "method":"events_after",
+                    "params":{"after":after,"boards":["granted",board],"item":"granted#999"}
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(reply["error"], expected);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult {
+    let (gate, mut queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "granted").await?;
+    let snapshot = h
+        .rpc(json!({"method":"get_item","params":{"item":"granted#1"}}))
+        .await?
+        .1;
+    let item_id = snapshot["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?;
+    let path = format!("/api/v1/events?board=granted&item={item_id}");
+    for (round, destination) in ["hidden", "granted"].into_iter().enumerate() {
+        let after = h.board.store().head().await?;
+        let response = h.tcp(&path, &auth).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut live = response.into_body();
+        let (status, moved) = h
+            .rpc(json!({"method":"move_item_board","params":{"item":item_id,"to_board":destination}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let moved: board_core::Cursor = serde_json::from_value(moved["result"]["cursor"].clone())?;
+        if round == 0 {
+            // The held egress decides the frame after a later withheld write.
+            tokio::time::timeout(Duration::from_secs(5), queued.recv())
+                .await?
+                .ok_or("the move was not queued")?;
+        }
+        event_test_write(&h, "hidden").await?;
+        let head = h.board.store().head().await?;
+        gate.open();
+        let reset = assert_event_reset(&mut live).await?;
+        if round == 0 {
+            assert_eq!(
+                reset, head,
+                "a live reset names the head, not the withheld event"
+            );
+        }
+        assert!(reset.seq >= moved.seq);
+        let mut replay = h
+            .tcp(&format!("{path}&after={after}"), &auth)
+            .await?
+            .into_body();
+        let reset = assert_event_reset(&mut replay).await?;
+        assert_eq!(
+            reset, head,
+            "a replay reset names the head, not the withheld event"
+        );
+        assert_ne!(reset, moved);
+        let (status, page) = h.rpc_as(true, Some(&token), json!({
+            "method":"events_after", "params":{"after":after,"boards":["granted"],"item":item_id}
+        })).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["result"]["snapshot_required"], true);
+        assert_eq!(page["result"]["events"], json!([]));
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestResult {
+    use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let harness =
+        Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
+    let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let watches = move_watch_calls(&harness.sqlite);
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    set_query_probe(
+        &harness.sqlite,
+        Some(Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    for scope in [
+        json!({"board":"missing-board"}),
+        json!({"project":"missing-project#1"}),
+        json!({"item":"missing-item#1"}),
+        json!({}),
+    ] {
+        for field in [
+            json!({"all_boards":true}),
+            json!({"source":"missing-source"}),
+            json!({"boards":["missing-board"]}),
+            json!({"projects":["missing-project#1"]}),
+        ] {
+            let mut params = scope.clone();
+            for (key, value) in field.as_object().ok_or("activity field")? {
+                params[key] = value.clone();
+            }
+            let (status, reply) = harness
+                .rpc_as(
+                    true,
+                    Some(&reader),
+                    json!({"method":"activity","params":params}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(reply["error"]["code"], "unsupported");
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "HTTP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "HTTP activity refusal ran a query"
+            );
+            assert_eq!(
+                reply["error"]["message"],
+                "activity filters are unavailable"
+            );
+            let tool = harness
+                .mcp_send(McpRequest {
+                    path: "/mcp?toolsets=all",
+                    token: Some(&reader),
+                    message: Some(&mcp_call(1, "board_activity", &params)),
+                    ..McpRequest::default()
+                })
+                .await?;
+            assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
+            assert_eq!(tool.body["error"]["code"], -32602);
+            assert!(
+                tool.body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("activity.filters"))
+            );
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "MCP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "MCP activity refusal ran a query"
+            );
+        }
+    }
+    for params in [
+        json!({"all_boards":true,"boards":["hidden"]}),
+        json!({"all_boards":true}),
+    ] {
+        let (status, reply) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reply["error"]["code"], "unsupported");
+        assert_eq!(
+            reply["error"]["message"],
+            "activity filters are unavailable"
+        );
+    }
+    set_query_probe(&harness.sqlite, None);
+    for params in [
+        json!({"board":"granted","kind":"project","title":"Project"}),
+        json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
+    ] {
+        harness
+            .fixture_ok(None, json!({"method":"create_item","params":params}))
+            .await?;
+    }
+    for mut params in [
+        json!({"board":"granted","since":0,"limit":1}),
+        json!({"project":"granted#1","kinds":["edits"],"limit":1}),
+        json!({"item":"granted#2","kinds":["edits"],"limit":1}),
+    ] {
+        let read = |params| {
+            harness.rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+        };
+        let (status, reply) = read(params.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(reply["result"]["items"].is_array());
+        if params.get("board").is_some() {
+            params["after"] = reply["result"]["next"]
+                .as_str()
+                .ok_or("activity next")?
+                .into();
+            assert_eq!(read(params).await?.0, StatusCode::OK);
+        }
+    }
+    let announces = |host: &Harness| {
+        host.board
+            .manifest()
+            .features
+            .iter()
+            .any(|feature| feature == "activity.filters")
+    };
+    assert!(!announces(&harness));
+    let local = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, false).await?;
+    assert!(announces(&local));
+    local.finish().await?;
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_history_pages_only_count_granted_events() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    event_test_write(&h, "hidden").await?;
+    assert_eq!(
+        h.rpc(
+            json!({"method":"update_item","params":{"item":"hidden#1","title":"Private history"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.rpc(
+            json!({"method":"move_item_board","params":{"item":"hidden#1","to_board":"granted"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    for title in ["First visible update", "Second visible update"] {
+        assert_eq!(
+            h.rpc(json!({"method":"update_item","params":{"item":"granted#1","title":title}}))
+                .await?
+                .0,
+            StatusCode::OK
+        );
+    }
+    for (method, newest_first) in [
+        ("item_history", false),
+        ("item_history", true),
+        ("activity", true),
+    ] {
+        let mut params = json!({"item":"granted#1","limit":1});
+        if method == "item_history" {
+            params["newest_first"] = json!(newest_first);
+        }
+        let (status, first) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let first = &first["result"];
+        assert!(first["next"].is_string());
+        let titles = if newest_first {
+            ["Second visible update", "First visible update"]
+        } else {
+            ["First visible update", "Second visible update"]
+        };
+        assert_eq!(first["items"][0]["data"]["item"]["title"], titles[0]);
+        params["after"] = first["next"].clone();
+        let (status, last) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            last["result"]["items"][0]["data"]["item"]["title"],
+            titles[1]
+        );
+        assert!(
+            last["result"]["next"].is_null(),
+            "a withheld row cannot extend the page walk"
+        );
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_reset_for_hidden_links() -> TestResult {
+    assert_hosted_board_event_reset(
+        json!({"method":"mark_duplicate","params":{"item":"granted#1","of":"hidden#1"}}),
+        "duplicate_of",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_keep_updates_without_historical_dependency_counts() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "hidden").await?;
+    event_test_write(&h, "granted").await?;
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (_, snapshot) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"get_item","params":{"item":"granted#1"}
+            }),
+        )
+        .await?;
+    let version = &snapshot["result"]["item"]["version"];
+    assert!(version.is_number());
+    let after = h.board.store().head().await?;
+    let path = "/api/v1/events?board=granted&item=granted%231";
+    let mut live = h.tcp(path, &auth).await?.into_body();
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let (status, recount) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"events_after","params":{"after":after,"boards":["granted"],"limit":1}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recount["result"]["cursor"], json!(after));
+    assert_eq!(recount["result"]["has_more"], false);
+    assert_eq!(recount["result"]["events"], json!([]));
+    assert_eq!(
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"update_item","params":{
+                "item":"granted#1","title":"Renamed","if_version":version
+            }})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    assert!(raw.iter().any(
+        |event| EventEnvelope::from_event(store.store_id(), event).data["item"]["dep_count"] == 1
+    ));
+    assert!(raw.iter().any(|event| matches!(&event.body, board_core::EventBody::ItemUpdated { fields, .. } if fields == &["open_deps"])));
+    let mut replay = h
+        .tcp(&format!("{path}&after={after}"), &auth)
+        .await?
+        .into_body();
+    let assert_update = |data: &Value| {
+        assert_eq!(data["kind"], "item_updated");
+        assert_eq!(data["data"]["item"]["title"], "Renamed");
+        assert_eq!(data["data"]["dependency_counts_omitted"], true);
+        assert!(data["data"]["item"].get("dep_count").is_none());
+        assert!(data["data"]["item"].get("open_deps").is_none());
+    };
+    for body in [&mut live, &mut replay] {
+        let message = next_message(body, &mut SseParser::new()).await?;
+        assert_eq!(message.event.as_deref(), Some("item_updated"));
+        assert_update(&serde_json::from_str(&message.data)?);
+    }
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{"after":after,"boards":["granted"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page["result"]["snapshot_required"].is_null());
+    assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+    assert_update(&page["result"]["events"][0]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_recount_reaches_a_single_board_subscription_with_both_grants() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "other").await?;
+    event_test_write(&h, "granted").await?;
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let bearer = format!("Bearer {token}");
+    let path = "/api/v1/events?board=granted";
+    let mut live = h
+        .tcp(path, &[("Authorization", &bearer)])
+        .await?
+        .into_body();
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"events_after","params":{"after":after,"boards":["granted"],"limit":1}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let event = &page["result"]["events"][0];
+    assert_eq!(event["data"]["dependency_counts_omitted"], true);
+    assert_eq!(event["data"]["fields"], json!([]));
+    assert!(event["data"]["item"].get("open_deps").is_none());
+    let mut replay = h
+        .tcp(
+            &format!("{path}&after={after}"),
+            &[("Authorization", &bearer)],
+        )
+        .await?
+        .into_body();
+    for body in [&mut live, &mut replay] {
+        let message = next_message(body, &mut SseParser::new()).await?;
+        assert_eq!(serde_json::from_str::<Value>(&message.data)?, *event);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replay_and_live_recount_frames_carry_no_dependency_counts() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "outside"]).await?;
+    for board in ["other", "outside", "granted"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1","outside#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let path = "/api/v1/events?board=granted";
+    let mut live = Frames::new(h.tcp(path, &auth).await?.into_body());
+    // An event written after the subscription arrives on the open stream.
+    event_test_write(&h, "granted").await?;
+    let opened = live.read_through("item_created").await?;
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let mut replay = Frames::new(
+        h.tcp(&format!("{path}&after={after}"), &auth)
+            .await?
+            .into_body(),
+    );
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    let stored = raw
+        .iter()
+        .find(|event| event.body.is_dependency_recount())
+        .ok_or("no recount event")?;
+    assert_eq!(
+        EventEnvelope::from_event(store.store_id(), stored).data["item"]["dep_count"],
+        2
+    );
+    // The encoder output of the event as the store holds it, with no member read.
+    let encoded = serde_json::to_value(EventEnvelope::from_hosted_event(store.store_id(), stored))?;
+    assert!(encoded["data"]["item"].get("dep_count").is_none());
+    assert!(encoded["data"]["item"].get("open_deps").is_none());
+    assert_eq!(encoded["data"]["dependency_counts_omitted"], true);
+    for (name, frames, expected) in [
+        ("live", live.read_through("item_updated").await?, 1),
+        ("replay", replay.read_through("item_updated").await?, 2),
+    ] {
+        assert_eq!(frames.len(), expected, "{name}: {frames:?}");
+        for data in &frames {
+            let card = data["data"]["item"].as_object().ok_or("missing card")?;
+            assert!(
+                !card.contains_key("dep_count") && !card.contains_key("open_deps"),
+                "{name} frame with counts: {data}"
+            );
+        }
+        assert_eq!(frames.last(), Some(&encoded), "{name}");
+    }
+    h.finish().await
+}
+
+async fn assert_hosted_board_event_reset(mutation: Value, raw_field: &str) -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "hidden").await?;
+    event_test_write(&h, "granted").await?;
+    let after = h.board.store().head().await?;
+    let path = "/api/v1/events?board=granted&item=granted%231";
+    let mut live = h.tcp(path, &auth).await?.into_body();
+    assert_eq!(h.rpc(mutation).await?.0, StatusCode::OK);
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    assert!(raw.iter().any(|event| {
+        !EventEnvelope::from_event(store.store_id(), event).data["item"][raw_field].is_null()
+    }));
+    assert_event_reset(&mut live).await?;
+    let mut replay = h
+        .tcp(&format!("{path}&after={after}"), &auth)
+        .await?
+        .into_body();
+    assert_event_reset(&mut replay).await?;
+    let poll = json!({"method":"events_after","params":{"after":after,"boards":["granted"],"item":"granted#1"}});
+    let (status, hosted) = h.rpc_as(true, Some(&token), poll).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hosted["result"]["snapshot_required"], true);
+    assert_eq!(hosted["result"]["events"], json!([]));
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_continuations_bind_distinct_kinds() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    for title in ["First edit", "Second edit"] {
+        assert_eq!(
+            h.rpc(json!({"method":"update_item","params":{
+                "item":"granted#1","title":title
+            }}))
+            .await?
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n
+             WHERE seq=(SELECT MAX(seq) FROM events WHERE kind='item_updated')",
+            [],
+        )?;
+    }
+    let read = |kinds: Vec<&'static str>, after: Value| {
+        h.rpc_as(true, Some(&token), json!({
+        "method":"activity","params":{"item":"granted#1","kinds":kinds,"limit":1,"after":after}
+    }))
+    };
+    let mut kinds = vec!["edits"; 1024];
+    kinds.push("deps");
+    let (status, first) = read(kinds, Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    let next = first["result"]["next"].clone();
+    assert!(next.is_string());
+    let (status, _) = read(vec!["deps", "edits"], next.clone()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "equivalent filters must accept the continuation"
+    );
+    let (status, _) = read(vec!["edits"], next).await?;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a continuation must bind the event kinds"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_poll_exhaustion_returns_its_last_delivered_cursor() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "other").await?;
+    event_test_write(&h, "granted").await?;
+    let (status, added) = h
+        .rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1"]
+        }}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"],"limit":1
+            }}),
+        )
+    };
+    let (status, edit) = h
+        .rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","title":"First visible edit"
+        }}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, first) = poll(added["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["result"]["has_more"], true);
+    assert_eq!(
+        first["result"]["events"][0]["cursor"],
+        edit["result"]["cursor"]
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"remove_member","params":{
+            "board":"other","agent":"event-reader"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, end) = poll(first["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(end["result"]["events"], json!([]));
+    assert_eq!(end["result"]["has_more"], false);
+    assert_eq!(end["result"]["cursor"], edit["result"]["cursor"]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_poll_exhaustion_preserves_delivered_position_across_a_gap() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let after = h.board.store().head().await?;
+    assert_eq!(
+        h.rpc(json!({"method":"move_item_board","params":{
+            "item":"granted#1","to_board":"hidden"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    event_test_write(&h, "other").await?;
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"limit":1
+            }}),
+        )
+    };
+    let (status, gap) = poll(json!(after)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gap["result"]["snapshot_required"], true);
+    assert_eq!(gap["result"]["events"], json!([]));
+    assert_eq!(gap["result"]["has_more"], true);
+    assert_eq!(
+        h.rpc(json!({"method":"remove_member","params":{
+            "board":"other","agent":"event-reader"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, end) = poll(gap["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(end["result"]["events"], json!([]));
+    assert_eq!(end["result"]["has_more"], false);
+    assert_eq!(end["result"]["cursor"], json!(after));
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_page_retains_authorized_progress_at_deadline() -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let after = h.board.store().head().await?;
+    let expected = event_test_write(&h, "granted").await?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(|step, _| {
+            if step == Step::End {
+                std::thread::sleep(Duration::from_millis(110));
+            }
+        })),
+    );
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"]
+            }}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["cursor"], expected);
+    assert_eq!(page["result"]["events"][0]["cursor"], expected);
+    assert_eq!(page["result"]["has_more"], false);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_page_survives_eviction_of_its_continuation() -> TestResult {
+    use board_store_sqlite::test_support::{
+        Step, evict_scan_continuations, set_query_budget, set_query_probe,
+    };
+    use std::cell::Cell;
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let after = h.board.store().head().await?;
+    let first = event_test_write(&h, "granted").await?;
+    let second = event_test_write(&h, "granted").await?;
+    // The cache drops the page's continuation after the scan issues it.
+    let store = Arc::downgrade(&h.sqlite);
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| {
+            if step == Step::End
+                && let Some(store) = store.upgrade()
+            {
+                evict_scan_continuations(&store);
+            }
+        })),
+    );
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"],"limit":1
+            }}),
+        )
+    };
+    let (status, page) = poll(json!(after)).await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["events"][0]["cursor"], first);
+    assert_eq!(page["result"]["has_more"], true);
+    assert_eq!(page["result"]["cursor"], first);
+    let (status, next) = poll(page["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next["result"]["events"][0]["cursor"], second);
+
+    // A page that stops at its deadline before any visible row, and whose
+    // continuation the cache drops, asks for a snapshot.
+    event_test_write(&h, "hidden").await?;
+    let hidden = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [hidden],
+    )?;
+    drop(db);
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    let store = Arc::downgrade(&h.sqlite);
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| match step {
+            Step::EventScan => {
+                if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                    std::thread::sleep(Duration::from_millis(110));
+                }
+            }
+            Step::End => {
+                CHECKS.with(|checks| checks.set(0));
+                if let Some(store) = store.upgrade() {
+                    evict_scan_continuations(&store);
+                }
+            }
+            _ => {}
+        })),
+    );
+    let (status, empty) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{"after":second,"limit":1}}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::GONE, "{empty}");
+    assert_eq!(empty["error"]["code"], "snapshot_required");
+
+    // A page with a visible event, then a withheld move, whose continuation
+    // the cache drops, asks for a snapshot.
+    set_query_budget(&h.sqlite, Duration::from_secs(5));
+    let mark = h.board.store().head().await?;
+    let edit = |title: &'static str| {
+        h.rpc(json!({"method":"update_item","params":{"item":"granted#2","title":title}}))
+    };
+    assert_eq!(edit("Before the move").await?.0, StatusCode::OK);
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    for title in ["After the move", "Later edit"] {
+        assert_eq!(edit(title).await?.0, StatusCode::OK);
+    }
+    let store = Arc::downgrade(&h.sqlite);
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| {
+            if step == Step::End
+                && let Some(store) = store.upgrade()
+            {
+                evict_scan_continuations(&store);
+            }
+        })),
+    );
+    let (status, mixed) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":mark,"boards":["granted"],"limit":2
+            }}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::GONE, "{mixed}");
+    assert_eq!(mixed["error"]["code"], "snapshot_required");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
+    use board_store_sqlite::test_support::{
+        Step, scan_continuations, set_query_budget, set_query_probe,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await };
+    let (status, _) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","add_dependencies":["hidden#1"]
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let start = h.board.store().head().await?;
+    let (status, first) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","title":"Visible before the withheld range"
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = write(json!({"method":"move_item","params":{
+        "item":"hidden#1","to":{"status":"Done"}
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let recount = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [recount],
+    )?;
+    drop(db);
+    let (status, last) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","title":"Visible after the withheld range"
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // The probe stops the next read at its chosen scan check.
+    let checks = Arc::new(AtomicUsize::new(0));
+    let stop_at = Arc::new(AtomicUsize::new(usize::MAX));
+    set_query_budget(&h.sqlite, Duration::from_millis(200));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new({
+            let (checks, stop_at) = (Arc::clone(&checks), Arc::clone(&stop_at));
+            move |step, _| {
+                let stop = stop_at.load(Ordering::SeqCst);
+                let scan =
+                    step == Step::EventScan && checks.fetch_add(1, Ordering::SeqCst) + 1 == stop;
+                if scan || (step == Step::End && stop == 0) {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        })),
+    );
+    let poll = |after: Value, stop: usize| {
+        checks.store(0, Ordering::SeqCst);
+        stop_at.store(stop, Ordering::SeqCst);
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "item":"granted#1","after":after,"limit":1
+            }}),
+        )
+    };
+    let drain = |mut cursor: Value| async move {
+        for _ in 0..16 {
+            let (status, page) = poll(cursor, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK);
+            if let Some(event) = page["result"]["events"].get(0) {
+                return TestResult::<Value>::Ok(event["cursor"].clone());
+            }
+            assert_eq!(page["result"]["has_more"], true);
+            cursor = page["result"]["cursor"].clone();
+        }
+        Err("the scan did not reach the next visible event".into())
+    };
+
+    // A deadline before the lookahead row keeps the page open.
+    let (status, page) = poll(json!(start), 3).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        page["result"]["events"][0]["cursor"],
+        first["result"]["cursor"]
+    );
+    assert_eq!(page["result"]["has_more"], true);
+    assert_eq!(
+        drain(page["result"]["cursor"].clone()).await?,
+        last["result"]["cursor"]
+    );
+
+    // A deadline inside a withheld range returns a private position.
+    let (status, page) = poll(first["result"]["cursor"].clone(), 3).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["events"], json!([]));
+    assert_eq!(page["result"]["has_more"], true);
+    assert_ne!(page["result"]["cursor"], first["result"]["cursor"]);
+    assert_eq!(
+        drain(page["result"]["cursor"].clone()).await?,
+        last["result"]["cursor"]
+    );
+
+    // SSE replay resets when its scan stops inside a withheld range, and
+    // takes no continuation slot.
+    checks.store(0, Ordering::SeqCst);
+    stop_at.store(3, Ordering::SeqCst);
+    let issued = scan_continuations(&h.sqlite);
+    let bearer = format!("Bearer {token}");
+    let after = first["result"]["cursor"].as_str().ok_or("missing cursor")?;
+    let path = format!("/api/v1/events?board=granted&item=granted%231&after={after}");
+    let auth = [("Authorization", bearer.as_str())];
+    assert_event_reset(&mut h.tcp(&path, &auth).await?.into_body()).await?;
+    assert_eq!(scan_continuations(&h.sqlite), issued);
+
+    // A scan that examined no row keeps its deadline: at the first check,
+    // and at the check before a withheld window's edge.
+    for (after, stop) in [(&last, 0), (&first, 2)] {
+        let (status, reply) = poll(after["result"]["cursor"].clone(), stop).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stop {stop}");
+        assert_eq!(
+            reply["error"]["details"]["reason"], "query_budget",
+            "stop {stop}"
+        );
+    }
+
+    // Activity and item history keep a continuation when the deadline stops
+    // the scan inside the withheld range, and the continuation resumes.
+    let page = |method: &str, params: &Value, stop: usize| {
+        checks.store(0, Ordering::SeqCst);
+        stop_at.store(stop, Ordering::SeqCst);
+        h.rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+    };
+    for (method, since, expected) in [
+        ("item_history", first["result"]["cursor"].clone(), &last),
+        ("activity", json!(start), &first),
+    ] {
+        let mut params = json!({"item":"granted#1","since":since,"limit":1});
+        if method == "activity" {
+            // Newest first: the token of the newest event is next to the range.
+            let (status, newest) = page(method, &params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                newest["result"]["items"][0]["cursor"],
+                last["result"]["cursor"]
+            );
+            params["after"] = newest["result"]["next"].clone();
+        }
+        let (status, stopped) = page(method, &params, 3).await?;
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(stopped["result"]["items"], json!([]), "{method}");
+        let (mut next, mut found) = (stopped["result"]["next"].clone(), None);
+        for _ in 0..16 {
+            if found.is_some() || !next.is_string() {
+                break;
+            }
+            params["after"] = next;
+            let (status, more) = page(method, &params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK, "{method} continuation");
+            found = more["result"]["items"]
+                .get(0)
+                .map(|item| item["cursor"].clone());
+            next = more["result"]["next"].clone();
+        }
+        assert_eq!(
+            found.as_ref(),
+            Some(&expected["result"]["cursor"]),
+            "{method}"
+        );
+    }
+    set_query_probe(&h.sqlite, None);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_scans_resume_before_an_unfinished_row() -> TestResult {
+    use board_store_sqlite::test_support::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STALL: AtomicBool = AtomicBool::new(false);
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let created = event_test_write(&h, "granted").await?;
+    let comment = json!({"method":"add_comment","params":{"item":"granted#1","body":"Reply"}});
+    let (_, comment) = h.rpc(comment).await?;
+    // Hydration reads enough rows to reach the progress handler after a late prepare.
+    board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256)
+         INSERT INTO attachments(id,board_id,item_id,comment_id,blob_key,name,size,content_type,
+             sha256,uploader,uploader_name,created_at)
+         SELECT 'att_'||printf('%025d',i)||'0',(SELECT board_id FROM items WHERE id=item_id),
+             item_id,id,'blob','a.txt',0,'text/plain',?,author,author_name,0 FROM comments,n",
+        ["0".repeat(64)],
+    )?;
+    board_store_sqlite::test_support::on_every_reader(&h.sqlite, |conn| {
+        conn.authorizer(Some(|ctx: AuthContext<'_>| {
+            let read = matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "attachments",
+                    ..
+                }
+            );
+            if read && STALL.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    board_store_sqlite::test_support::set_query_budget(&h.sqlite, Duration::from_millis(200));
+    STALL.store(true, Ordering::SeqCst);
+    let (mut params, mut delivered) = (json!({"item":"granted#1","limit":1}), Vec::new());
+    for _ in 0..4 {
+        let read = json!({"method":"item_history","params":params});
+        let (status, page) = h.rpc_as(true, Some(&token), read).await?;
+        if status == StatusCode::OK {
+            let items = page["result"]["items"].as_array().ok_or("missing items")?;
+            delivered.extend(items.iter().map(|event| event["cursor"].clone()));
+            params["after"] = page["result"]["next"].clone();
+            if params["after"].is_null() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        delivered,
+        [json!(created), comment["result"]["cursor"].clone()]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_poll_ends_a_withheld_gap_at_the_log_end() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["events"], json!([]));
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["hasMore"], false);
+    let after = h
+        .mcp(true, Some(&token), &poll(gap["cursor"].clone()))
+        .await?;
+    let after = after.rpc_ok();
+    assert_eq!(after["events"], json!([]));
+    assert_eq!(after["truncated"], false, "the gap must not repeat");
+    let next = event_test_write(&h, "granted").await?;
+    let fresh = h
+        .mcp(true, Some(&token), &poll(after["cursor"].clone()))
+        .await?;
+    assert_eq!(fresh.rpc_ok()["events"][0]["data"]["cursor"], next);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_stream_resumes_an_open_gap_cursor() -> TestResult {
+    let tuning = board_http::test_support::McpTuning {
+        stream_timing: board_mcp::StreamTiming {
+            heartbeat: Duration::from_millis(200),
+            ..board_mcp::StreamTiming::default()
+        },
+        ..board_http::test_support::McpTuning::default()
+    };
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        None,
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "other").await?;
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["hasMore"], true);
+    let (status, _) = h
+        .rpc(json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // A stream that starts from the open-gap cursor reads its last page.
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({"name":"fleet_board.board_event","cursor":gap["cursor"]}),
+        )
+        .await?;
+    let active = stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    assert_eq!(active["params"]["truncated"], false);
+    // Up to the first heartbeat the stream reports no second gap.
+    let beat = stream
+        .next_where(|message| {
+            notification(message) == "notifications/events/heartbeat"
+                || message["params"]["truncated"] == true
+        })
+        .await?;
+    assert_eq!(
+        notification(&beat),
+        "notifications/events/heartbeat",
+        "the gap must not repeat: {beat}"
+    );
+    drop(stream);
+    let mut cursor = beat["params"]["cursor"].clone();
+    for _ in 0..2 {
+        let page = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let page = page.rpc_ok();
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["truncated"], false, "the gap must not repeat");
+        cursor = page["cursor"].clone();
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_poll_gap_with_more_pages_does_not_repeat() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // The lookahead row after the withheld event is on a board whose grant ends next.
+    event_test_write(&h, "other").await?;
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["events"], json!([]));
+    assert_eq!(gap["truncated"], true);
+    let (status, _) = h
+        .rpc(json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut cursor = gap["cursor"].clone();
+    for _ in 0..2 {
+        let page = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let page = page.rpc_ok();
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["truncated"], false, "the gap must not repeat");
+        cursor = page["cursor"].clone();
+    }
+    let next = event_test_write(&h, "granted").await?;
+    let fresh = h.mcp(true, Some(&token), &poll(cursor)).await?;
+    assert_eq!(fresh.rpc_ok()["events"][0]["data"]["cursor"], next);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await.map(|result| result.0) };
+    assert_eq!(write(json!({"method":"update_item","params":{"item":"granted#1","add_dependencies":["hidden#1"]}})).await?, StatusCode::OK);
+    let start = h.board.store().head().await?;
+    assert_eq!(
+        write(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?,
+        StatusCode::OK
+    );
+    let recount = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let duplicate = || -> TestResult {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,
+                    CASE WHEN i=1 THEN json_set(data,'$.item.version','invalid') ELSE data END
+             FROM events,n WHERE seq=?",
+            [recount],
+        )?;
+        Ok(())
+    };
+    duplicate()?;
+    for method in ["events_after", "activity", "item_history"] {
+        let params = if method == "events_after" {
+            json!({"item":"granted#1","after":start,"limit":1})
+        } else {
+            json!({"item":"granted#1","since":start,"limit":1})
+        };
+        let (status, page) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        if method == "events_after" {
+            assert_eq!(
+                page["result"]["has_more"], false,
+                "hidden rows must not extend a page"
+            );
+            assert_eq!(page["result"]["cursor"], json!(start));
+        } else {
+            assert!(
+                page["result"]["next"].is_null(),
+                "hidden rows must not extend {method}"
+            );
+        }
+    }
+    for title in ["First visible edit", "Second visible edit"] {
+        assert_eq!(
+            write(json!({"method":"update_item","params":{"item":"granted#1","title":title}}))
+                .await?,
+            StatusCode::OK
+        );
+        duplicate()?;
+    }
+    let mut invalid_positions = Vec::new();
+    for (method, newest) in [
+        ("events_after", false),
+        ("activity", true),
+        ("item_history", false),
+        ("item_history", true),
+    ] {
+        let mut params = json!({"item":"granted#1","limit":1});
+        let (items, next) = if method == "events_after" {
+            params["after"] = json!(start);
+            ("events", "cursor")
+        } else {
+            params["since"] = json!(start);
+            if method == "item_history" {
+                params["newest_first"] = json!(newest);
+            }
+            ("items", "next")
+        };
+        let (status, first) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(
+            first["result"][items][0]["data"]["item"]["title"],
+            if newest {
+                "Second visible edit"
+            } else {
+                "First visible edit"
+            }
+        );
+        let issued = first["result"][next]
+            .as_str()
+            .ok_or("missing continuation")?;
+        let cursor: board_core::Cursor = if method == "events_after" {
+            assert_eq!(first["result"]["has_more"], true);
+            let (status, _) = h
+                .rpc_as(
+                    true,
+                    Some(&token),
+                    json!({
+                        "method":method,"params":{"after":issued,"boards":["granted"]}
+                    }),
+                )
+                .await?;
+            assert_eq!(
+                status,
+                StatusCode::GONE,
+                "a poll cursor must bind its selectors"
+            );
+            issued.parse()?
+        } else {
+            serde_json::from_str(issued)?
+        };
+        if i64::try_from(cursor.seq.0).is_ok() {
+            invalid_positions.push(method);
+        }
+        params["after"] = first["result"][next].clone();
+        let (status, second) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{method} continuation");
+        assert_eq!(
+            second["result"][items][0]["data"]["item"]["title"],
+            if newest {
+                "First visible edit"
+            } else {
+                "Second visible edit"
+            }
+        );
+        if method == "events_after" {
+            assert_eq!(second["result"]["has_more"], false);
+        } else {
+            assert!(second["result"]["next"].is_null());
+        }
+    }
+    assert!(
+        invalid_positions.is_empty(),
+        "continuations must not reveal scan positions: {invalid_positions:?}"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_loss_of_selected_board_resets_item_stream() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["removed", "deleted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    for (board, mutation, writer_token) in [
+        (
+            "removed",
+            json!({"method":"remove_member","params":{"board":"removed","agent":"event-reader"}}),
+            None,
+        ),
+        (
+            "deleted",
+            json!({"method":"delete_board","params":{"board":"deleted"}}),
+            Some(h.token.as_str()),
+        ),
+    ] {
+        event_test_write(&h, board).await?;
+        let path = format!("/api/v1/events?board={board}&item={board}%231");
+        let response = h.tcp(&path, &auth).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        assert_eq!(
+            h.rpc_as(false, writer_token, mutation).await?.0,
+            StatusCode::OK
+        );
+        assert_event_reset(&mut body).await?;
+        assert_eq!(h.tcp(&path, &auth).await?.status(), StatusCode::NOT_FOUND);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
+    for hosted in [true, false] {
+        let h =
+            Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, hosted).await?;
+        let token = event_test_boards(&h, &["granted", "hidden", "also-granted"]).await?;
+        let start = h.board.store().head().await?.to_string();
+        let hidden = event_test_write(&h, "hidden").await?;
+        let granted = event_test_write(&h, "granted").await?;
+        let bearer = format!("Bearer {token}");
+        let auth = [("Authorization", bearer.as_str())];
+        let expected = if hosted {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        let board_not_found =
+            json!({"code":"not_found","message":"board not found","retryable":false});
+        let item_not_found =
+            json!({"code":"not_found","message":"item not found","retryable":false});
+        for (method, selector, error) in [
+            ("activity", "board", &board_not_found),
+            ("item_history", "item", &item_not_found),
+        ] {
+            for board in ["hidden", "missing"] {
+                if !hosted && board == "missing" {
+                    continue;
+                }
+                let reference = if selector == "board" {
+                    board.to_owned()
+                } else {
+                    format!("{board}#1")
+                };
+                let (status, result) = h
+                    .rpc_as(
+                        true,
+                        Some(&token),
+                        json!({"method":method,"params":{(selector):reference,"since":start}}),
+                    )
+                    .await?;
+                assert_eq!(status, expected);
+                if hosted {
+                    assert_eq!(&result["error"], error);
+                }
+            }
+        }
+        for (query, boards) in [
+            ("board=hidden", json!(["hidden"])),
+            ("board=granted&board=hidden", json!(["granted", "hidden"])),
+            ("board=granted&board=missing", json!(["granted", "missing"])),
+        ] {
+            let expected = if query.contains("missing") {
+                StatusCode::NOT_FOUND
+            } else {
+                expected
+            };
+            let response = h.tcp(&format!("/api/v1/events?{query}"), &auth).await?;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::NOT_FOUND {
+                let result: Value =
+                    serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+                assert_eq!(result["error"], board_not_found);
+            }
+            let (status, result) = h
+                .rpc_as(
+                    true,
+                    Some(&token),
+                    json!({"method":"events_after","params":{"after":start,"boards":boards}}),
+                )
+                .await?;
+            assert_eq!(status, expected);
+            if expected == StatusCode::NOT_FOUND {
+                assert_eq!(result["error"], board_not_found);
+            }
+        }
+        let (status, page) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({"method":"events_after","params":{"after":start,"limit":1}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page["result"]["cursor"],
+            if hosted { &granted } else { &hidden }.as_str()
+        );
+        assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+        if !hosted {
+            assert!(page["result"].get("has_more").is_none());
+        }
+
+        let mut all = h
+            .tcp(&format!("/api/v1/events?after={start}"), &auth)
+            .await?
+            .into_body();
+        let mut selected = h
+            .tcp(
+                &format!("/api/v1/events?after={start}&board=granted&board=also-granted"),
+                &auth,
+            )
+            .await?
+            .into_body();
+        let mut parser = SseParser::new();
+        let mut selected_parser = SseParser::new();
+        if !hosted {
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(hidden.as_str())
+            );
+        }
+        assert_eq!(
+            next_message(&mut all, &mut parser).await?.id.as_deref(),
+            Some(granted.as_str())
+        );
+        assert_eq!(
+            next_message(&mut selected, &mut selected_parser)
+                .await?
+                .id
+                .as_deref(),
+            Some(granted.as_str())
+        );
+        let hidden_live = event_test_write(&h, "hidden").await?;
+        let granted_live = event_test_write(&h, "also-granted").await?;
+        if !hosted {
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(hidden_live.as_str())
+            );
+        }
+        assert_eq!(
+            next_message(&mut all, &mut parser).await?.id.as_deref(),
+            Some(granted_live.as_str())
+        );
+        assert_eq!(
+            next_message(&mut selected, &mut selected_parser)
+                .await?
+                .id
+                .as_deref(),
+            Some(granted_live.as_str())
+        );
+        drop(selected);
+
+        let (status, page) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({"method":"events_after","params":{"after":hidden}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["result"]["events"][0]["cursor"], granted);
+        assert_eq!(
+            page["result"]["events"].as_array().map(Vec::len),
+            Some(if hosted { 2 } else { 3 })
+        );
+        let wait = json!({"item":"granted#1","status":"Backlog","timeout_secs":1});
+        let log = json!({"after":start,"boards":["hidden"]});
+        for (tool, arguments) in [("board_task_wait", wait), ("board_events_after", log)] {
+            let reply = h
+                .mcp(true, Some(&token), &mcp_call(7, tool, &arguments))
+                .await?;
+            if hosted {
+                assert_eq!(reply.tool_error_code(), "not_found", "{tool}");
+            } else {
+                reply.tool_ok();
+            }
+        }
+        let mut inbox = h.tcp("/api/v1/inbox/events", &auth).await?;
+        assert_eq!(inbox.status(), StatusCode::OK);
+        let send = json!({"method":"send_message","params":{"recipients":["event-reader"],"body":"inbox stream"}});
+        let (status, sent) = h.rpc(send).await?;
+        assert_eq!(status, StatusCode::OK);
+        let message = next_message(inbox.body_mut(), &mut SseParser::new()).await?;
+        let event: Value = serde_json::from_str(&message.data)?;
+        assert_eq!(event["data"]["message"]["id"], sent["result"]["ids"][0]);
+        drop(inbox);
+        if hosted {
+            let poll = |cursor: Value| {
+                mcp_events(
+                    1,
+                    "events/poll",
+                    &json!({
+                        "name":"fleet_board.board_event","cursor":cursor,"maxEvents":1
+                    }),
+                )
+            };
+            let start_poll = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+            let (status, _) = h.rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let next = event_test_write(&h, "granted").await?;
+            let first_poll = h
+                .mcp(
+                    true,
+                    Some(&token),
+                    &poll(start_poll.rpc_ok()["cursor"].clone()),
+                )
+                .await?;
+            let filtered = first_poll.rpc_ok();
+            assert_eq!(filtered["events"], json!([]));
+            assert_eq!(filtered["hasMore"], true);
+            assert_eq!(filtered["truncated"], true);
+            let second_poll = h
+                .mcp(true, Some(&token), &poll(filtered["cursor"].clone()))
+                .await?;
+            assert_eq!(second_poll.rpc_ok()["events"][0]["data"]["cursor"], next);
+            let read = |after: &str| json!({"method":"events_after","params":{"after":after,"limit":1,"budgeted":true}});
+            let (status, filtered) = h.rpc_as(true, Some(&token), read(&granted_live)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(filtered["result"]["events"], json!([]));
+            assert_eq!(filtered["result"]["has_more"], true);
+            assert_eq!(filtered["result"]["snapshot_required"], true);
+            let gap = filtered["result"]["cursor"]
+                .as_str()
+                .ok_or("missing filtered cursor")?;
+            assert_ne!(gap, granted_live);
+            let (status, page) = h.rpc_as(true, Some(&token), read(gap)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["result"]["events"][0]["cursor"], next);
+            let (status, end) = h.rpc_as(true, Some(&token), read(&next)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(end["result"]["has_more"], false);
+        }
+        drop(all);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_event_handoff_fails_closed_after_membership_changes() -> TestResult {
+    let (gate, _) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut body = h.tcp("/api/v1/events", &auth).await?.into_body();
+    let (checked, release) = gate.hold_next_row();
+    event_test_write(&h, "granted").await?;
+    tokio::time::timeout(Duration::from_secs(5), checked).await??;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    release
+        .send(())
+        .map_err(|()| "membership check ended before release")?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+
+    assert_eq!(
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":"add_member","params":{"board":"granted","agent":"event-reader"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    event_test_write(&h, "granted").await?;
+    let (checked, release) = gate.hold_next_guard();
+    let read = h.rpc_as(
+        true,
+        Some(&token),
+        json!({"method":"events_after","params":{"after":after,"boards":["granted"]}}),
+    );
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(5), checked).await??;
+        let (status, _) = h.rpc_as(false, None, json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        release
+            .send(())
+            .map_err(|()| "RPC response ended before release")?;
+        TestResult::Ok(())
+    };
+    let (reply, revoked) = tokio::join!(read, revoke);
+    revoked?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["code"], "unavailable");
+    assert_eq!(reply["error"]["retryable"], true);
+    assert!(reply.get("result").is_none());
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_drops_buffered_board_frames_after_membership_changes() -> TestResult {
+    let (gate, queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Events,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let mut held = StreamHold {
+        queued,
+        buffer: String::new(),
+        messages: Vec::new(),
+    };
+    let mut stream = h.open_stream(&token, &json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null})).await?;
+    held.until("notifications/events/active", 1, "stream did not start")
+        .await?;
+    event_test_write(&h, "granted").await?;
+    held.until("notifications/events/event", 1, "no buffered board event")
+        .await?;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    gate.open();
+    assert!(
+        drain(&mut stream)
+            .await?
+            .iter()
+            .all(|message| notification(message) != "notifications/events/event")
+    );
+    h.finish().await
+}
+
+/// A hosted event reply that meets a pending grant end at its last check
+/// reads the credential and the redaction generation after the outcome: a
+/// rollback during which the credential expired or a redaction began does
+/// not let the reply go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_grant_end() -> TestResult
+{
+    for expire in [true, false] {
+        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Off,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
+        let start = h.board.store().head().await?.to_string();
+        event_test_write(&h, "granted").await?;
+        let expires_at = if expire {
+            set_agent_expiry(&h, "event-reader", Some(1_500)).await?
+        } else {
+            0
+        };
+        let handoff = Duration::from_secs(10);
+        let (held, release) = gate.hold_next_credential_read();
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let read = json!({"method":"events_after","params":{"after":start}});
+        let remove =
+            json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+        let removal = async {
+            tokio::time::timeout(handoff, held).await??;
+            TestResult::Ok(h.rpc_as(false, None, remove).await?.0)
+        };
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if expire {
+                until_past(expires_at).await;
+            } else {
+                board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            }
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let (reply, removed, stepped) =
+            tokio::join!(h.rpc_as(true, Some(&token), read), removal, steps);
+        stepped?;
+        assert_eq!(removed?, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, reply) = reply?;
+        let expected = if expire {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(status, expected, "{reply}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A hosted MCP event frame that meets a pending grant end at its last
+/// check waits for the outcome without the credential decision, within one
+/// budget. After one or two rollbacks the frame goes out and the stream is
+/// open; after a commit, a redaction that began during the wait, or a new
+/// decision that ends past the budget, the stream ends. The budget starts
+/// before the frame registers its grant watch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
+    let budget = Duration::from_secs(2);
+    let tuning = board_http::test_support::McpTuning {
+        credential_wait: budget,
+        ..board_http::test_support::McpTuning::default()
+    };
+    let outcomes = [
+        "rollback",
+        "two rollbacks",
+        "past the budget",
+        "registration past the budget",
+        "commit",
+        "redaction",
+    ];
+    for outcome in outcomes {
+        let (gate, queued) = board_http::test_support::EgressGate::new();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::EventsTuned(tuning),
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
+        let params = json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null});
+        let mut stream = h.open_stream(&token, &params).await?;
+        if outcome == "registration past the budget" {
+            registration_past_the_budget(&h, &gate, queued, &mut stream, budget).await?;
+            drop(stream);
+            h.finish().await?;
+            continue;
+        }
+        gate.open();
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        let handoff = Duration::from_secs(10);
+        let (checked, release) = gate.pause_next_decision();
+        let cursor = event_test_write(&h, "granted").await?;
+        tokio::time::timeout(handoff, checked).await??;
+        if outcome != "commit" {
+            board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        }
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let remove =
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let again = (outcome == "two rollbacks" || outcome == "past the budget")
+                .then(|| gate.pause_next_decision());
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if outcome == "redaction" {
+                board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            }
+            writer.send(())?;
+            if let Some((checked, release)) = again {
+                tokio::time::timeout(handoff, checked).await??;
+                if outcome == "past the budget" {
+                    // The frame decides again after the rollback, and holds
+                    // that decision past its budget: the frame ends.
+                    tokio::time::sleep(budget).await;
+                    let _ = release.send(());
+                    return TestResult::Ok(());
+                }
+                // The frame decides again after the first rollback; a second
+                // grant end is pending at that decision and rolls back too.
+                board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+                let (at_hold, writer) =
+                    board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+                let remove = json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+                let second = async {
+                    tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+                    let _ = release.send(());
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    writer.send(())?;
+                    TestResult::Ok(())
+                };
+                let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), second);
+                stepped?;
+                assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+            }
+            TestResult::Ok(())
+        };
+        let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
+        stepped?;
+        let committed = outcome == "commit";
+        let expected = if committed {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(removed?.0, expected);
+        if outcome.contains("rollback") {
+            let event = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(event["params"]["data"]["cursor"], cursor);
+            let cursor = event_test_write(&h, "granted").await?;
+            let fresh = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(fresh["params"]["data"]["cursor"], cursor);
+        } else {
+            assert!(
+                drain(&mut stream)
+                    .await?
+                    .iter()
+                    .all(|message| notification(message) != "notifications/events/event"),
+                "{outcome}"
+            );
+        }
+        drop(stream);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A held frame registers its grant watch while a grant end of another
+/// board waits after a failed commit, so the registration waits for most of
+/// the budget; after the rollback the frame's decision is held for less
+/// than a whole budget but past the end of the first one. The stream ends
+/// with no event.
+async fn registration_past_the_budget(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    queued: tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    stream: &mut SseStream,
+    budget: Duration,
+) -> TestResult {
+    let handoff = Duration::from_secs(10);
+    let mut held = StreamHold {
+        queued,
+        buffer: String::new(),
+        messages: Vec::new(),
+    };
+    held.until("notifications/events/active", 1, "stream did not start")
+        .await?;
+    event_test_write(h, "granted").await?;
+    held.until("notifications/events/event", 1, "no held board event")
+        .await?;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let (at_hold, writer) = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let (checked, release) = gate.pause_next_decision();
+    let remove =
+        json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+    let steps = async {
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+        gate.open();
+        tokio::time::sleep(budget * 3 / 5).await;
+        writer.send(())?;
+        tokio::time::timeout(handoff, checked).await??;
+        tokio::time::sleep(budget / 2).await;
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
+    stepped?;
+    assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+    let left = drain(stream).await?;
+    assert!(
+        left.iter()
+            .all(|message| notification(message) != "notifications/events/event"),
+        "a frame went out past its budget"
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_resume_refuses_revoked_board_before_activation() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let mut params =
+        json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null});
+    let mut stream = h.open_stream(&token, &params).await?;
+    let active = stream
+        .next_where(|m| notification(m) == "notifications/events/active")
+        .await?;
+    drop(stream);
+    params["cursor"] = active["params"]["cursor"].clone();
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+    let first = h
+        .open_stream(&token, &params)
+        .await?
+        .next(Duration::from_secs(5))
+        .await?
+        .ok_or("missing access error")?;
+    assert_eq!(first["error"]["code"], -32602);
+    assert_eq!(first["error"]["data"]["reason"], "not_found");
+    assert_eq!(first["error"]["message"], "board not found");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_idle_wake_skips_membership_queries_for_hidden_events() -> TestResult {
+    for arguments in [json!({}), json!({"boards":["granted"]})] {
+        assert_hosted_mcp_idle_wake(arguments).await?;
+    }
+    Ok(())
+}
+
+async fn assert_hosted_mcp_idle_wake(arguments: Value) -> TestResult {
+    use board_store_sqlite::test_support::{
+        AuthAction, AuthContext, Authorization, Step, on_every_reader, set_query_probe,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let store = h.board.store();
+    let hidden = store.resolve_board(&"hidden".parse()?).await?;
+    let (finished, mut reads_finished) = tokio::sync::mpsc::unbounded_channel();
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| {
+            if step == Step::Commit {
+                let _ = finished.send(());
+            }
+        })),
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    on_every_reader(&h.sqlite, move |conn| {
+        let observed = Arc::clone(&observed);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "board_members",
+                    ..
+                }
+            ) {
+                observed.fetch_add(1, Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({
+                "name":"fleet_board.board_event","arguments":arguments,"cursor":null
+            }),
+        )
+        .await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    // Wait for the initial page and the wake probe to finish their reads.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), reads_finished.recv())
+            .await?
+            .ok_or("wake read did not finish")?;
+    }
+    let before = reads.load(Relaxed);
+    store
+        .update_board(
+            &WriteCtx {
+                actor: board_core::ActorRef::LocalAdmin,
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            hidden,
+            board_core::input::BoardPatch {
+                name: Some("Hidden board".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(stream.next(Duration::from_millis(200)).await.is_err());
+    assert_eq!(
+        reads.load(Relaxed),
+        before,
+        "hidden traffic must not query grants"
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"hidden#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), reads_finished.recv())
+            .await
+            .is_err(),
+        "a recount with an ungranted source must not wake the stream"
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","remove_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_where(|message| {
+            notification(message) == "notifications/events/active"
+                && message["params"]["truncated"] == true
+        }),
+    )
+    .await
+    .map_err(|_| "ordinary partial-scope event did not wake MCP")??;
+    if arguments.get("boards").is_some() {
+        drop(stream);
+        return h.finish().await;
+    }
+    assert_eq!(
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":"add_member","params":{
+                "board":"hidden","agent":"event-reader"
+            }})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let cursor = event_test_write(&h, "hidden").await?;
+    stream
+        .next_where(|message| message["params"]["data"]["cursor"] == cursor)
+        .await?;
+    drop(stream);
+    h.finish().await
+}
+
+/// A query probe that makes each hosted event read stop at its deadline
+/// after its first withheld window, with a query budget of 100 ms.
+fn deadline_stop_probe() -> board_store_sqlite::test_support::Probe {
+    use board_store_sqlite::test_support::Step;
+    use std::cell::Cell;
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+    Arc::new(|step, _| match step {
+        Step::EventScan => {
+            if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                std::thread::sleep(Duration::from_millis(110));
+            }
+        }
+        Step::End => CHECKS.with(|checks| checks.set(0)),
+        _ => {}
+    })
+}
+
+/// Copies the event at `seq` `copies` times to the end of the log.
+fn copy_event(h: &Harness, seq: i64, copies: i64) -> TestResult {
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [copies, seq],
+    )?;
+    Ok(())
+}
+
+type WakeReads = tokio::sync::mpsc::UnboundedReceiver<board_http::test_support::McpWakeRead>;
+
+/// The next read of an `/mcp` wake scan.
+async fn next_wake_read(
+    reads: &mut WakeReads,
+) -> TestResult<board_http::test_support::McpWakeRead> {
+    Ok(tokio::time::timeout(Duration::from_secs(15), reads.recv())
+        .await
+        .map_err(|_| "no wake read")?
+        .ok_or("the wake reads ended")?)
+}
+
+/// Reads the wake reads up to the first that reaches the end of the log
+/// with no row for the caller: that read, and the number of reads before
+/// it that stopped at their deadline. A wake read that finds a row is an
+/// error.
+async fn wake_scan_end(
+    reads: &mut WakeReads,
+) -> TestResult<(board_http::test_support::McpWakeRead, usize)> {
+    use board_http::test_support::McpWakeOutcome;
+    // One bound for the whole wait: a scan that keeps stopping at its
+    // deadline and never reaches the end of the log fails the test.
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let mut stops = 0;
+        loop {
+            let read = reads.recv().await.ok_or("the wake reads ended")?;
+            match read.outcome {
+                McpWakeOutcome::Stopped => stops += 1,
+                McpWakeOutcome::End => return TestResult::Ok((read, stops)),
+                McpWakeOutcome::Found => return Err("a wake read found a withheld row".into()),
+                McpWakeOutcome::Failed => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "the wake scan did not reach the end of the log")?
+}
+
+/// A one-shot pause of a wake scan: the first end hears when a scan waits
+/// at the pause, and the second end lets it go on.
+type WakePause = (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+);
+
+/// `/mcp` settings whose stream heartbeat fires only on `beat`: no
+/// heartbeat ends a wake scan while a test holds it at a pause.
+fn manual_heartbeat_tuning(
+    beat: board_mcp::ManualHeartbeat,
+) -> board_http::test_support::McpTuning {
+    board_http::test_support::McpTuning {
+        stream_timing: board_mcp::StreamTiming {
+            manual_heartbeat: Some(beat),
+            ..board_mcp::StreamTiming::default()
+        },
+        ..board_http::test_support::McpTuning::default()
+    }
+}
+
+/// Fires `beat`, when there is one, and waits until a wake scan waits at
+/// `pause`, a point before its first read. Gives the end that lets the
+/// scan go on. Each read so far is of an earlier scan, and this drops it.
+/// The caller fires a beat only while the stream waits idle in a scan.
+async fn wake_held(
+    pause: WakePause,
+    reads: &mut WakeReads,
+    beat: Option<board_mcp::ManualHeartbeat>,
+) -> TestResult<tokio::sync::oneshot::Sender<()>> {
+    let (paused, release) = pause;
+    if let Some(beat) = beat {
+        beat.beat();
+    }
+    tokio::time::timeout(Duration::from_secs(15), paused)
+        .await
+        .map_err(|_| "the wake scan did not reach its pause")?
+        .map_err(|_| "the wake scan pause was dropped")?;
+    while reads.try_recv().is_ok() {}
+    Ok(release)
+}
+
+/// Fires `beat`, when there is one, waits until a wake scan waits at
+/// `pause`, a point before its first read, runs `during` while it waits,
+/// and gives the first read of that scan.
+async fn held_wake_read(
+    pause: WakePause,
+    reads: &mut WakeReads,
+    beat: Option<board_mcp::ManualHeartbeat>,
+    during: impl Future<Output = TestResult>,
+) -> TestResult<board_http::test_support::McpWakeRead> {
+    let release = wake_held(pause, reads, beat).await?;
+    during.await?;
+    release
+        .send(())
+        .map_err(|()| "the paused wake scan ended")?;
+    next_wake_read(reads).await
+}
+
+/// Pauses the next wake scan inside the stream's log watch, after its
+/// grant snapshot, fires `beat` to start that scan, runs `during` while it
+/// waits, and gives the first read of that scan.
+async fn paused_wake_read(
+    gate: &board_http::test_support::EgressGate,
+    reads: &mut WakeReads,
+    beat: board_mcp::ManualHeartbeat,
+    during: impl Future<Output = TestResult>,
+) -> TestResult<board_http::test_support::McpWakeRead> {
+    held_wake_read(gate.pause_next_wake_scan(), reads, Some(beat), during).await
+}
+
+/// Fires `beat` and waits until a wake scan waits at `pause`, armed with
+/// `pause_next_wake_grants` (before its grant watch and its grant
+/// snapshot), drops each earlier wake read, runs `change` while the scan
+/// waits, and checks the first read of the held scan: it starts at the
+/// stream's cursor and finds a row.
+async fn found_after_grant_change(
+    pause: WakePause,
+    reads: &mut WakeReads,
+    beat: board_mcp::ManualHeartbeat,
+    change: impl Future<Output = TestResult>,
+) -> TestResult {
+    use board_http::test_support::McpWakeOutcome;
+    let first = held_wake_read(pause, reads, Some(beat), change).await?;
+    assert_eq!(
+        (first.from, first.outcome),
+        (first.after, McpWakeOutcome::Found),
+        "the held wake scan did not find the row from the stream's cursor"
+    );
+    Ok(())
+}
+
+/// The next message of `stream` that `keep` accepts. One bound holds for
+/// the whole wait: heartbeats and other messages count against it.
+async fn next_within(
+    stream: &mut SseStream,
+    limit: Duration,
+    keep: impl Fn(&Value) -> bool,
+) -> TestResult<Value> {
+    tokio::time::timeout(limit, stream.next_where(keep))
+        .await
+        .map_err(|_| "the stream did not send the message in time")?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult {
+    // The default heartbeat, and one shorter than the wake's backlog scan.
+    for heartbeat in [None, Some(Duration::from_millis(250))] {
+        assert_idle_stream_settles(heartbeat).await?;
+    }
+    Ok(())
+}
+
+async fn assert_idle_stream_settles(heartbeat: Option<Duration>) -> TestResult {
+    use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
+
+    let mode = heartbeat.map_or(McpMode::Events, |heartbeat| {
+        McpMode::EventsTuned(board_http::test_support::McpTuning {
+            stream_timing: board_mcp::StreamTiming {
+                heartbeat,
+                ..board_mcp::StreamTiming::default()
+            },
+            ..board_http::test_support::McpTuning::default()
+        })
+    });
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let mut reads = gate.watch_wake_reads();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        mode,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(
+                1,
+                "events/poll",
+                &json!({"name":"fleet_board.board_event","arguments":{},"cursor":null}),
+            ),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    event_test_write(&h, "hidden").await?;
+    let hidden = i64::try_from(h.board.store().head().await?.seq.0)?;
+    copy_event(&h, hidden, 4096)?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(&h.sqlite, Some(deadline_stop_probe()));
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({"name":"fleet_board.board_event","arguments":{},"cursor":cursor}),
+        )
+        .await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    // The wake scan crosses the withheld backlog in deadline stops, across
+    // heartbeats, and reaches the end of the log.
+    let settled = wake_scan_end(&mut reads).await;
+    set_query_probe(&h.sqlite, None);
+    let (_, stops) = settled?;
+    assert!(stops > 0, "the wake scan took {stops} deadline stops");
+    let next = event_test_write(&h, "granted").await?;
+    next_within(&mut stream, Duration::from_secs(15), |message| {
+        message["params"]["data"]["cursor"] == next
+    })
+    .await?;
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
+    use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
+
+    let beat = board_mcp::ManualHeartbeat::new();
+    let tuning = manual_heartbeat_tuning(beat);
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let mut reads = gate.watch_wake_reads();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    h.create_fixture_board("sealed").await?;
+    for board in ["granted", "hidden", "sealed"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await.map(|reply| reply.0) };
+    assert_eq!(
+        write(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1","sealed#1"]
+        }}))
+        .await?,
+        StatusCode::OK
+    );
+    let params = |cursor: Value| json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":cursor});
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(1, "events/poll", &params(Value::Null)),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    // A recount from `hidden`, then a long range of recounts from `sealed`.
+    for item in ["hidden#1", "sealed#1"] {
+        assert_eq!(
+            write(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+                .await?,
+            StatusCode::OK
+        );
+    }
+    let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
+    copy_event(&h, sealed, 4096)?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(&h.sqlite, Some(deadline_stop_probe()));
+    let mut stream = h.open_stream(&token, &params(cursor)).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    let settled = wake_scan_end(&mut reads).await;
+    if settled.is_err() {
+        set_query_probe(&h.sqlite, None);
+    }
+    settled?;
+    // The grant commits while the next wake scan waits before its grant
+    // snapshot. The grant makes the first recount readable: the scan
+    // starts again at the stream's cursor and finds it at its first read.
+    set_query_probe(&h.sqlite, None);
+    set_query_budget(
+        &h.sqlite,
+        Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS),
+    );
+    found_after_grant_change(gate.pause_next_wake_grants(), &mut reads, beat, async {
+        assert_eq!(
+            h.rpc_as(
+                false,
+                None,
+                json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}}),
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+        Ok(())
+    })
+    .await?;
+    let recount = next_within(&mut stream, Duration::from_secs(15), |message| {
+        notification(message) == "notifications/events/event"
+    })
+    .await
+    .map_err(|_| "the wake did not see the newly granted recount")?;
+    assert_eq!(recount["params"]["data"]["kind"], "item_updated");
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResult {
+    use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
+
+    let beat = board_mcp::ManualHeartbeat::new();
+    let tuning = manual_heartbeat_tuning(beat);
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let mut reads = gate.watch_wake_reads();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    h.create_fixture_board("sealed").await?;
+    for board in ["granted", "hidden", "sealed"] {
+        event_test_write(&h, board).await?;
+    }
+    let member = |method: &str| {
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":method,"params":{"board":"hidden","agent":"event-reader"}}),
+        )
+    };
+    assert_eq!(member("add_member").await?.0, StatusCode::OK);
+    let write = |params| async { h.rpc(params).await.map(|reply| reply.0) };
+    assert_eq!(
+        write(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1","sealed#1"]
+        }}))
+        .await?,
+        StatusCode::OK
+    );
+    let params = |cursor: Value| json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":cursor});
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(1, "events/poll", &params(Value::Null)),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    assert_eq!(
+        write(json!({"method":"move_item","params":{"item":"sealed#1","to":{"status":"Done"}}}))
+            .await?,
+        StatusCode::OK
+    );
+    let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
+    copy_event(&h, sealed, 4096)?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(&h.sqlite, Some(deadline_stop_probe()));
+    // The pause is armed before the stream opens: the stream's first wake
+    // scan pauses after its grant snapshot. During the pause the grant
+    // ends, the recount from `hidden` commits, and more withheld recounts
+    // follow it.
+    let pause = gate.pause_next_wake_scan();
+    let mut stream = h.open_stream(&token, &params(cursor)).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    let first =
+        held_wake_read(pause, &mut reads, None, async {
+            assert_eq!(member("remove_member").await?.0, StatusCode::OK);
+            assert_eq!(
+            write(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+                .await?,
+            StatusCode::OK
+        );
+            copy_event(&h, sealed, 2048)
+        })
+        .await;
+    let settled = match first {
+        // The first read of the paused scan is a read of the stream's log
+        // watch at the stream's cursor.
+        Ok(first) if first.from == first.after => wake_scan_end(&mut reads).await.map(|_| ()),
+        Ok(first) => {
+            Err(format!("the first wake read is not at the stream's cursor: {first:?}").into())
+        }
+        Err(error) => Err(error),
+    };
+    if settled.is_err() {
+        set_query_probe(&h.sqlite, None);
+    }
+    settled?;
+    // The same grants again. The beat starts the next wake scan, which
+    // reads the recount.
+    assert_eq!(member("add_member").await?.0, StatusCode::OK);
+    beat.beat();
+    let recount = next_within(&mut stream, Duration::from_secs(20), |message| {
+        notification(message) == "notifications/events/event"
+    })
+    .await;
+    set_query_probe(&h.sqlite, None);
+    let recount = recount.map_err(|_| "the wake did not see the regranted recount")?;
+    assert_eq!(recount["params"]["data"]["kind"], "item_updated");
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wake_scan_keeps_the_head_after_the_end_of_the_log() -> TestResult {
+    use board_http::test_support::McpWakeOutcome;
+    use board_store_sqlite::test_support::{
+        Step, evict_scan_continuations, scan_continuations, set_query_budget, set_query_probe,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    let beat = board_mcp::ManualHeartbeat::new();
+    let tuning = manual_heartbeat_tuning(beat);
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let mut reads = gate.watch_wake_reads();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    h.create_fixture_board("sealed").await?;
+    for board in ["granted", "hidden", "hidden", "sealed"] {
+        event_test_write(&h, board).await?;
+    }
+    let member = |method: &str| {
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":method,"params":{"board":"hidden","agent":"event-reader"}}),
+        )
+    };
+    let write = |params| async { h.rpc(params).await.map(|reply| reply.0) };
+    assert_eq!(
+        write(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1","hidden#2","sealed#1"]
+        }}))
+        .await?,
+        StatusCode::OK
+    );
+    let params = |cursor: Value| json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":cursor});
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(1, "events/poll", &params(Value::Null)),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    // A recount from `hidden`, then a long withheld range of recounts from
+    // `sealed`.
+    for item in ["hidden#1", "sealed#1"] {
+        assert_eq!(
+            write(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+                .await?,
+            StatusCode::OK
+        );
+    }
+    let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
+    copy_event(&h, sealed, 4096)?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(&h.sqlite, Some(deadline_stop_probe()));
+    let mut stream = h.open_stream(&token, &params(cursor)).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    let examined = Arc::new(AtomicUsize::new(0));
+    let counted: board_store_sqlite::test_support::Probe = Arc::new({
+        let examined = Arc::clone(&examined);
+        move |step, _| {
+            if step == Step::EventScan {
+                examined.fetch_add(1, SeqCst);
+            }
+        }
+    });
+    let checked = async {
+        // The wake scan crosses the withheld range in deadline stops and
+        // reaches the end of the log.
+        let (end, stops) = wake_scan_end(&mut reads).await?;
+        assert!(stops > 0, "the wake scan took {stops} deadline stops");
+        let head = h.board.store().head().await?;
+        // No scan runs until the next beat: the store's probe and budget
+        // change before that scan.
+        set_query_probe(&h.sqlite, Some(Arc::clone(&counted)));
+        set_query_budget(
+            &h.sqlite,
+            Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS),
+        );
+        evict_scan_continuations(&h.sqlite);
+        examined.store(0, SeqCst);
+        // The beat starts the next wake scan. It starts at the head that the
+        // last scan read before its first read, reads that head again, and
+        // pauses before its first read. During the pause an event commits
+        // on `hidden`. A visible event wakes the stream and moves its
+        // cursor, so the event is on a board that the caller cannot read.
+        let mut appended = None;
+        let next = held_wake_read(
+            gate.pause_next_wake_after_head(),
+            &mut reads,
+            Some(beat),
+            async {
+                event_test_write(&h, "hidden").await?;
+                appended = Some(h.board.store().head().await?);
+                Ok(())
+            },
+        )
+        .await?;
+        let appended = appended.ok_or("no head after the append")?;
+        assert!(head.seq < appended.seq);
+        assert_eq!((next.after, next.from, next.outcome), (end.after, head, McpWakeOutcome::End));
+        let examined = examined.load(SeqCst);
+        assert!(examined < 8, "the wake scan examined {examined} withheld rows again");
+        assert_eq!(scan_continuations(&h.sqlite), 0);
+        // The scan keeps the head that it read before the append: the next
+        // scan starts there, before the appended event, and reads it.
+        let mut grants_pause = None;
+        let next = paused_wake_read(&gate, &mut reads, beat, async {
+            grants_pause = Some(gate.pause_next_wake_grants());
+            Ok(())
+        })
+        .await?;
+        assert_eq!((next.after, next.from, next.outcome), (end.after, head, McpWakeOutcome::End));
+
+        // A new grant commits while the next wake scan waits before its
+        // grant snapshot: that scan starts at the stream's cursor and finds
+        // the recount that the grant makes readable.
+        let pause = grants_pause.take().ok_or("the grant pause is not armed")?;
+        found_after_grant_change(pause, &mut reads, beat, async {
+            assert_eq!(member("add_member").await?.0, StatusCode::OK);
+            Ok(())
+        })
+        .await?;
+        let recount = next_within(&mut stream, Duration::from_secs(15), |message| {
+            notification(message) == "notifications/events/event"
+        })
+        .await?;
+        assert_eq!(recount["params"]["data"]["kind"], "item_updated");
+        let (end, _) = wake_scan_end(&mut reads).await?;
+        let head = h.board.store().head().await?;
+
+        // A revoke and a regrant: the next scan starts at the head that the
+        // last scan kept, and pauses after its grant snapshot. During the
+        // pause the grant ends and a recount from `hidden` commits, and the
+        // pause of the next scan before its grant snapshot is armed. The
+        // scan reaches the end of the log and keeps the head with the ended
+        // grant's watch.
+        let paused = paused_wake_read(&gate, &mut reads, beat, async {
+            assert_eq!(member("remove_member").await?.0, StatusCode::OK);
+            assert_eq!(
+                write(json!({"method":"move_item","params":{"item":"hidden#2","to":{"status":"Done"}}}))
+                    .await?,
+                StatusCode::OK
+            );
+            grants_pause = Some(gate.pause_next_wake_grants());
+            Ok(())
+        })
+        .await?;
+        assert_eq!(
+            (paused.after, paused.from, paused.outcome),
+            (end.after, head, McpWakeOutcome::End)
+        );
+        // The regrant commits while the next scan waits before its grant
+        // watch and its grant snapshot: no scan runs with the smaller grant
+        // set, and the next grant snapshot is the same as the paused
+        // scan's. Only the ended grant makes that scan start at the
+        // stream's cursor.
+        let pause = grants_pause.take().ok_or("the grant pause is not armed")?;
+        found_after_grant_change(pause, &mut reads, beat, async {
+            assert_eq!(member("add_member").await?.0, StatusCode::OK);
+            Ok(())
+        })
+        .await?;
+        let recount = next_within(&mut stream, Duration::from_secs(15), |message| {
+            notification(message) == "notifications/events/event"
+        })
+        .await?;
+        assert_eq!(recount["params"]["data"]["kind"], "item_updated");
+
+        // A readable event that commits after a scan's head read: the scan
+        // starts at the kept head, finds the event at its first read, and
+        // the stream sends it.
+        let (end, _) = wake_scan_end(&mut reads).await?;
+        let head = h.board.store().head().await?;
+        let mut written = None;
+        let first = held_wake_read(
+            gate.pause_next_wake_after_head(),
+            &mut reads,
+            Some(beat),
+            async {
+                written = Some(event_test_write(&h, "granted").await?);
+                Ok(())
+            },
+        )
+        .await?;
+        assert_eq!(
+            (first.after, first.from, first.outcome),
+            (end.after, head, McpWakeOutcome::Found)
+        );
+        let written = written.ok_or("no cursor for the readable event")?;
+        next_within(&mut stream, Duration::from_secs(15), |message| {
+            message["params"]["data"]["cursor"] == written
+        })
+        .await?;
+        TestResult::Ok(())
+    }
+    .await;
+    set_query_probe(&h.sqlite, None);
+    checked?;
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_sse_limit_is_shared_and_released_on_disconnect() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut streams = Vec::new();
+    for i in 0..16 {
+        let path = if i % 2 == 0 {
+            "/api/v1/events"
+        } else {
+            "/api/v1/inbox/events"
+        };
+        let stream = h.tcp(path, &auth).await?;
+        assert_eq!(stream.status(), StatusCode::OK);
+        streams.push(stream);
+    }
+    assert_eq!(
+        h.tcp("/api/v1/events?board=missing", &auth).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(streams.pop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = h.tcp("/api/v1/events?board=missing", &auth).await?.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok::<(), Box<dyn Error + Send + Sync>>(());
+            }
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::OK
+    );
+    drop(streams);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult {
+    for referenced in [false, true] {
+        let (gate, queued) = board_http::test_support::EgressGate::new();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Events,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
+        event_test_write(&h, "granted").await?;
+        event_test_write(&h, "other").await?;
+        if referenced {
+            let (status, _) = h
+                .rpc(
+                    json!({"method":"mark_duplicate","params":{"item":"granted#1","of":"other#1"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let mut held = StreamHold {
+            queued,
+            buffer: String::new(),
+            messages: Vec::new(),
+        };
+        let mut stream = h.open_stream(&token, &json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null})).await?;
+        gate.open();
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        let (checked, release) = gate.pause_next_decision();
+        let (status, updated) = h
+            .rpc(json!({"method":"update_item","params":{"item":"granted#1","title":"Buffered update"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = &updated["result"]["cursor"];
+        held.until("notifications/events/event", 1, "no buffered board event")
+            .await?;
+        let buffered = held
+            .messages
+            .iter()
+            .find(|message| notification(message) == "notifications/events/event")
+            .ok_or("no buffered board event")?;
+        let envelope = &buffered["params"]["data"];
+        assert_eq!(&envelope["cursor"], cursor);
+        assert_eq!(
+            envelope["data"]["item"].get("duplicate_of").is_some(),
+            referenced
+        );
+        tokio::time::timeout(Duration::from_secs(5), checked).await??;
+        let (status, _) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        release.send(()).map_err(|()| "frame was not held")?;
+        if referenced {
+            assert!(stream.next(Duration::from_secs(5)).await?.is_none());
+        } else {
+            let buffered = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(&buffered["params"]["data"]["cursor"], cursor);
+            let cursor = event_test_write(&h, "granted").await?;
+            let fresh = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(fresh["params"]["data"]["cursor"], cursor);
+        }
+        drop(stream);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_recheck_queued_events_and_revocation() -> TestResult {
+    let (gate, mut queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["removed", "retained"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut body = h.tcp("/api/v1/events", &auth).await?.into_body();
+    let cursor = event_test_write(&h, "removed").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = queued.recv().await {
+            if String::from_utf8_lossy(&chunk).contains(&cursor) {
+                return Ok(());
+            }
+        }
+        Err("egress gate closed")
+    })
+    .await??;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"removed","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let ungranted = event_test_write(&h, "removed").await?;
+    let retained = event_test_write(&h, "retained").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = queued.recv().await {
+            let text = String::from_utf8_lossy(&chunk);
+            assert!(!text.contains(&ungranted));
+            if text.contains(&retained) {
+                return Ok(());
+            }
+        }
+        Err("egress gate closed")
+    })
+    .await??;
+    gate.open();
+    assert_eq!(
+        next_message(&mut body, &mut SseParser::new())
+            .await?
+            .id
+            .as_deref(),
+        Some(retained.as_str())
+    );
+    assert_eq!(
+        h.tcp("/api/v1/events?board=removed", &auth).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    h.fixture_membership("add_member", "removed", "event-reader")
+        .await?;
+    let granted = event_test_write(&h, "removed").await?;
+    let mut parser = SseParser::new();
+    assert_eq!(
+        next_message(&mut body, &mut parser).await?.event.as_deref(),
+        Some("member_joined")
+    );
+    assert_eq!(
+        next_message(&mut body, &mut parser).await?.id.as_deref(),
+        Some(granted.as_str())
+    );
+
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"disable_agent","params":{"agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "retained").await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
     h.finish().await
 }
 
@@ -1592,6 +5771,7 @@ async fn presence_frames_are_global_ephemeral_and_share_streams_across_listeners
             last_seen_at: None,
             delivery_channels: Vec::new(),
             delivery: None,
+            delivery_prefs: board_core::DeliveryPrefs::default(),
         };
         let (guard, _receiver) = h.board.presence_stream(&agent, Timestamp::now());
         drop(guard);
@@ -1610,6 +5790,7 @@ async fn presence_frames_are_global_ephemeral_and_share_streams_across_listeners
         last_seen_at: None,
         delivery_channels: Vec::new(),
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     };
     let (post_lag_guard, _receiver) = h.board.presence_stream(&post_lag_agent, Timestamp::now());
     let post_lag_id = post_lag_agent.id.to_string();
@@ -1776,6 +5957,11 @@ async fn remaining_dispatch_methods_preserve_wire_shapes() -> TestResult {
     for (method, params, field) in [
         ("get_item", json!({"item":"ops#1"}), "item"),
         (
+            "resolve_items",
+            json!({"refs":["ops#1","ops#99","not a ref","ops#1"]}),
+            "items",
+        ),
+        (
             "list_items",
             json!({"kind":"task","board":"ops","unowned":true,"limit":1}),
             "items",
@@ -1795,7 +5981,33 @@ async fn remaining_dispatch_methods_preserve_wire_shapes() -> TestResult {
         if method == "item_history" {
             assert!(value["result"]["items"][0]["kind"].is_string());
         }
+        if method == "resolve_items" {
+            // Only the live item, once; the rest is left out with no reason.
+            let items = value["result"]["items"].as_array().ok_or("items")?;
+            assert_eq!(items.len(), 1, "{value}");
+            assert_eq!(items[0]["ref"], "ops#1");
+            assert_eq!(items[0]["item"]["board_slug"], "ops");
+            assert_eq!(items[0]["item"]["title"], "updated");
+        }
     }
+    // `resolve_items` takes 1 to 100 refs.
+    for refs in [Vec::new(), vec!["ops#1".to_owned(); 101]] {
+        let (status, value) = h
+            .rpc(json!({"method":"resolve_items","params":{"refs":refs}}))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request", "{value}");
+    }
+    // Over TCP, `resolve_items` needs a token, as every method does.
+    let (status, value) = h
+        .rpc_as(
+            true,
+            None,
+            json!({"method":"resolve_items","params":{"refs":["ops#1"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+    assert_eq!(value["error"]["code"], "unauthorized", "{value}");
     for (method, params) in [
         (
             "delete_status",
@@ -1929,11 +6141,13 @@ async fn event_id_filters_replay_deletions_after_the_entities_are_gone() -> Test
         1
     );
     assert_eq!(events["result"]["events"][0]["kind"], "item_deleted");
-    let board_path = format!("/api/v1/events?board={board_id}&after={deletion_cursor}");
-    let response = h.uds(get(&board_path)?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let message = next_message(&mut response.into_body(), &mut SseParser::new()).await?;
-    assert_eq!(message.event.as_deref(), Some("board_deleted"));
+    for selector in [format!("&board={board_id}"), String::new()] {
+        let path = format!("/api/v1/events?after={deletion_cursor}{selector}");
+        let response = h.uds(get(&path)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let message = next_message(&mut response.into_body(), &mut SseParser::new()).await?;
+        assert_eq!(message.event.as_deref(), Some("board_deleted"));
+    }
     let (status, events) = h
         .rpc(
             json!({"method":"events_after","params":{"after":deletion_cursor,"boards":[board_id]}}),
@@ -2029,12 +6243,97 @@ async fn unknown_enum_values_in_requests_are_refused() -> TestResult {
 }
 
 impl Harness {
+    async fn fixture_ok(&self, token: Option<&str>, request: Value) -> TestResult<Value> {
+        let (status, reply) = match token {
+            Some(token) => self.rpc_as(true, Some(token), request).await?,
+            None => self.rpc(request).await?,
+        };
+        assert_eq!(status, StatusCode::OK);
+        Ok(reply)
+    }
+
+    async fn fixture_admin(&self, request: Value) -> TestResult<Value> {
+        let (status, reply) = self.rpc_as(false, None, request).await?;
+        assert_eq!(status, StatusCode::OK);
+        Ok(reply)
+    }
+
+    async fn fixture_agent(&self, name: &str) -> TestResult<(String, String)> {
+        let request = json!({"method":"register_agent","params":{"name":name}});
+        let reply = self.fixture_admin(request).await?;
+        let field = |value: &Value| {
+            value
+                .as_str()
+                .map(str::to_owned)
+                .ok_or("missing agent field")
+        };
+        Ok((
+            field(&reply["result"]["agent"]["id"])?,
+            field(&reply["result"]["token"])?,
+        ))
+    }
+
+    async fn fixture_membership(&self, method: &str, board: &str, agent: &str) -> TestResult {
+        self.fixture_admin(json!({"method":method,"params":{"board":board,"agent":agent}}))
+            .await?;
+        Ok(())
+    }
+
+    async fn create_fixture_board(&self, slug: &str) -> TestResult<Value> {
+        let mut request = json!({"method":"create_board","params":{"slug":slug}});
+        if !self.board.store().admin_grants_only() {
+            return self.fixture_ok(None, request).await;
+        }
+        let creator = self
+            .board
+            .store()
+            .get_agent(&"test-agent".parse()?)
+            .await?
+            .id;
+        request["meta"] = json!({"on_behalf_of":creator});
+        self.fixture_admin(request).await
+    }
+
+    async fn fixture_upload(
+        &self,
+        token: &str,
+        item: &str,
+        name: &str,
+    ) -> TestResult<Response<Incoming>> {
+        let mut request = upload_request(
+            item,
+            name,
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?;
+        request
+            .headers_mut()
+            .insert("Host", self.address.to_string().parse()?);
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        send(TcpStream::connect(self.address).await?, request).await
+    }
+
     async fn rpc_as(
         &self,
         tcp: bool,
         token: Option<&str>,
         value: Value,
     ) -> TestResult<(StatusCode, Value)> {
+        let response = self.rpc_response(tcp, token, value).await?;
+        let status = response.status();
+        let value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        Ok((status, value))
+    }
+
+    async fn rpc_response(
+        &self,
+        tcp: bool,
+        token: Option<&str>,
+        value: Value,
+    ) -> TestResult<Response<Incoming>> {
         let mut builder = Request::builder()
             .method("POST")
             .uri("/api/v1/rpc")
@@ -2051,14 +6350,30 @@ impl Harness {
             builder = builder.header("Authorization", format!("Bearer {token}"));
         }
         let request = builder.body(Full::new(Bytes::from(serde_json::to_vec(&value)?)))?;
-        let response = if tcp {
-            send(TcpStream::connect(self.address).await?, request).await?
+        if tcp {
+            send(TcpStream::connect(self.address).await?, request).await
         } else {
-            send(UnixStream::connect(&self.socket).await?, request).await?
-        };
-        let status = response.status();
-        let value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
-        Ok((status, value))
+            send(UnixStream::connect(&self.socket).await?, request).await
+        }
+    }
+
+    async fn expect_rpc(
+        &self,
+        token: Option<&str>,
+        expected: StatusCode,
+        method: &str,
+        params: Value,
+    ) -> TestResult<Value> {
+        let request = json!({"method":method,"params":params});
+        let (status, reply) = self.rpc_as(token.is_some(), token, request).await?;
+        assert_eq!(status, expected, "{method}");
+        Ok(reply)
+    }
+
+    async fn fixture_rpc(&self, method: &str, params: Value) -> TestResult<Value> {
+        let (status, reply) = self.rpc(json!({"method":method,"params":params})).await?;
+        assert_eq!(status, StatusCode::OK, "{method}");
+        Ok(reply)
     }
 }
 
@@ -2115,6 +6430,5658 @@ async fn delivery_report_is_local_administrator_only() -> TestResult {
     assert_eq!(status, StatusCode::OK, "delivery_report failed");
     assert_eq!(result["result"]["acted_window_secs"], 600);
     h.finish().await
+}
+
+fn fixture_id(reply: &Value, kind: &str) -> TestResult<String> {
+    Ok(reply["result"][kind]["id"]
+        .as_str()
+        .ok_or("missing fixture id")?
+        .to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_direct_agent_reads_and_comments_follow_membership() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (agent, token) = h.fixture_agent("direct-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
+    let run = |request| h.rpc_as(true, Some(token), request);
+    let ok = |request| h.fixture_ok(Some(token), request);
+    let membership = |method, board| h.fixture_membership(method, board, agent);
+
+    let mut boards = Vec::new();
+    for slug in ["a-ungranted", "z-granted"] {
+        let board = h.create_fixture_board(slug).await?;
+        let board_id = fixture_id(&board, "board")?;
+        let item = h.fixture_ok(None, json!({"method":"create_item","params":{"kind":"task","board":slug,"title":"Test item"}})).await?;
+        let item_id = fixture_id(&item, "item")?;
+        boards.push((slug, board_id, item_id));
+    }
+    let granted_board = boards[1].1.as_str();
+    membership("add_member", "z-granted").await?;
+
+    for request in [
+        json!({"method":"create_board","params":{"slug":"agent-created"}}),
+        json!({"method":"leave_board","params":{"board":"z-granted"}}),
+    ] {
+        let (status, denied) = run(request).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["error"]["code"], "forbidden");
+    }
+    assert!(matches!(
+        h.board
+            .store()
+            .resolve_board(&"agent-created".parse()?)
+            .await,
+        Err(board_store::StoreError::NotFound { .. })
+    ));
+
+    for member in [Value::Null, json!(false), json!(true)] {
+        let listed = ok(json!({
+            "method":"list_boards","params":{"limit":1,"member":member}
+        }))
+        .await?;
+        assert_eq!(listed["result"]["items"].as_array().map(Vec::len), Some(1));
+        assert_eq!(listed["result"]["items"][0]["id"], granted_board);
+        assert!(listed["result"]["next"].is_null());
+    }
+
+    let write =
+        |item: &str| json!({"method":"add_comment","params":{"item":item,"body":"Member comment"}});
+    let mut spoofed = write("z-granted#1");
+    spoofed["meta"] = json!({"on_behalf_of":agent});
+    let (status, _) = run(spoofed).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let mut keyed_comment = write("z-granted#1");
+    keyed_comment["meta"] = json!({"idempotency_key":"direct-comment"});
+    let added = ok(keyed_comment.clone()).await?;
+    assert_eq!(added["result"]["comment"]["author"]["id"], agent);
+    let replay = ok(keyed_comment.clone()).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    let (_, hidden) = h.rpc(json!({"method":"add_comment","params":{"item":"a-ungranted#1","body":"A private thread"}})).await?;
+    let hidden = &hidden["result"]["comment"]["id"];
+    assert!(hidden.is_string());
+    let absent = json!(board_core::CommentId::new());
+    for (mut request, field) in [
+        (
+            json!({"method":"add_comment","params":{"item":"z-granted#1","body":"Reply"}}),
+            "reply_to",
+        ),
+        (
+            json!({"method":"resolve_thread","params":{"root":added["result"]["comment"]["id"]}}),
+            "answer",
+        ),
+    ] {
+        request["params"][field] = hidden.clone();
+        let denied = run(request.clone()).await?;
+        assert_eq!(denied.0, StatusCode::NOT_FOUND);
+        request["params"][field] = absent.clone();
+        assert_eq!(denied, run(request).await?);
+    }
+
+    let reads = |board: &str, item: &str| {
+        [
+            json!({"method":"get_board","params":{"board":board}}),
+            json!({"method":"get_item","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item,"newest_first":true}}),
+        ]
+    };
+    for (index, request) in reads("z-granted", "z-granted#1").into_iter().enumerate() {
+        let result = ok(request).await?;
+        match index {
+            0 => assert_eq!(result["result"]["board"]["id"], granted_board),
+            1 => assert_eq!(result["result"]["item"]["title"], "Test item"),
+            _ => {
+                let comments = result["result"]["items"]
+                    .as_array()
+                    .ok_or("missing comments")?;
+                assert_eq!(comments.len(), 1);
+                assert_eq!(comments[0]["id"], added["result"]["comment"]["id"]);
+                assert_eq!(comments[0]["author"]["id"], agent);
+                assert_eq!(comments[0]["body"], "Member comment");
+            }
+        }
+    }
+
+    let mut missing = Vec::new();
+    for (request, message) in reads("missing-board", "missing-board#1").into_iter().zip([
+        "board not found",
+        "item not found",
+        "item not found",
+        "item not found",
+    ]) {
+        let (status, response) = run(request).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(
+            response["error"],
+            json!({"code":"not_found","message":message,"retryable":false})
+        );
+        missing.push(response);
+    }
+    let mut invalid_page = None;
+    for item in ["missing-board#1", "a-ungranted#1"] {
+        let (status, response) =
+            run(json!({"method":"list_comments","params":{"item":item,"limit":0}})).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        if let Some(expected) = &invalid_page {
+            assert_eq!(&response, expected);
+        } else {
+            invalid_page = Some(response);
+        }
+    }
+    for (slug, board_id, item_id) in &boards {
+        let slug = *slug;
+        if slug == "z-granted" {
+            membership("remove_member", slug).await?;
+            let (status, replay) = run(keyed_comment.clone()).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(replay, missing[1]);
+            let mut changed = keyed_comment.clone();
+            changed["params"]["body"] = json!("Changed body");
+            assert_eq!(
+                run(changed).await?,
+                (StatusCode::NOT_FOUND, missing[1].clone())
+            );
+            let page = h
+                .fixture_ok(
+                    None,
+                    json!({"method":"list_comments","params":{"item":item_id}}),
+                )
+                .await?;
+            assert_eq!(page["result"]["items"].as_array().map(Vec::len), Some(1));
+        }
+        let (status, denied) = run(json!({"method":"join_board","params":{"board":slug}})).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(denied["error"]["code"], "forbidden");
+        let numbered_item = format!("{slug}#1");
+        for requests in [
+            reads(slug, &numbered_item),
+            reads(board_id, item_id),
+            reads(slug, &format!("{slug}#{}", u64::MAX)),
+        ] {
+            for (request, expected) in requests.into_iter().zip(&missing) {
+                let (status, denied) = run(request).await?;
+                assert_eq!(status, StatusCode::NOT_FOUND);
+                assert_eq!(&denied, expected);
+                assert!(!denied.to_string().contains(board_id.as_str()));
+            }
+        }
+        let (status, denied) = run(write(&numbered_item)).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(denied, missing[1]);
+    }
+    let listed = ok(json!({"method":"list_boards","params":{}})).await?;
+    assert_eq!(listed["result"]["items"], json!([]));
+
+    h.fixture_ok(
+        None,
+        json!({"method":"delete_board","params":{"board":"z-granted"}}),
+    )
+    .await?;
+    for board in ["z-granted", granted_board] {
+        let (status, _) = run(json!({"method":"get_board","params":{"board":board}})).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    h.fixture_admin(json!({"method":"disable_agent","params":{"agent":agent}}))
+        .await?;
+    for request in reads("a-ungranted", "a-ungranted#1")
+        .into_iter()
+        .chain([write("a-ungranted#1")])
+    {
+        let (status, _) = run(request).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subscriber_membership_grants_require_admin_only_in_hosted_mode() -> TestResult {
+    for hosted in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
+        h.create_fixture_board("subscribers").await?;
+        h.fixture_ok(None, json!({"method":"create_item","params":{"kind":"task","board":"subscribers","title":"Task"}})).await?;
+        let (target, token) = h.fixture_agent("prospective-subscriber").await?;
+        let (target, token) = (target.as_str(), token.as_str());
+        h.fixture_admin(json!({"method":"register_agent","params":{"name":"board-admin"}}))
+            .await?;
+        h.fixture_admin(json!({"method":"add_member","params":{"board":"subscribers","agent":"board-admin","role":"admin"}})).await?;
+        h.fixture_admin(json!({"method":"add_member","params":{"board":"subscribers","agent":"test-agent","role":"member"}})).await?;
+        let subscribe =
+            json!({"method":"add_subscribers","params":{"item":"subscribers#1","agents":[target]}});
+        let (status, result) = h.rpc_as(true, Some(&h.token), subscribe.clone()).await?;
+        if hosted {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(result["error"]["details"]["reason"], "admin_required");
+            for request in [
+                json!({"method":"set_owner","params":{"item":"subscribers#1","owner":target}}),
+                json!({"method":"create_item","params":{"kind":"task","board":"subscribers","title":"New task","subscribers":[target]}}),
+                json!({"method":"set_waiting","params":{"item":"subscribers#1","agent":target,"question":"Any update?"}}),
+                json!({"method":"add_comment","params":{"item":"subscribers#1","body":format!("cc @{}", "prospective-subscriber")}}),
+            ] {
+                let method = request["method"].clone();
+                let (status, result) = h.rpc_as(true, Some(&h.token), request).await?;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+                assert_eq!(
+                    result["error"]["details"]["reason"], "admin_required",
+                    "{method}"
+                );
+            }
+            let (status, _) = h
+                .rpc_as(
+                    true,
+                    Some(token),
+                    json!({"method":"get_board","params":{"board":"subscribers"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            h.fixture_membership("add_member", "subscribers", target)
+                .await?;
+            h.fixture_ok(Some(&h.token), subscribe).await?;
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            h.fixture_ok(Some(token), json!({"method":"add_comment","params":{"item":"subscribers#1","body":"Already enrolled"}})).await?;
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_moved_item_aliases_require_membership_of_both_boards() -> TestResult {
+    let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    for slug in ["move-source", "move-target"] {
+        h.create_fixture_board(slug).await?;
+    }
+    let created = h.fixture_ok(None, json!({"method":"create_item","params":{"kind":"task","board":"move-source","title":"Moved item","key":"moved"}})).await?;
+    let item = fixture_id(&created, "item")?;
+    let item = item.as_str();
+    h.fixture_ok(
+        None,
+        json!({"method":"move_item_board","params":{"item":item,"to_board":"move-target"}}),
+    )
+    .await?;
+
+    let (agent, token) = h.fixture_agent("alias-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
+    let run = |request| h.rpc_as(true, Some(token), request);
+    let ok = |request| h.fixture_ok(Some(token), request);
+    let grant = |board: &str| json!({"method":"add_member","params":{"board":board,"agent":agent}});
+    h.fixture_admin(grant("move-target")).await?;
+
+    let reads = |item: &str| {
+        [
+            json!({"method":"get_item","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item}}),
+            json!({"method":"list_comments","params":{"item":item,"newest_first":true}}),
+            json!({"method":"list_items","params":{"board":"move-target","kind":"task","parent":item}}),
+        ]
+    };
+    for request in reads(item) {
+        ok(request).await?;
+    }
+    let comment =
+        |item: &str| json!({"method":"add_comment","params":{"item":item,"body":"Denied comment"}});
+    for alias in ["move-source#1", "move-source/moved"] {
+        for (restricted, absent) in reads(alias).into_iter().chain([comment(alias)]).zip(
+            reads("move-source/absent")
+                .into_iter()
+                .chain([comment("move-source/absent")]),
+        ) {
+            let denied = run(restricted).await?;
+            let missing = run(absent).await?;
+            assert_eq!(denied.0, StatusCode::NOT_FOUND);
+            assert_eq!(denied, missing);
+        }
+        for reference in [alias, "move-source/absent"] {
+            let filter = format!("parent:{reference}");
+            for request in [
+                json!({"method":"query_items","params":{"all_boards":true,"kind":"task","filter":filter}}),
+                json!({"method":"facet_counts","params":{"all_boards":true,"kind":"task","filter":filter,"property":"board"}}),
+            ] {
+                let (status, reply) = h.rpc_as(true, Some(token), request).await?;
+                assert_eq!(status, StatusCode::BAD_REQUEST);
+                assert_eq!(
+                    reply["error"]["details"],
+                    json!({"field":"parent","value":reference})
+                );
+            }
+        }
+    }
+    let page = ok(json!({"method":"list_comments","params":{"item":item}})).await?;
+    assert_eq!(page["result"]["items"], json!([]));
+    h.fixture_admin(grant("move-source")).await?;
+    for alias in ["move-source#1", "move-source/moved"] {
+        for request in reads(alias) {
+            ok(request).await?;
+        }
+    }
+
+    let revoke = |board: &str| {
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":board,"agent":agent}}),
+        )
+    };
+    let missing = run(reads("move-source/absent")[0].clone()).await?;
+    assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    let (held, release) = h.hold_next_upload_admitted();
+    let drive = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        assert_eq!(revoke("move-source").await?.0, StatusCode::OK);
+        release
+            .send(())
+            .map_err(|()| "upload stopped before commit")?;
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    };
+    let (response, driven) =
+        tokio::join!(h.fixture_upload(token, "move-source#1", "notes.txt"), drive);
+    driven?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(reply, missing.1);
+    let (status, live) = run(reads(item)[0].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(live["result"]["item"]["attachment_count"], 0);
+
+    h.create_fixture_board("candidate").await?;
+    for board in ["candidate", "move-source"] {
+        h.fixture_admin(grant(board)).await?;
+    }
+    let candidate = ok(json!({"method":"create_item","params":{"board":"candidate","kind":"task","title":"Keyed candidate","key":"moved"}})).await?;
+    let move_key = json!({"method":"move_item_board","params":{"item":"candidate#1","to_board":"move-source"}});
+    let (status, conflict) = run(move_key.clone()).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(conflict["error"]["details"]["reason"], "key_exists");
+    assert_eq!(conflict["error"]["details"]["item"], item);
+    assert_eq!(revoke("move-target").await?.0, StatusCode::OK);
+    assert_eq!(run(move_key).await?, missing);
+    let (status, unchanged) = run(reads("candidate#1")[0].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        unchanged["result"]["item"]["version"],
+        candidate["result"]["item"]["version"]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_item_detail_hides_relations_after_grant_removal() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    for (board, titles) in [
+        ("visible", ["Visible task", "Visible duplicate"]),
+        ("restricted", ["Private blocker", "Private dependent"]),
+    ] {
+        h.create_fixture_board(board).await?;
+        for (index, title) in titles.into_iter().enumerate() {
+            h.fixture_ok(None, json!({"method":"create_item","params":{"board":board,"kind":"task","title":title,"key":format!("task-{index}")}})).await?;
+        }
+    }
+    for request in [
+        json!({"method":"update_item","params":{"item":"visible#1","add_dependencies":["restricted#1"]}}),
+        json!({"method":"update_item","params":{"item":"restricted#2","add_dependencies":["visible#1"]}}),
+        json!({"method":"relate_items","params":{"a":"visible#1","b":"restricted#1"}}),
+        json!({"method":"mark_duplicate","params":{"item":"restricted#2","of":"visible#1"}}),
+        json!({"method":"mark_duplicate","params":{"item":"visible#2","of":"restricted#1"}}),
+    ] {
+        let method = request["method"].clone();
+        assert_eq!(h.rpc(request).await?.0, StatusCode::OK, "{method}");
+    }
+    let (agent, token) = h.fixture_agent("relation-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
+    let run = |request| h.rpc_as(true, Some(token), request);
+    let ok = |request| h.fixture_ok(Some(token), request);
+    let membership = |method, board| h.fixture_membership(method, board, agent);
+    for board in ["visible", "restricted"] {
+        membership("add_member", board).await?;
+    }
+    let get = |item| json!({"method":"get_item","params":{"item":item}});
+    let (status, visible) = run(get("visible#1")).await?;
+    assert_eq!(status, StatusCode::OK);
+    for endpoint in ["Private blocker", "Private dependent"] {
+        assert!(visible.to_string().contains(endpoint));
+    }
+    let item_id = &visible["result"]["item"]["id"];
+    let update = json!({"method":"update_item","params":{"item":"visible#1","title":"Edited"},"meta":{"idempotency_key":"edit-visible"}});
+    let before = ok(update.clone()).await?;
+    assert_eq!(before["result"]["item"]["dep_count"], 1);
+    membership("remove_member", "restricted").await?;
+    let (status, filtered) = run(get("visible#1")).await?;
+    assert_eq!(status, StatusCode::OK);
+    let item = &filtered["result"]["item"];
+    assert_eq!(&item["id"], item_id);
+    for field in [
+        "dep_count",
+        "open_deps",
+        "dependencies",
+        "dependents",
+        "relations",
+    ] {
+        assert!(
+            item[field].is_null() || item[field] == json!([]) || item[field] == json!({}),
+            "{field}"
+        );
+    }
+    let (status, duplicate) = run(get("visible#2")).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(duplicate["result"]["item"]["duplicate_of"].is_null());
+    assert!(!duplicate.to_string().contains("restricted"));
+    assert!(!filtered.to_string().contains("restricted"));
+    let replay = ok(update).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    assert!(replay["result"]["item"]["dep_count"].is_null());
+    let retry = json!({"method":"create_item","params":{"board":"visible","kind":"task","title":"Visible duplicate","key":"task-1"}});
+    let (status, replay) = run(retry).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(replay["result"]["replayed"], true);
+    assert!(replay["result"]["item"]["duplicate_of"].is_null());
+    let chain = json!({"method":"mark_duplicate","params":{"item":"visible#1","of":"visible#2"}});
+    let (status, denied) = run(chain).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(denied["error"]["message"], "item not found");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (agent, token) = h.fixture_agent("duplicate-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
+    let ok = |request| h.fixture_ok(Some(token), request);
+    let membership = |method, board| h.fixture_membership(method, board, agent);
+    for board in ["shared", "hidden"] {
+        h.create_fixture_board(board).await?;
+        membership("add_member", board).await?;
+    }
+    for title in ["First duplicate", "Canonical", "Second duplicate"] {
+        h.fixture_ok(
+            None,
+            json!({"method":"create_item","params":{"board":"shared","kind":"task","title":title}}),
+        )
+        .await?;
+    }
+    for (title, dependency) in [
+        ("Private transferred", "shared#1"),
+        ("Private retained", "shared#3"),
+    ] {
+        h.fixture_ok(None, json!({"method":"create_item","params":{"board":"hidden","kind":"task","title":title,"dependencies":[dependency]}})).await?;
+    }
+    let mark = |item| json!({"method":"mark_duplicate","params":{"item":item,"of":"shared#2","repoint_deps":true}});
+    let mut first = mark("shared#1");
+    first["meta"] = json!({"idempotency_key":"mark-first"});
+    let before = ok(first.clone()).await?;
+    let transferred = &before["result"]["repointed"][0];
+    assert_eq!(transferred["title"], "Private transferred");
+    membership("remove_member", "hidden").await?;
+
+    for (request, replayed) in [(first, true), (mark("shared#3"), false)] {
+        let reply = ok(request).await?;
+        assert_eq!(reply["result"]["replayed"], replayed);
+        assert_eq!(reply["result"]["canonical"]["title"], "Canonical");
+        assert!(reply["result"]["repointed"].is_null());
+        assert!(reply["result"]["not_repointed"].is_null());
+    }
+    let retained = h
+        .fixture_ok(
+            None,
+            json!({"method":"get_item","params":{"item":"hidden#2"}}),
+        )
+        .await?;
+    assert_eq!(
+        retained["result"]["item"]["dependencies"][0]["title"],
+        "Second duplicate"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (setup_agent, setup_token) = h.fixture_agent("resolve-setup").await?;
+    let (reader_agent, reader_token) = h.fixture_agent("resolve-reader").await?;
+    for board in ["visible", "hidden"] {
+        h.create_fixture_board(board).await?;
+        h.fixture_membership("add_member", board, &setup_agent)
+            .await?;
+    }
+    h.fixture_membership("add_member", "visible", &reader_agent)
+        .await?;
+
+    h.fixture_ok(
+        Some(&setup_token),
+        json!({"method":"create_item","params":{"board":"visible","kind":"task","title":"Visible task"}}),
+    )
+    .await?;
+    let hidden = h
+        .fixture_ok(
+            Some(&setup_token),
+            json!({"method":"create_item","params":{"board":"hidden","kind":"task","title":"Secret board task"}}),
+        )
+        .await?;
+    let hidden_id = hidden["result"]["item"]["id"]
+        .as_str()
+        .ok_or("hidden item id")?
+        .to_owned();
+    let moving = h
+        .fixture_ok(
+            Some(&setup_token),
+            json!({"method":"create_item","params":{"board":"visible","kind":"task","title":"Moved secret task"}}),
+        )
+        .await?;
+    let moved_id = moving["result"]["item"]["id"]
+        .as_str()
+        .ok_or("moved item id")?
+        .to_owned();
+    let moved = h
+        .fixture_ok(
+            Some(&setup_token),
+            json!({"method":"move_item_board","params":{"item":"visible#2","to_board":"hidden"}}),
+        )
+        .await?;
+    let moved_current = format!(
+        "hidden#{}",
+        moved["result"]["item"]["number"]
+            .as_u64()
+            .ok_or("moved item number")?
+    );
+
+    let batch = json!({
+        "method": "resolve_items",
+        "params": {
+            "refs": [
+                "visible#1",
+                "visible#2",
+                "hidden#1",
+                moved_current.clone(),
+                hidden_id.clone(),
+                moved_id.clone()
+            ]
+        }
+    });
+
+    // Reader granted only `visible` resolves `visible#1`; `hidden` and the
+    // item moved from `visible#2` to `hidden` are omitted.
+    let (status, reply) = h.rpc_as(true, Some(&reader_token), batch.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let items = reply["result"]["items"].as_array().ok_or("items")?;
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["ref"], "visible#1");
+    assert_eq!(items[0]["item"]["title"], "Visible task");
+    let raw = reply.to_string();
+    assert!(!raw.contains("hidden"), "{raw}");
+    assert!(!raw.contains("Secret"), "{raw}");
+    assert!(!raw.contains(&hidden_id), "{raw}");
+    assert!(!raw.contains(&moved_id), "{raw}");
+
+    // Swap grants to `hidden` only: `hidden` items and `moved_id` resolve,
+    // while `visible#1` and the former alias `visible#2` stay omitted.
+    h.fixture_membership("add_member", "hidden", &reader_agent)
+        .await?;
+    h.fixture_membership("remove_member", "visible", &reader_agent)
+        .await?;
+    let (status, swapped) = h.rpc_as(true, Some(&reader_token), batch.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{swapped}");
+    let swapped_items = swapped["result"]["items"].as_array().ok_or("items")?;
+    let resolved_refs: Vec<&str> = swapped_items
+        .iter()
+        .filter_map(|entry| entry["ref"].as_str())
+        .collect();
+    assert_eq!(
+        resolved_refs,
+        vec![
+            "hidden#1",
+            moved_current.as_str(),
+            hidden_id.as_str(),
+            moved_id.as_str()
+        ],
+        "{swapped}"
+    );
+    assert!(!swapped.to_string().contains("visible"), "{swapped}");
+
+    // Hosted TCP rejects unauthenticated calls.
+    let (status, unauth) = h.rpc_as(true, None, batch.clone()).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
+    assert_eq!(unauth["error"]["code"], "unauthorized", "{unauth}");
+
+    // Hosted local administrator resolves items across all boards.
+    let admin_reply = h.fixture_admin(batch).await?;
+    let admin_items = admin_reply["result"]["items"].as_array().ok_or("items")?;
+    let admin_refs: Vec<_> = admin_items
+        .iter()
+        .filter_map(|e| e["ref"].as_str())
+        .collect();
+    assert_eq!(
+        admin_refs,
+        vec![
+            "visible#1",
+            "visible#2",
+            "hidden#1",
+            moved_current.as_str(),
+            hidden_id.as_str(),
+            moved_id.as_str()
+        ]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_reference_is_omitted_from_the_batch() -> TestResult {
+    let h = Harness::start().await?;
+    let item_id = create_item(&h, "ops").await?;
+    let overlong = format!("ops/{}", "k".repeat(253));
+    let padded = format!("{}ops#1", " ".repeat(256));
+    let refs = json!(["ops#1", "  ops#1  ", "not a ref", overlong, padded]);
+    let (status, reply) = h
+        .rpc(json!({"method":"resolve_items","params":{"refs":refs}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let items = reply["result"]["items"].as_array().ok_or("items")?;
+    let got: Vec<_> = items.iter().filter_map(|e| e["ref"].as_str()).collect();
+    assert_eq!(got, vec!["ops#1", "  ops#1  ", padded.as_str()]);
+    assert!(items.iter().all(|entry| entry["item"]["id"] == item_id));
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replays_require_current_grants_and_original_admin_role() -> TestResult {
+    let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (agent, token) = h.fixture_agent("replay-reader").await?;
+    let (agent, token) = (agent.as_str(), token.as_str());
+    let run = |request| h.rpc_as(true, Some(token), request);
+    let ok = |request| h.fixture_ok(Some(token), request);
+    let membership = |method, board| h.fixture_membership(method, board, agent);
+    for board in ["replay-source", "replay-private"] {
+        h.create_fixture_board(board).await?;
+    }
+    h.fixture_admin(json!({"method":"add_member","params":{"board":"replay-source","agent":agent,"role":"admin"}})).await?;
+    let keyed = |method: &str, params: Value| json!({"method":method,"params":params,"meta":{"idempotency_key":method}});
+    let board = "replay-source";
+    let edits = [
+        keyed(
+            "update_board",
+            json!({"board":board,"instructions":"Private instructions","move_policy":"owner"}),
+        ),
+        keyed(
+            "create_status",
+            json!({"board":board,"kind":"task","name":"Review","category":"active"}),
+        ),
+        keyed(
+            "create_label",
+            json!({"board":board,"name":"Private label"}),
+        ),
+        keyed("watch_board", json!({"board":board})),
+    ];
+    for request in &edits {
+        ok(request.clone()).await?;
+        assert_eq!(run(request.clone()).await?.1["result"]["replayed"], true);
+    }
+    let created = ok(json!({"method":"create_item","params":{"board":board,"kind":"task","title":"Claim candidate","status":"Queued"}})).await?;
+    let item = &created["result"]["item"]["id"];
+    let claim = keyed("claim_next_task", json!({"board":board,"from":["Queued"]}));
+    let claimed = ok(claim.clone()).await?;
+    assert_eq!(&claimed["result"]["task"]["id"], item);
+    ok(json!({"method":"create_item","params":{"board":board,"kind":"task","title":"Delete candidate","parent":item,"owner":"test-agent"}})).await?;
+    let update = keyed(
+        "update_item",
+        json!({"item":"replay-source#2","title":"Child"}),
+    );
+    let saved = ok(update.clone()).await?;
+    assert_eq!(&saved["result"]["item"]["parent_id"], item);
+    ok(json!({"method":"update_item","params":{"item":"replay-source#2","parent":null}})).await?;
+    h.fixture_ok(
+        None,
+        json!({"method":"move_item_board","params":{"item":item,"to_board":"replay-private"}}),
+    )
+    .await?;
+    membership("remove_member", "replay-private").await?;
+    assert_eq!(run(claim).await?.0, StatusCode::NOT_FOUND);
+    let replay = ok(update).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    assert!(replay["result"]["item"].get("parent_id").is_none());
+    assert_eq!(
+        replay["result"]["item"]["version"],
+        saved["result"]["item"]["version"]
+    );
+    assert_eq!(replay["result"]["cursor"], saved["result"]["cursor"]);
+
+    let comment = h.fixture_ok(None, json!({"method":"add_comment","params":{"item":"replay-source#2","body":"Another author's comment"}})).await?;
+    let comment = &comment["result"]["comment"]["id"];
+    let purge = keyed("purge_comment_revisions", json!({"comment":comment}));
+    let delete_comment = keyed("delete_comment", json!({"comment":comment}));
+    let upload = || h.fixture_upload(&h.token, "replay-source#2", "removed.txt");
+    let response = upload().await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let delete_attachment = keyed(
+        "delete_attachment",
+        json!({"attachment":reply["result"]["attachment"]["id"]}),
+    );
+    let delete = keyed("delete_item", json!({"item":"replay-source#2"}));
+    let child = "replay-source#2";
+    let protected = [
+        purge,
+        delete_comment,
+        delete_attachment,
+        keyed("purge_description_revisions", json!({"item":child})),
+        keyed(
+            "move_item",
+            json!({"item":child,"to":{"status":"In Progress"}}),
+        ),
+    ];
+    for request in &protected {
+        for replayed in [false, true] {
+            let reply = ok(request.clone()).await?;
+            assert_eq!(reply["result"]["replayed"], replayed);
+        }
+    }
+
+    h.fixture_admin(
+        json!({"method":"set_member_role","params":{"board":board,"agent":agent,"role":"member"}}),
+    )
+    .await?;
+    for request in protected.iter().chain(&edits[..2]) {
+        assert_eq!(run(request.clone()).await?.0, StatusCode::FORBIDDEN);
+    }
+    for request in &edits[2..] {
+        ok(request.clone()).await?;
+    }
+    h.fixture_ok(
+        None,
+        json!({"method":"set_owner","params":{"item":child,"owner":null,"steal":true}}),
+    )
+    .await?;
+    assert_eq!(upload().await?.status(), StatusCode::OK);
+    let store = h.board.store();
+    let reference = "replay-source#2".parse()?;
+    let item = store.resolve_item(&reference).await?;
+    let actor = h.board.authenticate(token).await?.actor();
+    let member = actor.id().ok_or("missing agent")?;
+    let ctx = WriteCtx {
+        actor,
+        now: Timestamp::now(),
+        idempotency: Some(board_store::Idempotency {
+            key: "delete_item".parse()?,
+            method: "delete_item".into(),
+            fingerprint: serde_json::from_value::<board_protocol::rpc::Request>(delete.clone())?
+                .fingerprint(),
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let erase = || {
+        board_store::write_scope::run(
+            member,
+            "delete_item",
+            board_store::write_scope::Target::Item(reference.clone(), None),
+            store.delete_item(
+                &ctx,
+                item,
+                false,
+                false,
+                board_core::input::Precondition::default(),
+            ),
+        )
+    };
+    assert!(!erase().await?.replayed);
+    let replay = erase().await?;
+    assert!(replay.replayed);
+    let source = board_store::ErasureSource::Item(item);
+    assert_eq!(replay.erasure, Some(source));
+    assert_eq!(store.delete_blob_erasures(source).await?.len(), 1);
+    membership("remove_member", board).await?;
+    for request in edits {
+        assert_eq!(run(request).await?.0, StatusCode::NOT_FOUND);
+    }
+    assert_eq!(run(delete.clone()).await?.0, StatusCode::NOT_FOUND);
+    assert_eq!(store.delete_blob_erasures(source).await?.len(), 1);
+    membership("add_member", board).await?;
+    assert_eq!(run(delete).await?.0, StatusCode::OK);
+    assert_eq!(store.delete_blob_erasures(source).await?.len(), 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn direct_read_scope_preserves_local_authority_and_default_reads() -> TestResult {
+    for scoped in [false, true] {
+        let h = Harness::start_gated(Some(1024), None, "127.0.0.1:0", McpMode::Off, None, scoped)
+            .await?;
+        let (agent, token) = h.fixture_agent("local-reader").await?;
+        let (agent, token) = (agent.as_str(), token.as_str());
+        let run = |request| h.rpc_as(true, Some(token), request);
+        let ok = |request| h.fixture_ok(Some(token), request);
+        let membership = |method, board| h.fixture_membership(method, board, agent);
+        let bearer = format!("Bearer {token}");
+        let hello = h
+            .tcp("/api/v1/hello", &[("Authorization", &bearer)])
+            .await?;
+        assert_eq!(hello.status(), StatusCode::OK);
+        let hello: Welcome =
+            serde_json::from_slice(&hello.into_body().collect().await?.to_bytes())?;
+        assert_eq!(
+            hello
+                .manifest
+                .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT),
+            scoped
+        );
+        h.create_fixture_board("local-reads").await?;
+        h.fixture_ok(None, json!({"method":"create_item","params":{"kind":"task","board":"local-reads","title":"Local item"}})).await?;
+        if !scoped {
+            let missing = board_core::ItemId::from(board_core::TaskId::new());
+            let params = json!({"item":missing,"limit":0});
+            let list = json!({"method":"list_attachments","params":params});
+            let (status, reply) = run(list).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(reply["error"]["code"], "not_found");
+        }
+        for request in [
+            json!({"method":"list_boards","params":{}}),
+            json!({"method":"get_board","params":{"board":"local-reads"}}),
+            json!({"method":"get_item","params":{"item":"local-reads#1"}}),
+            json!({"method":"list_comments","params":{"item":"local-reads#1"}}),
+        ] {
+            if !scoped {
+                let result = ok(request.clone()).await?;
+                if request["method"] == "list_boards" {
+                    assert_eq!(result["result"]["items"][0]["slug"], "local-reads");
+                }
+            }
+            let local = if scoped {
+                StatusCode::OK
+            } else {
+                StatusCode::UNAUTHORIZED
+            };
+            let (status, _) = h.rpc_as(false, None, request.clone()).await?;
+            assert_eq!(status, local);
+            let mut on_behalf = request;
+            on_behalf["meta"] = json!({"on_behalf_of":agent});
+            let (status, _) = h.rpc_as(false, None, on_behalf).await?;
+            assert_eq!(status, local);
+        }
+        let (status, denied) = run(json!({"method":"add_comment","params":{"item":"local-reads#1","body":"Local comment"}}),
+            )
+            .await?;
+        let expected = if scoped {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::CONFLICT
+        };
+        assert_eq!(status, expected);
+        let rejected = h.fixture_upload(token, "local-reads#1", "test.txt").await?;
+        assert_eq!(rejected.status(), expected);
+        let rejected: Value =
+            serde_json::from_slice(&rejected.into_body().collect().await?.to_bytes())?;
+        assert_eq!(rejected, denied);
+        if scoped {
+            assert_eq!(
+                denied["error"],
+                json!({"code":"not_found","message":"item not found","retryable":false})
+            );
+        } else {
+            assert_eq!(denied["error"]["details"]["reason"], "not_a_member");
+            assert!(
+                denied["error"]["details"]
+                    .get("self_join_allowed")
+                    .is_none()
+            );
+            let board_id = denied["error"]["details"]["board"]
+                .as_str()
+                .ok_or("missing board id in conflict")?;
+            assert_eq!(
+                denied["error"]["message"],
+                format!("agent is not a member of board {board_id}; call join_board")
+            );
+
+            let before = ok(json!({"method":"list_boards","params":{"member":true}})).await?;
+            assert_eq!(before["result"]["items"], json!([]));
+
+            ok(json!({"method":"join_board","params":{"board":"local-reads"}})).await?;
+            let listed = ok(json!({"method":"list_boards","params":{"member":true}})).await?;
+            assert_eq!(listed["result"]["items"][0]["slug"], "local-reads");
+        }
+        let result = h.fixture_admin(json!({"method":"get_agent","params":{"agent":agent},"meta":{"on_behalf_of":agent}})).await?;
+        assert_eq!(result["result"]["agent"]["id"], agent);
+        if scoped {
+            membership("add_member", "local-reads").await?;
+        }
+        h.create_fixture_board("quota-source").await?;
+        let limit = board_core::limits::ATTACHMENT_TOTAL_BYTES_DEFAULT;
+        board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?
+            .execute(
+                "UPDATE boards SET attachment_bytes=? WHERE slug='quota-source'",
+                [i64::try_from(limit)?],
+            )?;
+        let response = h
+            .fixture_upload(token, "local-reads#1", "space.txt")
+            .await?;
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let refusal: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        let error = &refusal["error"];
+        assert_eq!(error["details"]["reason"], "storage_full");
+        assert_eq!(error["details"]["limit"], limit);
+        if scoped {
+            assert!(error["details"].get("used").is_none());
+            assert_eq!(error["message"], "daemon attachment storage full");
+            let rotate = json!({"method":"rotate_agent_token","params":{}});
+            let (status, rotated) = run(rotate).await?;
+            assert_eq!(status, StatusCode::OK);
+            let next = rotated["result"]["token"]
+                .as_str()
+                .ok_or("missing new token")?;
+            let whoami = json!({"method":"whoami","params":{}});
+            assert_eq!(run(whoami.clone()).await?.0, StatusCode::UNAUTHORIZED);
+            assert_eq!(h.rpc_as(true, Some(next), whoami).await?.0, StatusCode::OK);
+        } else {
+            assert_eq!(error["details"]["used"], limit);
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestResult {
+    let download_bytes = Bytes::from(vec![b'x'; 48 * 1024]);
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let h = Harness::start_gated(
+        Some(64 * 1024),
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let setup = |method, params| h.expect_rpc(None, StatusCode::OK, method, params);
+    let reader = setup("register_agent", json!({"name":"scope-reader"})).await?;
+    let token = reader["result"]["token"]
+        .as_str()
+        .ok_or("missing reader token")?;
+    let agent = &reader["result"]["agent"]["id"];
+    let read = |method, params| h.expect_rpc(Some(token), StatusCode::OK, method, params);
+    let membership = |board: &str| json!({"board":board,"agent":agent});
+    setup("register_agent", json!({"name":"scope-wait-target"})).await?;
+    for slug in ["a-private", "z-shared"] {
+        h.create_fixture_board(slug).await?;
+    }
+    for (slug, title) in [
+        ("a-private", "Alpha"),
+        ("z-shared", "Bravo"),
+        ("z-shared", "Charlie"),
+    ] {
+        let task = json!({"kind":"task","board":slug,"title":title});
+        h.fixture_rpc("create_item", task).await?;
+    }
+
+    let expect = |code, method, params| h.expect_rpc(Some(token), code, method, params);
+    let query = |params| read("query_items", params);
+    let facets = |filter: &str| {
+        read(
+            "facet_counts",
+            json!({
+                "all_boards":true,"kind":"task","filter":filter,"property":"board",
+            }),
+        )
+    };
+    let all_tasks = json!({"all_boards":true,"kind":"task","filter":""});
+    let empty = facets("").await?;
+    assert_eq!(empty["result"]["values"], json!([]));
+    assert_eq!(empty["result"]["total"], 0);
+    assert_eq!(empty["result"]["hidden_by_filters"], 0);
+
+    let backlog = json!({"category":"backlog"});
+    for (method, params) in [
+        ("query_items", all_tasks.clone()),
+        ("find_items", backlog.clone()),
+        ("get_unified_column", backlog),
+    ] {
+        let reply = read(method, params).await?;
+        assert_eq!(reply["result"]["items"], json!([]));
+        assert!(reply["result"]["next"].is_null());
+    }
+
+    setup("add_member", membership("z-shared")).await?;
+    let dependency = json!({"item":"z-shared#1","add_dependencies":["a-private#1"]});
+    h.fixture_rpc("update_item", dependency).await?;
+    let backlog_page = json!({"category":"backlog","limit":1});
+    let mut title_page = all_tasks.clone();
+    title_page["order"] = json!("title");
+    title_page["limit"] = json!(1);
+    for (method, mut params) in [
+        ("find_items", backlog_page.clone()),
+        ("get_unified_column", backlog_page),
+        ("query_items", title_page),
+    ] {
+        for title in ["Bravo", "Charlie"] {
+            let page = read(method, params.clone()).await?;
+            let cards = page["result"]["items"].as_array().ok_or("missing cards")?;
+            assert_eq!(cards.len(), 1);
+            assert_eq!(cards[0]["title"], title);
+            if method != "query_items" {
+                assert!(cards[0]["open_deps"].is_null());
+            }
+            params["after"] = page["result"]["next"].clone();
+            assert_eq!(params["after"].is_string(), title == "Bravo");
+        }
+    }
+    for board in ["a-private", "absent-board"] {
+        let preferred = json!({"category":"backlog","prefer_board":board});
+        let column = json!({"category":"backlog","boards":[board]});
+        let view = json!({"board":board,"kind":"task","per_status":0});
+        let status = json!({"board":board,"kind":"task","status":"Backlog"});
+        let list = json!({"board":board,"limit":0});
+        for (method, params) in [
+            ("find_items", preferred),
+            ("get_unified_column", column),
+            ("find_items", json!({"prefer_board":board})),
+            ("get_board_view", view),
+            ("list_items", status),
+            ("list_items", json!({"board":board,"kind":"task","limit":0})),
+            ("list_members", list.clone()),
+            ("list_labels", list.clone()),
+            ("list_agents", list),
+            ("list_inbox", json!({"board":board})),
+        ] {
+            let reply = expect(StatusCode::NOT_FOUND, method, params).await?;
+            assert_eq!(reply["error"]["message"], "board not found");
+            assert!(reply["error"]["details"].is_null());
+        }
+    }
+    let inbox = read("list_inbox", json!({"board":"z-shared"})).await?;
+    assert!(inbox["result"]["items"].is_array());
+    for board in ["z-shared", "a-private", "absent-board"] {
+        let granted = board == "z-shared";
+        let list = json!({"board":board,"kind":"task","label":"unknown-label"});
+        let agents = json!({"board":board,"parent":"unknown-parent"});
+        let revision = json!({"item":format!("{board}#1"),"revision":99});
+        for (method, params, access, missing) in [
+            ("list_items", list, "board", "label; run board label create"),
+            ("list_agents", agents, "board", "agent"),
+            (
+                "get_description_revision",
+                revision,
+                "item",
+                "description revision",
+            ),
+        ] {
+            let reply = expect(StatusCode::NOT_FOUND, method, params).await?;
+            let subject = if granted { missing } else { access };
+            assert_eq!(
+                reply["error"]["message"],
+                format!("{subject} not found"),
+                "{method}"
+            );
+            assert_eq!(reply["error"]["code"], "not_found");
+            assert!(reply["error"]["details"].is_null());
+        }
+    }
+    for blocked in [true, false] {
+        let list = json!({"board":"z-shared","kind":"task","blocked":blocked});
+        let page = read("list_items", list).await?;
+        let items = page["result"]["items"].as_array().ok_or("missing list")?;
+        let expected = if blocked { 0 } else { 2 };
+        assert_eq!(items.len(), expected);
+        let filter = if blocked { "is:blocked" } else { "-is:blocked" };
+        let mut params = all_tasks.clone();
+        params["filter"] = json!(filter);
+        let flat = query(params.clone()).await?;
+        let items = flat["result"]["items"]
+            .as_array()
+            .ok_or("missing query items")?;
+        assert_eq!(items.len(), expected);
+        params["group_by"] = json!("board");
+        let grouped = query(params).await?;
+        let groups = grouped["result"]["groups"]
+            .as_array()
+            .ok_or("missing query groups")?;
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0]["total"], expected);
+        assert_eq!(groups[0]["items"].as_array().map_or(0, Vec::len), expected);
+        let reply = facets(filter).await?;
+        assert_eq!(reply["result"]["total"], expected);
+        assert_eq!(reply["result"]["hidden_by_filters"], 2 - expected);
+        assert_eq!(reply["result"]["values"][0]["count"], expected);
+    }
+    let counted = facets("board:z-shared").await?["result"].take();
+    assert_eq!(counted["total"], 2);
+    assert_eq!(counted["hidden_by_filters"], 0);
+    let values = counted["values"].as_array().ok_or("missing facet values")?;
+    assert_eq!(values.len(), 1);
+    assert_eq!(values[0]["name"], "z-shared");
+    assert_eq!(values[0]["count"], 2);
+    for filter in ["board:a-private", "board:missing-board"] {
+        let narrowed = facets(filter).await?["result"].take();
+        assert_eq!(narrowed["total"], 0);
+        assert_eq!(narrowed["hidden_by_filters"], 2);
+        assert_eq!(narrowed["values"], counted["values"]);
+    }
+
+    let authorization = format!("Bearer {token}");
+    let headers = [("Authorization", authorization.as_str())];
+    let mut shared_attachment = None;
+    for (slug, expected) in [
+        ("z-shared", StatusCode::OK),
+        ("a-private", StatusCode::NOT_FOUND),
+    ] {
+        let item = format!("{slug}#1");
+        let root = json!({"item":item,"body":"Root comment"});
+        let comment = h.fixture_rpc("add_comment", root).await?;
+        let root_id = &comment["result"]["comment"]["id"];
+        let root = root_id.as_str().ok_or("missing root id")?;
+        if expected == StatusCode::NOT_FOUND {
+            let reactions = |comment: Value| {
+                let params = json!({"item":"z-shared#1","comment":comment});
+                expect(StatusCode::NOT_FOUND, "list_reactions", params)
+            };
+            let denied = reactions(json!(root)).await?;
+            assert_eq!(denied["error"]["code"], "not_found");
+            assert!(denied["error"]["details"].is_null());
+            assert_eq!(
+                denied,
+                reactions(json!(board_core::CommentId::new())).await?
+            );
+        }
+        let reply = json!({"item":item,"body":"Thread reply","reply_to":root});
+        let wait = json!({"item":item,"agent":"scope-wait-target","question":"Ready?"});
+        h.fixture_rpc("add_comment", reply).await?;
+        h.fixture_rpc("set_waiting", wait).await?;
+        let attachment =
+            upload_to_comment(&h, &item, root, "read.txt", download_bytes.clone()).await?;
+
+        let board = json!({"board":slug,"kind":"task"});
+        let filtered = json!({"boards":[slug],"kind":"task","filter":""});
+        let attachments = json!({"item":item,"comment":root});
+        let attachment_ref = json!({"attachment":attachment});
+        for (method, params, result_field) in [
+            ("list_items", board.clone(), "items"),
+            ("query_items", filtered, "items"),
+            ("get_board_view", board.clone(), "columns"),
+            ("list_statuses", board, "statuses"),
+            ("get_comment", json!({"comment":root}), "body"),
+            ("list_thread", json!({"root":root}), "items"),
+            ("list_attachments", attachments, "items"),
+            ("get_attachment", attachment_ref, "attachment"),
+            ("get_wait", json!({"item":item}), "wait"),
+            ("list_members", json!({"board":slug}), "items"),
+        ] {
+            let reply = expect(expected, method, params).await?;
+            if expected == StatusCode::OK {
+                let result = &reply["result"][result_field];
+                let has_data = !result.is_null() && result != &json!([]);
+                assert!(has_data, "{method} gave no data");
+            } else {
+                assert_eq!(reply["error"]["code"], "not_found", "{method}");
+                assert!(reply["error"]["details"].is_null(), "{method}");
+                assert!(reply["result"].is_null(), "{method} returned data");
+                if method == "get_comment" {
+                    let missing = json!({"comment":board_core::CommentId::new()});
+                    assert_eq!(reply, expect(expected, method, missing).await?);
+                }
+            }
+        }
+
+        if expected == StatusCode::OK {
+            let other = json!({"item":format!("{slug}#2"),"body":"Other item comment"});
+            let other = h.fixture_rpc("add_comment", other).await?;
+            let list = |comment: &Value| {
+                let params = json!({"item":item,"comment":comment});
+                expect(StatusCode::NOT_FOUND, "list_attachments", params)
+            };
+            let foreign = list(&other["result"]["comment"]["id"]).await?;
+            assert_eq!(foreign["error"]["code"], "not_found");
+            assert!(foreign["error"]["details"].is_null());
+            assert_eq!(foreign, list(&json!(board_core::CommentId::new())).await?);
+        }
+        let path = format!("/api/v1/attachments/{attachment}/content");
+        let response = h.tcp(&path, &headers).await?;
+        assert_eq!(response.status(), expected, "attachment download on {slug}");
+        let body = response.into_body().collect().await?.to_bytes();
+        if expected == StatusCode::OK {
+            assert_eq!(body, download_bytes);
+            shared_attachment = Some(attachment);
+        } else {
+            let reply: Value = serde_json::from_slice(&body)?;
+            assert_eq!(reply["error"]["code"], "not_found");
+            assert!(reply["error"]["details"].is_null());
+            let local = h.uds_without_auth(download_request(&attachment)?).await?;
+            assert_eq!(local.status(), StatusCode::OK);
+            let local_bytes = local.into_body().collect().await?.to_bytes();
+            assert_eq!(local_bytes, download_bytes);
+        }
+    }
+
+    let mut page_params = all_tasks.clone();
+    page_params["limit"] = json!(1);
+    let mut grouped_params = page_params.clone();
+    grouped_params["group_by"] = json!("board");
+    let grouped = query(grouped_params.clone()).await?;
+    let result = &grouped["result"];
+    let groups = result["groups"].as_array().ok_or("missing board groups")?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0]["name"], "z-shared");
+    assert_eq!(groups[0]["total"], 2);
+    grouped_params["group"] = groups[0]["key"].clone();
+    grouped_params["after"] = groups[0]["next"].clone();
+    let page = query(grouped_params).await?;
+    assert_eq!(page["result"]["items"][0]["title"], "Charlie");
+    assert!(page["result"]["next"].is_null());
+
+    assert_hidden_query_references(&h, token).await?;
+
+    let mut boards = Vec::new();
+    for index in 0..=board_core::limits::MAX_UNIFIED_BOARDS {
+        let slug = format!("extra-scope-{index}");
+        h.create_fixture_board(&slug).await?;
+        setup("add_member", membership(&slug)).await?;
+        boards.push(slug);
+    }
+    let page = query(page_params).await?;
+    assert_eq!(page["result"]["items"][0]["title"], "Bravo");
+    assert!(page["result"]["next"].is_string());
+    let explicit = json!({"boards":boards,"kind":"task","filter":""});
+    expect(StatusCode::BAD_REQUEST, "query_items", explicit).await?;
+
+    let attachment = shared_attachment.ok_or("missing shared attachment")?;
+    let revoke = |held: tokio::sync::oneshot::Receiver<()>,
+                  release: tokio::sync::oneshot::Sender<()>| async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        setup("remove_member", membership("z-shared")).await?;
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let path = format!("/api/v1/attachments/{attachment}/content");
+    let download = || h.tcp(&path, &headers);
+    let handoff = Duration::from_secs(10);
+    let response_timeout = Duration::from_secs(15);
+    setup("add_member", membership("a-private")).await?;
+    let (held, release) = gate.hold_next_row();
+    let (response, removed) = tokio::join!(download(), async {
+        tokio::time::timeout(handoff, held).await??;
+        setup("remove_member", membership("a-private")).await?;
+        let _ = release.send(());
+        TestResult::Ok(())
+    });
+    removed?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await?.to_bytes(),
+        download_bytes
+    );
+
+    let (held, release) = gate.hold_next_row();
+    let (response, revoked) = tokio::join!(download(), revoke(held, release));
+    revoked?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(reply["error"]["code"], "not_found");
+    assert!(reply["error"]["details"].is_null());
+
+    setup("add_member", membership("z-shared")).await?;
+    setup("add_member", membership("a-private")).await?;
+    let (held, release) = gate.hold_next_body_read();
+    let (response, permits) =
+        tokio::join!(tokio::time::timeout(response_timeout, download()), async {
+            tokio::time::timeout(handoff, held).await??;
+            read("update_agent", json!({"display_name":"Scope Reader"})).await?;
+            setup("remove_member", membership("a-private")).await?;
+            let hold = board_store_sqlite::test_support::hold_read_permits(&h.sqlite);
+            let permits = tokio::time::timeout(handoff, hold).await??;
+            let _ = release.send(());
+            TestResult::Ok(permits)
+        });
+    let permits = permits?;
+    let response = response??;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = tokio::time::timeout(Duration::from_secs(3), response.into_body().collect())
+        .await?
+        .map_err(|_| "unrelated grant removal interrupted the download")?;
+    assert_eq!(body.to_bytes(), download_bytes);
+    drop(permits);
+
+    let (held, release) = gate.hold_next_body_read();
+    let (response, next) =
+        tokio::join!(tokio::time::timeout(response_timeout, download()), async {
+            tokio::time::timeout(handoff, held).await??;
+            let next = gate.hold_next_body_read();
+            let _ = release.send(());
+            TestResult::Ok(next)
+        });
+    let response = response??;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (next, resume) = next?;
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(handoff, body.frame())
+        .await?
+        .ok_or("missing first attachment frame")??;
+    let bytes = first.data_ref().ok_or("missing first attachment bytes")?;
+    assert!(!bytes.is_empty());
+    revoke(next, resume).await?;
+    assert!(
+        tokio::time::timeout(handoff, body.collect())
+            .await?
+            .is_err()
+    );
+
+    setup("add_member", membership("z-shared")).await?;
+    let full = download_bytes.len();
+    let mut own = Vec::new();
+    for body in ["Deleted comment", "Rolled-back comment"] {
+        let added = json!({"item":"z-shared#1","body":body});
+        let added = h.fixture_rpc("add_comment", added).await?;
+        let id = added["result"]["comment"]["id"]
+            .as_str()
+            .ok_or("missing comment id")?;
+        let bytes = download_bytes.clone();
+        let attachment = upload_to_comment(&h, "z-shared#1", id, "d.txt", bytes).await?;
+        own.push((
+            id.to_owned(),
+            format!("/api/v1/attachments/{attachment}/content"),
+        ));
+    }
+    let mut elsewhere = Vec::new();
+    for body in ["Unrelated comment", "Unrelated early comment"] {
+        let added = json!({"item":"a-private#1","body":body});
+        elsewhere
+            .push(h.fixture_rpc("add_comment", added).await?["result"]["comment"]["id"].clone());
+    }
+    // A delete on a board without a grant for the reader ends no download.
+    let delete = setup("delete_comment", json!({"comment":elsewhere[0]}));
+    let (_, total, _) = download_during(&h, &gate, &path, token, delete).await?;
+    assert_eq!(total, full, "a delete elsewhere cut the download");
+    let (row, row_release) = gate.hold_next_row();
+    let before_headers = async {
+        tokio::time::timeout(handoff, row).await??;
+        setup("delete_comment", json!({"comment":elsewhere[1]})).await?;
+        let _ = row_release.send(());
+        TestResult::Ok(())
+    };
+    let (response, stepped) = tokio::join!(download(), before_headers);
+    stepped?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await?.to_bytes();
+    assert_eq!(
+        body, download_bytes,
+        "a delete elsewhere stopped the headers"
+    );
+    // A delete of the attachment's own comment that rolls back ends nothing;
+    // one that commits stops the download at the held chunk.
+    let rollback = json!({"method":"delete_comment","params":{"comment":own[1].0}});
+    let none = async { TestResult::Ok(()) };
+    let sent = download_across_pending(&h, &gate, &own[1].1, token, rollback, none).await?;
+    assert_eq!(sent.1, full, "a rolled-back delete cut the download");
+    let delete = setup("delete_comment", json!({"comment":own[0].0}));
+    let (first, total, _) = download_during(&h, &gate, &own[0].1, token, delete).await?;
+    assert_eq!(first, total, "a chunk went out after the comment delete");
+    let rolled_back = async {
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let remove = json!({"method":"remove_member","params":membership("z-shared")});
+        let (status, _) = h.rpc_as(false, None, remove).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        TestResult::Ok(())
+    };
+    let (_, total, ()) = download_during(&h, &gate, &path, token, rolled_back).await?;
+    assert_eq!(total, full, "a rolled-back grant removal cut the download");
+    let remove = || json!({"method":"remove_member","params":membership("z-shared")});
+    let expires_at = set_agent_expiry(&h, "scope-reader", Some(1_500)).await?;
+    let expiry = async {
+        until_past(expires_at).await;
+        TestResult::Ok(())
+    };
+    let sent = download_across_pending(&h, &gate, &path, token, remove(), expiry).await?;
+    assert_eq!(
+        sent.0, sent.1,
+        "a chunk went out after the credential expired"
+    );
+    set_agent_expiry(&h, "scope-reader", None).await?;
+    let redaction = async {
+        board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+        TestResult::Ok(())
+    };
+    let sent = download_across_pending(&h, &gate, &path, token, remove(), redaction).await?;
+    assert_eq!(sent.1, full, "a redaction elsewhere cut the download");
+    let rotate = read("rotate_agent_token", json!({}));
+    let (first, total, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
+    assert_eq!(first, total, "a chunk went out after the token rotation");
+    let token = rotated["result"]["token"].as_str().ok_or("missing token")?;
+    let disable = setup("disable_agent", json!({"agent":"scope-reader"}));
+    let (first, total, _) = download_during(&h, &gate, &path, token, disable).await?;
+    assert_eq!(first, total, "a chunk went out after the disable");
+    h.finish().await
+}
+
+/// Downloads `path` with `token`. The second hosted body chunk reaches its
+/// check while the revoking write `remove` waits after a failed commit, so
+/// its read watch is pending; `during` runs, then the write rolls back.
+/// Returns the bytes of the first chunk and the bytes of the whole download.
+async fn download_across_pending(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    path: &str,
+    token: &str,
+    remove: Value,
+    during: impl std::future::Future<Output = TestResult>,
+) -> TestResult<(usize, usize)> {
+    let handoff = Duration::from_secs(10);
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let (held, release) = gate.hold_next_body_read();
+    let (response, next) = tokio::join!(h.tcp(path, &auth), async {
+        tokio::time::timeout(handoff, held).await??;
+        let next = gate.hold_next_body_read();
+        let _ = release.send(());
+        TestResult::Ok(next)
+    });
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (next, resume) = next?;
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(handoff, body.frame())
+        .await?
+        .ok_or("missing first attachment frame")??
+        .into_data()
+        .map_err(|_| "missing first attachment bytes")?
+        .len();
+    tokio::time::timeout(handoff, next).await??;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let (at_hold, writer) = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let steps = async {
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+        let _ = resume.send(());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        during.await?;
+        writer.send(())?;
+        TestResult::Ok(())
+    };
+    let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
+    stepped?;
+    assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+    Ok((first, first + body_len(&mut body, handoff).await?))
+}
+
+/// Reads `body` to its end and returns the bytes of its data frames; a
+/// body cut short ends at its error. Fails when no frame or end comes
+/// within `wait`.
+async fn body_len<B>(body: &mut B, wait: Duration) -> TestResult<usize>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let mut total = 0;
+    loop {
+        match tokio::time::timeout(wait, body.frame()).await {
+            Err(_) => return Err("the body stalled".into()),
+            Ok(None | Some(Err(_))) => return Ok(total),
+            Ok(Some(Ok(frame))) => total += frame.into_data().map_or(0, |bytes| bytes.len()),
+        }
+    }
+}
+
+#[tokio::test]
+async fn body_len_fails_on_a_stalled_body() -> TestResult {
+    let stalled = futures::stream::pending::<Result<Frame<Bytes>, std::convert::Infallible>>();
+    let mut body = http_body_util::StreamBody::new(stalled);
+    let read = body_len(&mut body, Duration::from_millis(100)).await;
+    assert!(read.is_err(), "a stalled body counts as read");
+    let mut full = Full::new(Bytes::from_static(b"four"));
+    assert_eq!(body_len(&mut full, Duration::from_secs(1)).await?, 4);
+    Ok(())
+}
+
+/// Downloads `path` with `token` and runs `change` between two hosted body
+/// chunks. Returns the bytes of the first chunk, the bytes of the whole
+/// download, and the value of `change`.
+async fn download_during<T>(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    path: &str,
+    token: &str,
+    change: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<(usize, usize, T)> {
+    let handoff = Duration::from_secs(10);
+    let bearer = format!("Bearer {token}");
+    let (held, release) = gate.hold_next_body_read();
+    let auth = [("Authorization", bearer.as_str())];
+    let download = h.tcp(path, &auth);
+    let (response, next) = tokio::join!(download, async {
+        tokio::time::timeout(handoff, held).await??;
+        let next = gate.hold_next_body_read();
+        let _ = release.send(());
+        TestResult::Ok(next)
+    });
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (next, resume) = next?;
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(handoff, body.frame())
+        .await?
+        .ok_or("missing first attachment frame")??
+        .into_data()
+        .map_err(|_| "missing first attachment bytes")?
+        .len();
+    tokio::time::timeout(handoff, next).await??;
+    let value = change.await?;
+    let _ = resume.send(());
+    let total = first + body_len(&mut body, handoff).await?;
+    Ok((first, total, value))
+}
+
+async fn start_hosted_guard()
+-> TestResult<(Harness, Arc<board_http::test_support::EgressGate>, String)> {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let limit = Some(1 << 20);
+    let gated = Some(Arc::clone(&gate));
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", McpMode::Events, gated, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "granted").await?;
+    Ok((h, gate, token))
+}
+
+/// A writer hold (`hold_next_revoking_commit`, `hold_next_member_read`)
+/// and the pause after the reply goes on.
+type WriterHold = (
+    (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>),
+    Duration,
+);
+
+async fn at_guard<T>(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    reply: impl std::future::Future<Output = TestResult<T>>,
+    change: Value,
+) -> TestResult<(T, StatusCode)> {
+    at_hold(h, gate.hold_next_guard(), reply, change, None).await
+}
+
+type ReplyHold = (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+);
+
+/// Runs `reply` while `hold` holds it, and sends `change` in the hold.
+/// With `writer`, the change stops at that writer hold: the reply goes on,
+/// and the writer after the pause.
+async fn at_hold<T>(
+    h: &Harness,
+    (held, release): ReplyHold,
+    reply: impl std::future::Future<Output = TestResult<T>>,
+    change: Value,
+    writer: Option<WriterHold>,
+) -> TestResult<(T, StatusCode)> {
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let Some(((at_hold, writer), pause)) = writer else {
+            let status = h.rpc(change).await?.0;
+            let _ = release.send(());
+            return TestResult::Ok(status);
+        };
+        let wake = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(pause).await;
+            TestResult::Ok(writer.send(())?)
+        };
+        let (status, woke) = tokio::join!(h.rpc(change), wake);
+        woke?;
+        TestResult::Ok(status?.0)
+    };
+    let (reply, status) = tokio::join!(reply, step);
+    Ok((reply?, status?))
+}
+
+fn reader_grant(method: &str) -> Value {
+    json!({"method":method,"params":{"board":"granted","agent":"event-reader"}})
+}
+
+async fn across_changes<T>(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    reply: impl std::future::Future<Output = TestResult<T>>,
+    changes: impl IntoIterator<Item = Value>,
+) -> TestResult<T> {
+    let (held, release) = gate.hold_next_reply();
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        for change in changes {
+            h.fixture_ok(None, change).await?;
+        }
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (reply, changed) = tokio::join!(reply, step);
+    changed?;
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_agent_delivery_when_a_peer_leaves_the_last_shared_board() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let (peer, _) = h.fixture_agent("peer").await?;
+    let remove = json!({"method":"remove_member","params":{"board":"granted","agent":"peer"}});
+    let get = json!({"method":"get_agent","params":{"agent":"peer"}});
+    let list = json!({"method":"list_agents","params":{}});
+    let members = json!({"method":"list_members","params":{"board":"granted"}});
+    let read = |request| h.rpc_as(true, Some(&token), request);
+    for request in [members, get, list] {
+        let roster = request["method"] == "list_members";
+        let delivery = |reply: Value| -> TestResult<bool> {
+            let result = &reply["result"];
+            let row = match result["items"].as_array() {
+                Some(items) if roster => {
+                    return Ok(items
+                        .iter()
+                        .any(|row| row["agent"]["id"] == peer && !row["delivery"].is_null()));
+                }
+                Some(items) => items
+                    .iter()
+                    .find(|row| row["id"] == peer)
+                    .ok_or("no peer")?,
+                None => &result["agent"],
+            };
+            assert_eq!(row["id"], peer);
+            Ok(!row["delivery"].is_null())
+        };
+        h.fixture_membership("add_member", "granted", "peer")
+            .await?;
+        assert!(delivery(read(request.clone()).await?.1)?);
+        let held = gate.hold_next_dispatched();
+        let ((status, reply), changed) =
+            at_hold(&h, held, read(request.clone()), remove.clone(), None).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK);
+        assert!(!delivery(reply)?, "{}", request["method"]);
+        h.fixture_membership("add_member", "granted", "peer")
+            .await?;
+        let ((status, reply), _) = at_guard(&h, &gate, read(request), remove.clone()).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reply.get("result").is_none());
+    }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn hosted_mcp_cancel_refused_during_rotation_leaves_the_wait_open() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        let call = h.mcp(true, Some(&token), &cancel);
+        let reply = at_rotation(&h, gate.hold_next_guard(), call, 5500, true).await?;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(board_http::test_support::mcp_open_waits(agent), 1);
+        let accepted = h.mcp(true, Some(&token), &cancel).await?;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_cancel_in_a_rotation_that_rolls_back_takes_effect() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        // The rotation is pending before the cancel's first credential
+        // check, and rolls back after it.
+        let (at_check, release_check) = gate.hold_next_store_check();
+        let call = h.mcp(true, Some(&token), &cancel);
+        let rotation = async {
+            let wait = Duration::from_secs(10);
+            tokio::time::timeout(wait, at_check).await??;
+            board_daemon::test_support::refuse_next_credential_change(&h.board);
+            let (pending, change) =
+                board_daemon::test_support::hold_next_credential_change(&h.board);
+            let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+            let rotating = h.rpc_as(false, None, rotate);
+            let decide = async {
+                tokio::time::timeout(wait, pending).await??;
+                let _ = release_check.send(());
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                drop(change);
+                TestResult::Ok(())
+            };
+            let (rotated, decided) = tokio::join!(rotating, decide);
+            assert_ne!(rotated?.0, StatusCode::OK, "the rotation");
+            decided
+        };
+        let (accepted, rotated) = tokio::join!(call, rotation);
+        rotated?;
+        assert_eq!(accepted?.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_cancel_with_a_rotation_pending_at_its_body_read_takes_effect() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        // The rotation is pending while the cancel body is read, and rolls
+        // back after the body read ends. The cancel reaches its credential
+        // check only when the pending change did not end the body read.
+        let (at_body, release_body) = gate.hold_next_body_read();
+        let (at_check, release_check) = gate.hold_next_store_check();
+        let call = h.mcp(true, Some(&token), &cancel);
+        let rotation = async {
+            let wait = Duration::from_secs(10);
+            tokio::time::timeout(wait, at_body).await??;
+            board_daemon::test_support::refuse_next_credential_change(&h.board);
+            let (pending, change) =
+                board_daemon::test_support::hold_next_credential_change(&h.board);
+            let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+            let rotating = h.rpc_as(false, None, rotate);
+            let decide = async {
+                tokio::time::timeout(wait, pending).await??;
+                let _ = release_body.send(());
+                tokio::time::timeout(wait, at_check)
+                    .await
+                    .map_err(|_| "the pending change ended the cancel body read")??;
+                let _ = release_check.send(());
+                drop(change);
+                TestResult::Ok(())
+            };
+            let (rotated, decided) = tokio::join!(rotating, decide);
+            assert_ne!(rotated?.0, StatusCode::OK, "the rotation");
+            decided
+        };
+        let (accepted, rotated) = tokio::join!(call, rotation);
+        rotated?;
+        assert_eq!(accepted?.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_write_replies_ignore_an_unrelated_item_delete() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let update = |id, title, key: Option<&str>| {
+        let mut arguments = json!({"item":"granted#1","title":title});
+        if let Some(key) = key {
+            arguments["idempotency_key"] = json!(key);
+        }
+        mcp_call(id, "board_item_update", &arguments)
+    };
+    let unrelated = async || -> TestResult<Value> {
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        Ok(json!({"method":"delete_item","params":{"item":item}}))
+    };
+    let first = h
+        .mcp(true, Some(&token), &update(1, "Keyed", Some("keyed")))
+        .await?;
+    assert_eq!(first.tool_ok()["item"]["title"], "Keyed", "{}", first.body);
+    // A first run and a keyed replay.
+    for (message, title, replayed) in [
+        (update(2, "Saved", None), "Saved", false),
+        (update(3, "Keyed", Some("keyed")), "Keyed", true),
+    ] {
+        let call = h.mcp(true, Some(&token), &message);
+        let (reply, changed) = at_guard(&h, &gate, call, unrelated().await?).await?;
+        assert_eq!(changed, StatusCode::OK);
+        let result = reply.tool_ok();
+        assert_eq!(result["item"]["title"], title, "{}", reply.body);
+        assert_eq!(result["replayed"] == true, replayed, "{}", reply.body);
+    }
+    // The delete of the item that the reply names withholds it.
+    let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
+    let gone = update(4, "Gone", None);
+    let call = h.mcp(true, Some(&token), &gone);
+    let (reply, changed) = at_guard(&h, &gate, call, delete).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["details"]["read_first"], true);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_body_read_ends_only_on_a_confirmed_revocation() -> TestResult {
+    // A change that stays pending past the wait bound, then rolls back; a
+    // change that ends with an unknown outcome and closes the signal.
+    for unknown in [false, true] {
+        let bound = Duration::from_millis(300);
+        let tuning = board_http::test_support::McpTuning {
+            credential_wait: if unknown {
+                Duration::from_secs(30)
+            } else {
+                bound
+            },
+            ..board_http::test_support::McpTuning::default()
+        };
+        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let mcp = McpMode::EventsTuned(tuning);
+        let h =
+            Harness::start_gated(None, None, "127.0.0.1:0", mcp, Some(gate.clone()), true).await?;
+        let token = event_test_boards(&h, &["granted"]).await?;
+        let (at_body, release_body) = gate.hold_next_body_read();
+        let (body, mut response) = stalled_upload_as(&h, &format!("Bearer {token}")).await?;
+        let wait = Duration::from_secs(10);
+        tokio::time::timeout(wait, at_body).await??;
+        let (pending, change) = board_daemon::test_support::hold_next_credential_change(&h.board);
+        if unknown {
+            board_daemon::test_support::fail_next_revocation_read(&h.board);
+        } else {
+            board_daemon::test_support::refuse_next_credential_change(&h.board);
+        }
+        let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+        let rotating = h.rpc_as(false, None, rotate);
+        let steps = async {
+            tokio::time::timeout(wait, pending).await??;
+            let _ = release_body.send(());
+            // The body read is open past the bound and after the outcome:
+            // no reply comes before the body.
+            let quiet = Duration::from_millis(700);
+            let early = tokio::time::timeout(quiet, &mut response).await;
+            assert!(
+                early.is_err(),
+                "unknown={unknown}: the change ended the read"
+            );
+            drop(change);
+            let early = tokio::time::timeout(quiet, &mut response).await;
+            assert!(
+                early.is_err(),
+                "unknown={unknown}: the outcome ended the read"
+            );
+            TestResult::Ok(())
+        };
+        let (_, steps) = tokio::join!(rotating, steps);
+        steps?;
+        let call = mcp_call(1, "board_whoami", &json!({}));
+        body.send(Ok(Frame::data(Bytes::from(serde_json::to_vec(&call)?))))
+            .await
+            .map_err(|_| "the upload ended before its body was sent")?;
+        drop(body);
+        let reply = tokio::time::timeout(wait, response).await???;
+        assert_ne!(reply.status(), StatusCode::REQUEST_TIMEOUT);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_body_read_ends_on_a_confirmed_revocation() -> TestResult {
+    // The body deadline is far past the wait below: only the confirmed
+    // revocation can end the read in time.
+    let tuning = board_http::test_support::McpTuning {
+        body_timeout: Duration::from_secs(120),
+        ..board_http::test_support::McpTuning::default()
+    };
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let mcp = McpMode::EventsTuned(tuning);
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", mcp, Some(gate.clone()), true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let (at_body, release_body) = gate.hold_next_body_read();
+    let (_body, response) = stalled_upload_as(&h, &format!("Bearer {token}")).await?;
+    let wait = Duration::from_secs(10);
+    tokio::time::timeout(wait, at_body).await??;
+    let _ = release_body.send(());
+    // The flag rises only after the commit, with the revocation confirmed.
+    board_daemon::test_support::skip_precommit_revocation(&h.board);
+    let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+    assert_eq!(h.rpc_as(false, None, rotate).await?.0, StatusCode::OK);
+    let reply = tokio::time::timeout(wait, response).await???;
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_matches_after_an_unrelated_item_delete() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let deliver = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        // The delete ends the item watch that the wait opened with, before
+        // the message arrives.
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        h.fixture_rpc("delete_item", json!({"item":item})).await?;
+        let sent = json!({"recipients":["event-reader"],"body":"after the delete"});
+        h.fixture_rpc("send_message", sent).await?;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), deliver)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_timeout_during_the_item_watch_registration_holds_no_reads()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let delete = json!({"method":"delete_item","params":{"item":item}});
+    let sent = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+    h.fixture_rpc("send_message", sent).await?;
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":1}),
+    );
+    // The message matches on the first read, and the watch of its item
+    // cannot register before the tool deadline passes.
+    let (registering, _stalled) = gate.hold_next_item_watch();
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, deleted) = at_guard(&h, &gate, call, delete).await?;
+    tokio::time::timeout(Duration::from_secs(10), registering).await??;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["reason"], "timeout");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_unread_match_ignores_an_unrelated_item_move() -> TestResult {
+    // The match is on the first page, then on the second page of the scan.
+    for later in [0, 100] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        // One sender sends at most 10 messages to one recipient per minute.
+        for sender in 0..later / 10 {
+            let (_, from) = h.fixture_agent(&format!("sender-{sender}")).await?;
+            for _ in 0..10 {
+                let plain = json!({"recipients":["event-reader"],"body":"plain"});
+                h.expect_rpc(Some(&from), StatusCode::OK, "send_message", plain)
+                    .await?;
+            }
+        }
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+        let wait = mcp_call(
+            1,
+            "board_inbox_wait",
+            &json!({"about":"granted#1","timeout_secs":5}),
+        );
+        let call = h.mcp(true, Some(&token), &wait);
+        let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply.status, StatusCode::OK, "{later}: {}", reply.body);
+        assert_eq!(reply.tool_ok()["matched"], true, "{later}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_watch() -> TestResult
+{
+    // The scan of unread messages matches without `after`; the stream
+    // matches with it.
+    for with_after in [false, true] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        // The caller has no grant on this board.
+        h.create_fixture_board("hidden").await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        let moved =
+            json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}});
+        let params = if with_after {
+            json!({"after":after,"timeout_secs":5})
+        } else {
+            json!({"timeout_secs":5})
+        };
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        // The wait matched; the item moves off the caller's boards before
+        // the watch of that item registers.
+        let (registering, release) = gate.hold_next_item_watch();
+        let moving = async {
+            tokio::time::timeout(Duration::from_secs(10), registering).await??;
+            let status = h.rpc(moved).await?.0;
+            let _ = release.send(());
+            TestResult::Ok(status)
+        };
+        let (reply, status) = tokio::try_join!(h.mcp(true, Some(&token), &wait), moving)?;
+        assert_eq!(status, StatusCode::OK);
+        let body = &reply.body;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{with_after}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "unavailable", "{with_after}: {body}");
+        assert_eq!(body["error"]["retryable"], true, "{with_after}: {body}");
+        let message = body["error"]["message"].to_string();
+        assert!(
+            message.contains("board access changed"),
+            "{with_after}: {body}"
+        );
+        assert!(body.get("result").is_none(), "{with_after}: {body}");
+        assert!(
+            !body.to_string().contains("matched"),
+            "{with_after}: {body}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A matched duplicate notice is scoped with the other task of its event. A
+/// move of that task off the caller's boards, after the scoping and before
+/// the reply goes out, withholds the reply.
+async fn duplicate_wait_refuses_a_move_of_the_other_task(with_after: bool) -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let copy = json!({"kind":"task","board":"granted","title":"Copy",
+        "subscribers":["event-reader"]});
+    let copy = h.fixture_rpc("create_item", copy).await?["result"]["item"]["id"].clone();
+    let other = json!({"kind":"task","board":"other","title":"Original"});
+    let other = h.fixture_rpc("create_item", other).await?["result"]["item"]["id"].clone();
+    h.fixture_rpc("mark_duplicate", json!({"item":copy,"of":other}))
+        .await?;
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"hidden"}});
+    let mut params = json!({"topic":"duplicate","timeout_secs":5});
+    if with_after {
+        params["after"] = after;
+    }
+    let wait = mcp_call(1, "board_inbox_wait", &params);
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = &reply.body;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "unavailable", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    let message = body["error"]["message"].to_string();
+    assert!(message.contains("board access changed"), "{body}");
+    assert!(body.get("result").is_none(), "{body}");
+    h.finish().await
+}
+
+/// The scan of unread messages matches the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_scan_refuses_a_move_of_the_other_task() -> TestResult {
+    duplicate_wait_refuses_a_move_of_the_other_task(false).await
+}
+
+/// The stream, replayed from `after`, matches the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_stream_refuses_a_move_of_the_other_task() -> TestResult {
+    duplicate_wait_refuses_a_move_of_the_other_task(true).await
+}
+
+/// A hosted inbox with a subscriber notice about a new task and a direct
+/// message about the same task with a subject. Returns the task's id and
+/// the inbox cursor from before both.
+async fn hosted_inbox_about_task(h: &Harness, token: &str) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let before = h.rpc_as(true, Some(token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Secret title",
+        "subscribers":["event-reader"]});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let direct = json!({"recipients":["event-reader"],"subject":"Hand written",
+        "body":"about","about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    Ok((item, before))
+}
+
+/// Ends the caller's read access to the task of
+/// [`hosted_inbox_about_task`]: the task moves to a board without a grant,
+/// or the grant on its board ends.
+async fn end_hosted_inbox_access(h: &Harness, item: &Value, moved: bool) -> TestResult {
+    if moved {
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        // The move can join the task's subscriber to the new board.
+        let leave = json!({"method":"remove_member","params":{"board":"hidden",
+            "agent":"event-reader"}});
+        h.rpc_as(false, None, leave).await?;
+        return Ok(());
+    }
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await
+}
+
+/// The notice and the direct message of [`hosted_inbox_about_task`].
+fn notice_and_direct(rows: &[Value]) -> TestResult<(&Value, &Value)> {
+    let find = |kind: &str, topic: Option<&str>| {
+        let row = rows
+            .iter()
+            .find(|row| row["kind"] == kind && row["topic"].as_str() == topic);
+        row.ok_or("missing inbox row")
+    };
+    Ok((
+        find("notification", Some("subscribe"))?,
+        find("direct", None)?,
+    ))
+}
+
+/// Whether `message` names the task or its board by reference or by title.
+fn shows_task(message: &Value) -> bool {
+    message["ref"]["item"].is_string()
+        || message["ref"]["board"].is_string()
+        || message.to_string().contains("Secret title")
+}
+
+/// The rows show the task with its subjects while the caller reads its
+/// board.
+fn assert_task_shown(rows: &[Value], item: &Value) -> TestResult {
+    let (notice, direct) = notice_and_direct(rows)?;
+    for row in [notice, direct] {
+        assert_eq!(row["ref"]["item"], *item, "{row}");
+        assert!(row["ref"]["board"].is_string(), "{row}");
+    }
+    let subject = notice["subject"].as_str().ok_or("no notice subject")?;
+    assert!(subject.contains("Secret title"), "{subject}");
+    assert_eq!(direct["subject"], "Hand written");
+    Ok(())
+}
+
+/// After the access ended, the rows give neither a reference nor the
+/// generated subject; the subject of the direct message stays.
+fn assert_task_hidden(rows: &[Value]) -> TestResult {
+    let (notice, direct) = notice_and_direct(rows)?;
+    for row in [notice, direct] {
+        assert!(!shows_task(row), "{row}");
+    }
+    assert!(notice.get("subject").is_none(), "{notice}");
+    assert_eq!(direct["subject"], "Hand written");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_list_inbox_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let rows = |reply: Value| reply["result"]["items"].as_array().cloned();
+        let shown = rows(h.rpc_as(true, Some(&token), list.clone()).await?.1);
+        let shown = shown.ok_or("no items")?;
+        assert_task_shown(&shown, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = rows(h.rpc_as(true, Some(&token), list).await?.1);
+        let hidden = hidden.ok_or("no items")?;
+        let listed = |id: &Value| hidden.iter().any(|row| row["id"] == *id);
+        assert!(
+            shown.iter().all(|row| listed(&row["id"])),
+            "blanking keeps every row"
+        );
+        assert_task_hidden(&hidden)?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_stream_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let path = format!(
+            "/api/v1/inbox/events?after={}",
+            before.as_str().ok_or("cursor")?
+        );
+        let bearer = format!("Bearer {token}");
+        let response = h.tcp(&path, &[("Authorization", &bearer)]).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut parser = SseParser::new();
+        // The two stored messages replay, then a live message arrives.
+        let rows = inbox_stream_messages(&mut body, &mut parser, |rows| rows.len() >= 2).await?;
+        assert_task_hidden(&rows)?;
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+        let rows = inbox_stream_messages(&mut body, &mut parser, |rows| {
+            rows.iter().any(|row| row["subject"] == "Live")
+        })
+        .await?;
+        let live = rows.iter().find(|row| row["subject"] == "Live");
+        assert!(!shows_task(live.ok_or("no live message")?), "{rows:?}");
+        drop(body);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// Opens the hosted inbox stream of `token`, resumed with `Last-Event-ID`
+/// when `after` is given.
+async fn open_inbox_stream(
+    h: &Harness,
+    token: &str,
+    after: Option<&Value>,
+) -> TestResult<Incoming> {
+    let bearer = format!("Bearer {token}");
+    let mut headers = vec![("Authorization", bearer.as_str())];
+    if let Some(after) = after {
+        headers.push(("Last-Event-ID", after.as_str().ok_or("cursor")?));
+    }
+    let response = h.tcp("/api/v1/inbox/events", &headers).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(response.into_body())
+}
+
+/// The next `count` frames of an inbox stream, each as its event id and
+/// its message.
+async fn inbox_frames(
+    body: &mut Incoming,
+    parser: &mut SseParser,
+    count: usize,
+) -> TestResult<Vec<(Value, Value)>> {
+    let mut frames = Vec::new();
+    let read = async {
+        while frames.len() < count {
+            let frame = body.frame().await.ok_or("the inbox stream ended")??;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for event in parser.feed(&bytes) {
+                let data: Value = serde_json::from_str(&event.data)?;
+                frames.push((json!(event.id), data["data"]["message"].clone()));
+            }
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await??;
+    Ok(frames)
+}
+
+/// The notice and the direct message of [`hosted_inbox_about_task`], as the
+/// stream sends them after `before`, while the caller reads the task.
+async fn inbox_frames_with_task(
+    h: &Harness,
+    token: &str,
+    before: &Value,
+) -> TestResult<[(Value, Value); 2]> {
+    let mut body = open_inbox_stream(h, token, Some(before)).await?;
+    let [notice, direct]: [_; 2] = inbox_frames(&mut body, &mut SseParser::new(), 2)
+        .await?
+        .try_into()
+        .map_err(|_| "two frames")?;
+    assert_eq!(direct.1["subject"], "Hand written", "{direct:?}");
+    assert!(shows_task(&notice.1) && shows_task(&direct.1), "{direct:?}");
+    Ok([notice, direct])
+}
+
+/// Opens the hosted inbox stream and holds its first chunk at the final
+/// check. Without `after`, a live message about the task makes that chunk.
+/// While the chunk is held, the caller's access to the task ends as `end`
+/// says (`Some(moved)`, as [`end_hosted_inbox_access`]; `None` leaves it).
+/// Returns the stream with the chunk released.
+async fn inbox_chunk_held_while_access_ends(
+    (h, gate, token): (&Harness, &board_http::test_support::EgressGate, &str),
+    item: &Value,
+    end: Option<bool>,
+    after: Option<&Value>,
+) -> TestResult<Incoming> {
+    let (held, release) = gate.hold_next_row();
+    let body = open_inbox_stream(h, token, after).await?;
+    if after.is_none() {
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    if let Some(moved) = end {
+        end_hosted_inbox_access(h, item, moved).await?;
+    }
+    let _ = release.send(());
+    Ok(body)
+}
+
+/// The stream ends with no frame.
+async fn assert_inbox_stream_ends(body: &mut Incoming) -> TestResult {
+    let mut parser = SseParser::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(bytes) = frame?.into_data() else {
+                continue;
+            };
+            let events = parser.feed(&bytes);
+            assert!(
+                events.is_empty(),
+                "the stream sent {} frame(s)",
+                events.len()
+            );
+        }
+        TestResult::Ok(())
+    };
+    // Well under the five seconds that a held chunk waits for its check.
+    tokio::time::timeout(Duration::from_secs(2), read).await?
+}
+
+/// With no end of access, the held chunk is sent whole; with one, the stream
+/// ends with no frame.
+async fn assert_inbox_chunk_outcome(
+    body: &mut Incoming,
+    end: Option<bool>,
+    subject: &str,
+) -> TestResult {
+    if end.is_some() {
+        return assert_inbox_stream_ends(body).await;
+    }
+    let frames = inbox_frames(body, &mut SseParser::new(), 1).await?;
+    assert_eq!(frames[0].1["subject"], subject, "{frames:?}");
+    assert!(shows_task(&frames[0].1), "{frames:?}");
+    Ok(())
+}
+
+/// A frame that the producer scoped before the task moved or the grant
+/// ended, and that waits at the final check while that happens, is not sent:
+/// the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_live_frame_is_withheld_after_a_move_or_grant_end_past_the_scoping_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let at = (&h, &*gate, token.as_str());
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, None).await?;
+        assert_inbox_chunk_outcome(&mut body, end, "Live").await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// As the live frame, for the one stored message that the stream replays
+/// after the notice: the direct message about the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_replay_frame_is_withheld_after_a_move_or_grant_end_past_the_scoping_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let [(notice, _), _] = inbox_frames_with_task(&h, &token, &before).await?;
+        let at = (&h, &*gate, token.as_str());
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, Some(&notice)).await?;
+        assert_inbox_chunk_outcome(&mut body, end, "Hand written").await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The client resumes with `Last-Event-ID` from the last frame that it got.
+/// The withheld message comes one time, without the task, then the next
+/// message; none repeats and none is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_resume_after_a_withheld_frame_shows_the_hidden_form() -> TestResult {
+    for moved in [true, false] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let [(notice, _), (direct_id, direct)] =
+            inbox_frames_with_task(&h, &token, &before).await?;
+        let at = (&h, &*gate, token.as_str());
+        let end = Some(moved);
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, Some(&notice)).await?;
+        assert_inbox_stream_ends(&mut body).await?;
+        let next = json!({"recipients":["event-reader"],"subject":"Next","body":"x"});
+        h.fixture_rpc("send_message", next).await?;
+        // The inbox in order, from the direct message through "Next".
+        let list = json!({"method":"list_inbox","params":{}});
+        let page = h.rpc_as(true, Some(&token), list).await?.1;
+        let mut ids: Vec<Value> = page["result"]["items"]
+            .as_array()
+            .ok_or("inbox items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        ids.reverse();
+        let from = ids.iter().position(|id| *id == direct["id"]);
+        let expected = &ids[from.ok_or("direct message in the inbox")?..];
+        assert_eq!(expected.last(), Some(&page["result"]["items"][0]["id"]));
+        let mut body = open_inbox_stream(&h, &token, Some(&notice)).await?;
+        let frames = inbox_frames(&mut body, &mut SseParser::new(), expected.len()).await?;
+        let got: Vec<&Value> = frames.iter().map(|(_, row)| &row["id"]).collect();
+        assert_eq!(got, expected.iter().collect::<Vec<_>>(), "{moved}");
+        assert_eq!(frames[0].0, direct_id, "{moved}");
+        assert!(!shows_task(&frames[0].1), "{moved}: {}", frames[0].1);
+        assert_eq!(frames[0].1["subject"], "Hand written", "{moved}");
+        let (_, next) = frames.last().ok_or("frames")?;
+        assert_eq!(next["subject"], "Next", "{moved}: {next}");
+        let events: std::collections::HashSet<_> =
+            frames.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(events.len(), frames.len(), "{moved}: an event id repeated");
+        let more = tokio::time::timeout(Duration::from_millis(500), body.frame()).await;
+        assert!(
+            more.is_err(),
+            "{moved}: a frame came after the next message"
+        );
+        drop(body);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A held live frame is withheld when only the task moves: the caller keeps
+/// every grant and the task goes to a board that it does not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_live_frame_is_withheld_after_a_move_alone() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("hidden").await?;
+    let task = json!({"kind":"task","board":"granted","title":"Secret title"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (held, release) = gate.hold_next_row();
+    let mut body = open_inbox_stream(&h, &token, None).await?;
+    let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+        "about":item});
+    h.fixture_rpc("send_message", live).await?;
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let to_board = json!({"item":item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let _ = release.send(());
+    assert_inbox_stream_ends(&mut body).await?;
+    h.finish().await
+}
+
+/// A stream with no message in flight ends after the move or the grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_idle_stream_ends_after_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let mut body = open_inbox_stream(&h, &token, None).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        assert_inbox_stream_ends(&mut body).await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A move between two boards that the caller does not read ends nothing; a
+/// move off a board that it reads ends the stream in the same test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_stays_open_for_a_move_between_boards_the_caller_does_not_read()
+-> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    for slug in ["hidden", "elsewhere"] {
+        h.create_fixture_board(slug).await?;
+    }
+    let task = json!({"kind":"task","board":"hidden","title":"Elsewhere"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let mut body = open_inbox_stream(&h, &token, None).await?;
+    let to_board = json!({"item":item,"to_board":"elsewhere"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"After the move","body":"x"});
+    h.fixture_rpc("send_message", direct).await?;
+    let mut parser = SseParser::new();
+    let rows = inbox_stream_messages(&mut body, &mut parser, |rows| !rows.is_empty()).await?;
+    assert_eq!(rows[0]["subject"], "After the move", "{rows:?}");
+    let read = json!({"kind":"task","board":"granted","title":"Read"});
+    let read_item = h.fixture_rpc("create_item", read).await?["result"]["item"]["id"].clone();
+    let off = json!({"item":read_item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", off).await?;
+    assert_inbox_stream_ends(&mut body).await?;
+    h.finish().await
+}
+
+/// A replay of N messages about a task that the caller reads costs one
+/// scoping read, and the frames keep their order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_replay_of_n_messages_scopes_in_one_store_read() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+    for n in 0..3 {
+        let direct = json!({"recipients":["event-reader"],"subject":format!("More {n}"),
+            "body":"about","about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board);
+    let mut body = open_inbox_stream(&h, &token, Some(&before)).await?;
+    let frames = inbox_frames(&mut body, &mut SseParser::new(), 5).await?;
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - reads;
+    let subjects: Vec<&Value> = frames.iter().map(|(_, row)| &row["subject"]).collect();
+    assert_eq!(frames[0].1["kind"], "notification", "{frames:?}");
+    assert_eq!(frames[0].1["topic"], "subscribe", "{frames:?}");
+    assert_eq!(
+        subjects[1..],
+        ["Hand written", "More 0", "More 1", "More 2"]
+    );
+    assert!(frames.iter().all(|(_, row)| shows_task(row)), "{frames:?}");
+    let ids: std::collections::HashSet<String> = frames
+        .iter()
+        .filter_map(|(id, _)| id.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(ids.len(), 5, "five distinct event ids: {frames:?}");
+    assert_eq!(reads, 1, "scoping reads for a replay of 5 messages");
+    drop(body);
+    h.finish().await
+}
+
+/// How a stream with a scoping read in flight ends.
+#[derive(Clone, Copy, Debug)]
+enum ScopingEnd {
+    /// The client closes the connection.
+    Client,
+    /// Only the task moves to a board without a grant; every grant stays.
+    Moved,
+    /// The grant on the task's board ends.
+    Grant,
+}
+
+/// A hosted inbox with a direct message about a new task that has no
+/// subscriber. Returns the task's id and the inbox cursor from before.
+async fn hosted_inbox_about_unsubscribed_task(
+    h: &Harness,
+    token: &str,
+) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let before = h.rpc_as(true, Some(token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Secret title"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let direct = json!({"recipients":["event-reader"],"subject":"Hand written",
+        "body":"about","about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    Ok((item, before))
+}
+
+/// The scoping read of a stream is held and never released. The stream ends
+/// with its client or its access: the producer drops the held read, well
+/// before the release deadline, and the body ends with no frame.
+async fn scoping_read_ends_with_the_stream(end: ScopingEnd) -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let (item, before) = match end {
+        ScopingEnd::Moved => hosted_inbox_about_unsubscribed_task(&h, &token).await?,
+        ScopingEnd::Client | ScopingEnd::Grant => hosted_inbox_about_task(&h, &token).await?,
+    };
+    let (held, mut release) = gate.hold_next_inbox_scope();
+    let opened = open_inbox_stream(&h, &token, Some(&before));
+    let mut body = Some(within_12s("open the stream", opened).await?);
+    within_12s("the scoping read", async { Ok(held.await?) }).await?;
+    let held_at = tokio::time::Instant::now();
+    match end {
+        ScopingEnd::Client => drop(body.take()),
+        ScopingEnd::Moved => {
+            let to_board = json!({"item":item,"to_board":"hidden"});
+            let moved = async { h.fixture_rpc("move_item_board", to_board).await };
+            within_12s("move the task", moved).await?;
+        }
+        ScopingEnd::Grant => {
+            let ended = end_hosted_inbox_access(&h, &item, false);
+            within_12s("end the grant", ended).await?;
+        }
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(2), release.closed()).await;
+    assert!(ended.is_ok(), "{end:?}: the producer waits for the read");
+    // The release deadline, 5 s after the read began, has not passed.
+    let closed_after = held_at.elapsed();
+    assert!(
+        closed_after < Duration::from_millis(3500),
+        "{end:?}: the hold closed {closed_after:?} after it fired"
+    );
+    if let Some(body) = &mut body {
+        assert_inbox_stream_ends(body).await?;
+    }
+    drop(body);
+    h.finish().await
+}
+
+/// A held scoping read ends when the client closes the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_client_closes() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Client).await
+}
+
+/// A held scoping read ends when only the task moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_task_moves() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Moved).await
+}
+
+/// A held scoping read ends when the grant on the task's board ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_grant_ends() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Grant).await
+}
+
+/// A scoping read that outlasts the release deadline ends the stream with no
+/// frame; the client resumes from its last cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_past_the_deadline_ends_the_stream() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let (_, before) = hosted_inbox_about_task(&h, &token).await?;
+    let (held, release) = gate.hold_next_inbox_scope();
+    let opened = open_inbox_stream(&h, &token, Some(&before));
+    let mut body = within_12s("open the stream", opened).await?;
+    let start = tokio::time::Instant::now();
+    within_12s("the scoping read", async { Ok(held.await?) }).await?;
+    let mut parser = SseParser::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(bytes) = frame?.into_data() else {
+                continue;
+            };
+            assert!(parser.feed(&bytes).is_empty(), "the stream sent a frame");
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(9), read).await??;
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(3), "ended after {waited:?}");
+    drop(release);
+    h.finish().await
+}
+
+/// How the caller's access to the task of [`hosted_mcp_inbox_task`] ends
+/// while a frame waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InboxEnd {
+    /// It does not end.
+    Kept,
+    /// The task moves to a board without a grant.
+    Moved,
+    /// The grant on the task's board ends.
+    Grant,
+    /// Only the task moves; every grant stays.
+    MovedAlone,
+}
+
+/// A hosted `/mcp` harness with a closed gate, the chunks that its stream
+/// queues, and the token of a caller that reads `granted` and `other`.
+async fn start_hosted_mcp_inbox(
+    mode: McpMode,
+) -> TestResult<(
+    Harness,
+    Arc<board_http::test_support::EgressGate>,
+    tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    String,
+)> {
+    let (gate, queued) = board_http::test_support::EgressGate::new();
+    let gated = Some(Arc::clone(&gate));
+    let limit = Some(1 << 20);
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", mode, gated, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "granted").await?;
+    Ok((h, gate, queued, token))
+}
+
+/// A task on `granted` and the `events/poll` cursor of a subscription to
+/// the messages about it, taken before any of them.
+async fn hosted_mcp_inbox_task(
+    h: &Harness,
+    token: &str,
+    subscribed: bool,
+) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let subscribers = if subscribed {
+        json!(["event-reader"])
+    } else {
+        json!([])
+    };
+    let task = json!({"kind":"task","board":"granted","title":"Secret title",
+        "subscribers":subscribers});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let params = json!({"name":"fleet_board.inbox_message",
+        "arguments":{"about":item},"cursor":null});
+    let poll = mcp_events(1, "events/poll", &params);
+    let cursor = h.mcp(true, Some(token), &poll).await?.rpc_ok()["cursor"].clone();
+    Ok((item, cursor))
+}
+
+/// Opens the `/mcp` inbox stream about `item` from `after` (`null`: live,
+/// and a message about the task goes out once the stream is active), and
+/// holds its first event frame at the credential decision. Returns the
+/// stream and the release of that frame.
+async fn mcp_inbox_frame_held(
+    (h, gate, mut queued): (
+        &Harness,
+        &board_http::test_support::EgressGate,
+        tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    ),
+    token: &str,
+    (item, after): (&Value, &Value),
+) -> TestResult<(SseStream, tokio::sync::oneshot::Sender<()>)> {
+    let params = json!({"name":"fleet_board.inbox_message",
+        "arguments":{"about":item},"cursor":after});
+    let stream = h.open_stream(token, &params).await?;
+    // The gate is closed: count the frames that come before the event.
+    let mut before = 0;
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), queued.recv())
+            .await?
+            .ok_or("the egress hold closed")?;
+        let text = String::from_utf8_lossy(&chunk);
+        if text.contains("notifications/events/event") {
+            break;
+        }
+        before += 1;
+        if after.is_null() && text.contains("notifications/events/active") {
+            let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+                "about":item});
+            h.fixture_rpc("send_message", live).await?;
+        }
+    }
+    let mut hold = gate.pause_next_decision();
+    gate.open();
+    for _ in 0..before {
+        let (reached, go) = hold;
+        tokio::time::timeout(Duration::from_secs(10), reached).await??;
+        hold = gate.pause_next_decision();
+        let _ = go.send(());
+    }
+    let (reached, release) = hold;
+    tokio::time::timeout(Duration::from_secs(10), reached).await??;
+    Ok((stream, release))
+}
+
+/// The stream ends, and no event frame comes first.
+async fn assert_mcp_stream_ends_with_no_event(stream: &mut SseStream, case: &str) -> TestResult {
+    while let Some(message) = stream.next(Duration::from_secs(5)).await? {
+        let method = notification(&message);
+        assert_ne!(method, "notifications/events/event", "{case}: a frame came");
+    }
+    Ok(())
+}
+
+/// While the first event frame of an `/mcp` inbox stream waits at the
+/// credential decision, the caller's access to the task ends as `end` says.
+/// The frame is withheld and the stream ends; with no end, the frame goes
+/// out whole, so the end comes from the access.
+async fn assert_mcp_inbox_frame_outcome(replay: bool, end: InboxEnd) -> TestResult {
+    let (h, gate, queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+    let subscribed = end != InboxEnd::MovedAlone;
+    let (item, cursor) = hosted_mcp_inbox_task(&h, &token, subscribed).await?;
+    let live = Value::Null;
+    if replay {
+        let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let after = if replay { &cursor } else { &live };
+    let at = (&h, &*gate, queued);
+    let (mut stream, release) = mcp_inbox_frame_held(at, &token, (&item, after)).await?;
+    match end {
+        InboxEnd::Kept => {}
+        InboxEnd::Moved => end_hosted_inbox_access(&h, &item, true).await?,
+        InboxEnd::Grant => end_hosted_inbox_access(&h, &item, false).await?,
+        InboxEnd::MovedAlone => {
+            let to_board = json!({"item":item,"to_board":"hidden"});
+            h.fixture_rpc("move_item_board", to_board).await?;
+        }
+    }
+    let _ = release.send(());
+    if end == InboxEnd::Kept {
+        let event = stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        let message = &event["params"]["data"];
+        let subject = if replay { "Replayed" } else { "Live" };
+        assert_eq!(message["subject"], subject, "{event}");
+        assert!(shows_task(message), "{event}");
+    } else {
+        assert_mcp_stream_ends_with_no_event(&mut stream, &format!("{end:?}")).await?;
+    }
+    drop(stream);
+    h.finish().await
+}
+
+/// A live frame that the producer scoped before the task moved or the grant
+/// ended, and that waits at the final check while that happens, is not sent:
+/// the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_withholds_a_frame_after_a_move_or_grant_end() -> TestResult {
+    for end in [
+        InboxEnd::Kept,
+        InboxEnd::Moved,
+        InboxEnd::Grant,
+        InboxEnd::MovedAlone,
+    ] {
+        assert_mcp_inbox_frame_outcome(false, end).await?;
+    }
+    Ok(())
+}
+
+/// As the live frame, for a stored message that the stream replays from an
+/// old cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_replay_frame_is_withheld_after_a_move_or_grant_end()
+-> TestResult {
+    for end in [
+        InboxEnd::Kept,
+        InboxEnd::Moved,
+        InboxEnd::Grant,
+        InboxEnd::MovedAlone,
+    ] {
+        assert_mcp_inbox_frame_outcome(true, end).await?;
+    }
+    Ok(())
+}
+
+/// A move between two boards that the caller does not read ends nothing; a
+/// move off a board that it reads ends the stream at its next frame, in the
+/// same test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_stays_open_for_a_move_between_boards_the_caller_does_not_read()
+-> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    for slug in ["hidden", "elsewhere"] {
+        h.create_fixture_board(slug).await?;
+    }
+    let task = json!({"kind":"task","board":"hidden","title":"Elsewhere"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+    let mut stream = h.open_stream(&token, &params).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    // A frame first: it comes after a scoping read, so after the watch.
+    let first = json!({"recipients":["event-reader"],"subject":"Before the moves","body":"x"});
+    h.fixture_rpc("send_message", first).await?;
+    let event = stream
+        .next_where(|message| notification(message) == "notifications/events/event")
+        .await?;
+    assert_eq!(event["params"]["data"]["subject"], "Before the moves");
+    let to_board = json!({"item":item,"to_board":"elsewhere"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"After the move","body":"x"});
+    h.fixture_rpc("send_message", direct).await?;
+    let event = stream
+        .next_where(|message| notification(message) == "notifications/events/event")
+        .await?;
+    assert_eq!(event["params"]["data"]["subject"], "After the move");
+    let read = json!({"kind":"task","board":"granted","title":"Read"});
+    let read_item = h.fixture_rpc("create_item", read).await?["result"]["item"]["id"].clone();
+    let off = json!({"item":read_item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", off).await?;
+    let next = json!({"recipients":["event-reader"],"subject":"After the end","body":"x"});
+    h.fixture_rpc("send_message", next).await?;
+    assert_mcp_stream_ends_with_no_event(&mut stream, "after the end").await?;
+    drop(stream);
+    h.finish().await
+}
+
+/// Runs `body` for at most 12 s, so a red run fails and never hangs.
+async fn within<T>(body: impl std::future::Future<Output = TestResult<T>>) -> TestResult<T> {
+    tokio::time::timeout(Duration::from_secs(12), body)
+        .await
+        .map_err(|_| "the test ran past 12 s")?
+}
+
+/// A replayed message about a task that the caller reads, no subscriber:
+/// the harness, the item, the stream with its first frame held, and the
+/// release of that frame, and the registrations before the stream opens.
+/// With `fail`, the first registration of the stream
+/// watch fails.
+async fn mcp_inbox_replay_held(
+    mode: McpMode,
+    fail: bool,
+) -> TestResult<(
+    Harness,
+    Value,
+    SseStream,
+    tokio::sync::oneshot::Sender<()>,
+    usize,
+)> {
+    let (h, gate, queued, token) = start_hosted_mcp_inbox(mode).await?;
+    let (item, cursor) = hosted_mcp_inbox_task(&h, &token, false).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+        "about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    if fail {
+        board_store_sqlite::test_support::fail_next_move_watch(&h.sqlite);
+    }
+    let before = board_store_sqlite::test_support::move_watch_calls(&h.sqlite);
+    let at = (&h, &*gate, queued);
+    let (stream, release) = mcp_inbox_frame_held(at, &token, (&item, &cursor)).await?;
+    Ok((h, item, stream, release, before))
+}
+
+/// A registration of the stream watch that fails answers the retryable
+/// "the stream could not start" and leaves no watch in the cell: the retry
+/// registers (two registrations in all), and a move of the task then ends
+/// the stream with no frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_registration_failure_is_retried_and_then_watches()
+-> TestResult {
+    within(async {
+        let tuning = board_http::test_support::McpTuning {
+            stream_timing: board_mcp::StreamTiming {
+                heartbeat: Duration::from_millis(200),
+                ..board_mcp::StreamTiming::default()
+            },
+            ..board_http::test_support::McpTuning::default()
+        };
+        let (h, item, mut stream, release, before) =
+            mcp_inbox_replay_held(McpMode::EventsTuned(tuning), true).await?;
+        let calls = board_store_sqlite::test_support::move_watch_calls(&h.sqlite) - before;
+        assert_eq!(calls, 2, "one failed and one retried registration");
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        let _ = release.send(());
+        let mut error = None;
+        while let Some(message) = stream.next(Duration::from_secs(5)).await? {
+            match notification(&message) {
+                "notifications/events/event" => return Err("a frame came after the move".into()),
+                "notifications/events/error" => error = Some(message),
+                _ => {}
+            }
+        }
+        let error = error.ok_or("no error frame for the failed registration")?;
+        assert_eq!(
+            error["params"]["error"]["message"],
+            "the stream could not start"
+        );
+        assert_eq!(
+            error["params"]["error"]["data"]["retryable"], true,
+            "{error}"
+        );
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// The first frame waits at its last check while the move of its task is
+/// pending; the move rolls back, and the frame goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_frame_goes_out_after_a_rolled_back_move() -> TestResult {
+    within(async {
+        let (h, item, mut stream, release, _) =
+            mcp_inbox_replay_held(McpMode::Events, false).await?;
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let handoff = Duration::from_secs(10);
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        let moved = json!({"method":"move_item_board","params":to_board});
+        let (moved, stepped) = tokio::join!(h.rpc(moved), steps);
+        stepped?;
+        assert_eq!(moved?.0, StatusCode::SERVICE_UNAVAILABLE);
+        let event = stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        assert_eq!(event["params"]["data"]["subject"], "Replayed", "{event}");
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// The stream watch is registered before the first scoping read: a move that
+/// commits between the two ends the stream with no frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_watch_comes_before_the_first_scoping_read() -> TestResult {
+    within(async {
+        let (h, gate, _queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+        gate.open();
+        let (item, cursor) = hosted_mcp_inbox_task(&h, &token, false).await?;
+        let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", direct).await?;
+        let (reached, release) = gate.hold_next_stream_scope();
+        let params = json!({"name":"fleet_board.inbox_message",
+            "arguments":{"about":item},"cursor":cursor});
+        let mut stream = h.open_stream(&token, &params).await?;
+        tokio::time::timeout(Duration::from_secs(10), reached).await??;
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        let _ = release.send(());
+        assert_mcp_stream_ends_with_no_event(&mut stream, "move before the scoping read").await?;
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// The head read that starts a live inbox stream scopes its result, so the
+/// stream watch is registered before it: access that ends while that read
+/// waits ends the stream, with no `active` frame and no event frame. With no
+/// end, the stream opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_ends_when_access_ends_during_the_opening_head_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        within(async {
+            let (h, gate, _queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+            gate.open();
+            let (item, _) = hosted_mcp_inbox_task(&h, &token, false).await?;
+            let (reached, release) = gate.hold_next_inbox_head_read();
+            let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+            // The stream answers only after its opening read.
+            let (stream, ended) = tokio::join!(h.open_stream(&token, &params), async {
+                reached.await?;
+                if let Some(moved) = end {
+                    end_hosted_inbox_access(&h, &item, moved).await?;
+                }
+                let _ = release.send(());
+                TestResult::Ok(())
+            });
+            ended?;
+            let mut stream = stream?;
+            let mut frames = Vec::new();
+            while let Some(message) = stream.next(Duration::from_secs(3)).await.unwrap_or(None) {
+                let method = notification(&message).to_owned();
+                if method.starts_with("notifications/events/") && method.ends_with("event") {
+                    frames.push(method);
+                } else if method.ends_with("/active") {
+                    frames.push(method);
+                    if end.is_none() {
+                        break;
+                    }
+                }
+            }
+            if end.is_none() {
+                assert_eq!(frames.len(), 1, "no end: the stream opens");
+            } else {
+                assert!(frames.is_empty(), "end {end:?}: a frame came: {frames:?}");
+            }
+            drop(stream);
+            h.finish().await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// A `/mcp` stream that does not read the inbox (a board subscription, hosted
+/// or not) and a local inbox stream register no stream watch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_event_streams_without_a_hosted_inbox_register_no_stream_watch() -> TestResult {
+    within(async {
+        let calls = board_store_sqlite::test_support::move_watch_calls;
+        let (h, gate, _queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+        gate.open();
+        let params = json!({"name":"fleet_board.board_event",
+            "arguments":{"boards":["granted"]},"cursor":null});
+        let mut stream = h.open_stream(&token, &params).await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        event_test_write(&h, "granted").await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        assert_eq!(calls(&h.sqlite), 0, "a hosted board stream");
+        drop(stream);
+        h.finish().await?;
+        let h = Harness::start_with_mcp_events().await?;
+        let sender = h.register("event-sender").await?;
+        let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+        let mut stream = h.open_stream(&h.token, &params).await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        let send = json!({"method":"send_message","params":{"recipients":["test-agent"],
+            "subject":"hi","body":"x"}});
+        h.rpc_as(true, Some(&sender), send).await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        assert_eq!(calls(&h.sqlite), 0, "a local inbox stream");
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// `read_messages` (a first run and a keyed replay) and `inbox_after` give
+/// no item names of a task after a move or a grant end, and keep the
+/// subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_grant_end() -> TestResult
+{
+    // The checks cover the item names, not the body text.
+    let names_task = |row: &Value| {
+        row["ref"]["item"].is_string()
+            || row["ref"]["board"].is_string()
+            || row["subject"]
+                .as_str()
+                .is_some_and(|s| s.contains("Secret title"))
+    };
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let read = json!({"method":"read_messages","params":{"ids":ids}});
+        let mut keyed = read.clone();
+        keyed["meta"] = json!({"idempotency_key":"hidden-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        let shown = first["result"]["messages"].as_array().ok_or("messages")?;
+        assert!(
+            shown.iter().any(|row| row["ref"]["item"] == item),
+            "{first}"
+        );
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+        for reply in [&replay, &fresh] {
+            let rows = reply["result"]["messages"].as_array().ok_or("messages")?;
+            assert_eq!(rows.len(), ids.len(), "{moved}: {reply}");
+            let (notice, direct) = notice_and_direct(rows)?;
+            assert!(
+                !names_task(notice) && !names_task(direct),
+                "{moved}: {reply}"
+            );
+            assert_eq!(direct["subject"], "Hand written", "{moved}");
+            assert_eq!(notice["body"], board_core::HIDDEN_NOTICE_BODY, "{moved}");
+            assert_eq!(direct["body"], "about", "{moved}");
+        }
+        let after = json!({"method":"inbox_after","params":{"after":before}});
+        let batch = h.rpc_as(true, Some(&token), after).await?.1;
+        let events = batch["result"]["events"].as_array().ok_or("events")?;
+        let messages: Vec<Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "message_received")
+            .map(|event| event["data"]["message"].clone())
+            .collect();
+        let (notice, direct) = notice_and_direct(&messages)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {batch}"
+        );
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A subscriber notice written on one board, then the task moves to a second
+/// board and the caller keeps only that one: the reply keeps the task and
+/// its current board, and gives neither the generated subject nor the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_text() -> TestResult
+{
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let rows = listed["result"]["items"].as_array().ok_or("items")?;
+    let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+    let (notice, _) = notice_and_direct(rows)?;
+    let stored = notice["ref"]["board"].clone();
+    let to_board = json!({"item":item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let join = json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}});
+    h.rpc_as(false, None, join).await?;
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+    let rows = fresh["result"]["messages"].as_array().ok_or("messages")?;
+    let (notice, direct) = notice_and_direct(rows)?;
+    assert_eq!(notice["ref"]["item"], item, "{fresh}");
+    assert!(notice["ref"]["board"].is_string(), "{fresh}");
+    assert_ne!(notice["ref"]["board"], stored, "{fresh}");
+    assert!(notice.get("subject").is_none(), "{notice}");
+    assert_eq!(
+        notice["body"],
+        board_core::HIDDEN_BOARD_NOTICE_BODY,
+        "{notice}"
+    );
+    assert!(!notice.to_string().contains("Secret title"), "{notice}");
+    assert_eq!(direct["subject"], "Hand written");
+    h.finish().await?;
+    Ok(())
+}
+
+/// `inbox_hook` gives no item names of a task after a move or a grant end,
+/// and keeps the subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_hook_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The checks cover the item names, not the body text.
+    let names_task =
+        |row: &Value| row["ref"]["item"].is_string() || row["ref"]["board"].is_string();
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
+        let rows = |reply: &Value| reply["result"]["messages"].as_array().cloned();
+        let shown = h.rpc_as(true, Some(&token), hook.clone()).await?.1;
+        assert_task_shown(&rows(&shown).ok_or("messages")?, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = h.rpc_as(true, Some(&token), hook).await?.1;
+        let hidden = rows(&hidden).ok_or("messages")?;
+        let (notice, direct) = notice_and_direct(&hidden)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {hidden:?}"
+        );
+        assert!(notice.get("subject").is_none(), "{moved}: {notice}");
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A wait-answer notice keeps its copied answers while the caller reads the
+/// task and loses them, in a list and in a keyed replay, after a move or a
+/// grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_wait_answers_drop_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let (questions, rendered) =
+            board_core::render_wait_questions(vec![board_core::WaitQuestion {
+                id: "q".to_owned(),
+                header: "Q".to_owned(),
+                question: "Choose one".to_owned(),
+                options: vec![board_core::WaitOption {
+                    label: "A".to_owned(),
+                    description: None,
+                }],
+                multi_select: false,
+                recommended: None,
+                context: None,
+            }])?;
+        let ask = json!({"method":"set_waiting","params":{"item":item,"agent":"test-agent",
+            "question":rendered,"questions":questions}});
+        let (status, asked) = h.rpc_as(true, Some(&token), ask).await?;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let answer = json!({"item":item,"wait":asked["result"]["item"]["wait_id"],"answers":[
+            {"question_id":"q","selected":[0],"freeform":"copied answer"}]});
+        h.fixture_rpc("answer_wait", answer).await?;
+        let answered = |reply: &Value, key: &str| {
+            let rows = reply["result"][key].as_array();
+            rows.map(|rows| {
+                rows.iter()
+                    .filter(|row| row.get("answers").is_some())
+                    .count()
+            })
+        };
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list.clone()).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(1), "{listed}");
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let mut keyed = json!({"method":"read_messages","params":{"ids":ids}});
+        keyed["meta"] = json!({"idempotency_key":"answers-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        assert_eq!(answered(&first, "messages"), Some(1), "{first}");
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(0), "{moved}: {listed}");
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        assert_eq!(answered(&replay, "messages"), Some(0), "{moved}: {replay}");
+        assert!(!replay.to_string().contains("copied answer"), "{replay}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The messages of the next `message_received` events of an inbox stream,
+/// until `done` accepts them.
+async fn inbox_stream_messages(
+    body: &mut Incoming,
+    parser: &mut SseParser,
+    done: impl Fn(&[Value]) -> bool,
+) -> TestResult<Vec<Value>> {
+    let mut messages = Vec::new();
+    let read = async {
+        while !done(&messages) {
+            let frame = body.frame().await.ok_or("the inbox stream ended")??;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for event in parser.feed(&bytes) {
+                let data: Value = serde_json::from_str(&event.data)?;
+                messages.push(data["data"]["message"].clone());
+            }
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await??;
+    Ok(messages)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The stream matches with `after`; the scan of unread messages without.
+    for (moved, with_after) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let mut params = json!({"topic":"subscribe","timeout_secs":5});
+        if with_after {
+            params["after"] = before;
+        }
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        let shown = h.mcp(true, Some(&token), &wait).await?;
+        assert_eq!(shown.tool_ok()["message"]["ref"]["item"], item);
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let reply = h.mcp(true, Some(&token), &wait).await?;
+        let found = reply.tool_ok();
+        assert_eq!(found["matched"], true, "{moved} {with_after}: {found}");
+        let message = &found["message"];
+        assert!(
+            message.get("subject").is_none(),
+            "{moved} {with_after}: {message}"
+        );
+        assert!(!shows_task(message), "{moved} {with_after}: {message}");
+        if with_after {
+            // The next message, after the first, is the direct message.
+            let after = json!({"after":found["cursor"],"timeout_secs":5});
+            let wait = mcp_call(1, "board_inbox_wait", &after);
+            let next = h.mcp(true, Some(&token), &wait).await?;
+            let message = &next.tool_ok()["message"];
+            assert_eq!(message["subject"], "Hand written", "{moved}: {message}");
+            assert!(!shows_task(message), "{moved}: {message}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The filters match the stored message: a task that moved to a board
+/// without a grant matches the board filter of its stored board, and the
+/// message that the wait returns names neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_scan_matches_the_stored_board_of_a_moved_task() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    end_hosted_inbox_access(&h, &item, true).await?;
+    let params = json!({"topic":"subscribe","board":"granted","timeout_secs":2});
+    let wait = mcp_call(1, "board_inbox_wait", &params);
+    let reply = h.mcp(true, Some(&token), &wait).await?;
+    let found = reply.tool_ok();
+    assert_eq!(found["matched"], true, "{found}");
+    let message = &found["message"];
+    assert!(message.get("subject").is_none(), "{message}");
+    assert!(!shows_task(message), "{message}");
+    h.finish().await
+}
+
+/// An `about` subscription matches the stored item: after the task became
+/// unreadable, its message comes without the item names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_about_matches_the_stored_item_of_a_hidden_task() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let poll = |cursor: Value| {
+            let params = json!({"name":"fleet_board.inbox_message",
+                "arguments":{"about":item},"cursor":cursor});
+            mcp_events(1, "events/poll", &params)
+        };
+        let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+        let cursor = start.rpc_ok()["cursor"].clone();
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+        // The message, and for a move the notice of the move.
+        let live = events
+            .iter()
+            .find(|event| event["data"]["subject"] == "Live");
+        assert!(live.is_some(), "{moved}: {} events", events.len());
+        for event in &events {
+            assert!(!shows_task(&event["data"]), "{moved}: {}", event["data"]);
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A page of matching messages about one task is scoped in one store read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_page_scopes_its_messages_in_one_read() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let poll = |cursor: Value| {
+        let params = json!({"name":"fleet_board.inbox_message",
+            "arguments":{"about":item},"cursor":cursor});
+        mcp_events(1, "events/poll", &params)
+    };
+    let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let cursor = start.rpc_ok()["cursor"].clone();
+    for n in 0..4 {
+        let body = format!("about {n}");
+        let direct = json!({"recipients":["event-reader"],"body":body,"about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let before = board_daemon::test_support::scope_inbox_reads(&h.board);
+    let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - before;
+    let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+    assert_eq!(events.len(), 4, "{}", got.body);
+    assert_eq!(
+        reads,
+        1,
+        "scoping reads for one page of {} events",
+        events.len()
+    );
+    h.finish().await
+}
+
+/// A scoping read that fails after the first run of `read_messages` marked
+/// its messages read gives the retryable reread answer, keyed or not. A
+/// keyed replay holds no marking: its failure is a plain retryable error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_after_commit_keeps_reread_ids() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    hosted_inbox_about_task(&h, &token).await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let rows = listed["result"]["items"].as_array().ok_or("items")?;
+    let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+    let count = Some(ids.len());
+    let plain = json!({"method":"read_messages","params":{"ids":ids}});
+    let mut keyed = plain.clone();
+    keyed["meta"] = json!({"idempotency_key":"scoping"});
+    let send = |request: &Value| h.rpc_as(true, Some(&token), request.clone());
+    for (request, keyed) in [(&plain, false), (&keyed, true)] {
+        board_daemon::test_support::fail_next_inbox_scoping(&h.board);
+        let (status, reply) = send(request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{keyed}: {reply}");
+        assert_eq!(reply["error"]["retryable"], true, "{keyed}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["reread_ids"], true,
+            "{keyed}: {reply}"
+        );
+        // The same ids read the messages again.
+        let (status, again) = send(request).await?;
+        assert_eq!(status, StatusCode::OK, "{keyed}: {again}");
+        let messages = again["result"]["messages"].as_array().map(Vec::len);
+        assert_eq!(messages, count, "{keyed}: {again}");
+    }
+    // The second keyed call was a replay of the stored result.
+    board_daemon::test_support::fail_next_inbox_scoping(&h.board);
+    let (status, reply) = send(&keyed).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["retryable"], true, "{reply}");
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    h.finish().await
+}
+
+/// The requests of the scoping-failure tests: a hosted caller with two
+/// unread messages, read as a plain call, as a keyed call and over `/mcp`.
+struct ScopingRead {
+    h: Harness,
+    gate: Arc<board_http::test_support::EgressGate>,
+    token: String,
+    plain: Value,
+    keyed: Value,
+    mcp: Value,
+    count: Option<usize>,
+}
+
+impl ScopingRead {
+    async fn start() -> TestResult<Self> {
+        let (h, gate, token) = start_hosted_guard().await?;
+        hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        let rows = listed["result"]["items"].as_array().ok_or("items")?;
+        let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+        let plain = json!({"method":"read_messages","params":{"ids":ids}});
+        let mut keyed = plain.clone();
+        keyed["meta"] = json!({"idempotency_key":"ends"});
+        Ok(Self {
+            mcp: mcp_call(1, "board_inbox_read", &json!({"ids":ids})),
+            count: Some(ids.len()),
+            h,
+            gate,
+            token,
+            plain,
+            keyed,
+        })
+    }
+
+    async fn send(&self, request: &Value) -> TestResult<(StatusCode, Value)> {
+        self.h
+            .rpc_as(true, Some(&self.token), request.clone())
+            .await
+    }
+
+    /// Runs `reply` with a failing scoping read, and moves a task off the
+    /// caller's board while the dispatch is held.
+    async fn read_while_the_watch_ends<T>(
+        &self,
+        what: &str,
+        reply: impl std::future::Future<Output = TestResult<T>>,
+    ) -> TestResult<T> {
+        // The change is built before the hold: its own calls pass the gate.
+        let moved = json!({"kind":"task","board":"granted","title":"Moved"});
+        let created = self.h.fixture_rpc("create_item", moved);
+        let item = within_12s("build the move", created).await?["result"]["item"]["id"].clone();
+        let change = json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+        board_daemon::test_support::fail_next_inbox_scoping(&self.h.board);
+        let held = self.gate.hold_next_dispatched();
+        let (reply, moved) = within_12s(what, at_hold(&self.h, held, reply, change, None)).await?;
+        assert_eq!(moved, StatusCode::OK, "{what}");
+        Ok(reply)
+    }
+}
+
+/// A scoping read that failed after the first run of `read_messages` marked
+/// its messages read keeps `reread_ids` when the watch of the read ends
+/// before the reply is released, plain or keyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_keeps_reread_ids_when_the_watch_ends() -> TestResult {
+    let s = ScopingRead::start().await?;
+    for (request, what) in [(&s.plain, "plain read"), (&s.keyed, "keyed read")] {
+        let (status, reply) = s.read_while_the_watch_ends(what, s.send(request)).await?;
+        assert_eq!(
+            reply["error"]["details"]["reread_ids"], true,
+            "the answer did not carry reread_ids: {what}: {reply}"
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {reply}");
+        assert_eq!(reply["error"]["retryable"], true, "{what}: {reply}");
+        let (status, again) = within_12s("reread", s.send(request)).await?;
+        assert_eq!(status, StatusCode::OK, "{what}: {again}");
+        let messages = again["result"]["messages"].as_array().map(Vec::len);
+        assert_eq!(messages, s.count, "{what}: {again}");
+    }
+    s.h.finish().await
+}
+
+/// The same over `/mcp` `board_inbox_read`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_read_scoping_failure_keeps_reread_ids_when_the_watch_ends() -> TestResult
+{
+    let s = ScopingRead::start().await?;
+    let call = s.h.mcp(true, Some(&s.token), &s.mcp);
+    let reply = s.read_while_the_watch_ends("mcp read", call).await?;
+    assert_eq!(
+        reply.body["error"]["details"]["reread_ids"], true,
+        "the answer did not carry reread_ids: {}",
+        reply.body
+    );
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["retryable"], true, "{}", reply.body);
+    s.h.finish().await
+}
+
+/// A keyed replay holds no marking to reread, and a credential that a
+/// rotation ended is refused: neither answer carries `reread_ids`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_keeps_replay_and_refusal_answers() -> TestResult {
+    let s = ScopingRead::start().await?;
+    let (status, first) = within_12s("keyed first run", s.send(&s.keyed)).await?;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let replay = s.send(&s.keyed);
+    let (_, reply) = s.read_while_the_watch_ends("keyed replay", replay).await?;
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    assert!(reply["error"].is_object(), "{reply}");
+
+    board_daemon::test_support::fail_next_inbox_scoping(&s.h.board);
+    let held = s.gate.hold_next_guard();
+    let rotated = at_rotation(&s.h, held, s.send(&s.plain), 300, false);
+    let (status, reply) = within_12s("refused credential", rotated).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    s.h.finish().await
+}
+
+/// Runs `step` within 12 s: a step with no answer fails the test and names
+/// itself, and the test does not hang.
+async fn within_12s<T>(
+    what: &str,
+    step: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<T> {
+    tokio::time::timeout(Duration::from_secs(12), step)
+        .await
+        .map_err(|_| format!("{what}: no answer within 12 s"))?
+}
+
+/// A matched message whose scoping read is held past the reply deadline
+/// ends the wait with a retryable `unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_scoping_read_past_the_deadline_is_unavailable() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let sent = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+    h.fixture_rpc("send_message", sent).await?;
+    // The wait matches in its first read. Its scoping read stays held: only the
+    // reply deadline of five seconds ends the wait before its own timeout.
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":20}),
+    );
+    let (reading, _stalled) = gate.hold_next_scope_read();
+    let call = async {
+        let call = h.mcp(true, Some(&token), &wait);
+        tokio::time::timeout(Duration::from_secs(12), call).await?
+    };
+    let held = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(call, held)?;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["code"], "unavailable", "{}", reply.body);
+    assert_eq!(reply.body["error"]["retryable"], true, "{}", reply.body);
+    assert!(reply.body.get("result").is_none(), "{}", reply.body);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commits_first()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"about":"granted#1","timeout_secs":5}),
+    );
+    // Two messages are in the stream before it reads: the first does not
+    // match, and the second is buffered when the wait reads for it.
+    let (reading, release) = gate.hold_next_stream_read();
+    let changing = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        let (buffered, release_buffered) = gate.hold_next_stream_read();
+        let plain = json!({"recipients":["event-reader"],"body":"plain"});
+        h.fixture_rpc("send_message", plain).await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        let _ = release.send(());
+        // An unrelated move commits after the wait read the first message
+        // and before it reads the second one, which is buffered.
+        tokio::time::timeout(Duration::from_secs(10), buffered).await??;
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"item":other,"to_board":"other"});
+        h.fixture_rpc("move_item_board", moved).await?;
+        // The ended watch opens a new stream, which the wait reads before
+        // it takes the second message: it does not take that message from
+        // the stream that the move ended the watch of.
+        let (reopened, release_reopened) = gate.hold_next_stream_read();
+        let _ = release_buffered.send(());
+        tokio::time::timeout(Duration::from_secs(10), reopened)
+            .await
+            .map_err(|_| "the wait took the buffered message and did not reopen its stream")??;
+        let _ = release_reopened.send(());
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    assert_eq!(
+        reply.tool_ok()["message"]["ref"]["item"],
+        item,
+        "{}",
+        reply.body
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_reopens_from_the_last_cursor_when_a_move_is_pending()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"about":"granted#1","timeout_secs":5}),
+    );
+    let (first, release_first) = gate.hold_next_stream_read();
+    let changing = async {
+        tokio::time::timeout(Duration::from_secs(10), first).await??;
+        let plain = json!({"recipients":["event-reader"],"body":"plain"});
+        h.fixture_rpc("send_message", plain).await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        // The wait takes the first message (no match), checks its watch and
+        // stops before it reads the second one, which is ready.
+        let (second, release_second) = gate.hold_next_stream_read();
+        let _ = release_first.send(());
+        tokio::time::timeout(Duration::from_secs(10), second).await??;
+        // An unrelated move commits but is still pending: the watch is not
+        // open, and its end has not reached the wait.
+        let (at_commit, commit) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let (reopened, release_reopened) = gate.hold_next_stream_read();
+        let (matched, release_match) = gate.hold_next_item_watch();
+        let moving = h.fixture_rpc("move_item_board", json!({"item":other,"to_board":"other"}));
+        let settling = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_commit.recv_timeout(wait)).await??;
+            let _ = release_second.send(());
+            // While the move is pending, a wait that takes the message
+            // reaches the watch of its item; a wait that reopens its stream
+            // stops at the registration of the new watch. The pause only
+            // gives the first kind time to get there.
+            let took = tokio::time::timeout(Duration::from_secs(1), matched)
+                .await
+                .is_ok();
+            drop(release_match);
+            commit.send(())?;
+            TestResult::Ok(took)
+        };
+        let (moved, took) = tokio::join!(moving, settling);
+        moved?;
+        assert!(!took?, "the wait holds the message while a move is pending");
+        // The wait drops the second message, which the ended watch did not
+        // cover, and reads it again on a new stream that starts after the
+        // first message. A start at the original cursor reads the first
+        // message again and stops at this hold.
+        tokio::time::timeout(Duration::from_secs(10), reopened)
+            .await
+            .map_err(|_| "the wait reopens its stream")??;
+        let (again, _release_again) = gate.hold_next_stream_read();
+        let _ = release_reopened.send(());
+        TestResult::Ok(again)
+    };
+    let (reply, mut again) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    assert_eq!(
+        reply.tool_ok()["message"]["ref"]["item"],
+        item,
+        "{}",
+        reply.body
+    );
+    assert!(again.try_recv().is_err(), "the first message is read once");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_snapshot_required_reply_ignores_an_unrelated_move() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    // A cursor of this store at a position that the inbox never had.
+    let store = after.as_str().and_then(|text| text.split('.').next());
+    let stale = format!("{}.999999.00000000", store.ok_or("cursor")?);
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":stale,"timeout_secs":5}),
+    );
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = reply.body.to_string();
+    assert!(!body.contains("board access changed"), "{body}");
+    assert!(body.contains("no longer available"), "{body}");
+    assert_eq!(reply.tool_error_code(), "snapshot_required");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_match_after_an_idle_wait_past_the_reply_budget() -> TestResult
+{
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    // The wait registered its watches and reads the stream. The message
+    // arrives after the five second reply budget of a decision has passed.
+    let (reading, release) = gate.hold_next_stream_read();
+    let delivering = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        let _ = release.send(());
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let sent = json!({"recipients":["event-reader"],"body":"late","about":"granted#1"});
+        h.fixture_rpc("send_message", sent).await?;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), delivering)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    h.finish().await
+}
+
+#[test]
+fn hosted_mcp_wait_restart_clears_the_item_delete_flag() {
+    assert!(board_http::test_support::mcp_restart_clears_item_deletes());
+}
+
+#[test]
+fn hosted_mcp_inbox_hand_off_clears_the_item_delete_flag() {
+    assert!(board_http::test_support::mcp_hand_off_clears_item_deletes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_ends_on_a_cancel_during_its_first_watch_registration() -> TestResult
+{
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let wait = mcp_call(1, "board_inbox_wait", &json!({"timeout_secs":30}));
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    // The registration stays held: the cancel ends the wait without it.
+    let (registering, _stalled) = gate.hold_next_wait_watch();
+    let cancelling = async {
+        tokio::time::timeout(Duration::from_secs(10), registering).await??;
+        let accepted = h.mcp(true, Some(&token), &cancel).await?;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let call = async {
+        let call = h.mcp(true, Some(&token), &wait);
+        tokio::time::timeout(Duration::from_secs(10), call).await?
+    };
+    let (reply, ()) = tokio::try_join!(call, cancelling)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(
+        reply.body.to_string().contains("cancelled"),
+        "{}",
+        reply.body
+    );
+    until("the wait released its permit", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 0)
+    })
+    .await?;
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wait_timeout_and_cancel_replies_ignore_an_unrelated_delete() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let unrelated = async || -> TestResult<Value> {
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        Ok(json!({"method":"delete_item","params":{"item":item}}))
+    };
+    // A timeout reply holds no board data: a delete between the wait and the
+    // release does not refuse it.
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":1}),
+    );
+    let delete = unrelated().await?;
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, deleted) = at_guard(&h, &gate, call, delete).await?;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], false);
+    assert_eq!(reply.tool_ok()["reason"], "timeout");
+    // A cancel reply holds none either: the delete commits while the wait is
+    // open.
+    let wait = mcp_call(
+        2,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":2}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        h.fixture_ok(None, unrelated().await?).await?;
+        let accepted = h.mcp(true, Some(&token), &cancel).await?;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_replies_lose_access_before_release() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let get = mcp_call(1, "board_item_get", &json!({"item":"granted#1"}));
+    h.mcp(true, Some(&token), &get).await?.tool_ok();
+    let after = h.board.store().head().await?;
+    // The wait follows the reader's own inbox log: its cursor comes from the
+    // inbox, before the message arrives.
+    let list = json!({"method":"list_inbox","params":{}});
+    let inbox = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let sent = json!({"recipients":["event-reader"],"body":"guarded"});
+    let ids = h.fixture_rpc("send_message", sent).await?["result"]["ids"].clone();
+    let read = mcp_call(2, "board_inbox_read", &json!({"ids":ids}));
+    let events = mcp_call(3, "board_events_after", &json!({"after":after}));
+    let wait = mcp_call(
+        4,
+        "board_inbox_wait",
+        &json!({"after":inbox,"timeout_secs":2}),
+    );
+    let matched = h.mcp(true, Some(&token), &wait).await?;
+    assert_eq!(matched.tool_ok()["matched"], true, "{}", matched.body);
+    assert_eq!(matched.tool_ok()["message"]["id"], ids[0]);
+    let create = mcp_call(
+        5,
+        "board_item_create",
+        &json!({"board":"granted","kind":"task","title":"Guarded","idempotency_key":"guarded-mcp"}),
+    );
+    let claim = mcp_call(
+        6,
+        "board_item_claim",
+        &json!({"item":"granted#1","steal":false}),
+    );
+    let owned = json!({"item":"granted#1","steal":false,"owner":"test-agent"});
+    h.fixture_rpc("claim_item", owned).await?;
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    for (message, expected, marker) in [
+        (&get, unavailable, None),
+        (&events, unavailable, None),
+        (&wait, unavailable, None),
+        (&read, unavailable, Some("reread_ids")),
+        (&create, unavailable, Some("read_first")),
+        (&create, StatusCode::GONE, None),
+        (&claim, StatusCode::GONE, None),
+    ] {
+        let call = h.mcp(true, Some(&token), message);
+        let (reply, changed) = at_guard(&h, &gate, call, reader_grant("remove_member")).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(reply.status, expected, "{}", message["id"]);
+        let error = &reply.body["error"];
+        assert!(reply.body.get("result").is_none());
+        assert!(!reply.body.to_string().contains("test-agent"));
+        if let Some(field) = marker {
+            assert_eq!(error["details"][field], true);
+        } else {
+            assert!(error["details"].is_null());
+        }
+        assert_eq!(
+            error["retryable"],
+            expected == unavailable && marker != Some("read_first")
+        );
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    let held = gate.hold_next_dispatched();
+    let call = h.mcp(true, Some(&token), &get);
+    at_rotation(&h, held, call, 200, true).await?.tool_ok();
+    let held = gate.hold_next_dispatched();
+    let call = h.mcp(true, Some(&token), &get);
+    let (reply, _) = at_hold(&h, held, call, reader_grant("remove_member"), None).await?;
+    assert_eq!(reply.tool_error_code(), "not_found");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_grant_is_pending_past_the_read_deadline() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let get = mcp_call(1, "board_item_get", &json!({"item":"granted#1"}));
+    let (held, release) = gate.hold_next_guard();
+    let (at_commit, commit) =
+        board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let call = async {
+        let reply = h.mcp(true, Some(&token), &get).await?;
+        TestResult::Ok((reply, std::time::Instant::now()))
+    };
+    // The reply spends 3 s of its 5 s budget before the hand-off. The grant
+    // change stays pending past the original deadline (at 3 s + 3.5 s after
+    // the guard) and ends before a deadline that starts at the hand-off
+    // would (at 3 s + 5 s).
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let remove = h.rpc(reader_grant("remove_member"));
+        let settle = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_commit.recv_timeout(wait)).await??;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let settled = std::time::Instant::now();
+            commit.send(())?;
+            TestResult::Ok(settled)
+        };
+        let (removed, settled) = tokio::join!(remove, settle);
+        assert_eq!(removed?.0, StatusCode::OK);
+        settled
+    };
+    let (reply, settled) = tokio::join!(call, change);
+    let (reply, replied) = reply?;
+    assert!(replied < settled?, "the reply waited past its deadline");
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        reply.body["error"]["message"]
+            .to_string()
+            .contains("in time"),
+        "{}",
+        reply.body
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_first_run_messages_match_the_release_decision() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let withheld = |status, reply: &Value, reason: &str| {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let error = &reply["error"];
+        assert_eq!(error["retryable"], false);
+        assert_eq!(error["details"]["read_first"], true);
+        assert_eq!(
+            error["message"],
+            format!(
+                "the change committed, but {reason}; read the current state, and do not send this request again as it is"
+            )
+        );
+    };
+    let comment = add_comment(&h, "granted#1", "Remove").await?;
+    let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+    let access = "board access changed before the reply was sent";
+    let late = "its reply was not released in time";
+    for (change, reason) in [
+        (delete, "a delete committed before the reply was sent"),
+        (reader_grant("remove_member"), access),
+        (reader_grant("remove_member"), late),
+    ] {
+        let update = json!({"method":"update_item","params":{"item":"granted#1","title":reason}});
+        let write = h.rpc_as(true, Some(&token), update);
+        let writer = (reason == late).then(|| {
+            let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+            (hold, Duration::from_secs(6))
+        });
+        let ((status, reply), changed) =
+            at_hold(&h, gate.hold_next_guard(), write, change, writer).await?;
+        assert_eq!(changed, StatusCode::OK);
+        withheld(status, &reply, reason);
+        if reason == access || reason == late {
+            h.fixture_admin(reader_grant("add_member")).await?;
+        }
+    }
+    let info = h
+        .fixture_rpc("get_board", json!({"board":"granted"}))
+        .await?;
+    let board = fixture_id(&info, "board")?;
+    let body = Full::new(Bytes::from_static(b"a"));
+    let wiki = wiki_write::create(&board, "page.md").body(body.clone())?;
+    let upload = upload_request("granted#1", "a.txt", "text/plain", Some(1), body)?;
+    for mut request in [wiki, upload] {
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        let remove = reader_grant("remove_member");
+        let (response, changed) = at_guard(&h, &gate, h.uds(request), remove).await?;
+        assert_eq!(changed, StatusCode::OK);
+        let status = response.status();
+        let bytes = response.into_body().collect().await?.to_bytes();
+        withheld(status, &serde_json::from_slice(&bytes)?, access);
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    assert_eq!(gate.first_run_withheld_count(), 5);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_writes_across_item_moves_and_deletes() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let send = |request| h.rpc_as(true, Some(&token), request);
+    let create = async |board: &str| -> TestResult<Value> {
+        let params = json!({"board":board,"kind":"task","title":"Candidate","status":"Queued"});
+        Ok(h.fixture_rpc("create_item", params).await?["result"]["item"]["id"].clone())
+    };
+    let claim = json!({"method":"claim_next_task","params":{"board":"granted","from":["Queued"]}});
+    let update = json!({"method":"update_item","params":{"item":"granted#1","title":"Saved"},
+        "meta":{"idempotency_key":"saved"}});
+    let keyed = json!({"method":"create_item","params":{"kind":"task","board":"granted","title":"Saved"},
+        "meta":{"idempotency_key":"created"}});
+    let mark =
+        json!({"method":"mark_read","params":{"all":true},"meta":{"idempotency_key":"mark"}});
+    let requests = [&update, &keyed, &mark];
+    for request in requests {
+        assert_eq!(send(request.clone()).await?.0, StatusCode::OK);
+    }
+    let upload = || h.fixture_upload(&token, "granted#1", "saved.txt");
+    for delete in [false, true] {
+        let change = |item: Value| {
+            if delete {
+                json!({"method":"delete_item","params":{"item":item}})
+            } else {
+                json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}})
+            }
+        };
+        create("granted").await?;
+        let unrelated = async || -> TestResult<Value> { Ok(change(create("granted").await?)) };
+        let ((status, reply), changed) =
+            at_guard(&h, &gate, send(claim.clone()), unrelated().await?).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "claim delete={delete}");
+        assert!(reply["result"]["task"]["id"].is_string());
+        let (response, changed) = at_guard(&h, &gate, upload(), unrelated().await?).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::OK, "upload delete={delete}");
+        for request in requests {
+            let ((status, reply), changed) =
+                at_guard(&h, &gate, send(request.clone()), unrelated().await?).await?;
+            assert_eq!(changed, StatusCode::OK);
+            assert_eq!(
+                status,
+                StatusCode::OK,
+                "{} delete={delete}",
+                request["method"]
+            );
+            assert_eq!(reply["result"]["replayed"], true);
+        }
+    }
+    assert_eq!(gate.first_run_withheld_count(), 0);
+    let remove = reader_grant("remove_member");
+    let ((status, _), changed) = at_guard(&h, &gate, send(claim), remove).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    h.fixture_admin(reader_grant("add_member")).await?;
+    let move_item =
+        json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"other"}});
+    let (response, changed) = at_guard(&h, &gate, upload(), move_item).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
+    let ((status, _), changed) = at_guard(&h, &gate, send(update), delete).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(gate.first_run_withheld_count(), 2);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.fixture_agent("peer").await?;
+    h.fixture_membership("add_member", "granted", "peer")
+        .await?;
+    let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+    h.fixture_admin(admin).await?;
+    let unrelated = async |delete: bool| -> TestResult<Value> {
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        Ok(if delete {
+            json!({"method":"delete_item","params":{"item":item}})
+        } else {
+            json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}})
+        })
+    };
+    // A reaction names its item as `board#number`, and a role change names
+    // its board by slug: neither reply holds the id.
+    let react = |name| json!({"method":"react","params":{"item":"granted#1","name":name}});
+    let role = json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":"admin"}});
+    let leave = json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+    let cases = [
+        (react("eyes"), unrelated(true).await?),
+        (react("heart"), unrelated(false).await?),
+        (role, leave),
+    ];
+    for (request, change) in cases {
+        let call = h.rpc_as(true, Some(&token), request.clone());
+        let ((status, reply), changed) = at_guard(&h, &gate, call, change).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{}: {reply}", request["method"]);
+    }
+    assert_eq!(gate.first_run_withheld_count(), 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_write_watches_the_board_that_its_dispatch_resolved() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.fixture_agent("peer").await?;
+    let role = json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":"admin"}});
+    let (before, release_before) = gate.hold_next_before_dispatch();
+    let call = h.rpc_as(true, Some(&token), role);
+    let steps = async {
+        let wait = Duration::from_secs(10);
+        tokio::time::timeout(wait, before).await??;
+        // The slug names another board when the dispatch resolves it.
+        let rename = json!({"board":"granted","slug":"granted-old"});
+        h.fixture_rpc("update_board", rename).await?;
+        let alias = json!({"board":"granted-old","alias":"granted"});
+        h.fixture_rpc("release_board_alias", alias).await?;
+        h.create_fixture_board("granted").await?;
+        h.fixture_membership("add_member", "granted", "peer")
+            .await?;
+        let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
+        h.fixture_rpc("add_member", admin).await?;
+        // The guard holds the next reply: the one of the write.
+        let (guarded, release_guard) = gate.hold_next_guard();
+        let _ = release_before.send(());
+        tokio::time::timeout(wait, guarded).await??;
+        let leave = json!({"board":"granted-old","agent":"event-reader"});
+        h.fixture_rpc("remove_member", leave).await?;
+        let _ = release_guard.send(());
+        TestResult::Ok(())
+    };
+    let (reply, steps) = tokio::join!(call, steps);
+    steps?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_keyed_delete_replay_by_id_ignores_an_unrelated_move() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let task = json!({"kind":"task","board":"granted","title":"Doomed"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let delete =
+        json!({"method":"delete_item","params":{"item":item},"meta":{"idempotency_key":"doomed"}});
+    assert_eq!(
+        h.rpc_as(true, Some(&token), delete.clone()).await?.0,
+        StatusCode::OK
+    );
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+    let call = h.rpc_as(true, Some(&token), delete);
+    let ((status, reply), changed) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["replayed"], true);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_keyed_reaction_replay_by_number_keeps_the_wide_check() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let id = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    // The reply of a reaction holds no item id: a replay by number cannot
+    // name its item, and a replay by id can.
+    for (item, wide) in [(json!("granted#1"), true), (id, false)] {
+        let react = json!({"method":"react","params":{"item":item,"name":"eyes"},
+            "meta":{"idempotency_key":format!("eyes-{wide}")}});
+        let send = || h.rpc_as(true, Some(&token), react.clone());
+        assert_eq!(send().await?.0, StatusCode::OK);
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+        let ((status, reply), changed) = at_guard(&h, &gate, send(), moved).await?;
+        assert_eq!(changed, StatusCode::OK);
+        let expected = if wide {
+            StatusCode::GONE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected, "wide={wide}: {reply}");
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_write_with_a_cross_board_dependency_ends_with_that_grant() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let dependency = json!({"kind":"task","board":"other","title":"Dependency"});
+    h.fixture_rpc("create_item", dependency).await?;
+    // The new card counts a task on another board.
+    let create = json!({"method":"create_item","params":{"kind":"task","board":"granted",
+        "title":"Needs","dependencies":["other#1"]}});
+    let call = h.rpc_as(true, Some(&token), create);
+    let remove =
+        json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+    let ((status, reply), changed) = at_guard(&h, &gate, call, remove).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let keyed = |title: &str| json!({"kind":"task","board":"granted","title":title,"key":"k"});
+    let old = h.fixture_rpc("create_item", keyed("Old")).await?["result"]["item"]["id"].clone();
+    let (before, proceed) = gate.hold_next_before_dispatch();
+    let (admitted, commit) = h.hold_next_upload_admitted();
+    let wait = Duration::from_secs(10);
+    let drive = async {
+        // The key names another item after the request is admitted and
+        // before it commits; later changes fill the watch's 64 keys.
+        tokio::time::timeout(wait, before).await??;
+        h.fixture_rpc("delete_item", json!({"item":old})).await?;
+        let new = h.fixture_rpc("create_item", keyed("New")).await?["result"]["item"]["id"].clone();
+        let _ = proceed.send(());
+        tokio::time::timeout(wait, admitted).await??;
+        for _ in 0..64 {
+            let task = json!({"kind":"task","board":"granted","title":"Other"});
+            let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+            h.fixture_rpc("delete_item", json!({"item":item})).await?;
+        }
+        commit
+            .send(())
+            .map_err(|()| "upload stopped before commit")?;
+        TestResult::Ok(new)
+    };
+    let (response, driven) = tokio::join!(h.fixture_upload(&token, "granted/k", "x.txt"), drive);
+    let new = driven?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Both lookups of the store count: the request resolves its reference
+    // one time, from the request to its reply.
+    let reference = "granted/k".parse::<board_core::ItemRef>()?;
+    let resolved = board_store_sqlite::test_support::item_resolutions(&h.sqlite, &reference);
+    assert_eq!(resolved, 1);
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let uploaded = &body["result"]["attachment"];
+    assert_eq!(uploaded["item_id"], new, "{body}");
+    let listed = h
+        .fixture_rpc("list_attachments", json!({"item":new}))
+        .await?;
+    assert_eq!(listed["result"]["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        listed["result"]["items"][0]["id"], uploaded["id"],
+        "{listed}"
+    );
+    h.finish().await
+}
+
+/// A board write with its two values, the read of the stored value and the
+/// extraction of that value from the read.
+type BoardWriteArm = (
+    fn(&str) -> Value,
+    [&'static str; 2],
+    (&'static str, Value),
+    fn(&Value) -> Option<String>,
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_write_replies_end_with_the_grant() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.fixture_agent("peer").await?;
+    h.fixture_membership("add_member", "granted", "peer")
+        .await?;
+    h.fixture_rpc("create_label", json!({"board":"granted","name":"bug"}))
+        .await?;
+    let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
+    h.fixture_rpc("set_member_role", admin.clone()).await?;
+    // Each arm writes two different values, so each write emits its own
+    // change event. The read shows the value that the write stored.
+    let arms: [BoardWriteArm; 3] = [
+        (
+            |role| json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":role}}),
+            ["admin", "member"],
+            ("list_members", json!({"board":"granted"})),
+            |reply| {
+                let members = reply["result"]["items"].as_array()?;
+                let peer = members.iter().find(|m| m["agent"]["name"] == "peer")?;
+                peer["role"].as_str().map(str::to_owned)
+            },
+        ),
+        (
+            |text| json!({"method":"update_label","params":{"board":"granted","label":"bug","description":text}}),
+            ["first label", "second label"],
+            ("list_labels", json!({"board":"granted"})),
+            |reply| {
+                let labels = reply["result"]["items"].as_array()?;
+                let bug = labels.iter().find(|l| l["name"] == "bug")?;
+                bug["description"].as_str().map(str::to_owned)
+            },
+        ),
+        (
+            |text| json!({"method":"update_board","params":{"board":"granted","description":text}}),
+            ["first board", "second board"],
+            ("get_board", json!({"board":"granted"})),
+            |reply| {
+                reply["result"]["board"]["description"]
+                    .as_str()
+                    .map(str::to_owned)
+            },
+        ),
+    ];
+    for (write, values, (read, read_params), stored) in arms {
+        // The end of the grant on another board leaves the reply as it is.
+        let other = json!({"board":"other","agent":"event-reader"});
+        let call = h.rpc_as(true, Some(&token), write(values[0]));
+        let leave = json!({"method":"remove_member","params":other});
+        let ((status, reply), changed) = at_guard(&h, &gate, call, leave).await?;
+        let case = format!("{}: {reply}", values[0]);
+        assert_eq!(changed, StatusCode::OK, "{case}");
+        assert_eq!(status, StatusCode::OK, "{case}");
+        assert_eq!(reply["ok"], true, "{case}");
+        h.fixture_rpc("add_member", other).await?;
+        // The end of the grant on the board of the write withholds it.
+        let call = h.rpc_as(true, Some(&token), write(values[1]));
+        let remove = reader_grant("remove_member");
+        let ((status, reply), changed) = at_guard(&h, &gate, call, remove).await?;
+        let case = format!("{}: {reply}", values[1]);
+        assert_eq!(changed, StatusCode::OK, "{case}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+        let message = reply["error"]["message"].to_string();
+        assert!(message.contains("board access changed"), "{case}");
+        let read = h.fixture_rpc(read, read_params).await?;
+        assert_eq!(stored(&read).as_deref(), Some(values[1]), "{read}");
+        h.fixture_rpc("add_member", admin.clone()).await?;
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_write_replies_end_with_the_items_that_they_name() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    // A board move needs an admin of the source board.
+    let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
+    h.fixture_rpc("set_member_role", admin).await?;
+    let send = |request| h.rpc_as(true, Some(&token), request);
+    let make = async |kind: &str, link: Option<(&str, &Value)>| -> TestResult<Value> {
+        let mut params = json!({"board":"granted","kind":kind,"title":kind});
+        if let Some((field, id)) = link {
+            params[field] = id.clone();
+        }
+        Ok(h.fixture_rpc("create_item", params).await?["result"]["item"]["id"].clone())
+    };
+    let update = |item: &Value| json!({"method":"update_item","params":{"item":item,"title":"T"}});
+    let move_off = |item: &Value| json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+    let delete = |item: &Value, detach| json!({"method":"delete_item","params":{"item":item,"detach":detach}});
+    // Each case runs with a change of an unrelated item, which leaves the
+    // reply as it is, and with a change of the item that the reply names.
+    for related in [false, true] {
+        let spare = async |deleted: bool| -> TestResult<Value> {
+            let item = make("task", None).await?;
+            Ok(if deleted {
+                delete(&item, false)
+            } else {
+                move_off(&item)
+            })
+        };
+        let mut cases = Vec::new();
+        // The related items of a card: the project and the canonical task.
+        // A delete of a project ends its watch alone: the reply's redaction
+        // check leaves item deletes to the item watches. A parent with a
+        // child cannot move or be deleted without that child.
+        let project = make("project", None).await?;
+        let task = make("task", Some(("project", &project))).await?;
+        let change = if related {
+            delete(&project, true)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("project", update(&task), change));
+        let canonical = make("task", None).await?;
+        let copy = make("task", None).await?;
+        let marked = json!({"item":copy,"of":canonical});
+        h.fixture_rpc("mark_duplicate", marked).await?;
+        let change = if related {
+            move_off(&canonical)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("duplicate_of", update(&copy), change));
+        // The relations that a board move clears.
+        let project = make("project", None).await?;
+        let task = make("task", Some(("project", &project))).await?;
+        let change = if related {
+            delete(&project, false)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("cleared project", move_off(&task), change));
+        let parent = make("task", None).await?;
+        let child = make("task", Some(("parent", &parent))).await?;
+        let change = if related {
+            delete(&parent, false)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("cleared parent", move_off(&child), change));
+        // The item of a comment, of the root of a thread and of an
+        // attachment.
+        let noted = make("task", None).await?;
+        let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Mine"}});
+        let id = send(comment).await?.1["result"]["comment"]["id"].clone();
+        let edit = json!({"method":"edit_comment","params":{"comment":id,"body":"Edited"}});
+        let change = if related {
+            move_off(&noted)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("comment item", edit, change));
+        let noted = make("task", None).await?;
+        let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Root"}});
+        let root = send(comment).await?.1["result"]["comment"]["id"].clone();
+        let resolve = json!({"method":"resolve_thread","params":{"root":root}});
+        let change = if related {
+            move_off(&noted)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("root item", resolve, change));
+        let filed = make("task", None).await?;
+        let uploaded = h
+            .fixture_upload(&token, filed.as_str().ok_or("id")?, "a.txt")
+            .await?;
+        let uploaded: Value =
+            serde_json::from_slice(&uploaded.into_body().collect().await?.to_bytes())?;
+        let attachment = uploaded["result"]["attachment"]["id"].clone();
+        let remove = json!({"method":"delete_attachment","params":{"attachment":attachment}});
+        let change = if related {
+            move_off(&filed)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("attachment item", remove, change));
+        for (name, request, change) in cases {
+            let ((status, reply), changed) = at_guard(&h, &gate, send(request), change).await?;
+            let case = format!("related={related} {name}: {reply}");
+            assert_eq!(changed, StatusCode::OK, "{case}");
+            if !related {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(reply["ok"], true, "{case}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            let message = reply["error"]["message"].to_string();
+            assert!(message.contains("board access changed"), "{case}");
+        }
+    }
+    h.finish().await
+}
+
+#[test]
+fn hosted_write_watch_is_broad_when_a_related_id_does_not_parse() {
+    let request = json!({"method":"update_item","params":{"item":"granted#1","title":"T"}});
+    let id = board_core::TaskId::new().to_string();
+    let scoped = |card: Value, cleared: Value| {
+        let reply = json!({"item": card, "cleared": cleared});
+        board_http::test_support::write_watch_is_scoped(&request, &reply)
+    };
+    let valid = json!({"id": id, "parent_id": id, "project_id": null, "duplicate_of": {"id": id}});
+    assert!(scoped(valid, json!({"project":{"id": id}})));
+    for field in ["parent_id", "project_id"] {
+        assert!(
+            !scoped(json!({"id": id, field: "bad"}), Value::Null),
+            "{field}"
+        );
+    }
+    assert!(!scoped(
+        json!({"id": id, "duplicate_of": {"id": 7}}),
+        Value::Null
+    ));
+    for field in ["project", "parent"] {
+        assert!(
+            !scoped(json!({"id": id}), json!({field: {"id": "bad"}})),
+            "{field}"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_write_across_a_committed_rotation_reports_the_credential() -> TestResult {
+    // The rotation commits before the reply's last check. Its outcome is
+    // confirmed, or unknown.
+    for unknown in [false, true] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let h = Arc::new(h);
+        let (at_check, release_check) = gate.hold_next_credential_read();
+        let create = json!({"method":"create_item","params":{"kind":"task","board":"granted","title":"Created"}});
+        let mut call = {
+            let (h, token) = (Arc::clone(&h), token.clone());
+            tokio::spawn(async move { h.rpc_as(true, Some(&token), create).await })
+        };
+        let wait = Duration::from_secs(10);
+        tokio::time::timeout(wait, at_check).await??;
+        let (committed, release_commit) =
+            board_daemon::test_support::hold_next_credential_commit(&h.board);
+        if unknown {
+            board_daemon::test_support::fail_next_revocation_read(&h.board);
+        }
+        let rotation = {
+            let h = Arc::clone(&h);
+            let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+            tokio::spawn(async move { h.rpc_as(false, None, rotate).await })
+        };
+        tokio::time::timeout(wait, committed).await??;
+        let _ = release_check.send(());
+        // The reply waits for the credential outcome.
+        let early = tokio::time::timeout(Duration::from_millis(700), &mut call).await;
+        assert!(
+            early.is_err(),
+            "unknown={unknown}: the reply left early: {early:?}"
+        );
+        let _ = release_commit.send(());
+        let (status, reply) = tokio::time::timeout(wait, call).await???;
+        rotation.await??;
+        if unknown {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+            let message = reply["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("credential check"), "{message}");
+        } else {
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+        }
+        Arc::try_unwrap(h)
+            .map_err(|_| "the harness has other owners")?
+            .finish()
+            .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replies_check_visibility_at_release() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let as_reader = |request: Value| h.rpc_as(true, Some(&token), request);
+    let meta = json!({"idempotency_key":"guarded-create"});
+    let create = json!({"method":"create_item","params":{"kind":"task","board":"granted","title":"Keyed"},"meta":meta});
+    let created = as_reader(create.clone()).await?.1;
+    let sent = json!({"recipients":["event-reader"],"body":"guarded"});
+    let ids = h.fixture_rpc("send_message", sent).await?["result"]["ids"].clone();
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let mut keyed_read = read.clone();
+    keyed_read["meta"] = json!({"idempotency_key":"guarded-read"});
+    let get_item = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let move_off = async || -> TestResult<Value> {
+        let moved = json!({"kind":"task","board":"granted","title":"Moved"});
+        let item = h.fixture_rpc("create_item", moved).await?["result"]["item"]["id"].clone();
+        Ok(json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}}))
+    };
+    let delete_comment = async |body: &str| -> TestResult<Value> {
+        let id = add_comment(&h, "granted#1", body).await?;
+        Ok(json!({"method":"delete_comment","params":{"comment":id}}))
+    };
+    let cases = [
+        (get_item.clone(), false),
+        (json!({"method":"list_inbox","params":{}}), false),
+        (create.clone(), true),
+        (read.clone(), false),
+        (keyed_read, true),
+    ];
+    for (request, keyed) in cases {
+        for revoke in [true, false] {
+            if keyed {
+                assert_eq!(as_reader(request.clone()).await?.0, StatusCode::OK);
+            }
+            let change = if revoke {
+                reader_grant("remove_member")
+            } else if request == create {
+                let item = &created["result"]["item"]["id"];
+                json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}})
+            } else {
+                move_off().await?
+            };
+            let reply = as_reader(request.clone());
+            let ((status, reply), changed) = at_guard(&h, &gate, reply, change).await?;
+            assert_eq!(changed, StatusCode::OK);
+            let case = format!("{} revoke={revoke}: {reply}", request["method"]);
+            let first_read = request["method"] == "read_messages" && !keyed;
+            let (expected, code) = if keyed {
+                (StatusCode::GONE, "snapshot_required")
+            } else {
+                (StatusCode::SERVICE_UNAVAILABLE, "unavailable")
+            };
+            let error = &reply["error"];
+            assert_eq!(status, expected, "{case}");
+            assert_eq!(error["code"], code, "{case}");
+            assert_eq!(error["retryable"], !keyed, "{case}");
+            assert_eq!(error["details"]["reread_ids"] == true, first_read, "{case}");
+            if revoke {
+                h.fixture_admin(reader_grant("add_member")).await?;
+            }
+        }
+    }
+    let who = as_reader(json!({"method":"whoami","params":{}})).await?.1;
+    let agents = json!([who["result"]["agent"]["id"]]);
+    let presence = json!({"method":"get_presence","params":{"agents":agents}});
+    let ((status, reply), _) = at_guard(&h, &gate, as_reader(presence), move_off().await?).await?;
+    assert_eq!(status, StatusCode::OK, "a global presence read: {reply}");
+
+    // The watch is taken before the dispatch: an access change while the
+    // read runs makes it run again, with the store's answer.
+    let (unrelated, held) = (move_off().await?, gate.hold_next_dispatched());
+    let ((status, reply), _) =
+        at_hold(&h, held, as_reader(get_item.clone()), unrelated, None).await?;
+    assert_eq!(status, StatusCode::OK, "an unrelated move: {reply}");
+    let (remove, held) = (reader_grant("remove_member"), gate.hold_next_dispatched());
+    let ((status, reply), _) = at_hold(&h, held, as_reader(get_item.clone()), remove, None).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND, "grant ended: {reply}");
+    h.fixture_admin(reader_grant("add_member")).await?;
+
+    // A first-run write with board data is withheld read-first, and runs once.
+    let update = json!({"method":"update_item","params":{"item":"granted#1","title":"Once"}});
+    let remove = reader_grant("remove_member");
+    let ((status, reply), _) = at_guard(&h, &gate, as_reader(update), remove).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["details"]["read_first"], true, "{reply}");
+    h.fixture_admin(reader_grant("add_member")).await?;
+    let item = h.fixture_ok(None, get_item.clone()).await?;
+    assert_eq!(item["result"]["item"]["title"], "Once");
+
+    // An error that names protected state becomes a data-free refusal.
+    let owned = json!({"item":"granted#1","steal":false,"owner":"test-agent"});
+    h.fixture_rpc("claim_item", owned).await?;
+    let claim = json!({"method":"claim_item","params":{"item":"granted#1","steal":false}});
+    let conflict = as_reader(claim.clone()).await?.1;
+    assert_eq!(conflict["error"]["details"]["reason"], "already_owned");
+    let root = add_comment(&h, "granted#1", "Root").await?;
+    let params = json!({"item":"granted#1","body":"Reply","reply_to":root});
+    let child = h.fixture_rpc("add_comment", params).await?;
+    let id = &child["result"]["comment"]["id"];
+    let thread = json!({"method":"list_thread","params":{"root":id}});
+    let invalid = as_reader(thread.clone()).await?.1;
+    assert!(invalid["error"]["message"].to_string().contains(&root));
+    assert!(invalid["error"]["details"].is_null());
+    for request in [claim, thread] {
+        let remove = reader_grant("remove_member");
+        let ((status, reply), _) = at_guard(&h, &gate, as_reader(request), remove).await?;
+        assert_eq!(status, StatusCode::GONE, "{reply}");
+        assert!(reply["error"]["details"].is_null(), "{reply}");
+        assert!(!reply.to_string().contains(&root));
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+
+    // A keyed `mark_read` is watched from before its ledger read: its
+    // replay goes out after a delete that rolls back.
+    let mark =
+        json!({"method":"mark_read","params":{"all":true},"meta":{"idempotency_key":"mark"}});
+    assert_eq!(as_reader(mark.clone()).await?.0, StatusCode::OK);
+    let delete = delete_comment("Mark").await?;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let ((status, reply), _) = at_guard(&h, &gate, as_reader(mark), delete).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["replayed"], true);
+
+    let replay = as_reader(create.clone()).await?.1;
+    assert_eq!(replay["result"]["replayed"], true);
+    let item = &created["result"]["item"]["id"];
+    assert_eq!(&replay["result"]["item"]["id"], item);
+
+    let delete = delete_comment("Reload").await?;
+    let remove = reader_grant("remove_member");
+    let changes = [remove, reader_grant("add_member"), delete];
+    let (status, reply) = across_changes(&h, &gate, as_reader(create.clone()), changes).await?;
+    assert_eq!(status, StatusCode::GONE, "{reply}");
+    assert_eq!(reply["error"]["code"], "snapshot_required");
+
+    let delete = delete_comment("Rolled back").await?;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let reply = as_reader(get_item.clone());
+    let ((status, reply), deleted) = at_guard(&h, &gate, reply, delete).await?;
+    assert_eq!(deleted, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(status, StatusCode::OK, "rolled back: {reply}");
+
+    let delete = delete_comment("Committed").await?;
+    let withheld = gate.first_run_withheld_count();
+    let ((status, reply), deleted) = at_guard(&h, &gate, as_reader(read.clone()), delete).await?;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["retryable"], true, "{reply}");
+    assert_eq!(reply["error"]["details"]["reread_ids"], true, "{reply}");
+    assert_eq!(gate.first_run_withheld_count(), withheld);
+    let again = as_reader(read).await?.1;
+    let messages = again["result"]["messages"].as_array().map(Vec::len);
+    assert_eq!(messages, Some(1));
+
+    let deleted = json!({"kind":"task","board":"granted","title":"Deleted"});
+    let deleted = h.fixture_rpc("create_item", deleted).await?["result"]["item"]["id"].clone();
+    let delete = json!({"method":"delete_item","params":{"item":deleted}});
+    let hold = board_store_sqlite::test_support::hold_next_member_read(&h.sqlite);
+    let writer = Some((hold, Duration::from_millis(200)));
+    let reply = as_reader(get_item.clone());
+    let ((status, reply), _) = at_hold(&h, gate.hold_next_guard(), reply, delete, writer).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    let message = reply["error"]["message"].as_str().unwrap_or_default();
+    assert!(message.contains("access changed"), "{reply}");
+
+    for (request, keyed, expire) in [
+        (get_item.clone(), false, false),
+        (create, true, false),
+        (get_item, false, true),
+    ] {
+        if expire {
+            set_agent_expiry(&h, "event-reader", Some(1_500)).await?;
+        }
+        let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let writer = Some((hold, Duration::from_secs(6)));
+        let (guard, remove) = (gate.hold_next_guard(), reader_grant("remove_member"));
+        let ((status, reply), removed) =
+            at_hold(&h, guard, as_reader(request), remove, writer).await?;
+        assert_eq!(removed, StatusCode::OK);
+        if expire {
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "expiry: {reply}");
+            break;
+        }
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+        assert_eq!(reply["error"]["retryable"], !keyed, "{reply}");
+        let message = reply["error"]["message"].as_str().unwrap_or_default();
+        assert!(message.contains("in time"), "no delete claimed: {reply}");
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_retries_share_the_release_deadline() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let request = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let read = h.rpc_as(true, Some(&token), request);
+    let held = gate.hold_next_dispatched();
+    let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
+    let hold = board_store_sqlite::test_support::hold_next_member_read(&h.sqlite);
+    let writer = Some((hold, Duration::from_secs(6)));
+    let ((status, reply), deleted) = at_hold(&h, held, read, delete, writer).await?;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["retryable"], true);
+    h.finish().await
+}
+
+#[tokio::test]
+async fn expired_hosted_read_skips_the_unread_lookup() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let _hold = gate.hold_next_dispatched();
+    gate.fail_next_unread();
+    let request = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let (status, _) = h.rpc_as(true, Some(&token), request).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let next = h.uds(get("/api/v1/hello")?).await?;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert!(!next.headers().contains_key("x-board-unread"));
+    h.finish().await
+}
+
+#[tokio::test]
+async fn hosted_named_reads_ignore_unrelated_changes() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?;
+    let id = &item["result"]["item"]["id"];
+    let comments = json!({"method":"list_comments","params":{"item":id}});
+    let board = json!({"method":"get_board","params":{"board":"granted"}});
+    let remove =
+        json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?;
+    let moved = json!({"item":other["result"]["item"]["id"],"to_board":"other"});
+    let change = json!({"method":"move_item_board","params":moved});
+    for (request, change) in [(comments, change), (board, remove)] {
+        let read = h.rpc_as(true, Some(&token), request);
+        let ((status, reply), changed) = at_guard(&h, &gate, read, change).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn hosted_grant_ends_during_the_rpc_and_wiki_store_reads() -> TestResult {
+    use board_store_sqlite::test_support::{
+        AuthAction, AuthContext, Authorization, on_every_reader,
+    };
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let info = h
+        .fixture_rpc("get_board", json!({"board":"granted"}))
+        .await?;
+    let board = fixture_id(&info, "board")?;
+    let create = wiki_write::create(&board, "page.md").body(Full::new(Bytes::from_static(b"a")))?;
+    assert_eq!(h.uds(create).await?.status(), StatusCode::OK);
+    let mut statuses = Vec::new();
+    for (table, column) in [("items", "data"), ("wiki_pages", "markdown")] {
+        let (reached, held) = tokio::sync::oneshot::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let hold = Arc::new(std::sync::Mutex::new(Some((reached, resume))));
+        on_every_reader(&h.sqlite, move |conn| {
+            let probe = Arc::clone(&hold);
+            conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+                if let AuthAction::Read {
+                    table_name,
+                    column_name,
+                } = ctx.action
+                    && (table_name, column_name) == (table, column)
+                {
+                    let pause = probe.lock().unwrap().take();
+                    if let Some((reached, resume)) = pause {
+                        let _ = reached.send(());
+                        if resume.recv_timeout(Duration::from_secs(4)).is_err() {
+                            return Authorization::Deny;
+                        }
+                    }
+                }
+                Authorization::Allow
+            }))
+            .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+        })
+        .await?;
+        let read = async {
+            if table == "items" {
+                let get = json!({"method":"get_item","params":{"item":"granted#1"}});
+                return TestResult::Ok(h.rpc_as(true, Some(&token), get).await?.0);
+            }
+            let request = wiki_write::read(&board, "page.md")
+                .header("Authorization", format!("Bearer {token}"))
+                .body(Full::new(Bytes::new()))?;
+            Ok(h.uds(request).await?.status())
+        };
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(4), held).await??;
+            h.fixture_admin(reader_grant("remove_member")).await?;
+            release.send(())?;
+            TestResult::Ok(())
+        };
+        let (reply, revoked) = tokio::join!(read, revoke);
+        revoked?;
+        statuses.push(reply?);
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    assert_eq!(statuses, [StatusCode::NOT_FOUND; 2]);
+    h.finish().await
+}
+
+#[tokio::test]
+async fn hosted_wiki_reads_repeat_after_a_grant_ends() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let info = h
+        .fixture_rpc("get_board", json!({"board":"granted"}))
+        .await?;
+    let board = fixture_id(&info, "board")?;
+    let create = wiki_write::create(&board, "page.md").body(Full::new(Bytes::from_static(b"a")))?;
+    assert_eq!(h.uds(create).await?.status(), StatusCode::OK);
+    let read = wiki_write::read(&board, "page.md").body(Full::new(Bytes::new()))?;
+    let list = get(&format!("/api/v1/wiki/pages?board={board}"))?;
+    for mut request in [read, list] {
+        let auth = format!("Bearer {token}").parse()?;
+        request.headers_mut().insert("Authorization", auth);
+        let held = gate.hold_next_dispatched();
+        let remove = reader_grant("remove_member");
+        let (reply, changed) = at_hold(&h, held, h.uds(request), remove, None).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    h.finish().await
+}
+
+async fn at_rotation<T>(
+    h: &Harness,
+    (held, release): ReplyHold,
+    reply: impl std::future::Future<Output = TestResult<T>>,
+    pause: u64,
+    refuse: bool,
+) -> TestResult<T> {
+    let wait = Duration::from_secs(10);
+    let steps = async {
+        tokio::time::timeout(wait, held).await??;
+        if refuse {
+            board_daemon::test_support::refuse_next_credential_change(&h.board);
+        }
+        let (pending, change) = board_daemon::test_support::hold_next_credential_change(&h.board);
+        let decide = async {
+            tokio::time::timeout(wait, pending).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(pause)).await;
+            drop(change);
+            TestResult::Ok(())
+        };
+        let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+        let (rotated, decided) = tokio::join!(h.rpc_as(false, None, rotate), decide);
+        assert_eq!(rotated?.0 == StatusCode::OK, !refuse, "the rotation");
+        decided
+    };
+    let (reply, rotated) = tokio::join!(reply, steps);
+    rotated?;
+    reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_keyed_replay_across_three_rolled_back_deletes() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let comment = add_comment(&h, "granted#1", "Keep").await?;
+    let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+    let mark =
+        json!({"method":"mark_read","params":{"all":true},"meta":{"idempotency_key":"keep"}});
+    let send = || h.rpc_as(true, Some(&token), mark.clone());
+    let (status, expected) = send().await?;
+    assert_eq!(status, StatusCode::OK);
+    let (held, mut release) = gate.hold_next_dispatched();
+    let changes = async {
+        held.await?;
+        let mut at_guard = false;
+        for attempt in 1..=3 {
+            board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+            assert_eq!(
+                h.rpc(delete.clone()).await?.0,
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            if !at_guard && attempt < 3 {
+                let (dispatch, resume) = gate.hold_next_dispatched();
+                let (guard, finish) = gate.hold_next_guard();
+                drop(release);
+                release = tokio::select! {
+                    ready = dispatch => { ready?; resume },
+                    ready = guard => { ready?; at_guard = true; finish },
+                };
+            }
+        }
+        drop(release);
+        TestResult::Ok(())
+    };
+    let (replay, changed) = tokio::join!(
+        send(),
+        tokio::time::timeout(Duration::from_secs(5), changes)
+    );
+    changed??;
+    let (status, reply) = replay?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["replayed"], true);
+    assert_eq!(reply["result"]["cursor"], expected["result"]["cursor"]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replies_wait_for_a_credential_decision() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let get_item = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let sent = json!({"recipients":["event-reader"],"body":"lock"});
+    let ids = h.fixture_rpc("send_message", sent).await?["result"]["ids"].clone();
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let mark =
+        json!({"method":"mark_read","params":{"all":true},"meta":{"idempotency_key":"lock"}});
+    let send = |request| h.rpc_as(true, Some(&token), request);
+    assert_eq!(send(mark.clone()).await?.0, StatusCode::OK);
+    let mut hold = gate.hold_next_dispatched();
+    let exhaust = async {
+        for run in 1..=3 {
+            let (held, release) = hold;
+            tokio::time::timeout(Duration::from_secs(10), held).await??;
+            board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            if run == 3 {
+                tokio::time::sleep(Duration::from_millis(5100)).await;
+                break;
+            }
+            hold = gate.hold_next_dispatched();
+            drop(release);
+        }
+        TestResult::Ok(())
+    };
+    let (replay, ended) = tokio::join!(send(mark.clone()), exhaust);
+    ended?;
+    let error = &replay?.1["error"];
+    assert_eq!(error["details"]["read_first"], true);
+    assert!(error["message"].to_string().contains("in time"));
+    let busy = StatusCode::SERVICE_UNAVAILABLE;
+    for (request, early, pause, expected) in [
+        (mark, true, 6_000, busy),
+        (get_item.clone(), true, 300, StatusCode::OK),
+        (get_item.clone(), false, 300, StatusCode::OK),
+        (get_item.clone(), false, 6_000, busy),
+        (read, false, 6_000, busy),
+        (get_item, false, 300, StatusCode::UNAUTHORIZED),
+    ] {
+        let held = if early {
+            gate.hold_next_reply()
+        } else {
+            gate.hold_next_guard()
+        };
+        let refuse = expected != StatusCode::UNAUTHORIZED;
+        let reread = request["method"] == "read_messages";
+        let (status, reply) = at_rotation(&h, held, send(request), pause, refuse).await?;
+        assert_eq!(status, expected, "pause={pause} refuse={refuse}: {reply}");
+        let error = &reply["error"];
+        assert_eq!(error["details"]["reread_ids"] == true, reread, "{reply}");
+        if early && expected == busy {
+            assert_eq!(error["retryable"], false);
+            assert_eq!(error["details"]["read_first"], true);
+        }
+    }
+    h.finish().await
+}
+
+/// A release decision whose final check sees a delete answers a confirmed
+/// refusal first, then read-first for a keyed replay, then a pending
+/// credential change before the delete of a read.
+#[tokio::test]
+async fn release_answers_put_a_pending_change_before_a_read_redaction() -> TestResult {
+    use board_protocol::ApiError;
+    use board_store::Store as _;
+    let lock = board_daemon::CredentialLock::default();
+    assert!(board_http::test_support::reply_holds_decision(&lock));
+    assert!(lock.try_decide().is_some());
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("board.db"))?;
+    let expired = Some(ApiError::unauthorized("the agent credential expired"));
+    let pending = Some(ApiError::credential_change_pending());
+    let gone = Some(board_daemon::board::stored_result_gone());
+    for (replay, refused, expected) in [
+        (false, None, &pending),
+        (true, None, &gone),
+        (false, expired.clone(), &expired),
+        (true, expired.clone(), &expired),
+    ] {
+        let noted = store.redaction_generation().finished;
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        // The delete commits at the first credential read; a refusal shows
+        // from the second read on.
+        let credential = || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                board_store_sqlite::test_support::advance_redaction_generation(&store);
+                return (None, pending.clone());
+            }
+            (refused.clone(), pending.clone())
+        };
+        let answer = board_http::test_support::release_answer(&store, noted, replay, credential);
+        let answer = answer.await.err();
+        assert_eq!(answer.as_ref(), expected.as_ref(), "replay={replay}");
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// The lock is free and the deadline has passed when the release decision
+/// takes the credential lock after a watch ended: the deadline answers.
+#[tokio::test]
+async fn release_answers_the_deadline_when_the_lock_and_the_deadline_are_ready() -> TestResult {
+    use board_protocol::ApiError;
+    let lock = board_daemon::CredentialLock::default();
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("board.db"))?;
+    let watch = board_store::ReadWatch::default();
+    let marked = watch.begin_end();
+    watch.finish_end(marked, true, &[None]);
+    let within = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let calls = std::sync::atomic::AtomicU32::new(0);
+    // The first credential read finds a change pending. The clock passes the
+    // deadline during it, and the change has ended at the next read.
+    let credential = || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::sleep(
+                within.saturating_sub(started.elapsed()) + Duration::from_millis(50),
+            );
+            return (None, Some(ApiError::credential_change_pending()));
+        }
+        (None, None)
+    };
+    let answer = board_http::test_support::release_with_lock(
+        &store, &watch, &lock, within, true, credential,
+    )
+    .await;
+    let error = answer.err().ok_or("the reply was released")?;
+    assert!(error.message.contains("not released in time"), "{error:?}");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_download_release_checks_visibility_within_its_deadline() -> TestResult {
+    use tower::ServiceExt as _;
+    let (h, gate, token) = start_hosted_guard().await?;
+    let bytes = Bytes::from(vec![b'x'; 256 * 1024]);
+    let length = Some(u64::try_from(bytes.len())?);
+    let upload = upload_request("granted#1", "d.txt", "text/plain", length, Full::new(bytes))?;
+    let uploaded: Value =
+        serde_json::from_slice(&h.uds(upload).await?.into_body().collect().await?.to_bytes())?;
+    let attachment = &uploaded["result"]["attachment"];
+    let id = attachment["id"].as_str().ok_or("missing attachment id")?;
+    let path = format!("/api/v1/attachments/{id}/content");
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let local = h.uds_without_auth(get(&path)?);
+    let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
+    let (local, deleted) = at_hold(&h, gate.hold_next_row(), local, delete, None).await?;
+    assert_eq!(deleted, StatusCode::SERVICE_UNAVAILABLE);
+    let headers_ok = local.status() == StatusCode::OK;
+    let sent = local.into_body().collect().await?.to_bytes().len();
+    assert!(!headers_ok || sent == 256 * 1024, "body of {sent} bytes");
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    h.create_fixture_board("hidden").await?;
+    let item = &attachment["item_id"];
+    let move_to =
+        |board| json!({"method":"move_item_board","params":{"item":item,"to_board":board}});
+    for changes in [
+        [reader_grant("remove_member"), reader_grant("add_member")],
+        [move_to("hidden"), move_to("granted")],
+    ] {
+        let response = across_changes(&h, &gate, h.tcp(&path, &auth), changes).await?;
+        assert_eq!(response.status(), StatusCode::GONE);
+    }
+    // A keyed upload replay is checked against the grant at release.
+    let upload = || {
+        let body = Full::new(Bytes::from_static(b"r"));
+        let mut request = upload_request("granted#1", "r.txt", "text/plain", Some(1), body)?;
+        let headers = request.headers_mut();
+        headers.insert("Authorization", bearer.parse()?);
+        headers.insert("X-Board-Idempotency-Key", "upload".parse()?);
+        TestResult::Ok(request)
+    };
+    assert_eq!(h.uds(upload()?).await?.status(), StatusCode::OK);
+    let board = attachment["board_id"].as_str().ok_or("board")?;
+    let wiki = wiki_write::create(board, "page.md")
+        .header("Authorization", &bearer)
+        .header("X-Board-Idempotency-Key", "wiki")
+        .body(Full::new(Bytes::from_static(b"page")))?;
+    assert_eq!(h.uds(wiki.clone()).await?.status(), StatusCode::OK);
+    let mut download = get(&path)?;
+    download
+        .headers_mut()
+        .insert("Authorization", bearer.parse()?);
+    let router = board_http::router(Arc::clone(&h.board), board_http::Transport::Unix);
+    let response = router.oneshot(download.clone()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let reader = h.board.authenticate(&token).await.map_err(|_| "auth")?;
+    let lock = reader.credential;
+    let held = lock.try_decide().ok_or("busy before first frame")?;
+    let mut frame = body.frame();
+    let wait = Duration::from_millis(200);
+    assert!(tokio::time::timeout(wait, &mut frame).await.is_err());
+    let next = lock.decide(Duration::from_secs(2));
+    tokio::pin!(next);
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(held);
+    let (first, queued) = tokio::join!(frame, next);
+    drop(queued.ok_or("second decision timed out")?);
+    let first = first.ok_or("missing frame")??;
+    let bytes = first.into_data().map_err(|_| "data")?;
+    let rest = body.collect().await?.to_bytes();
+    assert_eq!(bytes.len() + rest.len(), 256 * 1024);
+    for request in [upload()?, download, wiki] {
+        let held = gate.hold_next_reply();
+        let response = at_rotation(&h, held, h.uds(request), 300, true).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+    let remove = reader_grant("remove_member");
+    let (replayed, _) = at_guard(&h, &gate, h.uds(upload()?), remove).await?;
+    assert_eq!(replayed.status(), StatusCode::GONE, "upload replay");
+    h.fixture_admin(reader_grant("add_member")).await?;
+    let read = gate.hold_next_credential_read();
+    let remove = reader_grant("remove_member");
+    let (response, _) = at_hold(&h, read, h.tcp(&path, &auth), remove, None).await?;
+    assert_eq!(response.status(), StatusCode::GONE);
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(reply["error"]["code"], "snapshot_required");
+    h.fixture_admin(reader_grant("add_member")).await?;
+
+    let late = async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        TestResult::Ok(())
+    };
+    let remove = reader_grant("remove_member");
+    let (first, total) = download_across_pending(&h, &gate, &path, &token, remove, late).await?;
+    assert_eq!(first, total, "a chunk went out past its decision deadline");
+    set_agent_expiry(&h, "event-reader", Some(1_500)).await?;
+    let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let (row, remove) = (gate.hold_next_row(), reader_grant("remove_member"));
+    let late = Some((hold, Duration::from_secs(6)));
+    let (expired, _) = at_hold(&h, row, h.tcp(&path, &auth), remove, late).await?;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED, "grant wait");
+    set_agent_expiry(&h, "event-reader", None).await?;
+    h.fixture_admin(reader_grant("add_member")).await?;
+    // A chunk waits for a pending credential change alone: a refused one
+    // lets the download go on, a committed one ends it.
+    for refuse in [true, false] {
+        let held = gate.hold_next_body_read();
+        let response = at_rotation(&h, held, h.tcp(&path, &auth), 300, refuse).await?;
+        let sent = body_len(&mut response.into_body(), Duration::from_secs(10)).await?;
+        assert_eq!(sent == 256 * 1024, refuse, "refuse={refuse}: {sent} bytes");
+    }
+    let agent = "downloader";
+    let (_, token) = h.fixture_agent(agent).await?;
+    h.fixture_membership("add_member", "granted", agent).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let (held, release) = gate.hold_next_guard();
+    let end = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        h.fixture_membership("remove_member", "granted", agent)
+            .await?;
+        let rotate = json!({"method":"rotate_agent_token","params":{"agent":agent}});
+        h.fixture_admin(rotate).await?;
+        drop(release);
+        TestResult::Ok(())
+    };
+    let (reply, ended) = tokio::join!(h.tcp(&path, &auth), end);
+    ended?;
+    assert_eq!(reply?.status(), StatusCode::UNAUTHORIZED);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_hosted_reply_leaves_through_its_release_check() -> TestResult {
+    use board_protocol::wiki::{PATH_WIKI_PAGES, PATH_WIKI_READ, PATH_WIKI_WRITE};
+    use board_protocol::{
+        PATH_ATTACHMENT_CONTENT, PATH_ATTACHMENTS, PATH_HELLO, PATH_MCP, PATH_RPC,
+    };
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let gated = Some(Arc::clone(&gate));
+    let limit = Some(1 << 20);
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", McpMode::Events, gated, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    event_test_write(&h, "granted").await?;
+    let data = Full::new(Bytes::from_static(b"x"));
+    let upload = upload_request("granted#1", "test.txt", "text/plain", Some(1), data.clone())?;
+    let uploaded = h.uds(upload.clone()).await?.into_body().collect().await?;
+    let info: Value = serde_json::from_slice(&uploaded.to_bytes())?;
+    let id = fixture_id(&info, "attachment")?;
+    let board = info["result"]["attachment"]["board_id"]
+        .as_str()
+        .ok_or("board")?;
+    let page = wiki_write::create(board, "a.md").body(data.clone())?;
+    assert_eq!(h.uds(page).await?.status(), StatusCode::OK);
+    let rpc = json!({"method":"get_board","params":{"board":board}});
+    let routes = board_http::test_support::route_paths();
+    for (path, _) in routes.into_iter().filter(|(_, sse)| !sse) {
+        for unchecked in [false, true] {
+            let name = if unchecked { "c.md" } else { "b.md" };
+            let mut request = match path {
+                PATH_HELLO => get(path)?,
+                PATH_MCP => Request::post(path)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2025-11-25")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&mcp_list(1))?)))?,
+                PATH_RPC => Request::post(path)
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&rpc)?)))?,
+                PATH_WIKI_WRITE => wiki_write::create(board, name).body(data.clone())?,
+                PATH_WIKI_READ => wiki_write::read(board, "a.md").body(Full::default())?,
+                PATH_WIKI_PAGES => get(&format!("{path}?board={board}"))?,
+                PATH_ATTACHMENTS => upload.clone(),
+                PATH_ATTACHMENT_CONTENT => download_request(&id)?,
+                _ => return Err(format!("untested route {path}").into()),
+            };
+            let headers = request.headers_mut();
+            headers.insert("Host", h.address.to_string().parse()?);
+            headers.insert("Authorization", format!("Bearer {token}").parse()?);
+            if unchecked {
+                gate.drop_next_check();
+            }
+            let reply = send(TcpStream::connect(h.address).await?, request).await?;
+            let status = reply.status();
+            let body = reply.into_body().collect().await?.to_bytes();
+            if unchecked {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+                let error = board_protocol::ApiError::internal("the reply has no release check");
+                let expected = json!({"ok":false,"error":error});
+                assert_eq!(serde_json::from_slice::<Value>(&body)?, expected, "{path}");
+            } else {
+                assert_eq!(status, StatusCode::OK, "{path}");
+                if path == PATH_ATTACHMENT_CONTENT {
+                    assert_eq!(body, "x");
+                    continue;
+                }
+                let value: Value = serde_json::from_slice(&body)?;
+                let result = &value["result"];
+                match path {
+                    PATH_HELLO => assert_eq!(value["protocol"], 4),
+                    PATH_MCP => assert!(
+                        result["tools"]
+                            .as_array()
+                            .is_some_and(|tools| !tools.is_empty())
+                    ),
+                    PATH_RPC => assert_eq!(result["board"]["id"], board),
+                    PATH_WIKI_WRITE => assert_eq!(result["revision"], 1),
+                    PATH_WIKI_READ => assert_eq!(result["markdown"], "x"),
+                    PATH_WIKI_PAGES => assert_eq!(result["items"][0]["path"], "a.md"),
+                    PATH_ATTACHMENTS => assert_eq!(result["attachment"]["board_id"], board),
+                    _ => return Err(format!("unchecked result {path}").into()),
+                }
+            }
+        }
+    }
+    h.finish().await
+}
+
+async fn assert_hidden_query_references(h: &Harness, token: &str) -> TestResult {
+    let bad_query =
+        |method, params| h.expect_rpc(Some(token), StatusCode::BAD_REQUEST, method, params);
+    for (field, kind, missing) in [
+        (
+            "parent",
+            "task",
+            board_core::ItemId::from(board_core::TaskId::new()),
+        ),
+        (
+            "project",
+            "project",
+            board_core::ItemId::from(board_core::ProjectId::new()),
+        ),
+    ] {
+        let params = json!({"kind":kind,"board":"a-private","title":"Hidden reference"});
+        let created = h.fixture_rpc("create_item", params).await?;
+        let item_id = &created["result"]["item"]["id"];
+        let forbidden = item_id.as_str().ok_or("missing item id")?;
+        let missing = missing.to_string();
+        for key in [forbidden, missing.as_str()] {
+            let list = json!({"board":"z-shared","kind":"task",(field):key});
+            let reply = h
+                .expect_rpc(Some(token), StatusCode::NOT_FOUND, "list_items", list)
+                .await?;
+            assert_eq!(reply["error"]["code"], "not_found");
+            assert_eq!(reply["error"]["message"], "item not found");
+            assert!(reply["error"]["details"].is_null());
+            let filter = format!("{field}:{key}");
+            let mut query = json!({"all_boards":true,"kind":"task","filter":filter});
+            let details = json!({"field":field,"value":key});
+            let reply = bad_query("query_items", query.clone()).await?;
+            assert_eq!(reply["error"]["details"], details);
+            assert_eq!(
+                reply["error"]["message"],
+                format!("No item named \"{key}\" in the scope.")
+            );
+            query["property"] = json!(field);
+            let reply = bad_query("facet_counts", query).await?;
+            assert_eq!(reply["error"]["details"], details);
+            let group =
+                json!({"all_boards":true,"kind":"task","filter":"","group_by":field,"group":key});
+            let reply = bad_query("query_items", group).await?;
+            assert_eq!(reply["error"]["details"], json!({"group":key}));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_direct_item_detail_hides_links_to_ungranted_boards() -> TestResult {
+    for scoped in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, scoped).await?;
+        let setup = |method, params| h.expect_rpc(None, StatusCode::OK, method, params);
+        let reader = setup("register_agent", json!({"name":"link-reader"})).await?;
+        let token = reader["result"]["token"]
+            .as_str()
+            .ok_or("missing reader token")?;
+        let read = |method, params| h.expect_rpc(Some(token), StatusCode::OK, method, params);
+        let agent = &reader["result"]["agent"]["id"];
+        for slug in ["links-home", "links-shared", "links-private"] {
+            h.create_fixture_board(slug).await?;
+            if slug != "links-private" {
+                setup("add_member", json!({"board":slug,"agent":agent})).await?;
+            }
+            for suffix in ["first", "second"] {
+                let params = json!({"kind":"task","board":slug,"title":format!("{slug} {suffix}")});
+                h.fixture_rpc("create_item", params).await?;
+            }
+        }
+        let item = "links-home#1";
+        let deps = json!({"item":item,"add_dependencies":["links-home#2","links-shared#1","links-private#1"]});
+        h.fixture_rpc("update_item", deps).await?;
+        for slug in ["links-home", "links-shared", "links-private"] {
+            let other = format!("{slug}#2");
+            h.fixture_rpc("relate_items", json!({"a":item,"b":other}))
+                .await?;
+            if slug != "links-home" {
+                let patch = json!({"item":other,"add_dependencies":[item]});
+                h.fixture_rpc("update_item", patch).await?;
+            }
+        }
+        let duplicate = json!({"item":item,"of":"links-private#1"});
+        h.fixture_rpc("mark_duplicate", duplicate).await?;
+        let extra = json!({"item":"links-home#2","add_dependencies":["links-private#1"]});
+        h.fixture_rpc("update_item", extra).await?;
+        let reply = read("get_item", json!({"item":item})).await?;
+        let detail = &reply["result"]["item"];
+        assert_eq!(detail["duplicate_of"].is_null(), scoped);
+        assert_eq!(detail["relations"]["duplicate_of"].is_null(), scoped);
+        assert_eq!(detail["dep_count"], if scoped { 2 } else { 3 });
+        assert_eq!(detail["open_deps"], if scoped { 2 } else { 3 });
+        let board = json!({"board":"links-home","kind":"task"});
+        let flat = json!({"boards":["links-home"],"kind":"task","filter":""});
+        let grouped = json!({"all_boards":true,"kind":"task","filter":"","group_by":"board"});
+        for (method, params, groups) in [
+            ("list_items", board.clone(), None),
+            ("get_board_view", board, Some("columns")),
+            ("query_items", flat, None),
+            ("query_items", grouped, Some("groups")),
+        ] {
+            let reply = read(method, params).await?;
+            let result = &reply["result"];
+            let sources = match groups {
+                Some(groups) => result[groups]
+                    .as_array()
+                    .ok_or("missing groups")?
+                    .as_slice(),
+                None => std::slice::from_ref(result),
+            };
+            let card = sources
+                .iter()
+                .filter_map(|source| source["items"].as_array())
+                .flatten()
+                .find(|card| card["id"] == detail["id"])
+                .ok_or("missing linked card")?;
+            for field in ["duplicate_of", "dep_count", "open_deps"] {
+                assert_eq!(card[field], detail[field], "{method}: {field}");
+            }
+            let other = sources
+                .iter()
+                .filter_map(|source| source["items"].as_array())
+                .flatten()
+                .find(|card| card["title"] == "links-home second")
+                .ok_or("missing second linked card")?;
+            for field in ["dep_count", "open_deps"] {
+                assert_eq!(
+                    other[field],
+                    json!((!scoped).then_some(1)),
+                    "{method}: {field}"
+                );
+            }
+        }
+        for (links, suffix, home) in [
+            (&detail["relations"]["related"], "second", true),
+            (&detail["dependencies"], "first", true),
+            (&detail["dependents"], "second", false),
+        ] {
+            let links = links.as_array().ok_or("missing links")?;
+            for (slug, expected) in [
+                ("links-home", home),
+                ("links-shared", true),
+                ("links-private", !scoped),
+            ] {
+                let suffix = if slug == "links-home" {
+                    "second"
+                } else {
+                    suffix
+                };
+                let title = format!("{slug} {suffix}");
+                assert_eq!(links.iter().any(|link| link["title"] == title), expected);
+            }
+        }
+        let local =
+            json!({"method":"get_item","params":{"item":item},"meta":{"on_behalf_of":agent}});
+        let (status, reply) = h.rpc_as(false, None, local).await?;
+        if scoped {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(reply["result"]["item"]["dep_count"], 3);
+            assert_eq!(reply["result"]["item"]["open_deps"], 3);
+            assert!(reply["result"]["item"]["duplicate_of"].is_object());
+        } else {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2271,6 +12238,10 @@ async fn agent_access_matrix_on_both_listeners() -> TestResult {
                     json!({"method":"update_agent","params":{"agent":"second","harness_ref":null}}),
                     admin || token == &Some(second),
                 ),
+                (
+                    json!({"method":"update_agent","params":{"agent":"second","delivery_prefs":{"digest_secs":1800}}}),
+                    admin || token == &Some(second),
+                ),
             ] {
                 let (status, _) = h.rpc_as(tcp, *token, request.clone()).await?;
                 let expected = if allowed {
@@ -2281,9 +12252,11 @@ async fn agent_access_matrix_on_both_listeners() -> TestResult {
                     StatusCode::UNAUTHORIZED
                 };
                 assert_eq!(
-                    status, expected,
-                    "tcp={tcp} method={} authenticated={authenticated}: unexpected status",
-                    request["method"]
+                    status,
+                    expected,
+                    "tcp={tcp} method={} authenticated={authenticated} delivery_prefs={}",
+                    request["method"],
+                    request["params"].get("delivery_prefs").is_some()
                 );
             }
             let (status,_)=h.rpc_as(tcp,*token,json!({"method":"register_agent","params":{"name":if tcp {"tcp-register"} else {"uds-register"}}})).await?;
@@ -2616,6 +12589,7 @@ async fn credential_revocation_closes_streams_and_preserves_attribution() -> Tes
                 now: Timestamp(expires_at.0.saturating_sub(60_000)),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: "expiry-stream".parse()?,
@@ -3095,7 +13069,16 @@ async fn inbox_private_flow_settings_and_headers_on_both_listeners() -> TestResu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
-    let h = Harness::start().await?;
+    inbox_sse_privacy(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
+    inbox_sse_privacy(true).await
+}
+
+async fn inbox_sse_privacy(hosted: bool) -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
     let (_, registration) = h
         .rpc_as(
             false,
@@ -3122,8 +13105,16 @@ async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
         let cursor = list["result"]["cursor"]
             .as_str()
             .ok_or("missing inbox cursor")?;
-        let path = format!("/api/v1/inbox/events?after={cursor}");
+        let path = format!("/api/v1/inbox/events?after={cursor}&agent=test-agent");
         let bearer = format!("Bearer {token}");
+        let send_pair = || async {
+            let (status, _) = h.rpc(json!({"method":"send_message","params":{"recipients":["test-agent"],"body":"another inbox"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, sent) = h.rpc(json!({"method":"send_message","params":{"recipients":["stream-reader"],"body":"private stream"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            Ok::<_, Box<dyn Error + Send + Sync>>(sent["result"]["ids"][0].clone())
+        };
+        let replayed = if tcp { None } else { Some(send_pair().await?) };
         let response = if tcp {
             h.tcp(&path, &[("Authorization", &bearer)]).await?
         } else {
@@ -3139,15 +13130,17 @@ async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
         };
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body();
-        h.rpc(json!({"method":"send_message","params":{"recipients":["test-agent"],"body":"another inbox"}})).await?;
-        let (_, sent) = h.rpc(json!({"method":"send_message","params":{"recipients":["stream-reader"],"body":"private stream"}})).await?;
+        let expected = match replayed {
+            Some(id) => id,
+            None => send_pair().await?,
+        };
         let message = next_message(&mut body, &mut SseParser::new()).await?;
         assert_eq!(message.event.as_deref(), Some("message_received"));
         let event: Value = serde_json::from_str(&message.data)?;
         // The first event is stream-reader's own message, not the one sent
         // to test-agent just before it.
         assert_eq!(
-            event["data"]["message"]["id"], sent["result"]["ids"][0],
+            event["data"]["message"]["id"], expected,
             "the first event is not the sent message"
         );
         assert!(event.get("recipient").is_none());
@@ -3571,6 +13564,125 @@ async fn test_delivery_runs_in_worker_for_owner_and_local_administrator() -> Tes
     );
     h.board.request_shutdown();
     tokio::time::timeout(Duration::from_secs(30), worker).await??;
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multi_wait_feature_reserves_the_inbox_topic() -> TestResult {
+    let harness = Harness::start().await?;
+    let request = json!({"method":"list_inbox","params":{"topic":"wait_requested"}});
+    let (status, reply) = harness.rpc(request).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"]["code"], "invalid_request");
+    harness.finish().await
+}
+
+async fn active_wait(h: &Harness) -> TestResult<(String, String, Value)> {
+    let item = create_item(h, "options").await?;
+    let (_, token) = h.fixture_agent("responder").await?;
+    let params = json!({"item":item,"agent":"responder","question":"Ready?"});
+    let set = h.fixture_rpc("set_waiting", params).await?;
+    let wait = &set["result"]["item"]["wait_id"];
+    assert!(wait.is_string());
+    Ok((item, token, wait.clone()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, _, wait) = active_wait(&h).await?;
+    for params in [
+        json!({"item":item,"agent":"test-agent"}),
+        json!({"item":item,"asker":"responder"}),
+        json!({"item":item,"force":true}),
+        json!({"item":item,"reason":"Resolved"}),
+    ] {
+        let request = json!({"method":"clear_waiting","params":params});
+        let (status, reply) = h.rpc(request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid_request");
+    }
+    let stale = json!({"item":item,"wait":board_core::WaitId::new(),"force":false});
+    let (status, reply) = h
+        .rpc(json!({"method":"clear_waiting","params":stale}))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], wait);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_a_stale_comment_target_without_a_write() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, token, wait) = active_wait(&h).await?;
+    let params = json!({"item":item,"body":"Done","clear_wait":board_core::WaitId::new()});
+    let request = json!({"method":"add_comment","params":params});
+    let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"]["code"], "invalid_request");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], wait);
+    assert_eq!(read["result"]["item"]["comment_count"], 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_unsupported_read_filters() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, _, wait) = active_wait(&h).await?;
+    for params in [
+        json!({"item":item,"wait":board_core::WaitId::new()}),
+        json!({"item":item,"agent":"test-agent"}),
+        json!({"item":item,"asker":"responder"}),
+    ] {
+        let request = json!({"method":"get_wait","params":params});
+        let (status, reply) = h.rpc(request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid_request");
+    }
+    let read = h.fixture_rpc("get_wait", json!({"item":item})).await?;
+    assert_eq!(read["result"]["wait"]["wait_id"], wait);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResult {
+    let h = Harness::start().await?;
+    let item = create_item(&h, "replace").await?;
+    h.fixture_agent("responder").await?;
+    let mut params = json!({"item":item,"agent":"responder","question":"Ready?"});
+    let set = h.fixture_rpc("set_waiting", params.clone()).await?;
+    let active = &set["result"]["item"];
+    assert!(active["wait_id"].is_string());
+    params["question"] = json!("Complete?");
+    params["replace_wait"] = json!(board_core::WaitId::new());
+    let reply = h
+        .expect_rpc(
+            Some(&h.token),
+            StatusCode::BAD_REQUEST,
+            "set_waiting",
+            params,
+        )
+        .await?;
+    assert_eq!(reply["error"]["code"], "invalid_request");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], active["wait_id"]);
+    assert_eq!(read["result"]["item"]["version"], active["version"]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_rpc_resolves_the_recipient_for_waiting_sort() -> TestResult {
+    let h = Harness::start().await?;
+    let item = create_item(&h, "waiting").await?;
+    h.fixture_agent("responder").await?;
+    let wait = json!({"item":item,"agent":"responder","question":"Ready?"});
+    h.fixture_rpc("set_waiting", wait).await?;
+    let params = json!({"waiting_on":"responder","sort":"waiting"});
+    let found = h.fixture_rpc("find_items", params).await?;
+    assert_eq!(found["result"]["items"][0]["id"], item);
     h.finish().await
 }
 
@@ -4077,11 +14189,12 @@ mod ui_assets {
     }
 }
 
-/// One `/mcp` exchange as the reply's status, headers and JSON-RPC message
-/// (from a JSON body or the first SSE `data:` line).
+/// One `/mcp` exchange as the reply's status, headers, raw body bytes and
+/// JSON-RPC message (from a JSON body or the first SSE `data:` line).
 struct McpReply {
     status: StatusCode,
     headers: http::HeaderMap,
+    bytes: Bytes,
     body: Value,
 }
 
@@ -4122,6 +14235,8 @@ struct McpRequest<'a> {
     host: Option<&'a str>,
     token: Option<&'a str>,
     message: Option<&'a Value>,
+    /// The body as it is, instead of `message` (a body that is no JSON).
+    raw: Option<&'a [u8]>,
     extra: &'a [(&'a str, &'a str)],
 }
 
@@ -4134,6 +14249,7 @@ impl Default for McpRequest<'_> {
             host: None,
             token: None,
             message: None,
+            raw: None,
             extra: &[],
         }
     }
@@ -4171,9 +14287,10 @@ impl Harness {
         for (name, value) in request.extra {
             builder = builder.header(*name, *value);
         }
-        let body = match request.message {
-            Some(message) => Bytes::from(serde_json::to_vec(message)?),
-            None => Bytes::new(),
+        let body = match (request.raw, request.message) {
+            (Some(raw), _) => Bytes::copy_from_slice(raw),
+            (None, Some(message)) => Bytes::from(serde_json::to_vec(message)?),
+            (None, None) => Bytes::new(),
         };
         let http_request = builder.body(Full::new(body))?;
         let response = if request.tcp {
@@ -4184,11 +14301,11 @@ impl Harness {
         let status = response.status();
         let headers = response.headers().clone();
         let bytes = response.into_body().collect().await?.to_bytes();
-        let text = String::from_utf8_lossy(&bytes);
         let body = serde_json::from_slice(&bytes)
             .ok()
             .or_else(|| {
-                text.lines()
+                String::from_utf8_lossy(&bytes)
+                    .lines()
                     .filter_map(|line| line.strip_prefix("data:"))
                     .find_map(|data| serde_json::from_str(data.trim()).ok())
             })
@@ -4196,6 +14313,7 @@ impl Harness {
         Ok(McpReply {
             status,
             headers,
+            bytes,
             body,
         })
     }
@@ -4294,6 +14412,23 @@ async fn mcp_requires_an_agent_token_on_both_listeners() -> TestResult {
         }
     }
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_discovery_omits_join_when_membership_requires_a_grant() -> TestResult {
+    for hosted in [false, true] {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, hosted)
+            .await?;
+        let reply = h.mcp(true, Some(&h.token), &mcp_list(1)).await?;
+        assert_eq!(reply.status, StatusCode::OK);
+        let tools = reply.body["result"]["tools"].as_array().ok_or("tools")?;
+        assert!(tools.iter().any(|tool| tool["name"] == "board_get"));
+        for name in ["board_join", "board_leave"] {
+            assert_eq!(tools.iter().any(|tool| tool["name"] == name), !hosted);
+        }
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 /// A6, H3 to H6: with a token, `/mcp` serves the tool registry on both
@@ -4405,6 +14540,40 @@ async fn mcp_refuses_large_bodies_and_is_absent_when_off() -> TestResult {
         StatusCode::PAYLOAD_TOO_LARGE,
         "the large body was not refused"
     );
+    // A body that is not valid JSON, or valid JSON that is no JSON-RPC
+    // message, is HTTP 400 with a JSON-RPC error (rmcp 3.12; rmcp 3.10 sent
+    // HTTP 415); an unsupported Content-Type stays HTTP 415.
+    for (raw, code, id) in [
+        (&b"{"[..], -32700, Value::Null),
+        (&b""[..], -32700, Value::Null),
+        (&b"[]"[..], -32600, Value::Null),
+        (
+            &br#"{"jsonrpc":"1.0","id":8,"method":"ping"}"#[..],
+            -32600,
+            json!(8),
+        ),
+    ] {
+        let reply = on
+            .mcp_send(McpRequest {
+                token: Some(&on.token),
+                raw: Some(raw),
+                ..McpRequest::default()
+            })
+            .await?;
+        assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{raw:?}");
+        assert_eq!(reply.headers["content-type"], "application/json", "{raw:?}");
+        assert_eq!(reply.body["error"]["code"], code, "{raw:?}");
+        assert_eq!(reply.body["id"], id, "{raw:?}");
+    }
+    let unsupported = on
+        .mcp_send(McpRequest {
+            token: Some(&on.token),
+            message: Some(&mcp_list(1)),
+            extra: &[("Content-Type", "text/plain")],
+            ..McpRequest::default()
+        })
+        .await?;
+    assert_eq!(unsupported.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
     let announces = |welcome: &Value| {
         welcome["manifest"]["features"]
             .as_array()
@@ -4619,6 +14788,10 @@ async fn mcp_task_wait_sees_passing_statuses_and_renames() -> TestResult {
         "{}",
         unknown.body
     );
+    assert!(
+        !unknown.body.to_string().contains("Dnoe"),
+        "the unknown status error repeats the status"
+    );
 
     let passing = wait(2, &item, "In Review");
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -4768,6 +14941,16 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     // whole process, so a thread-local one misses events while other tests
     // run. No other test in this binary installs one.
     tracing::subscriber::set_global_default(subscriber)?;
+    // The driver and TLS targets pass only at `error`; the platform
+    // verifier's target never passes, at any level.
+    for target_marker in ["driver-trace-marker", "driver-debug-marker"] {
+        tracing::trace!(target: "tokio_postgres::connection", "{target_marker}");
+        tracing::debug!(target: "rustls::client::hs", "{target_marker}");
+    }
+    tracing::error!(target: "tokio_postgres::connection", "driver-error-marker");
+    tracing::error!(target: "rustls::client::hs", "tls-error-marker");
+    tracing::error!(target: "rustls_platform_verifier::verification", "verifier-error-marker");
+    tracing::trace!(target: "rustls_platform_verifier", "verifier-trace-marker");
     let h = Harness::start_with_mcp().await?;
     let secret = "message-text-that-must-never-be-logged";
     let sent = h
@@ -4815,6 +14998,18 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(
         !unknown.body.to_string().contains(&sent_token),
         "unknown tool: the error repeats the tool name"
+    );
+    // A plain name gets the same reply.
+    let plain = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(5, "board_plain_name_marker", &json!({})),
+        )
+        .await?;
+    assert!(
+        !plain.body.to_string().contains("plain_name_marker"),
+        "unknown tool: the error repeats a plain tool name"
     );
     // rmcp logs a request it rejects at `warn`, with the parse error, which
     // can repeat what the client sent.
@@ -4945,6 +15140,18 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(
         !text.contains(stored_text),
         "the log carried stored text from a store error"
+    );
+    assert!(
+        text.contains("driver-error-marker") && text.contains("tls-error-marker"),
+        "the driver and TLS targets dropped their error events"
+    );
+    assert!(
+        !text.contains("driver-trace-marker") && !text.contains("driver-debug-marker"),
+        "a driver or TLS target logged below error"
+    );
+    assert!(
+        !text.contains("verifier-error-marker") && !text.contains("verifier-trace-marker"),
+        "the platform verifier's target logged"
     );
     let refusals: Vec<&str> = text
         .lines()
@@ -5391,6 +15598,55 @@ async fn mcp_task_wait_timeout_after_snapshot_required_says_so() -> TestResult {
         "a timeout after snapshot_required does not say so"
     );
     h.finish().await
+}
+
+/// A store that never serves an operation answers over HTTP with 501,
+/// `unsupported`, `retryable: false` and `details.reason: store_unsupported`,
+/// and the fixed message. The real store returns the gap from the event read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_gap_answers_501_over_http() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    board_store_sqlite::test_support::fail_next_events_after_budgeted(
+        &h.sqlite,
+        board_store::StoreError::Unsupported("member-scoped event reads"),
+    );
+    let after = board_core::Cursor::start(h.board.store().store_id());
+    let (status, reply) = h
+        .rpc(json!({"method":"events_after","params":{"after":after,"budgeted":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{reply}");
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": "unsupported",
+            "message": "member-scoped event reads is not supported by this store",
+            "details": { "reason": "store_unsupported" },
+            "retryable": false,
+        })
+    );
+    h.finish().await
+}
+
+/// A stream that fails to start keeps a store gap as its reply; every other
+/// failure is the fixed retryable reply.
+#[test]
+fn a_stream_start_failure_keeps_a_store_gap() {
+    use board_protocol::{ApiError, ErrorCode};
+    let gap =
+        board_http::test_support::stream_start_error(ApiError::store_unsupported("scoped reads"));
+    assert_eq!(gap.code, ErrorCode::Unsupported);
+    assert!(!gap.retryable);
+    assert_eq!(gap.details, Some(json!({"reason": "store_unsupported"})));
+    for error in [
+        ApiError::unavailable("database is locked", true),
+        ApiError::unsupported("unknown method"),
+        ApiError::internal("internal store error"),
+    ] {
+        let reply = board_http::test_support::stream_start_error(error);
+        assert_eq!(reply.code, ErrorCode::Unavailable);
+        assert!(reply.retryable);
+        assert_eq!(reply.message, "the stream could not start");
+    }
 }
 
 /// The HTTP MCP task wait reads the log in budgeted pages
@@ -6800,6 +17056,11 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         ),
         (
             false,
+            json!({"method":"claim_next_owned_task","params":{"board":"guard","message":marked("plain")}}),
+            "message",
+        ),
+        (
+            false,
             json!({"method":"release_item","params":{"item":item,"message":marked("escape")}}),
             "message",
         ),
@@ -6923,6 +17184,14 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         (
             false,
             json!({"method":"add_comment","params":{"item":item,"body":format!("{GUARD_MARKER} bat_{}{}{}\n{} {GUARD_MARKER}", &GUARD_BODY[..26], '\\', " ".repeat(2), &GUARD_BODY[26..])}}),
+            "body",
+        ),
+        // A Markdown-escaped backslash before a line break: the shown
+        // backslash and the break are a hard break, as the web reads them
+        // (built at run time).
+        (
+            false,
+            json!({"method":"add_comment","params":{"item":item,"body":format!("{GUARD_MARKER} bat_{}{}\n{} {GUARD_MARKER}", &GUARD_BODY[..26], "\\".repeat(2), &GUARD_BODY[26..])}}),
             "body",
         ),
         // R4-D06: a duplicate clean entry before the one that holds the
@@ -7092,11 +17361,8 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         assert_eq!(status, StatusCode::OK, "{context}");
     }
 
-    // The two known notes by design (ARCHITECTURE §9), each pinned by a
-    // shared vector too: a list marker after the line break, or a
-    // Markdown-escaped backslash before it, stays between the two parts. The
-    // write runs, and no reader output holds a contiguous token (the text is
-    // built at run time).
+    // The write runs, and no reader output holds a contiguous token (the
+    // text is built at run time).
     assert!(
         shows_token(&guard_token("plain")) && !shows_token(&format!("bat_{GUARD_BODY}a")),
         "the contiguous-token check"
@@ -7111,10 +17377,6 @@ async fn token_guard_refuses_every_stored_text_field() -> TestResult {
         (
             "\n1. ".to_owned(),
             "an ordered list marker after the line break",
-        ),
-        (
-            format!("{}\n", "\\".repeat(2)),
-            "an escaped backslash before the line break",
         ),
     ] {
         let body = format!("bat_{first}{between}{rest}");
@@ -7408,6 +17670,54 @@ async fn mcp_events_poll_board_events() -> TestResult {
         "an unknown event type was not refused"
     );
     assert_eq!(unknown.body["error"]["data"]["kind"], "event");
+    assert!(
+        !unknown.body.to_string().contains("nope"),
+        "the unknown event error repeats the name"
+    );
+    // An unknown method gets the same kind of reply.
+    let method = json!({ "jsonrpc": "2.0", "id": 7, "method": "plain_method_marker" });
+    let method = h.mcp(true, Some(&h.token), &method).await?;
+    assert_eq!(method.body["error"]["code"], -32601, "{}", method.body);
+    assert!(
+        !method.body.to_string().contains("plain_method_marker"),
+        "the unknown method error repeats the name"
+    );
+
+    // A decode error names the field when its position is known: `name` for
+    // omitted params, `arguments` for arguments of the wrong type. Params that
+    // are not an object are refused before the Events code (no field).
+    for method in ["events/poll", "events/stream"] {
+        let omitted = json!({ "jsonrpc": "2.0", "id": 8, "method": method });
+        let wrong_type = mcp_events(
+            9,
+            method,
+            &json!({ "name": "fleet_board.board_event", "arguments": 5 }),
+        );
+        for (message, field) in [(omitted, "name"), (wrong_type, "arguments")] {
+            let refused = h.mcp(true, Some(&h.token), &message).await?;
+            assert_eq!(
+                refused.body["error"]["code"], -32602,
+                "{method}: {}",
+                refused.body
+            );
+            assert_eq!(
+                refused.body["error"]["data"],
+                json!({ "reason": "malformed_request", "field": field }),
+                "{method}: {}",
+                refused.body
+            );
+        }
+        let not_object = h
+            .mcp(true, Some(&h.token), &mcp_events(10, method, &json!([1])))
+            .await?;
+        assert_eq!(not_object.status, StatusCode::BAD_REQUEST, "{method}");
+        assert_eq!(not_object.body["error"]["code"], -32600, "{method}");
+        assert!(
+            not_object.body["error"].get("data").is_none(),
+            "{method}: {}",
+            not_object.body
+        );
+    }
     h.finish().await
 }
 
@@ -7859,9 +18169,18 @@ fn notification(message: &Value) -> &str {
 async fn mcp_events_stream_delivers_resumes_and_reports_a_gap() -> TestResult {
     let h = Harness::start_with_mcp_events().await?;
     let item = create_item(&h, "st").await?;
+    let mut boards = vec!["st".to_owned()];
+    for i in 1..65 {
+        let slug = format!("stream-{i}");
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        boards.push(slug);
+    }
     let params = |cursor: Value| {
         json!({ "name": "fleet_board.board_event",
-            "arguments": { "boards": ["st"], "kinds": ["item_moved"] }, "cursor": cursor })
+            "arguments": { "boards": boards, "kinds": ["item_moved"] }, "cursor": cursor })
     };
     let mut stream = h.open_stream(&h.token, &params(Value::Null)).await?;
     let active = stream.next_where(|m| !notification(m).is_empty()).await?;
@@ -7885,6 +18204,16 @@ async fn mcp_events_stream_delivers_resumes_and_reports_a_gap() -> TestResult {
     assert_eq!(event["params"]["data"]["kind"], "item_moved", "{event}");
     let cursor = event["params"]["cursor"].clone();
     assert!(cursor.is_string(), "the event is not item_moved");
+    let poll = mcp_events(
+        2,
+        "events/poll",
+        &params(active["params"]["cursor"].clone()),
+    );
+    let reply = h.mcp(true, Some(&h.token), &poll).await?;
+    assert_eq!(
+        reply.rpc_ok()["events"][0]["data"]["seq"],
+        event["params"]["data"]["seq"]
+    );
     drop(stream);
 
     // Two more moves while no stream is open: a stream from the cursor gets
@@ -9423,6 +19752,7 @@ async fn start_reply_gated(
         "127.0.0.1:0",
         McpMode::Off,
         Some(Arc::clone(&gate)),
+        false,
     )
     .await?;
     Ok((h, gate))
@@ -10537,6 +20867,11 @@ async fn finish_shared(h: Arc<Harness>) -> TestResult {
         .await
 }
 
+fn spawn_rpc_reply(h: &Arc<Harness>, request: Value) -> JoinHandle<TestResult<Response<Incoming>>> {
+    let h = Arc::clone(h);
+    tokio::spawn(async move { h.rpc_response(true, Some(&h.token), request).await })
+}
+
 /// A `/mcp` call of `tool` with the harness's token, on its own task.
 fn spawn_mcp_call(
     h: &Arc<Harness>,
@@ -11576,6 +21911,562 @@ async fn mcp_a_cancel_past_the_decision_bound_answers_503_and_takes_no_effect() 
     finish_shared(h).await
 }
 
+/// Sets the harness agent's credential to expire `after_ms` from now (the
+/// store's column and its JSON copy): a request that authenticates after
+/// this carries the expiry. Returns the expiry in milliseconds.
+async fn expire_test_agent_in(h: &Harness, after_ms: i64) -> TestResult<i64> {
+    let expires_at = board_core::Timestamp::now().millis() + after_ms;
+    let db = h.temp.path().join("board.db");
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let connection = board_store_sqlite::test_support::Connection::open(db)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let changed = connection.execute(
+            "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name='test-agent'",
+            [expires_at],
+        )?;
+        assert_eq!(changed, 1, "the test agent row");
+        Ok(())
+    })
+    .await??;
+    Ok(expires_at)
+}
+
+/// Sets the credential expiry of agent `name` to `after_ms` after the clock, or
+/// clears it. Returns the expiry in milliseconds.
+async fn set_agent_expiry(h: &Harness, name: &str, after_ms: Option<i64>) -> TestResult<i64> {
+    let expires_at = after_ms.map(|after| board_core::Timestamp::now().millis() + after);
+    let (db, name) = (h.temp.path().join("board.db"), name.to_owned());
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let connection = board_store_sqlite::test_support::Connection::open(db)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let changed = connection.execute(
+            "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name=?2",
+            (expires_at, name.as_str()),
+        )?;
+        assert_eq!(changed, 1, "the agent row");
+        Ok(())
+    })
+    .await??;
+    Ok(expires_at.unwrap_or_default())
+}
+
+/// Returns once the clock has passed `expires_at` (milliseconds).
+async fn until_past(expires_at: i64) {
+    while board_core::Timestamp::now().millis() <= expires_at {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Whether an answer is the read-first `unavailable` at HTTP 503
+/// (`retryable: false`, `details.read_first`).
+fn is_read_first(status: StatusCode, body: &Value) -> bool {
+    status == StatusCode::SERVICE_UNAVAILABLE
+        && body["error"]["code"] == "unavailable"
+        && body["error"]["retryable"] == false
+        && body["error"]["details"]["read_first"] == true
+}
+
+/// The number of tasks on board `slug`.
+async fn task_count(h: &Harness, slug: &str) -> TestResult<usize> {
+    let (status, listed) = h
+        .rpc(json!({"method":"list_items","params":{"board":slug,"kind":"task"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "list_items failed");
+    Ok(listed["result"]["items"]
+        .as_array()
+        .ok_or("missing items")?
+        .len())
+}
+
+/// A keyed `create_item` replay whose stored result a delete removed while
+/// the request guard holds it, with a credential change of the caller
+/// pending at the reply's last check: the answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not run
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"replay-pending","kind":"task","title":"keyed","key":"pending"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = {
+        let h = Arc::clone(&h);
+        let keyed = keyed.clone();
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A keyed `create_item` replay in the default mode (not hosted): a delete
+/// of the item commits while the reply waits after the dispatch, the read
+/// again of its ledger row fails, and a credential change of the caller
+/// starts while the reply waits at the request guard, so it is pending at
+/// the reply's last check. The answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not
+/// run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_first_error_comes_before_a_pending_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"read-first-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"read-first-pending","kind":"task","title":"keyed","key":"read-first"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits after its dispatch while the delete commits; its
+    // read again of the ledger row fails. At the request guard, a
+    // credential change of the caller starts and stays pending.
+    board_daemon::test_support::fail_next_ledger_read(&h.board);
+    let (held, release) = gate.hold_next_dispatched();
+    let replay = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (at_guard, release_guard) = gate.hold_next_guard();
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_guard).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release_guard
+        .send(())
+        .map_err(|()| "the replay stopped waiting at the guard")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "read-first-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A keyed `/mcp` `board_item_create` replay whose stored result a delete
+/// removed while the request guard holds it, with a credential change of
+/// the caller pending at the reply's last check: the answer is the
+/// read-first `unavailable` at HTTP 503 (`retryable: false`,
+/// `details.read_first`, no challenge), which comes before the retryable
+/// pending-change answer, and the mutation does not run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_keyed_replay_of_a_removed_result_is_read_first_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"mcp-replay-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let arguments = json!({
+        "board": "mcp-replay-pending",
+        "kind": "task",
+        "title": "keyed",
+        "key": "pending"
+    });
+    let first = h
+        .mcp(
+            true,
+            Some(&h.token),
+            &mcp_call(1, "board_item_create", &arguments),
+        )
+        .await?;
+    let item = first.tool_ok()["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits in the request guard; the delete commits, and then a
+    // credential change of the caller starts and stays pending.
+    let (held, release) = gate.hold_next_guard();
+    let replay = spawn_mcp_call(&h, 2, "board_item_create", arguments);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(reply.status, &reply.body) && !reply.headers.contains_key("www-authenticate"),
+        "the replay during the change: {}, retryable {}, read_first {}",
+        reply_shape(&reply),
+        reply.body["error"]["retryable"],
+        reply.body["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "mcp-replay-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply that waits in the request guard while its credential
+/// expires and a change of it ends with an unknown outcome: its last check
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_reply_with_an_expired_credential_answers_401_during_an_unknown_change() -> TestResult
+{
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    // The change commits and its revocation read fails: the outcome is
+    // unknown.
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    until_past(expires_at).await;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+/// A cancel that must take no effect: the call that it names stays open.
+async fn refused_cancel_answer(
+    cancelling: JoinHandle<TestResult<McpReply>>,
+    mut effect: tokio::sync::oneshot::Receiver<()>,
+    agent: board_core::AgentId,
+) -> TestResult<McpReply> {
+    let reply = tokio::select! {
+        reply = tokio::time::timeout(Duration::from_secs(30), cancelling) => reply???,
+        _ = &mut effect => return Err("the cancel took effect".into()),
+    };
+    assert!(effect.try_recv().is_err(), "the cancel took effect");
+    assert_eq!(
+        board_http::test_support::mcp_open_waits(agent),
+        1,
+        "the named call ended"
+    );
+    Ok(reply)
+}
+
+async fn assert_rpc_unauthorized(reply: Response<Incoming>) -> TestResult {
+    assert_eq!(reply.status(), StatusCode::UNAUTHORIZED);
+    assert!(!reply.headers().contains_key("www-authenticate"));
+    let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+    assert_eq!(body["error"]["code"], "unauthorized");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_reply_with_an_expired_credential_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    let call = spawn_rpc_reply(&h, json!({"method":"whoami","params":{}}));
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    until_past(expires_at).await;
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    assert_rpc_unauthorized(tokio::time::timeout(Duration::from_secs(30), call).await???).await?;
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rpc_probe_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let marker = h.temp.path().join("probe-count");
+    let worker = h
+        .board
+        .start_delivery(board_daemon::delivery::DeliveryConfig {
+            home: h.socket.parent().ok_or("socket directory")?.to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        })?;
+    let (status, updated) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"update_agent","params":{"agent":"test-agent","delivery_channels":[
+                {"kind":"exec","argv":["/bin/sh","-c","printf x >> \"$1\"","sh",marker]}
+            ]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let channel = updated["result"]["agent"]["delivery_channels"][0]["id"]
+        .as_str()
+        .ok_or("channel id")?;
+    let (held, release) = gate.hold_next_guard();
+    let probe = spawn_rpc_reply(
+        &h,
+        json!({"method":"test_delivery","params":{"channel":channel}}),
+    );
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), probe).await???;
+    assert_eq!(
+        tokio::fs::read(marker).await?.as_slice(),
+        b"x",
+        "the probe runs once"
+    );
+    assert_rpc_unauthorized(reply).await?;
+    h.board.request_shutdown();
+    tokio::time::timeout(Duration::from_secs(30), worker).await??;
+    finish_shared(h).await
+}
+
+/// A `/mcp` tool reply after a confirmed revocation answers 401 with the challenge.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_reply_after_revocation_answers_401() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (held, release) = gate.hold_next_guard();
+    let call = spawn_mcp_call(&h, 1, "board_whoami", json!({}));
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let auth = h.board.authenticate(&h.token).await?;
+    // Arrange: a revocation.
+    let (rotate, release_change) = pending_change(&h, false).await?;
+    let (at_read, release_read) = gate.hold_next_credential_read();
+    release.send(()).map_err(|()| "the reply stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+    release_change
+        .send(())
+        .map_err(|()| "the change stopped waiting")?;
+    rotated_token(&tokio::time::timeout(Duration::from_secs(10), rotate).await??)?;
+    let reads_before = board_daemon::test_support::refusal_reads(&auth);
+    // Act: the reply reaches its last check.
+    release_read
+        .send(())
+        .map_err(|()| "the check did not wait")?;
+    let reply = tokio::time::timeout(Duration::from_secs(30), call).await???;
+    assert_eq!(
+        board_daemon::test_support::refusal_reads(&auth) - reads_before,
+        1,
+        "the last credential check reads the revocation flag once"
+    );
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the reply after the confirmed revocation: {}",
+        reply_shape(&reply)
+    );
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn successful_replies_check_the_credential_once() -> TestResult {
+    for mcp in [false, true] {
+        let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+        let auth = h.board.authenticate(&h.token).await?;
+        let (at_read, release_read) = gate.hold_next_credential_read();
+        let caller = Arc::clone(&h);
+        let call = tokio::spawn(async move {
+            let status = if mcp {
+                let reply = caller
+                    .mcp(
+                        true,
+                        Some(&caller.token),
+                        &mcp_call(1, "board_whoami", &json!({})),
+                    )
+                    .await?;
+                reply.tool_ok();
+                reply.status
+            } else {
+                let (status, reply) = caller
+                    .rpc_as(
+                        true,
+                        Some(&caller.token),
+                        json!({"method":"whoami","params":{}}),
+                    )
+                    .await?;
+                assert_eq!(reply["ok"], true);
+                status
+            };
+            TestResult::Ok(status)
+        });
+        tokio::time::timeout(Duration::from_secs(10), at_read).await??;
+        let reads_before = board_daemon::test_support::refusal_reads(&auth);
+        release_read
+            .send(())
+            .map_err(|()| "the check did not wait")?;
+        let status = tokio::time::timeout(Duration::from_secs(30), call).await???;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            board_daemon::test_support::refusal_reads(&auth) - reads_before,
+            1,
+            "the last credential check reads the revocation flag once"
+        );
+        rotated_token(&h.rpc_as(false, None, rotate_test_agent()).await)?;
+        finish_shared(h).await?;
+    }
+    Ok(())
+}
+
+/// A cancel whose credential expires while a change of it is pending
+/// answers 401 with the challenge, which comes before the retryable
+/// pending-change answer, and takes no effect: the call that it names goes
+/// on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_with_an_expired_credential_answers_401_during_a_credential_change()
+-> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 40).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    // The cancel is held before its decision while the change starts.
+    let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let cancelling = spawn_cancel(&h, 40);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
+    assert!(
+        reply.status == StatusCode::UNAUTHORIZED && reply.headers.contains_key("www-authenticate"),
+        "the cancel of an expired credential: {}",
+        reply_shape(&reply)
+    );
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_early_cancel_refusals_give_expiry_priority() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 43).await?;
+    let expires_at = expire_test_agent_in(&h, 2_000).await?;
+    let (held, release) = gate.hold_next_store_check();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let parsed = spawn_cancel(&h, 43);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (at_body, release_body) = gate.hold_next_body_read();
+    let (body, reading) = stalled_upload(&h).await?;
+    let notification = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":43}});
+    let bytes = Bytes::from(serde_json::to_vec(&notification)?);
+    body.send(Ok(Frame::data(bytes))).await?;
+    tokio::time::timeout(Duration::from_secs(10), at_body).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    until_past(expires_at).await;
+    release_body
+        .send(())
+        .map_err(|()| "the body read did not wait")?;
+    release.send(()).map_err(|()| "the check did not wait")?;
+
+    let body_reply = tokio::time::timeout(Duration::from_secs(10), reading).await???;
+    assert_eq!(board_http::test_support::mcp_open_waits(agent), 1);
+    drop(body);
+
+    let reply = refused_cancel_answer(parsed, effect, agent).await?;
+    assert_eq!(
+        [body_reply.status(), reply.status],
+        [StatusCode::UNAUTHORIZED; 2],
+        "both early cancellation refusals answer 401"
+    );
+    assert!(body_reply.headers().contains_key("www-authenticate"));
+    assert!(reply.headers.contains_key("www-authenticate"));
+    refused_change(rotate, release_change).await?;
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
+/// A cancel whose credential's change ends with an unknown outcome after the
+/// cancel was accepted (the change sets no flag, so only the unknown count
+/// tells) answers the retryable pending-change answer at HTTP 503 and takes
+/// no effect: the call that it names goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn mcp_a_cancel_during_an_unknown_change_answers_503_and_takes_no_effect() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let agent = h.board.authenticate(&h.token).await?.agent.id;
+    let live = open_live_wait(&h, 41).await?;
+    // The cancel is held before its decision while the change runs.
+    let (held, release) = gate.hold_next_cancel();
+    let (effect, _effect_release) = gate.hold_next_cancel_effect();
+    let cancelling = spawn_cancel(&h, 41);
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    board_daemon::test_support::skip_precommit_revocation(&h.board);
+    board_daemon::test_support::fail_next_revocation_read(&h.board);
+    let (status, _) = h.rpc_as(false, None, rotate_test_agent()).await?;
+    assert_ne!(status, StatusCode::OK, "the revocation read did not fail");
+    release
+        .send(())
+        .map_err(|()| "the cancel stopped waiting")?;
+    let reply = refused_cancel_answer(cancelling, effect, agent).await?;
+    assert!(
+        is_pending_change(&reply),
+        "the cancel during the unknown change: {}",
+        reply_shape(&reply)
+    );
+    live.abort();
+    let _ = live.await;
+    finish_shared(h).await
+}
+
 /// The answer of a first-run reply that a delete overtook: the read-first
 /// `unavailable` (`retryable: false`, `details.read_first`) that says the
 /// change committed, with none of the removed text, and the row's own
@@ -12097,4 +22988,220 @@ fn the_unread_summary_limit_compares_full_precision() {
         unread_log_due(1_000_900_000, 2_000_900_000),
         "a line a full second after the last one"
     );
+}
+
+/// Uploads a file to a comment on a new item. Returns the item and the
+/// attachment id.
+async fn placeholder_case(h: &Harness, slug: &str) -> TestResult<(String, String)> {
+    let item = create_item(h, slug).await?;
+    let comment = add_comment(h, &item, "with a file").await?;
+    let bytes = Bytes::from_static(b"report bytes");
+    let id = upload_to_comment(h, &item, &comment, "report.txt", bytes).await?;
+    Ok((item, id))
+}
+
+/// A first-run attachment delete whose item is deleted between its commit
+/// and its answer answers the placeholder metadata, which holds no
+/// removable text: the reply goes out. A reply with the original
+/// metadata, held in the request guard while the item is deleted, is
+/// withheld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_delete_releases_the_placeholder_reply_of_an_attachment_delete() -> TestResult {
+    for keyed in [false, true] {
+        let (h, _gate) = start_reply_gated(1024).await?;
+        let (item, id) = placeholder_case(&h, "placeholder").await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"placeholder-reply"});
+        }
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let parent = json!({"method":"delete_item","params":{"item":item}});
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            let (status, _) = h.rpc(parent).await?;
+            assert_eq!(status, StatusCode::OK, "delete_item failed");
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc(remove), step);
+        step?;
+        let (status, reply) = reply?;
+        assert_eq!(status, StatusCode::OK, "keyed {keyed}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false);
+        let attachment = &reply["result"]["attachment"];
+        assert_eq!(attachment["id"], id.as_str());
+        assert_eq!(attachment["name"], "deleted-attachment");
+        assert_eq!(attachment["content_type"], "application/octet-stream");
+        assert_eq!(attachment["sha256"], "0".repeat(64));
+        h.finish().await?;
+    }
+
+    let (h, gate) = start_reply_gated(1024).await?;
+    let (item, id) = placeholder_case(&h, "original").await?;
+    let (held, release) = gate.hold_next_guard();
+    let remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+    let parent = json!({"method":"delete_item","params":{"item":item}});
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let (status, _) = h.rpc(parent).await?;
+        assert_eq!(status, StatusCode::OK, "delete_item failed");
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (reply, step) = tokio::join!(h.rpc(remove), step);
+    step?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    h.finish().await
+}
+
+/// Builds a keyed hosted delete of `case` on board `granted`, sent by
+/// event-reader as a board admin: a comment, an item, or the board by id
+/// or by slug.
+async fn hosted_delete_case(h: &Harness, case: &str) -> TestResult<Value> {
+    let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+    h.fixture_admin(admin).await?;
+    let task = json!({"kind":"task","board":"granted","title":"Hosted delete"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (method, params) = match case {
+        "comment" => {
+            let body = json!({"item":item,"body":"hosted"});
+            let added = h.fixture_rpc("add_comment", body).await?;
+            (
+                "delete_comment",
+                json!({"comment":added["result"]["comment"]["id"]}),
+            )
+        }
+        "item" => ("delete_item", json!({"item":item})),
+        "board-id" => {
+            let board = h
+                .fixture_rpc("get_board", json!({"board":"granted"}))
+                .await?;
+            (
+                "delete_board",
+                json!({"board":board["result"]["board"]["id"]}),
+            )
+        }
+        _ => ("delete_board", json!({"board":"granted"})),
+    };
+    let key = format!("hosted-{case}");
+    Ok(json!({"method":method,"params":params,"meta":{"idempotency_key":key}}))
+}
+
+/// A hosted keyed delete of a comment, an item or a board answers its own
+/// result after the erase. A board delete works by id and by slug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_keyed_delete_answers_its_own_result() -> TestResult {
+    for case in ["comment", "item", "board-id", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false, "{case}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// When the read of its ledger row fails after the commit, a hosted keyed
+/// delete answers the read-first `unavailable`: the release keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_delete_keeps_its_read_first_answer_through_the_release() -> TestResult {
+    for case in ["comment", "item", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        board_daemon::test_support::fail_next_ledger_read(&h.board);
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+        assert_eq!(reply["error"]["retryable"], false, "{case}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["read_first"], true,
+            "{case}: {reply}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// Hosted placeholder replies. A hosted member deletes an attachment, and
+/// its item or comment is deleted between the commit and the answer: the
+/// answer is 200 with the placeholder metadata, keyed and unkeyed, also
+/// when only the comment is gone and the item stays readable. A member
+/// who loses access before the hand-off gets the read-first answer with
+/// no attachment metadata. A move of the item to a board the member
+/// cannot see is not a grant change: the answer is the placeholder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
+    let cases = [
+        (false, "item", "none"),
+        (true, "item", "none"),
+        (false, "comment", "none"),
+        (false, "item", "revoke"),
+        (false, "comment", "move"),
+    ];
+    for (keyed, parent, after) in cases {
+        let case = format!("keyed {keyed}, {parent}, then {after}");
+        let revoke = after == "revoke";
+        let (h, gate, token) = start_hosted_guard().await?;
+        h.create_fixture_board("elsewhere").await?;
+        let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+        h.fixture_admin(admin).await?;
+        let task = json!({"kind":"task","board":"granted","title":"Placeholder"});
+        let created = h.fixture_rpc("create_item", task).await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id")?
+            .to_owned();
+        let comment = add_comment(&h, &item, "with a file").await?;
+        let bytes = Bytes::from_static(b"report bytes");
+        let id = upload_to_comment(&h, &item, &comment, "report.txt", bytes).await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"hosted-placeholder"});
+        }
+        let parent_delete = if parent == "item" {
+            json!({"method":"delete_item","params":{"item":item}})
+        } else {
+            json!({"method":"delete_comment","params":{"comment":comment}})
+        };
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            h.fixture_ok(None, parent_delete).await?;
+            // Armed after the parent delete, so only the remove's reply is held.
+            let guard = (after != "none").then(|| gate.hold_next_guard());
+            let _ = release.send(());
+            if let Some((held, release_guard)) = guard {
+                tokio::time::timeout(Duration::from_secs(10), held).await??;
+                if revoke {
+                    h.fixture_membership("remove_member", "granted", "event-reader")
+                        .await?;
+                } else {
+                    let to = json!({"item":item,"to_board":"elsewhere"});
+                    h.fixture_rpc("move_item_board", to).await?;
+                }
+                let _ = release_guard.send(());
+            }
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc_as(true, Some(&token), remove), step);
+        step?;
+        let (status, reply) = reply?;
+        if revoke {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            assert!(reply.get("result").is_none(), "{case}: {reply}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+            let attachment = &reply["result"]["attachment"];
+            assert_eq!(attachment["name"], "deleted-attachment", "{case}");
+            assert_eq!(attachment["sha256"], "0".repeat(64), "{case}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+            assert!(!reply.to_string().contains("elsewhere"), "{case}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
 }

@@ -52,7 +52,9 @@ The fleet spec's options:
   active turn. `wake=idle|parked` delivers only at turn boundaries. Add
   `stopped` only if restarting a stopped session is intended.
 - `quiet=N` holds the next batch until N seconds after its first message,
-  so a burst of hand-offs arrives as one prompt.
+  so a burst of hand-offs arrives as one prompt. It holds digest notices
+  too: a digest notice goes out at the first digest time at least N seconds
+  after it was queued.
 - `format=json` sends the legacy JSON envelope instead of the readable text
   prompt. Use it only for a relay that parses it.
 - `content=summary` adds the newest subject and a bounded body excerpt. The
@@ -369,7 +371,7 @@ board task history "web/$RUN/api" --since "$CURSOR"
 
 A delegate asks with `board task ask "web/$RUN/api" orch "Which schema?"`.
 You get a `waiting_on` notice, and the wait shows on the card. Find every
-plain wait addressed to you, then answer by comment, which clears it:
+plain wait addressed to you, then answer by comment:
 
 ```bash
 board task find --waiting-on me
@@ -387,12 +389,14 @@ board task ask "web/$RUN/api" orch --questions questions.json
 board task answer "web/$RUN/api" --answers answers.json --json
 ```
 
-Keep the positional question form for a plain wait. A plain comment from the
-waited-on agent remains a quick reply and clears either kind of wait.
+Keep the positional question form for a plain wait. A comment clears a plain
+or structured wait only if exactly one active wait on the item targets its author.
 
-To pass a decision to the human, ask it again as a structured wait with them
-as the target. Ask one question for each decision. Each choice is an option
-with a label and a description. `recommended` is the zero-based index of the
+Answer or clear the delegate's wait before you ask the human. To clear it,
+set `WAIT_ID` to the delegate's wait ID and run
+`board task ask "web/$RUN/api" --clear --wait "$WAIT_ID"`.
+Then send the human a structured wait. Ask one question for each decision.
+Label and describe each option. `recommended` is the zero-based index of the
 option that you recommend, and `context` is the PR or document link. They see
 it under "Waiting on you" in the web UI and answer it there, or with `board
 task answer`. `decision.json`:
@@ -447,8 +451,10 @@ The asker's `waiting_on` inbox notice carries the same `answers` array:
 ```
 
 Use a plain wait (`board task ask "web/$RUN/api" alice "..."`) only for a
-question that has no options. Their comment clears it. `board task ask
-"web/$RUN/api" --clear` removes a wait that is no longer needed.
+question that has no options. `board task ask "web/$RUN/api" --clear`
+clears a sole wait as its recipient or withdraws it as its asker. Others,
+including administrators, need force, which the CLI does not offer.
+For multiple waits, specify `--wait WAIT_ID`.
 
 ### An owner has gone quiet
 
@@ -493,6 +499,11 @@ holds it. History records `reopened` with the previous owner.
   (`board inbox watch --json`, event kind `delivery_failed`) when a batch
   exhausts its hour of retries. Its messages stay unread, so `board inbox`
   still shows them.
+- **`delivery_maybe_started`** arrives on the same stream when an attempt
+  failed after its process may have started (reason `maybe_started`). boardd
+  stopped that process before it retries, except after a restart or an
+  expired lease, when it did not observe the process; you may get the same
+  messages twice: deduplicate by message ID.
 - **`delivery_degraded`** goes to the channel's escalation target after
   three dead batches in a row, or at once when fleet refuses boardd as a
   caller (`unauthorized_caller`). The channel pauses, and **`delivery_recovered`**
@@ -584,13 +595,13 @@ message text. Set `BOARD_NOTICE=0` when you parse stderr.
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Success, or a wait timed out | After a wait, re-check the state, then wait again or act |
-| 1 | Other error | Retry only when the error has `retryable: true` (`rate_limited`, and most `unavailable` errors): back off and retry with the same key. Do not retry an error with `retryable: false`. `unavailable` with `details.read_first: true`: a delete removed or replaced the stored result of your keyed retry, or a delete committed after your change and before its reply was sent (the change committed; the message says so). Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
+| 1 | Other error | Retry only when the error has `retryable: true` (`rate_limited`, and most `unavailable` errors): back off and retry with the same key. Do not retry an error with `retryable: false`. `unavailable` with `details.read_first: true`: the stored result of your retry is unavailable or the daemon withheld a committed change. The message gives the reason. Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
 | 2 | A wait's condition was met | Act on it |
 | 3 | Daemon not running (`board daemon status`) | `board daemon start` |
 | 4 | Conflict | See the reasons below |
 | 5 | Not found | Check the reference. During `task wait`, the task was deleted |
 | 6 | `task next` found nothing eligible | Everything is claimed or blocked; wait for `deps_cleared` or a status change |
-| 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders` |
+| 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `wait_clear_requires_force`: ask the recipient to clear or the asker to withdraw. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders` |
 | 8 | Not a member, or too many aliases | Read `details.reason`. `conflict/not_a_member`: join the target board, read its instructions, retry. `conflict/too_many_aliases`: release a former slug (`board board alias release`), then rename again |
 | 9 | The outcome is unknown: `timeout`, or `unavailable` with `details.outcome: "unknown"` (the connection broke after the request was sent) | Retry with the same key, or read first (`board task show`, `board task history --since`). Never blindly repeat an unkeyed mutation. A failure before the request went out sent nothing: a welcome (handshake) that times out, or a socket that refuses the connection. That is exit 1, retryable `unavailable` |
 | 64 | Usage or invalid request | Fix the command. Project or self relations, and `--repoint-deps` across boards, are invalid requests. It never means a wait was met |

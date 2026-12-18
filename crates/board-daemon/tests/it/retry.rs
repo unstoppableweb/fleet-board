@@ -5,9 +5,9 @@ use board_core::input::{
 };
 use board_core::input::{LabelPatch, NewLabel};
 use board_core::{
-    ActorRef, Board as DomainBoard, BoardId, BoardRef, Comment, CommentBody, CommentId,
-    CommentKind, Cursor, Event, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef,
-    Page, PageRequest, Status, StatusId, StatusRef, StoreId, Timestamp,
+    ActorRef, Board as DomainBoard, BoardId, BoardRef, Comment, CommentBody, CommentId, Cursor,
+    Event, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef, Page, PageRequest,
+    Status, StatusId, StatusRef, StoreId, Timestamp,
 };
 use board_core::{AgentId, ItemKind, Label, LabelId, LabelRef, StatusMessage};
 use board_daemon::{Board, DaemonMeta};
@@ -40,6 +40,19 @@ pub(super) struct GateStore {
     before_credential_gate: AtomicBool,
     delete_before_create: Option<ItemId>,
     key_miss_gate: AtomicBool,
+    ledger: LedgerGate,
+}
+
+/// Pauses or fails one later idempotency lookup of a test.
+#[derive(Debug, Default)]
+pub(super) struct LedgerGate {
+    /// Pauses the second lookup before it reads, as the first after its miss.
+    pause_second: bool,
+    /// Fails the lookup with this number (0 is the first) once.
+    fail: Option<usize>,
+    failed: AtomicBool,
+    /// Fails the next attachment parent read once.
+    fail_parent: AtomicBool,
 }
 
 impl GateStore {
@@ -57,7 +70,26 @@ impl GateStore {
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
             key_miss_gate: AtomicBool::new(false),
+            ledger: LedgerGate::default(),
         }
+    }
+
+    /// Pauses the second idempotency lookup before it reads.
+    pub(super) fn pause_second_lookup(mut self) -> Self {
+        self.ledger.pause_second = true;
+        self
+    }
+
+    /// Fails idempotency lookup `number` (0 is the first) once.
+    pub(super) fn fail_lookup(mut self, number: usize) -> Self {
+        self.ledger.fail = Some(number);
+        self
+    }
+
+    /// Fails the next attachment parent read once.
+    pub(super) fn fail_parent_read(self) -> Self {
+        self.ledger.fail_parent.store(true, Ordering::Release);
+        self
     }
 }
 
@@ -65,6 +97,9 @@ impl GateStore {
 impl Store for GateStore {
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         self.inner.pending_blob_erasures().await
+    }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        self.inner.checked_blob_erasures().await
     }
     async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>, StoreError> {
         self.inner.comment_blob_erasures(comment).await
@@ -399,6 +434,16 @@ impl Store for GateStore {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>, StoreError> {
+        let number = self.lookups.load(Ordering::Relaxed);
+        if self.ledger.fail == Some(number) && !self.ledger.failed.swap(true, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable(
+                "scripted ledger read failure".to_owned(),
+            ));
+        }
+        if self.ledger.pause_second && number == 1 {
+            self.missed.notify_one();
+            self.committed.notified().await;
+        }
         let result = self
             .inner
             .lookup_idempotency(agent, key, method, fingerprint, now)
@@ -447,6 +492,13 @@ impl Store for GateStore {
             self.committed.notified().await;
         }
         result
+    }
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<board_core::ResolvedRef>>, StoreError> {
+        self.inner.resolve_items(refs, member).await
     }
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
         self.inner.get_board(board).await
@@ -651,6 +703,18 @@ impl Store for GateStore {
     ) -> Result<Written<ItemCard>, StoreError> {
         self.inner.clear_waiting(ctx, item, expected, pre).await
     }
+    async fn reactivate_wait(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        expected: Option<board_core::WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError> {
+        self.inner.reactivate_wait(ctx, item, expected, pre).await
+    }
+    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError> {
+        self.inner.get_wait(item).await
+    }
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,
@@ -752,6 +816,9 @@ impl Store for GateStore {
         property: board_core::filter::Grouping,
     ) -> Result<board_core::filter::FacetCounts, StoreError> {
         self.inner.facet_counts(query, property).await
+    }
+    async fn stats(&self, query: board_store::StatsQuery) -> Result<board_core::Stats, StoreError> {
+        self.inner.stats(query).await
     }
     async fn query_items_in_scope(
         &self,
@@ -963,6 +1030,16 @@ impl Store for GateStore {
     ) -> Result<Page<Event>, StoreError> {
         self.inner.item_history_since(item, since, page).await
     }
+    async fn item_history_newest_first(
+        &self,
+        item: ItemId,
+        since: Option<board_core::ActivitySince>,
+        page: PageRequest,
+    ) -> Result<Page<Event>, StoreError> {
+        self.inner
+            .item_history_newest_first(item, since, page)
+            .await
+    }
     async fn activity(
         &self,
         query: board_core::ActivityQuery,
@@ -984,18 +1061,25 @@ impl Store for GateStore {
     ) -> Result<Written<()>, StoreError> {
         self.inner.purge_description_revisions(ctx, item).await
     }
-    async fn add_comment(
+    async fn add_comment_with_options(
         &self,
         ctx: &WriteCtx,
         item: ItemId,
         body: CommentBody,
-        kind: CommentKind,
-        reply_to: Option<CommentId>,
-        precondition: Precondition,
+        options: board_store::CommentOptions,
     ) -> Result<Written<CommentAdded>, StoreError> {
         self.inner
-            .add_comment(ctx, item, body, kind, reply_to, precondition)
+            .add_comment_with_options(ctx, item, body, options)
             .await
+    }
+    async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError> {
+        self.inner.get_comment(comment).await
+    }
+    async fn get_live_comment_body(
+        &self,
+        comment: CommentId,
+    ) -> Result<Option<CommentBody>, StoreError> {
+        self.inner.get_live_comment_body(comment).await
     }
     async fn list_comments(
         &self,
@@ -1003,6 +1087,13 @@ impl Store for GateStore {
         page: PageRequest,
     ) -> Result<Page<Comment>, StoreError> {
         self.inner.list_comments(item, page).await
+    }
+    async fn list_comments_newest_first(
+        &self,
+        item: ItemId,
+        page: PageRequest,
+    ) -> Result<Page<Comment>, StoreError> {
+        self.inner.list_comments_newest_first(item, page).await
     }
     async fn add_attachment(
         &self,
@@ -1046,6 +1137,24 @@ impl Store for GateStore {
         keys: &[String],
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         self.inner.attachment_keys_referenced(keys).await
+    }
+    async fn recorded_blob_erasures(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        self.inner.recorded_blob_erasures(keys).await
+    }
+    async fn attachment_parent_deleted(
+        &self,
+        item: board_core::ItemId,
+        comment: Option<board_core::CommentId>,
+    ) -> Result<bool, StoreError> {
+        if self.ledger.fail_parent.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable(
+                "scripted parent read failure".to_owned(),
+            ));
+        }
+        self.inner.attachment_parent_deleted(item, comment).await
     }
     async fn attachment_admission(
         &self,
@@ -1124,6 +1233,7 @@ async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Board::new(gate.clone(), meta());
     let delete = request(
@@ -1299,7 +1409,13 @@ fn redacted_by_delete(value: &mut Value, deleted: &Deleted) {
                         link.remove("title");
                     }
                 }
-                for key in ["waiting_question", "waiting_questions", "mentions"] {
+                for key in [
+                    "waiting_question",
+                    "waiting_questions",
+                    "waits",
+                    "active_waits",
+                    "mentions",
+                ] {
                     map.remove(key);
                 }
             }
@@ -1491,6 +1607,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp(2),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: board_core::AgentName::parse("retry-other")?,
@@ -1518,6 +1635,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp(2),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: board_core::AgentName::parse("retry-removable")?,
@@ -1542,6 +1660,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp(3),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_id,
         )
@@ -1555,6 +1674,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent_id,
             board_core::AgentPatch {
@@ -1611,6 +1731,8 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
         ("heartbeat_item", json!({"item":"all#1"})),
         ("release_item", json!({"item":"all#1","to_status":"Queued"})),
         ("claim_next_task", json!({"board":"all"})),
+        ("move_item", json!({"item":"all#1","to":{"status":"Backlog"}})),
+        ("claim_next_owned_task", json!({"board":"all","from":["Backlog"]})),
         ("add_comment", json!({"item":"all#1","body":"a note"})),
         ("resolve_thread", json!({"root":"$root"})),
         ("reopen_thread", json!({"root":"$root"})),
@@ -1654,6 +1776,9 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
             &actor
         };
         let mut expected = board.dispatch(req.clone(), request_actor).await?;
+        if method == "claim_next_owned_task" {
+            assert_eq!(expected["task"]["number"], 1);
+        }
         if method == "add_comment" {
             root_comment = expected["comment"]["id"].as_str().map(str::to_owned);
             if let Some(root) = &root_comment {
@@ -1740,6 +1865,7 @@ async fn key_deleted_between_lookup_and_create_cannot_insert_with_unresolved_def
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: Some(id),
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Board::new(gate.clone(), meta());
     // The fake commits the concurrent deletion after resolve_item(Key) but
@@ -1775,6 +1901,7 @@ async fn test_actor(store: &dyn Store) -> TestResult<ActorRef> {
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -1816,6 +1943,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Arc::new(Board::new(gate.clone(), meta()));
     let registration = board
@@ -1851,6 +1979,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
                 now: Timestamp(now.0 - 59_000),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: "expiry-race".parse()?,
@@ -1894,6 +2023,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         now: expires_at,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let (write_result, sweep_result) = tokio::join!(
         board.dispatch(write, &actor),
@@ -1939,6 +2069,7 @@ async fn cancelled_credential_requests_still_revoke_after_commit() -> TestResult
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Arc::new(Board::new(gate.clone(), meta()));
     for method in ["rotate_agent_token", "disable_agent"] {
@@ -2036,6 +2167,7 @@ async fn held_self_rotation_cannot_replace_an_admin_rotation_or_disable() -> Tes
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Arc::new(Board::new(gate.clone(), meta()));
     for method in ["rotate_agent_token", "disable_agent"] {
@@ -2131,6 +2263,7 @@ async fn key_created_after_preflight_miss_replays_across_reference_changes() -> 
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
             key_miss_gate: AtomicBool::new(true),
+            ledger: LedgerGate::default(),
         });
         let waiting = Board::new(gate.clone(), meta());
         let pending = create.clone();
@@ -2200,6 +2333,7 @@ async fn keyed_retry_replays_when_its_key_now_names_the_other_kind() -> TestResu
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Board::new(gate.clone(), meta());
     let delete = request(json!({
@@ -2264,6 +2398,7 @@ async fn named_actor(
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -2739,6 +2874,128 @@ async fn query_today_is_echoed_bounded_and_kept_by_the_page_token() -> TestResul
         return Err("facet counts with a far today must be refused".into());
     };
     assert_eq!(error.code, ErrorCode::InvalidRequest, "{}", error.message);
+    Ok(())
+}
+
+/// Every registered agent can read every board, so `stats` covers the same
+/// boards as `facet_counts` for an agent that is a member of none of them,
+/// and both refuse a board that does not exist.
+#[tokio::test(flavor = "multi_thread")]
+async fn stats_reads_every_board_like_facet_counts() -> TestResult {
+    use board_core::DueDate;
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let concrete = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let store: Arc<dyn Store> = concrete.clone();
+    let board = Board::new(Arc::clone(&store), meta());
+    let owner = test_actor(concrete.as_ref()).await?;
+    let reader = named_actor(
+        concrete.as_ref(),
+        "stats-reader",
+        board_core::AgentKind::Agent,
+        2,
+    )
+    .await?;
+    // The agent that a task waits on joins the board of that task, so the
+    // reader is not the one that waits.
+    named_actor(
+        concrete.as_ref(),
+        "stats-asker",
+        board_core::AgentKind::Agent,
+        3,
+    )
+    .await?;
+    for slug in ["one", "two"] {
+        board
+            .dispatch(
+                request(json!({"method":"create_board","params":{"slug":slug}}))?,
+                &owner,
+            )
+            .await?;
+        for title in ["a", "b"] {
+            board
+                .dispatch(
+                    request(json!({"method":"create_item","params":{
+                        "board":slug,"kind":"task","title":title
+                    }}))?,
+                    &owner,
+                )
+                .await?;
+        }
+    }
+    board
+        .dispatch(
+            request(json!({"method":"set_waiting","params":{
+                "item":"two#1","agent":"stats-asker","question":"Which one?"
+            }}))?,
+            &owner,
+        )
+        .await?;
+
+    let utc = DueDate::utc_date(Timestamp::now());
+    let day = |offset: i64| DueDate::from_days(utc.days() + offset).map(|d| d.to_string());
+    let (from, to) = (day(-1)?, day(1)?);
+    let stats = |scope: Value| {
+        let mut params = json!({"from": from, "to": to});
+        params[scope["key"].as_str().unwrap_or("all_boards")] = scope["value"].clone();
+        request(json!({"method":"stats","params":params}))
+    };
+    let facets = |scope: Value| {
+        let mut params = json!({"kind":"task","filter":"","property":"status"});
+        params[scope["key"].as_str().unwrap_or("all_boards")] = scope["value"].clone();
+        request(json!({"method":"facet_counts","params":params}))
+    };
+    let every = json!({"key":"all_boards","value":true});
+    let named = |slug: &str| json!({"key":"boards","value":[slug]});
+
+    // The reader belongs to neither board and sees both, in both reads.
+    let memberships = store
+        .list_boards(
+            board_core::PageRequest {
+                limit: 50,
+                after: None,
+            },
+            reader.id(),
+        )
+        .await?;
+    assert!(
+        memberships.items.is_empty(),
+        "the reader is a member of a board: {:?}",
+        memberships.items
+    );
+    let counts = board.dispatch(facets(every.clone())?, &reader).await?;
+    assert_eq!(counts["total"], json!(4), "{counts}");
+    let result = board.dispatch(stats(every)?, &reader).await?;
+    let created: u64 = result["days"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["created"].as_u64())
+        .sum();
+    assert_eq!(created, 4, "{result}");
+    assert_eq!(result["waits_open_now"], json!(1), "{result}");
+    // A named board gives that board's items only: its two tasks, and the
+    // wait of the other board is not in it.
+    let result = board.dispatch(stats(named("one"))?, &reader).await?;
+    let created: u64 = result["days"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|d| d["created"].as_u64())
+        .sum();
+    assert_eq!(created, 2, "{result}");
+    assert_eq!(result["waits_open_now"], json!(0), "{result}");
+
+    // A board that does not exist is refused by both reads.
+    for (name, refused) in [
+        ("stats", stats(named("nowhere"))?),
+        ("facet_counts", facets(named("nowhere"))?),
+    ] {
+        let Err(error) = board.dispatch(refused, &reader).await else {
+            return Err(format!("{name} on a board that does not exist was not refused").into());
+        };
+        assert_eq!(error.code, ErrorCode::NotFound, "{name}: {}", error.message);
+    }
     Ok(())
 }
 

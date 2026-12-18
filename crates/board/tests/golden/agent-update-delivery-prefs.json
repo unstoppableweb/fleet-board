@@ -1,0 +1,23 @@
+{
+  "agent": {
+    "created_at": 0,
+    "delivery_prefs": {
+      "digest_secs": 1800,
+      "digest_topics": [
+        "comment",
+        "reaction"
+      ],
+      "immediate_topics": [
+        "status",
+        "waiting_on"
+      ]
+    },
+    "id": "agt_0",
+    "kind": "agent",
+    "last_seen_at": 0,
+    "name": "prefs",
+    "state": "active"
+  },
+  "cursor": "<cursor>",
+  "replayed": false
+}

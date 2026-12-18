@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
 import { ACTIVITY_PAGE, ActivityFeed, admits } from "./activity";
+import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
 
@@ -34,6 +35,39 @@ function page(items: EventEnvelope[], cursorSeq: number, next?: string): Paged<E
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const seqs = (feed: ActivityFeed): number[] => feed.items.map((e) => e.seq);
+
+describe("project task activity", () => {
+  it("shows each event once across pages and replaces the list when reopened", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, "brd_b", { project: "prj_1" });
+    const open = feed.reload();
+    expect(calls[0]?.params).toEqual({ project: "prj_1", limit: ACTIVITY_PAGE });
+    calls[0]?.resolve(page([event(3, "item_updated")], 3, "older"));
+    await open;
+
+    const older = feed.loadMore();
+    expect(calls[1]?.params).toEqual({ project: "prj_1", limit: ACTIVITY_PAGE, after: "older" });
+    calls[1]?.resolve(page([event(3, "item_updated"), event(2, "item_created")], 3));
+    await older;
+    expect(seqs(feed)).toEqual([3, 2]);
+
+    const reopen = feed.reload();
+    expect(calls[2]?.params).toEqual({ project: "prj_1", limit: ACTIVITY_PAGE });
+    calls[2]?.resolve(page([event(4, "item_moved"), event(3, "item_updated")], 4));
+    await reopen;
+    expect(seqs(feed)).toEqual([4, 3]);
+  });
+});
+
+it("marks project task scans dirty for task changes and local board reorders", () => {
+  const dirty = (entry: EventEnvelope): boolean => projectTasksDirty(entry, "brd_b", "prj_1", new Set(["tsk_1"]));
+  expect(dirty(event(1, "item_updated"))).toBe(true);
+  expect(dirty(event(2, "item_updated", "tsk_2"))).toBe(false);
+  expect(dirty(event(3, "comment_deleted"))).toBe(false);
+  expect(dirty({ ...event(4, "statuses_reordered"), item: undefined })).toBe(true);
+  expect(dirty({ ...event(5, "column_reranked"), item: undefined })).toBe(true);
+  expect(dirty({ ...event(6, "column_reranked"), item: undefined, board: "brd_other" })).toBe(false);
+});
 
 describe("admits", () => {
   it("takes item-scoped events, never counters, filtered by kind group", () => {
@@ -70,6 +104,22 @@ describe("ActivityFeed", () => {
     expect(feed.more).toBe(false);
     await feed.loadMore();
     expect(calls).toHaveLength(2);
+  });
+
+  it("retries expired activity pagination from the first page", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, "brd_b");
+    const initial = feed.load();
+    calls[0]?.resolve(page([event(3, "item_updated")], 3, "expired"));
+    await initial;
+    const older = feed.loadMore();
+    calls[1]?.reject(new ApiError({ code: "snapshot_required", message: "Reload", retryable: false }, 410));
+    await older;
+    const retry = feed.retry();
+    expect(calls[2]?.params.after).toBeUndefined();
+    calls[2]?.resolve(page([event(4, "item_moved")], 4));
+    await retry;
+    expect(seqs(feed)).toEqual([4]);
   });
 
   it("sends the kind filter and starts over when it changes; an older epoch's answer is dropped", async () => {
@@ -173,6 +223,183 @@ describe("ActivityFeed", () => {
     await flush();
     expect(feed.item("tsk_2")).toMatchObject({ number: 7, title: "Looked up" });
     expect(feed.item("tsk_3")?.gone).toBe(true);
+  });
+});
+
+describe("My Activity", () => {
+  it("a move spans two pages and a board filter excludes the arrival", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const item = { id: "tsk_1", version: 4 };
+    const arrival = event(9, "item_board_changed", item.id, { item, departure: false });
+    const departure = { ...event(8, "item_board_changed", item.id, { item, departure: true }), board: "brd_a" };
+    const first = feed.load();
+    calls[0]?.resolve(page([arrival], 9, "older"));
+    await first;
+    const older = feed.loadMore();
+    calls[1]?.resolve(page([departure, event(7, "item_board_changed", item.id, { item: { ...item, version: 3 } })], 9));
+    await older;
+    expect(seqs(feed)).toEqual([9, 7]);
+
+    const filtered = feed.setFilters([departure.board], []);
+    calls[2]?.resolve(page([departure], 9));
+    await filtered;
+    expect(seqs(feed)).toEqual([8]);
+  });
+
+  it("only the current empty page ends loading after a filter change", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const states: boolean[][] = [];
+    feed.subscribe(() => states.push([feed.loaded, feed.loading, feed.more]));
+    const first = feed.load();
+    const filtered = feed.setFilters([], ["prj_1"]);
+    calls[0]?.resolve(page([], 9));
+    await first;
+    expect(feed.loading).toBe(true);
+    calls[1]?.resolve(page([], 10, "scan-1"));
+    await filtered;
+    expect(states.at(-1)).toEqual([true, false, true]);
+    const older = feed.loadMore();
+    calls[2]?.resolve(page([], 10));
+    await older;
+    expect(states.at(-1)).toEqual([true, false, false]);
+  });
+
+  it("an empty page has a continuation and the next page overlaps the first", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const query = { all_boards: true, source: "me", limit: 50, boards: ["brd_a", "brd_b"], projects: ["prj_1"], kinds: ["status"] };
+    const first = feed.setFilters(query.boards, query.projects, ["status"]);
+    expect(calls[0]?.params).toStrictEqual(query);
+    calls[0]?.resolve(page([event(8, "item_moved")], 9, "scan-1"));
+    await first;
+    const empty = feed.loadMore();
+    expect(calls[1]?.params).toStrictEqual({ ...query, after: "scan-1" });
+    calls[1]?.resolve(page([], 10, "scan-2"));
+    await empty;
+    expect(feed.more).toBe(true);
+    expect(seqs(feed)).toEqual([8]);
+    const older = feed.loadMore();
+    expect(calls[2]?.params).toStrictEqual({ ...query, after: "scan-2" });
+    calls[2]?.resolve(page([event(8, "item_moved"), { ...event(6, "item_moved"), board: "brd_a" }], 10));
+    await older;
+    expect(seqs(feed)).toEqual([8, 6]);
+    expect(feed.more).toBe(false);
+  });
+
+  it("a filter change supersedes a page, a continuation error and a reference lookup", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });
+    const first = feed.load();
+    expect(calls[0]?.params).toStrictEqual({ all_boards: true, source: "me", limit: 50 });
+    calls[0]?.resolve(page([withCard(8, "item_updated", "tsk_1", 1, "At event time")], 8, "next"));
+    await first;
+    expect(feed.item("tsk_1")).toBeUndefined();
+    feed.resolve("tsk_1");
+    await flush();
+    expect(calls[1]?.method).toBe("resolve_items");
+    const older = feed.loadMore();
+    const filtered = feed.setFilters([], ["prj_1"]);
+    const current = feed.setKinds(["comments"]);
+    expect(calls[4]?.params).toStrictEqual({ all_boards: true, source: "me", limit: 50, projects: ["prj_1"], kinds: ["comments"] });
+    calls[1]?.resolve({ items: [{ ref: "tsk_1", item: { id: "tsk_1", title: "Other selection" } }] });
+    calls[2]?.reject({ code: "snapshot_required" });
+    calls[3]?.resolve(page([event(7, "item_created")], 9, "unused"));
+    await Promise.all([older, filtered]);
+    expect(feed.loading).toBe(true);
+    expect(feed.error).toBeNull();
+    expect(feed.items).toEqual([]);
+    expect(feed.next).toBeUndefined();
+    expect(feed.item("tsk_1")).toBeUndefined();
+    expect(calls).toHaveLength(5);
+    calls[4]?.resolve(page([event(5, "comment_added")], 10));
+    await current;
+    feed.applyEvent({ ...event(11, "comment_added"), actor: "agt_b" });
+    expect(seqs(feed)).toEqual([5]);
+  });
+
+  it("a continuation expires and the first page also requires a snapshot", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const first = feed.setFilters(["brd_b"], [], ["comments"]);
+    calls[0]?.resolve(page([event(9, "comment_added")], 9, "expired"));
+    await first;
+    const older = feed.loadMore();
+    calls[1]?.reject({ code: "snapshot_required" });
+    await flush();
+    expect(calls[2]?.params).toStrictEqual({ all_boards: true, source: "me", limit: 50, boards: ["brd_b"], kinds: ["comments"] });
+    expect(feed.items).toEqual([]);
+    expect(feed.more).toBe(false);
+    expect(feed.loading).toBe(true);
+    expect(feed.restarting).toBe(true);
+    calls[2]?.reject({ code: "snapshot_required" });
+    await older;
+    expect(calls).toHaveLength(3);
+    expect(feed.restarting).toBe(false);
+    expect(feed.error).toEqual({ code: "snapshot_required" });
+    const retry = feed.retry();
+    expect(calls[3]?.params).toStrictEqual(calls[0]?.params);
+    calls[3]?.resolve(page([event(2, "comment_added")], 2));
+    await retry;
+    expect(seqs(feed)).toEqual([2]);
+  });
+
+  it("a failed batch retries in place and a missing item does not retry", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });
+    const load = feed.load();
+    calls[0]?.resolve(page([event(8, "comment_added"), event(7, "comment_added", "tsk_2")], 8, "older"));
+    await load;
+    feed.resolve("tsk_1");
+    feed.resolve("tsk_2");
+    await flush();
+    calls[1]?.reject({ code: "unavailable" });
+    await flush();
+    expect(feed.lookupFailed("tsk_1")).toBe(true);
+    expect(feed.lookupFailed("tsk_2")).toBe(true);
+    feed.resolve("tsk_1", true);
+    expect(feed.lookupFailed("tsk_2")).toBe(false);
+    await flush();
+    expect(calls[2]).toMatchObject({ method: "resolve_items", params: { refs: ["tsk_1", "tsk_2"] } });
+    const item = { id: "tsk_1", number: 1, board_id: "brd_b", title: "Found", kind: "task" };
+    calls[2]?.resolve({ items: [{ ref: item.id, item }], cursor: `${store}.8.t` });
+    await flush();
+    expect(feed.item("tsk_1")?.title).toBe("Found");
+    expect(feed.item("tsk_2")).toBeUndefined();
+    expect(feed.lookupFailed("tsk_2")).toBe(false);
+    feed.resolve("tsk_2");
+    await flush();
+    expect(calls).toHaveLength(3);
+    expect(seqs(feed)).toEqual([8, 7]);
+    expect(feed.more).toBe(true);
+  });
+
+  it("a lookup omits an item and a selected board becomes unreadable", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });
+    const first = feed.setFilters(["brd_b"], []);
+    calls[0]?.resolve(page([event(8, "comment_added"), event(7, "comment_added", "tsk_2")], 8, "next"));
+    await first;
+    feed.resolve("tsk_1");
+    feed.resolve("tsk_2");
+    await flush();
+    expect(calls[1]?.params).toEqual({ refs: ["tsk_1", "tsk_2"] });
+    const item = { id: "tsk_1", number: 7, board_id: "brd_c", board_slug: "new", title: "Moved", kind: "task" };
+    calls[1]?.resolve({ items: [{ ref: item.id, item }], cursor: `${store}.9.t` });
+    await flush();
+    expect(feed.item("tsk_1")).toMatchObject({ board: "brd_c", slug: "new", number: 7, title: "Moved" });
+    expect(feed.item("tsk_2")).toBeUndefined();
+    const older = feed.loadMore();
+    calls[2]?.reject({ code: "not_found" });
+    await older;
+    expect(feed.items).toEqual([]);
+    expect(feed.item("tsk_1")).toBeUndefined();
+    expect(feed.more).toBe(false);
+    const retry = feed.retry();
+    expect(calls[3]?.params).toStrictEqual({ all_boards: true, source: "me", boards: ["brd_b"], limit: 50 });
+    calls[3]?.resolve(page([], 11));
+    await retry;
   });
 });
 

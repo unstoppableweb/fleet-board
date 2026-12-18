@@ -1,9 +1,11 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
-import { test, expect } from "@playwright/test";
-import { column, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, readState, rpc, uniqueSlug, upload } from "../helpers";
+import { test, expect, type Page } from "@playwright/test";
+import { authorize, column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
+/** How long the dependency picker's list is given to answer before its screenshot. */
+const PICKER_ANSWER_MS = 400;
 const statuses = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
 const priorities = ["low", "medium", "high", "urgent"];
 
@@ -187,6 +189,96 @@ test("captures the task view, project view, join prompt, inbox and dark theme", 
     await darkPage.screenshot({ path: join(output, "inbox-message-dark.png"), animations: "disabled" });
   } finally {
     await darkContext.close();
+  }
+});
+
+test("captures the list view at desktop and phone widths in both themes", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(90_000);
+  const state = readState();
+  const board = await createBoard(state, "list-shots", { name: "Release checklist" });
+  const owner = await newAgent(state, "writer");
+  await joinBoard(state, board, owner);
+  await rpc(state, "create_label", { board, name: "docs" });
+  await createTask(state, board, "Draft the release notes", { status: "Backlog", labels: ["docs"], owner: owner.agent.name });
+  await createTask(state, board, "Update the migration guide for the next release", { status: "Backlog", labels: ["docs"] });
+  await createTask(state, board, "Check the deployment instructions", { status: "Queued" });
+  await createTask(state, board, "Review the upgrade steps", { status: "In Progress" });
+
+  for (const colorScheme of ["light", "dark"] as const) {
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme });
+      try {
+        const page = await context.newPage();
+        await openBoard(page, state, board);
+        await page.getByRole("button", { name: "List", exact: true }).click();
+        const rows = page.getByTestId("list-view").getByRole("row");
+        await expect(rows.first()).toBeVisible();
+        await page.keyboard.press("j");
+        await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+        await page.screenshot({ path: join(output, `board-list-${width}-${colorScheme}.png`), animations: "disabled" });
+      } finally {
+        await context.close();
+      }
+    }
+  }
+});
+
+test("captures the unified list view at desktop and phone widths in both themes", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(120_000);
+  const state = readState();
+  const alpha = await createBoard(state, "unified-list-shots-a", { name: "Platform" });
+  const beta = uniqueSlug("unified-list-shots-b");
+  await rpc(state, "create_board", {
+    slug: beta,
+    name: "Release Ops",
+    task_statuses: [
+      { name: "Todo", category: "queued" },
+      { name: "Doing", category: "active" },
+      { name: "Shipped", category: "done" },
+    ],
+  });
+  const owner = await newAgent(state, "unified-writer");
+  await joinBoard(state, alpha, owner);
+  await joinBoard(state, beta, owner);
+  await rpc(state, "create_label", { board: alpha, name: "docs", color: "#d38a12" });
+  await rpc(state, "create_label", { board: beta, name: "release", color: "#2f9e5b" });
+  await createTask(state, alpha, "Draft the upgrade checklist", { status: "Queued", priority: "high", labels: ["docs"], owner: owner.agent.name });
+  await createTask(state, beta, "Verify the rollout schedule", { status: "Todo", priority: "urgent", labels: ["release"] });
+  await createTask(state, alpha, "Audit keyboard focus return", { status: "In Progress", owner: owner.agent.name });
+  await createTask(state, beta, "Run final staging checks", { status: "Doing", labels: ["release"] });
+  const alphaView = await rpc(state, "get_board_view", { board: alpha, kind: "task" });
+  const betaView = await rpc(state, "get_board_view", { board: beta, kind: "task" });
+
+  for (const colorScheme of ["light", "dark"] as const) {
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme });
+      try {
+        const page = await context.newPage();
+        await authorize(page, state);
+        await page.addInitScript(
+          ([aId, bId]: [string, string]) => {
+            localStorage.setItem("board.unified.boards", JSON.stringify([aId, bId]));
+            localStorage.setItem("board.view.unified", JSON.stringify({ list: true }));
+          },
+          [alphaView.board.id, betaView.board.id] as [string, string],
+        );
+        await page.goto(`${state.httpUrl}/#/unified`);
+        await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+        const rows = page.getByTestId("list-view").getByRole("row");
+        await expect(rows.first()).toBeVisible({ timeout: 10_000 });
+        await page.keyboard.press("j");
+        await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+        await page.screenshot({ path: join(output, `unified-list-${width}-${colorScheme}.png`), animations: "disabled" });
+      } finally {
+        await context.close();
+      }
+    }
   }
 });
 
@@ -450,6 +542,8 @@ test("captures the item activity feed with its values and diff, and the board ac
     await feed.scrollIntoViewIfNeeded();
     await target.screenshot({ path: join(output, `item-activity${suffix}.png`), animations: "disabled" });
     if (suffix === "") {
+      // The feed collapses runs of events into groups: open them, so the revision toggles show.
+      await openFeedGroups(target);
       await panel.locator('[data-testid="revision-toggle"]').last().click();
       await expect(panel.locator('[data-testid="diff-line"]').first()).toBeVisible();
       await panel.locator('[data-testid="revision-diff"]').scrollIntoViewIfNeeded();
@@ -673,6 +767,86 @@ test("captures Waiting on you and the panel's question, light and dark", async (
   }
 });
 
+// The "Waiting on you" view: the list and the selected item's panel, after one
+// row was answered in the panel (it left the list), light and dark; and one column at 375 px.
+test("captures the Waiting on you view, light and dark, and narrow", async ({ page, browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(180_000);
+  const state = readState();
+  const orchestrator = await newAgent(state, "wv-orchestrator", "agent", "Orchestrator");
+  const builder = await newAgent(state, "wv-builder", "agent", "Builder");
+  const board = uniqueSlug("ui-triage");
+  const docs = uniqueSlug("ui-triage-docs");
+  await rpc(state, "create_board", { slug: board, name: "Release 2.4" });
+  await rpc(state, "create_board", { slug: docs, name: "Docs site" });
+  for (const b of [board, docs]) for (const agent of [orchestrator, builder]) await joinBoard(state, b, agent);
+  const engine = [{ id: "engine", header: "Engine", question: "Which storage engine for the single-node build?", options: [{ label: "SQLite", description: "One file" }, { label: "Postgres" }], recommended: 0 }];
+  /** A fresh human with six waits across two boards (a viewer per capture: answering one consumes it). */
+  const viewerWithWaits = async (name: string) => {
+    const viewer = await newAgent(state, name, "human");
+    for (const b of [board, docs]) await joinBoard(state, b, viewer);
+    const asks: Array<[string, string, typeof orchestrator, boolean]> = [
+      [docs, "Release notes: mention the removed --legacy flag?", builder, false],
+      [board, "Plan the rollout window", orchestrator, false],
+      [board, "Choose the storage engine", builder, true],
+      [docs, "Move the API reference under Guides", orchestrator, false],
+      [board, "Confirm the API freeze for 2.4", orchestrator, true],
+      [board, "Rotate the staging certificates", builder, false],
+    ];
+    for (const [b, title, asker, structured] of asks) {
+      const created = await createTask(state, b, title, { status: "In Progress", description: "The owner asks before the release branch is cut.\n\n- Check the **migration** notes\n- Update the changelog" });
+      const ref = `${b}#${created.item.number}`;
+      await rpc(state, "set_waiting", { item: ref, agent: viewer.agent.name, question: structured ? "One question" : `${title}: yes or no?`, ...(structured ? { questions: engine } : {}) }, asker);
+    }
+    return viewer;
+  };
+  const capture = async (target: typeof page, suffix: string): Promise<void> => {
+    const viewer = await viewerWithWaits(`wv-viewer${suffix}`);
+    await authorize(target, state, viewer);
+    await target.goto(`${state.httpUrl}/#/waiting`);
+    const rows = target.locator('[data-testid="waiting-row"]');
+    await expect(rows).toHaveCount(6);
+    // Answer the second row's question in the panel: it stays marked, and the next one opens.
+    await rows.nth(1).click();
+    const panel = target.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]');
+    const form = panel.locator('[data-testid="waiting-questions-form"]');
+    await form.getByLabel("SQLite").check();
+    await form.locator('[data-testid="question-form-submit"]').click();
+    await expect(rows.nth(1)).toHaveAttribute("data-mark", "Answered");
+    await expect(rows.nth(2)).toHaveAttribute("aria-selected", "true");
+    await expect(panel).toHaveAttribute("data-loaded", "true");
+    await expect(panel.locator('[data-testid="waiting-section"]')).toBeVisible();
+    await target.screenshot({ path: join(output, `waiting-view${suffix}.png`), animations: "disabled" });
+  };
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await capture(page, "");
+  const darkContext = await browser.newContext({ viewport: { width: 1600, height: 1000 }, colorScheme: "dark" });
+  try {
+    await capture(await darkContext.newPage(), "-dark");
+  } finally {
+    await darkContext.close();
+  }
+  // Narrow: the list alone, then the selected item over the whole page.
+  const narrowContext = await browser.newContext({ viewport: { width: 375, height: 812 } });
+  try {
+    const narrow = await narrowContext.newPage();
+    await authorize(narrow, state, await viewerWithWaits("wv-viewer-narrow"));
+    await narrow.goto(`${state.httpUrl}/#/waiting`);
+    const rows = narrow.locator('[data-testid="waiting-row"]');
+    await expect(rows).toHaveCount(6);
+    await expect(narrow.locator('[data-testid="waiting-pane"]')).toBeHidden();
+    await narrow.screenshot({ path: join(output, "waiting-view-narrow.png"), animations: "disabled" });
+    await rows.nth(2).click();
+    await expect(narrow.locator('[data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true");
+    await expect(narrow.locator('[data-testid="waiting-rows"]')).toBeHidden();
+    await narrow.screenshot({ path: join(output, "waiting-view-narrow-item.png"), animations: "disabled" });
+  } finally {
+    await narrowContext.close();
+  }
+});
+
 test("captures the panel's attachments with a preview and comment chips, and the card count, light and dark", async ({ page, browser }) => {
   const output = process.env.UI_SHOTS_DIR;
   if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
@@ -709,7 +883,7 @@ test("captures the panel's attachments with a preview and comment chips, and the
     await target.screenshot({ path: join(output, `item-attachments${suffix}.png`), animations: "disabled" });
     // The preview: an image, then the markdown notes, then closed again.
     await section.locator('[data-testid="attachment"][data-name="dashboard-mockup.png"] [data-testid="attachment-open"]').click();
-    const preview = target.locator('[data-testid="attachment-preview-dialog"]');
+    const preview = target.locator('[data-testid="attachment-preview"]');
     await expect.poll(() => preview.locator('[data-testid="preview-image"]').evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
     await target.screenshot({ path: join(output, `item-attachment-preview${suffix}.png`), animations: "disabled" });
     await target.keyboard.press("Escape");
@@ -1113,7 +1287,8 @@ test("captures the overlays and pickers at 360, 390, 768 and 1280 px, light and 
         await field.scrollIntoViewIfNeeded();
         await field.click();
         await field.pressSequentially("orion");
-        await page.waitForTimeout(400);
+        // Screenshots only (this script is not part of CI): the list answers a moment after the typing, and the shot needs it drawn.
+        await page.waitForTimeout(PICKER_ANSWER_MS);
         await page.screenshot({ path: join(output, `overlay-dep-picker-${width}${suffix}.png`), animations: "disabled" });
         await page.keyboard.press("Escape");
         // Mark as duplicate of….
@@ -1126,6 +1301,107 @@ test("captures the overlays and pickers at 360, 390, 768 and 1280 px, light and 
         await panel.locator('[data-testid="item-move-board"]').click();
         await expect(page.locator('[data-testid="move-board"]')).toBeVisible();
         await page.screenshot({ path: join(output, `overlay-move-board-${width}${suffix}.png`), animations: "disabled" });
+      } finally {
+        await context.close();
+      }
+    }
+  }
+});
+
+test("captures what a card click opens (the page, 1440 and 390 px) and what Space opens (the side panel, 1440 px), light", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(120_000);
+  const state = readState();
+  const board = uniqueSlug("open");
+  await rpc(state, "create_board", { slug: board, name: "Open" });
+  const opened = await createTask(state, board, "Update the onboarding flow", {
+    status: "In Progress", priority: "high", labels: ["design"], create_missing: true,
+  });
+  await rpc(state, "update_item", { item: `${board}#${opened.item.number}`, description: "Shorten the first run to three screens and add a skip link." });
+  for (const [title, status] of [["Draft the store listing", "Backlog"], ["Fix the login timeout", "Queued"], ["Review the payment sheet", "In Review"], ["Run the smoke tests", "Done"]]) {
+    await createTask(state, board, title, { status });
+  }
+  const ref = `${board}#${opened.item.number}`;
+  const card = (page: Page) => page.locator(`article.card[data-ref="${ref}"]`);
+  const panel = (page: Page) => page.locator('[data-testid="item-panel"]');
+
+  for (const width of [1440, 390]) {
+    const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: "light" });
+    const page = await context.newPage();
+    try {
+      await openBoard(page, state, board);
+      // A click opens the full page.
+      await card(page).click();
+      await expect(panel(page)).toHaveAttribute("data-layout", "page");
+      await expect(panel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+      await page.screenshot({ path: join(output, `open-click-${width}.png`), animations: "disabled" });
+      if (width !== 1440) continue;
+      // Space on a focused card opens the side panel, with its expand icon.
+      await panel(page).focus();
+      await page.keyboard.press("Escape");
+      await expect(panel(page)).toHaveCount(0);
+      await card(page).focus();
+      await page.keyboard.press(" ");
+      await expect(panel(page)).toHaveAttribute("data-layout", "peek");
+      await expect(panel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+      await expect(page.locator('[data-testid="item-expand"]')).toBeVisible();
+      await page.screenshot({ path: join(output, "open-peek-1440.png"), animations: "disabled" });
+    } finally {
+      await context.close();
+    }
+  }
+});
+
+test("captures the project page's Overview, Activity and Tasks at 1440 and 390 px, light and dark", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(240_000);
+  const state = readState();
+  // This run has its own daemon, so plain agent names are free.
+  const owners = [await registerAgent(state.socket, "ada", "agent"), await registerAgent(state.socket, "kai", "agent"), await registerAgent(state.socket, "lin", "agent")];
+  const board = uniqueSlug("launch");
+  await rpc(state, "create_board", { slug: board, name: "Launch" });
+  const { project } = await seedProject(state, board, owners);
+  const DAY = 86_400_000;
+  const start = Date.now() - 21 * DAY;
+
+  for (const theme of ["light", "dark"] as const) {
+    const suffix = theme === "dark" ? "-dark" : "";
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: theme });
+      const page = await context.newPage();
+      // FOR THE CAPTURES ONLY: the daemon cannot backdate, so every task above was made just now and the
+      // burndown would be a step. The browser's replies are shifted instead: the project starts three weeks
+      // ago, the tasks are created over its first 12 days and the done ones completed 4 to 9 days later.
+      // The committed test (tests/project-page.spec.ts) shifts nothing.
+      await page.route("**/api/v1/rpc", async (route) => {
+        const body = route.request().postDataJSON() as { method?: string; params?: { project?: string } } | null;
+        if (body?.method !== "get_item" && !(body?.method === "list_items" && body.params?.project)) return route.continue();
+        const response = await route.fetch();
+        const json = (await response.json()) as { result?: { item?: { kind: string; created_at: number }; items?: Array<{ created_at: number; completed_at?: number }> } };
+        if (json.result?.item?.kind === "project") json.result.item.created_at = start;
+        json.result?.items?.forEach((card, i) => {
+          card.created_at = start + (i % 12) * DAY;
+          if (card.completed_at !== undefined) card.completed_at = card.created_at + (4 + (i % 6)) * DAY;
+        });
+        await route.fulfill({ response, json });
+      });
+      try {
+        await openBoard(page, state, board, undefined, "project");
+        await page.goto(`${state.httpUrl}/#/b/${board}/projects/i/${project.item.number}`);
+        const projectPage = page.locator('[data-testid="project-page"]');
+        await expect(projectPage).toHaveAttribute("data-tab", "overview", { timeout: 15_000 });
+        await expect(page.locator('[data-testid="burndown"]')).toBeVisible();
+        await page.screenshot({ path: join(output, `project-overview-${width}${suffix}.png`), animations: "disabled" });
+        await page.getByRole("tab", { name: "Activity" }).click();
+        await expect(page.locator('[data-testid="project-activity"]')).toHaveAttribute("data-loaded", "true");
+        await page.screenshot({ path: join(output, `project-activity-${width}${suffix}.png`), animations: "disabled" });
+        await page.getByRole("tab", { name: "Tasks" }).click();
+        await expect(page.locator('[data-testid="project-tasks"] [data-testid="grouped-row"]').first()).toBeVisible();
+        await page.screenshot({ path: join(output, `project-tasks-${width}${suffix}.png`), animations: "disabled" });
       } finally {
         await context.close();
       }

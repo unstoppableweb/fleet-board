@@ -1,0 +1,115 @@
+# PostgreSQL workspace schema
+
+This crate migrates and validates the PostgreSQL workspace schema for the
+store, and stages the first part of the PostgreSQL `Store`. `boardd` uses it
+for `boardd migrate` and for `boardd --store postgres` (see
+[`docs/postgres.md`](../../docs/postgres.md)). It is for internal use
+only. A boardd that loses the workspace lock stops without a drain of
+queued writes (`PgStore::fence`), but the writer is not fenced through
+COMMIT. It requires
+PostgreSQL 17 and a UTF8 database. Version 9 matches the ported tables of
+SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
+ID and existing rows.
+
+| Migration | Schema changes |
+| --- | --- |
+| `0001_replica_inputs.sql` | Metadata, agents, events, messages, and inbox events |
+| `0002_operational_tables.sql` | Settings, idempotency, hooks, inbox overflow, and delivery |
+| `0003_boards_and_catalog.sql` | Boards, membership, aliases, statuses, watches, labels, and instruction revisions |
+| `0004_board_slug_triggers.sql` | ASCII-folded slug reservations across boards and aliases. A conflict reports `FB001` (`slug_reserved`). |
+| `0005_items_comments_attachments_wiki.sql` | Item graph, comments, mentions, attachments, blob state and erasure, wiki, and the metadata write lock |
+| `0006_client_session.sql` | Caller session column (`events.client_session`) matching SQLite schema 45 |
+| `0007_favorites.sql` | Private favorites and the reverse item index |
+| `0008_events_actor.sql` | Activity index on `events(actor, seq)` |
+| `0009_item_waits.sql` | Active waits by recipient and item wait history |
+
+Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
+The store also needs `INSERT` on `inbox_events`. The writer stages each
+private event in its transaction and publishes it in commit order.
+PostgreSQL item and board deletes are off. Before enabling them, the writer
+must record one `favorites_changed` per owner with current read access in
+the delete transaction. Hosted stores check current board membership.
+The cascade must remove hidden favorites without notifying their owners.
+General inbox operations and scoped item queries remain unavailable.
+
+Wait writes and recipient searches are store operations only. The daemon
+does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
+so it is absent from the public method list. Expiry records a board event.
+Private wait notices are deferred with the inbox, and the feature list
+omits `wait.target_expired`.
+
+The schema owner (the migrating role) is trusted. The verifier detects
+accidental schema changes that would break the store at runtime. It does not
+defend against a hostile owner. Rules, policies, table access method, and
+inheritance are controlled by the owner.
+
+`open_runtime` uses the same verifier in a read-only transaction. It checks
+one explicit workspace and returns its stored identity. The runtime role
+needs read access to the tables from migrations `0001` through `0004`
+(`agents`, `board_aliases`, `board_members`, `board_watches`, `boards`, `deliveries`,
+`delivery_channels`, `events`, `hook_cursors`, `idempotency`,
+`inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
+`instruction_revisions`, `labels`, `messages`, `meta`, `settings` and
+`statuses`). Grant those tables and the migration `0005` tables below by
+name. Keep `migration_lock`, `board_slug_locks`, and `item_key_locks` private
+to the schema owner. A schema-wide table grant would expose those tables
+and fail verification. The verifier takes `ACCESS SHARE` locks on runtime
+tables before it reads the catalog and metadata, so it sees
+changes from any `ACCESS EXCLUSIVE` lock holder it had to wait for. Each lock
+wait stops after 5 s with a retryable `LockTimeout`. It reads `meta` only from
+the relation that it locked. When the caller gives the expected `store_id`, a
+workspace with another `store_id` is refused. Each refusal has its own
+`RuntimeOpenError` variant (for example `Older`, `Newer`, `SchemaCorrupt`,
+`PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
+does not run migrations or require access to the private lock tables.
+
+`PgStore` (public with the `store` feature) opens one writer and
+five readers as the runtime role. The `boardd` daemon does not construct
+it, and this staged backend is not ready for production use: its wiring
+follow-up is open. Every session needs the read-write primary,
+passes `open_runtime` with the same `store_id`, and uses the search path
+`pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
+by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
+`INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
+locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
+`idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
+`board_watches`, `labels` and `statuses`.
+
+For the runtime role and the migrator role, pin
+`log_parameter_max_length = 0` and `debug_print_plan = off`
+(and `auto_explain.log_min_duration = -1` when that module is loaded) with
+`ALTER ROLE` or `ALTER DATABASE`; a session refuses a configuration-file
+value, because a reload can change it. Store errors
+hold the SQLSTATE only, server notices are dropped, and the driver's debug
+log shows each bind value as `<hidden>`.
+
+Run the `0009` wait upgrade offline. Stop workspace traffic and automatic
+restarts. Drain and close all reader and writer pools for the workspace.
+Run the migration with the migrator role. The wait backfill checks the
+logging settings and sets `log_parameter_max_length_on_error` to zero in
+the transaction. On success, start only clients for the new schema version.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. `boardd migrate` takes the
+per-schema advisory lock and exits 3 if another session has taken it.
+A daemon from schema 9 on takes this lock; a schema 8 writer never did.
+An open schema 8 writer can resume writes at commit. Do not use a
+rolling upgrade.
+
+Migration `0005` runtime privileges are listed below. Revision tables
+permit inserts and deletion for retention. The erasure ledger permits a
+generation update after the worker rechecks the state and references.
+The runtime role has `SELECT` access on `meta`. Migration, administrative
+metadata edits, and wiki path writes use a shared settings lock. The
+migration takes it before the table DDL.
+
+Wiki path lookups use the board ID and `left(path, 256)` as index keys.
+Check the full path for equality and order results by the full path. The
+path trigger reports SQLSTATE `23505` for a duplicate. Both wiki Markdown
+columns accept validated UTF-8 bytes as `bytea`.
+
+| Privileges | Tables |
+| --- | --- |
+| `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items` |
+| `SELECT, INSERT, UPDATE` | `blob_states`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
+| `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
+| `SELECT, INSERT` | `blob_erasure_sources`, `item_aliases`, `item_key_aliases` |

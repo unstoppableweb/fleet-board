@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{InboxFilter, NewAttachment, Written};
 use board_core::{
-    ActivityQuery, ActivityScope, AgentKind, AgentName, BlobDigest, BoardId, BoardWatchLevel,
-    ContentType, Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName,
-    LabelRef, NewAgent, PageRequest, ProjectId, Sha256Hex, StatusCategory, StatusId, StatusRef,
-    StatusRole, SubscriptionLevel, TokenDigest, Topic,
+    ActivityQuery, ActivityScope, AgentKind, AgentName, BoardId, BoardWatchLevel, ContentType,
+    Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName, LabelRef,
+    NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
+    SubscriptionLevel, TokenDigest, Topic,
     input::{ItemPatch, MarkDuplicate, NewLabel, Position, Precondition, SetOwner, SetWaiting},
 };
 
@@ -65,15 +65,11 @@ async fn project(
     Ok(store.create_item(ctx, input, None).await?.value.item.id)
 }
 
-fn attachment_input(item: ItemId, key: &str, size: u64) -> CaseResult<NewAttachment> {
+fn attachment_input(item: ItemId, label: &str, size: u64) -> CaseResult<NewAttachment> {
     Ok(NewAttachment {
         item,
         comment: None,
-        blob: BlobDigest {
-            key: key.to_owned(),
-            size,
-            sha256: Sha256Hex::parse(&"a".repeat(64))?,
-        },
+        blob: super::attachments::fixture_blob_digest(label, size)?,
         name: board_core::AttachmentName::sanitize("move.bin"),
         content_type: ContentType::parse("application/octet-stream")?,
         quota_bytes: u64::MAX,
@@ -397,6 +393,7 @@ pub async fn move_board_identity_aliases_history_contract(store: Arc<dyn Store>)
                 scope: ActivityScope::Item(original.id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -925,6 +922,7 @@ pub async fn move_board_status_associations_contract(store: Arc<dyn Store>) -> C
                 scope: board_core::ActivityScope::Project(source_project_id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -936,6 +934,7 @@ pub async fn move_board_status_associations_contract(store: Arc<dyn Store>) -> C
                 scope: board_core::ActivityScope::Project(target_project_id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -1509,6 +1508,7 @@ pub async fn move_board_people_notifications_contract(store: Arc<dyn Store>) -> 
         now: Timestamp(73),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .disable_agent(&local_admin, actor_id(&inactive)?)
@@ -1561,6 +1561,7 @@ async fn register_expiring_agent(
         now: Timestamp(50),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     Ok(store
         .register_agent(
@@ -1860,6 +1861,7 @@ pub async fn move_board_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         now: Timestamp(83),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let local_move = move_task(
         store.as_ref(),
@@ -1988,6 +1990,7 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
         u64::MAX,
     )
     .await?;
+    let (reopened, kept) = (source_duplicate.id, target_duplicate.id);
     for duplicate in [source_duplicate, target_duplicate] {
         let current = store.get_item(duplicate.id).await?.value.card;
         let duplicate_of = current
@@ -2007,6 +2010,162 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
                             && fields.iter().any(|field| field == "duplicate_of")
                 )
         }));
+    }
+    // A duplicate that leaves the done category on another board loses its
+    // relation; the canonical and both move events record the removal.
+    let status = |board: BoardId, category: StatusCategory| {
+        let store = Arc::clone(&store);
+        async move {
+            let all = store.list_statuses(board, ItemKind::Task).await?.value;
+            all.into_iter()
+                .find(|s| s.category == category && s.role.is_none())
+                .map(|s| s.id)
+                .ok_or_else(|| StoreError::Internal("status fixture missing".into()))
+        }
+    };
+    let done = status(source.board.id, StatusCategory::Done).await?;
+    let to = board_core::input::MoveTo {
+        status: done,
+        position: Position::Bottom,
+    };
+    store
+        .move_item(&actor, reopened, to, None, Precondition::default())
+        .await?;
+    let open = StatusRef::Id(status(target.board.id, StatusCategory::Backlog).await?);
+    let unlinked = move_task(
+        store.as_ref(),
+        &actor,
+        reopened,
+        target.board.id,
+        Some(open),
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+    assert_eq!(unlinked.value.item.duplicate_of, None);
+    let removed = |changes: &[ItemChange]| {
+        changes.iter().any(|c| matches!(c, ItemChange::Relations { removed, .. } if removed.iter().any(|r| r.item.id == canonical.id)))
+    };
+    let moves = unlinked.events.iter().filter(
+        |e| matches!(&e.body, EventBody::ItemBoardChanged { changes, .. } if removed(changes)),
+    );
+    assert_eq!(moves.count(), 2);
+    assert!(unlinked.events.iter().any(|e| matches!(&e.body, EventBody::RelationsChanged { item_id, reason: board_core::RelationChangeReason::Reopened, .. } if *item_id == canonical.id)));
+    let duplicates = store
+        .get_item(canonical.id)
+        .await?
+        .value
+        .relations
+        .duplicates;
+    assert_eq!(duplicates.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
+    Ok(())
+}
+
+async fn bounded<T>(future: impl Future<Output = CaseResult<T>>) -> CaseResult<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(12), future)
+        .await
+        .map_err(|_| StoreError::Internal("a store call took over 12 s".into()))?
+}
+
+/// A hosted move by a mover who does not administer the target board is
+/// refused and leaves the event head as it was. Otherwise the move enrolls
+/// the people of the item on the target board.
+#[doc(hidden)]
+pub async fn move_board_hosted_enrollment_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::{AgentLookup, BoardRef, BoardRole};
+
+    // Each row: hosted store, mover administers the target, move accepted.
+    for (row, (hosted, target_admin, accepted)) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.set_admin_grants_only(false);
+        let name = |part: &str| format!("move-enroll-{row}-{part}");
+        let admin = context_as(store.as_ref(), &name("admin"), 200).await?;
+        let mover = context_as(store.as_ref(), &name("mover"), 201).await?;
+        let subscriber = context_as(store.as_ref(), &name("subscriber"), 202).await?;
+        let (mover_id, subscriber_id) = (actor_id(&mover)?, actor_id(&subscriber)?);
+        let mut boards = Vec::new();
+        for part in ["source", "target"] {
+            let input = board_input(&name(part), None)?;
+            boards.push(
+                bounded(store.create_board(&admin, input))
+                    .await?
+                    .value
+                    .board
+                    .id,
+            );
+        }
+        let (source, target) = (boards[0], boards[1]);
+        let target_role = target_admin.then_some(BoardRole::Admin);
+        for (board, role) in [(source, None), (target, target_role)] {
+            let member = AgentLookup::Id(mover_id);
+            bounded(store.add_member(&admin, board, member, role)).await?;
+        }
+        let mut input = item_input(
+            source,
+            None,
+            "people follow the move",
+            Position::default(),
+            None,
+            None,
+        )?;
+        input.subscribers = vec![subscriber_id];
+        let item = bounded(store.create_item(&mover, input, None))
+            .await?
+            .value
+            .item
+            .id;
+
+        let head = bounded(store.head()).await?;
+        store.set_admin_grants_only(hosted);
+        let target_ref = Target::Move(ItemRef::Id(item), BoardRef::Id(target));
+        let moved = run(
+            mover_id,
+            "move_item_board",
+            target_ref,
+            bounded(move_task(
+                store.as_ref(),
+                &mover,
+                item,
+                target,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )),
+        )
+        .await;
+        store.set_admin_grants_only(false);
+        let members = bounded(store.list_members(target, PageRequest::first())).await?;
+        let held = members
+            .items
+            .iter()
+            .any(|member| member.agent.id == subscriber_id);
+        if !accepted {
+            assert!(
+                matches!(
+                    moved,
+                    Err(StoreError::Forbidden(crate::ForbiddenReason::AdminRequired { board }))
+                        if board == target
+                ),
+                "row {row}: refused"
+            );
+            assert_eq!(bounded(store.head()).await?, head, "row {row}: head");
+            assert!(!held, "row {row}: subscriber membership");
+            continue;
+        }
+        let moved = moved?;
+        assert_eq!(moved.value.item.board_id, target, "row {row}");
+        let joined: Vec<_> = moved.value.joined.iter().map(|agent| agent.id).collect();
+        assert_eq!(joined, [subscriber_id], "row {row}: joined");
+        assert!(held, "row {row}: subscriber membership");
     }
     Ok(())
 }

@@ -80,4 +80,5 @@ in running text (an age, a ref) stays proportional, the default.
 - A title on a card clamps to its lines (cards have a fixed height; see
   [layout](layout.md)). A title in the panel wraps in full.
 - Agent-written text can be long and unbroken. Let it break
-  (`overflow-wrap: anywhere`) rather than overflow.
+  (`overflow-wrap: anywhere`) rather than overflow. Markdown table cells
+  break only between words; a wide table scrolls inside its own box.

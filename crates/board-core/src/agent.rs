@@ -174,6 +174,11 @@ pub struct Agent {
     /// agent that shares a board with it; the store never stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery: Option<crate::DeliveryReach>,
+    /// Delivery lanes and digests (feature `delivery.lanes`); absent means
+    /// the default, digests off. Set by the agent itself or the local
+    /// administrator.
+    #[serde(default, skip_serializing_if = "crate::DeliveryPrefs::is_default")]
+    pub delivery_prefs: crate::DeliveryPrefs,
 }
 
 /// Input used to register an agent.
@@ -265,6 +270,9 @@ pub struct AgentPatch {
     /// Replace channels atomically; an empty list removes all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channels: Option<Vec<crate::DeliveryChannelRegistration>>,
+    /// Change delivery preferences: each present field replaces that field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_prefs: Option<crate::DeliveryPrefsPatch>,
 }
 
 impl AgentPatch {
@@ -703,6 +711,7 @@ mod tests {
                 harness: Some(None),
                 harness_ref: None,
                 delivery_channels: None,
+                delivery_prefs: None,
             }
             .validate()
             .is_ok()

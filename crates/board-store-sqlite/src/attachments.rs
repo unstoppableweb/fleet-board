@@ -98,6 +98,7 @@ fn row_by_id(conn: &Connection, id: AttachmentId) -> Result<(Attachment, String)
 fn by_comments(
     conn: &Connection,
     comments: &[CommentId],
+    member: Option<AgentId>,
 ) -> Result<HashMap<CommentId, Vec<Attachment>>> {
     let mut attachments = HashMap::new();
     for batch in comments.chunks(500) {
@@ -105,10 +106,15 @@ fn by_comments(
             continue;
         }
         let placeholders = vec!["?"; batch.len()].join(",");
-        let sql = format!(
-            "SELECT id,board_id,item_id,comment_id,name,size,content_type,sha256,uploader,uploader_name,created_at FROM attachments WHERE comment_id IN ({placeholders}) ORDER BY comment_id,id"
+        let mut sql = format!(
+            "SELECT id,board_id,item_id,comment_id,name,size,content_type,sha256,uploader,uploader_name,created_at FROM attachments WHERE comment_id IN ({placeholders})"
         );
-        let values = batch.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut values = batch.iter().map(ToString::to_string).collect::<Vec<_>>();
+        if let Some(member) = member {
+            sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
+            values.push(member.to_string());
+        }
+        sql.push_str(" ORDER BY comment_id,id");
         let mut statement = conn.prepare(&sql).map_err(db::error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(values), raw_attachment)
@@ -131,14 +137,18 @@ pub(crate) fn hydrate_comments(conn: &Connection, comments: &mut [Comment]) -> R
         .iter()
         .map(|comment| comment.id)
         .collect::<Vec<_>>();
-    let mut attachments = by_comments(conn, &ids)?;
+    let mut attachments = by_comments(conn, &ids, None)?;
     for comment in comments {
         comment.attachments = attachments.remove(&comment.id).unwrap_or_default();
     }
     Ok(())
 }
 
-pub(crate) fn hydrate_comment_events(conn: &Connection, events: &mut [Event]) -> Result<()> {
+pub(crate) fn hydrate_comment_events(
+    conn: &Connection,
+    events: &mut [Event],
+    member: Option<AgentId>,
+) -> Result<()> {
     let ids = events
         .iter()
         .filter_map(|event| match &event.body {
@@ -153,7 +163,7 @@ pub(crate) fn hydrate_comment_events(conn: &Connection, events: &mut [Event]) ->
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let attachments = by_comments(conn, &ids)?;
+    let attachments = by_comments(conn, &ids, member)?;
     for event in events {
         if let EventBody::CommentAdded { comment, .. }
         | EventBody::CommentEdited { comment, .. }
@@ -173,8 +183,12 @@ pub(crate) fn list(
     item: ItemId,
     comment: Option<CommentId>,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Attachment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    let detail: ItemDetail = db::one(conn, "items", item, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)?;
+    }
     if let Some(comment) = comment {
         let owning_item: Option<String> = conn
             .query_row(
@@ -186,9 +200,13 @@ pub(crate) fn list(
             .map_err(db::error)?;
         let expected_item = item.to_string();
         if owning_item.as_deref() != Some(expected_item.as_str()) {
-            return Err(StoreError::Invalid(
-                "comment must belong to the requested item".into(),
-            ));
+            // A hosted read gives the same answer for a missing comment and
+            // a comment of another item.
+            return Err(if member.is_some() {
+                StoreError::NotFound { what: "comment" }
+            } else {
+                StoreError::Invalid("comment must belong to the requested item".into())
+            });
         }
     }
     let after: Option<AttachmentId> = queries::token(request)?;
@@ -244,14 +262,25 @@ pub(crate) fn blob(
 }
 
 pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTreeSet<String>> {
-    let mut referenced = BTreeSet::new();
+    select_keys(
+        conn,
+        keys,
+        "SELECT DISTINCT blob_key FROM attachments WHERE blob_key IN",
+    )
+}
+
+pub(crate) fn recorded_blob_erasures(
+    conn: &Connection,
+    keys: &[String],
+) -> Result<BTreeSet<String>> {
+    select_keys(conn, keys, "SELECT key FROM blob_erasures WHERE key IN")
+}
+
+fn select_keys(conn: &Connection, keys: &[String], query: &str) -> Result<BTreeSet<String>> {
+    let mut selected = BTreeSet::new();
     for batch in keys.chunks(500) {
-        if batch.is_empty() {
-            continue;
-        }
         let placeholders = vec!["?"; batch.len()].join(",");
-        let sql =
-            format!("SELECT DISTINCT blob_key FROM attachments WHERE blob_key IN ({placeholders})");
+        let sql = format!("{query} ({placeholders})");
         let mut statement = conn.prepare(&sql).map_err(db::error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(batch), |row| {
@@ -259,10 +288,40 @@ pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTre
             })
             .map_err(db::error)?;
         for row in rows {
-            referenced.insert(row.map_err(db::error)?);
+            selected.insert(row.map_err(db::error)?);
         }
     }
-    Ok(referenced)
+    Ok(selected)
+}
+
+/// Records unused keys for the daemon to erase.
+/// The deletes in `sources` own the records.
+/// `blob_erasure_sources.comment_id` holds a comment, item, board or attachment id.
+pub(crate) fn record_unused_erasures(
+    mutation: &db::Mutation<'_>,
+    keys: &[String],
+    sources: &[&str],
+) -> Result<()> {
+    let used = keys_referenced(mutation.conn, keys)?;
+    for key in keys.iter().filter(|key| !used.contains(key.as_str())) {
+        mutation
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
+            .map_err(db::error)?
+            .execute(params![key, mutation.ctx.now.0])
+            .map_err(db::error)?;
+        for source in sources {
+            mutation
+                .conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
+                )
+                .map_err(db::error)?
+                .execute(params![key, source])
+                .map_err(db::error)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn admission(
@@ -344,7 +403,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
             Some((_, false)) => {}
         }
     }
-    db::member(mutation.conn, mutation.ctx, item.card.board_id)?;
+    crate::operations::item_member(mutation, item.card.board_id)?;
     crate::operations::precondition(
         &item.card,
         Precondition {
@@ -372,7 +431,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
         || new.blob.size > new.total_quota_bytes.saturating_sub(total_used)
     {
         return Err(StoreError::Conflict(ConflictReason::StorageFull {
-            used: total_used,
+            used: Some(total_used),
             limit: new.total_quota_bytes,
         }));
     }
@@ -478,7 +537,7 @@ pub(crate) fn delete(
     id: AttachmentId,
     if_owner: Option<Option<AgentId>>,
 ) -> Result<Attachment> {
-    let (attachment, _) = row_by_id(mutation.conn, id)?;
+    let (attachment, key) = row_by_id(mutation.conn, id)?;
     let mut item: ItemDetail = db::one(mutation.conn, "items", attachment.item_id, "item")?;
     let actor = mutation.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let uploader = attachment.uploader.id == actor;
@@ -487,7 +546,7 @@ pub(crate) fn delete(
         .owner
         .as_ref()
         .is_some_and(|value| value.id == actor);
-    if !uploader && !owner && !board_admin(mutation.conn, attachment.board_id, actor)? {
+    if !uploader && !owner && !mutation.uses_board_admin(attachment.board_id)? {
         return Err(StoreError::Forbidden(ForbiddenReason::AttachmentRemoval {
             board: attachment.board_id,
         }));
@@ -503,6 +562,17 @@ pub(crate) fn delete(
         .conn
         .execute("DELETE FROM attachments WHERE id=?", [id.to_string()])
         .map_err(db::error)?;
+    // Record the file if this delete removes its last use.
+    // The attachment and its comment or item own the record.
+    let parent = attachment.comment_id.map_or_else(
+        || attachment.item_id.to_string(),
+        |comment| comment.to_string(),
+    );
+    record_unused_erasures(
+        mutation,
+        &[key],
+        &[id.to_string().as_str(), parent.as_str()],
+    )?;
     let changed = mutation
         .conn
         .execute(
@@ -552,7 +622,7 @@ pub(crate) fn remove_comment_attachments(
     item: &mut ItemDetail,
     comment: CommentId,
 ) -> Result<Vec<Attachment>> {
-    let removed = by_comments(mutation.conn, &[comment])?
+    let removed = by_comments(mutation.conn, &[comment], None)?
         .remove(&comment)
         .unwrap_or_default();
     let keys = {
@@ -601,63 +671,28 @@ pub(crate) fn remove_comment_attachments(
             Some(attachment.item_id),
             EventBody::AttachmentRemoved {
                 item: item.card.clone(),
-                attachment: redacted_attachment(attachment)?,
+                attachment: redacted_attachment(attachment),
             },
         )?;
     }
     // A blob file that no attachment uses any more goes with the delete: the
     // daemon erases it after the commit, from this durable record.
-    let still_used = keys_referenced(mutation.conn, &keys)?;
-    for key in keys.iter().filter(|key| !still_used.contains(key.as_str())) {
-        mutation
-            .conn
-            .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
-            .map_err(db::error)?
-            .execute(params![key, mutation.ctx.now.0])
-            .map_err(db::error)?;
-        mutation
-            .conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
-            )
-            .map_err(db::error)?
-            .execute(params![key, comment.to_string()])
-            .map_err(db::error)?;
-    }
+    record_unused_erasures(mutation, &keys, &[comment.to_string().as_str()])?;
     // The removal events and the delete's own stored result keep only the
     // safe metadata: never the name, the declared type or the hash.
-    removed.iter().map(redacted_attachment).collect()
+    Ok(removed.iter().map(redacted_attachment).collect())
 }
 
-/// The name a removed comment attachment shows in events and stored
-/// results after a comment delete.
-pub(crate) const DELETED_ATTACHMENT_NAME: &str = "deleted-attachment";
-/// The declared type and the hash that replace a removed attachment's.
-pub(crate) const DELETED_ATTACHMENT_TYPE: &str = "application/octet-stream";
-pub(crate) const DELETED_ATTACHMENT_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) use board_core::attachment::{
+    DELETED_ATTACHMENT_NAME, DELETED_ATTACHMENT_SHA256, DELETED_ATTACHMENT_TYPE,
+};
 
-/// A removed comment attachment with the metadata that the user chose or
-/// that comes from the file (name, declared type, hash) replaced; id,
-/// board, item, comment, size, uploader and time stay.
-fn redacted_attachment(attachment: &Attachment) -> Result<Attachment> {
-    Ok(Attachment {
-        name: AttachmentName::sanitize(DELETED_ATTACHMENT_NAME),
-        content_type: ContentType::parse(DELETED_ATTACHMENT_TYPE).map_err(db::invalid)?,
-        sha256: Sha256Hex::parse(DELETED_ATTACHMENT_SHA256).map_err(db::invalid)?,
-        ..attachment.clone()
-    })
-}
-
-/// Whether `agent` is an admin of `board` (phase 10's role). An admin may
-/// remove any attachment on the board.
-fn board_admin(conn: &Connection, board: board_core::BoardId, agent: AgentId) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-        params![board.to_string(), agent.to_string()],
-        |row| row.get(0),
-    )
-    .map_err(db::error)
+/// A removed comment attachment with the placeholder metadata
+/// ([`Attachment::redact_file_metadata`]).
+fn redacted_attachment(attachment: &Attachment) -> Attachment {
+    let mut attachment = attachment.clone();
+    attachment.redact_file_metadata();
+    attachment
 }
 
 pub(crate) fn subtract_item_quota(

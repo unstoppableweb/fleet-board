@@ -595,7 +595,7 @@ pub async fn item_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResult
 /// file that only the deleted items used, owned by that delete; a file that
 /// a remaining item also uses stays.
 pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
-    use super::attachments::attachment_input;
+    use super::attachments::{attachment_input, fixture_blob_digest};
     use crate::{BlobErasure, ErasureSource};
 
     let admin = context_as(store.as_ref(), "delete-erasure-admin", 100).await?;
@@ -633,7 +633,9 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
     let [deleted, with_board, kept] = items.as_slice() else {
         return Err(StoreError::Invalid("three items expected".into()));
     };
-    for (item, key) in [
+    let item_key = fixture_blob_digest("item-delete-exclusive", 3)?.key;
+    let board_key = fixture_blob_digest("board-delete-exclusive", 3)?.key;
+    for (item, label) in [
         (deleted.id, "item-delete-exclusive"),
         (deleted.id, "delete-shared"),
         (with_board.id, "board-delete-exclusive"),
@@ -643,58 +645,63 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
         store
             .add_attachment(
                 &admin,
-                attachment_input(item, None, key, "file.bin", 3, u64::MAX, None)?,
+                attachment_input(item, None, label, "file.bin", 3, u64::MAX, None)?,
             )
             .await?;
     }
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    // Leave pending erasures for a comment on the item and for an item on
+    // the board. The later item or board delete also owns those records.
+    let comment = super::attachments::add_comment(store.as_ref(), &admin, deleted.id, 100).await?;
+    for (item, comment, key) in [
+        (deleted.id, Some(comment), "item-delete-earlier"),
+        (with_board.id, None, "board-delete-earlier"),
+    ] {
+        let added = store
+            .add_attachment(
+                &admin,
+                attachment_input(item, comment, key, "file.bin", 3, u64::MAX, None)?,
+            )
+            .await?;
+        store
+            .delete_attachment(&admin, added.value.id, None)
+            .await?;
+    }
+    let board_pending = fixture_blob_digest("board-delete-earlier", 3)?.key;
+    let mut item_keys = vec![fixture_blob_digest("item-delete-earlier", 3)?.key, item_key];
+    let mut board_keys = vec![board_pending.clone(), board_key.clone()];
+    item_keys.sort_unstable();
+    board_keys.sort_unstable();
+    let item_source = ErasureSource::Item(deleted.id);
+    let board_source = ErasureSource::Board(board.id);
 
     store
         .delete_item(&admin, deleted.id, false, false, Precondition::default())
         .await?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        vec!["item-delete-exclusive".to_owned()]
-    );
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Item(deleted.id))
-            .await?,
-        vec!["item-delete-exclusive".to_owned()]
-    );
+    let mut expected = item_keys.clone();
+    expected.push(board_pending);
+    expected.sort_unstable();
+    assert_eq!(store.pending_blob_erasures().await?, expected);
+    assert_eq!(store.delete_blob_erasures(item_source).await?, item_keys);
 
     store.delete_board(&admin, board.id).await?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        vec![
-            "board-delete-exclusive".to_owned(),
-            "item-delete-exclusive".to_owned()
-        ]
-    );
-    // Each delete answers only for the files that it left.
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Board(board.id))
-            .await?,
-        vec!["board-delete-exclusive".to_owned()]
-    );
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Item(deleted.id))
-            .await?,
-        vec!["item-delete-exclusive".to_owned()]
-    );
+    expected.push(board_key);
+    expected.sort_unstable();
+    assert_eq!(store.pending_blob_erasures().await?, expected);
+    // The board delete does not own files from the earlier item delete.
+    assert_eq!(store.delete_blob_erasures(board_source).await?, board_keys);
+    assert_eq!(store.delete_blob_erasures(item_source).await?, item_keys);
     store
-        .finish_blob_erasures(vec![
-            BlobErasure::Erased("item-delete-exclusive".to_owned()),
-            BlobErasure::Erased("board-delete-exclusive".to_owned()),
-        ])
+        .finish_blob_erasures(
+            item_keys
+                .into_iter()
+                .chain(board_keys)
+                .map(BlobErasure::Erased)
+                .collect(),
+        )
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
-    for source in [
-        ErasureSource::Item(deleted.id),
-        ErasureSource::Board(board.id),
-    ] {
+    for source in [item_source, board_source] {
         assert_eq!(
             store.delete_blob_erasures(source).await?,
             Vec::<String>::new()
@@ -908,6 +915,29 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
     let deleted = store
         .delete_board(&at(admin.clone(), 130), board.id)
         .await?;
+    let activity = board_core::ActivityQuery {
+        scope: board_core::ActivityScope::AllBoards,
+        kinds: Vec::new(),
+        since: None,
+        filters: board_core::ActivityFilters::default(),
+    };
+    let mut request = PageRequest::first();
+    let mut found = false;
+    loop {
+        let page = store.activity(activity.clone(), request.clone()).await?;
+        for event in page.items {
+            assert!(
+                event.board == Some(other.id),
+                "activity requires a current board"
+            );
+            found |= event.item == Some(kept.id);
+        }
+        request.after = page.next;
+        if request.after.is_none() {
+            break;
+        }
+    }
+    assert!(found, "activity includes the retained task");
     // The two items and the claim that moved onto the board.
     assert_eq!(deleted.value, 3);
     let published = deleted

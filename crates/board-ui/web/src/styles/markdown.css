@@ -105,6 +105,8 @@
   border: 1px solid var(--line-primary);
   text-align: left;
   vertical-align: top;
+  /* Words stay whole: `anywhere` would shrink a column to one letter. */
+  overflow-wrap: normal;
 }
 
 .md th {

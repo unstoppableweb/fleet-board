@@ -1317,8 +1317,10 @@ pub async fn grouped_scope_snapshot_contract(store: Arc<dyn Store>) -> CaseResul
     };
     let every_board = CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let query = |boards: Vec<BoardId>, filter: ResolvedFilter, order| FilterQuery {
         boards,
@@ -1390,8 +1392,10 @@ pub async fn grouped_scope_snapshot_contract(store: Arc<dyn Store>) -> CaseResul
         boards: Some(vec![BoardRef::Slug(
             BoardSlug::parse("gs-one").map_err(internal)?,
         )]),
+        member: None,
         statuses: true,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let make = move |catalog: Catalog| -> CaseResult<GroupQuery> {
         Ok(GroupQuery {

@@ -12,13 +12,14 @@ pub mod rpc;
 pub mod serde_util;
 pub mod sse;
 pub mod stored_text;
+pub mod wiki;
 
 /// Reexports the validated domain types used by the wire protocol.
 pub use board_core;
 /// Reexports daemon discovery record types.
 pub use discovery::{DaemonInfo, ProtocolRange};
 /// Reexports structured RPC error types.
-pub use error::{ApiError, ErrorCode, TOKEN_IN_TEXT};
+pub use error::{ApiError, ErrorCode, MALFORMED_REQUEST, STORE_UNSUPPORTED, TOKEN_IN_TEXT};
 /// Reexports the stable event envelope.
 pub use event::EventEnvelope;
 /// Reexports handshake types and feature names.
@@ -57,7 +58,7 @@ pub const HEADER_X_BOARD_ITEM: &str = "X-Board-Item";
 pub const HEADER_X_BOARD_COMMENT: &str = "X-Board-Comment";
 /// Percent-encoded UTF-8 upload name header.
 pub const HEADER_X_BOARD_ATTACHMENT_NAME: &str = "X-Board-Attachment-Name";
-/// Optional upload idempotency key header.
+/// Optional attachment or wiki write idempotency key header.
 pub const HEADER_X_BOARD_IDEMPOTENCY_KEY: &str = "X-Board-Idempotency-Key";
 /// Optional upload owner guard header.
 pub const HEADER_X_BOARD_IF_OWNER: &str = "X-Board-If-Owner";

@@ -7,23 +7,32 @@ export interface BoardRoute {
   slug: string;
   /** The board-local number of the item whose detail panel is open, if any. */
   item?: number;
-  /** The attachment previewed over that item's panel (`…/i/<number>/a/<att_…>`), if any. */
+  /** The attachment previewed over that item's panel (`…/i/<number>[/<tab>]/a/<att_…>`), if any. */
   attachment?: string;
   /**
    * The board's settings page (`#/b/<slug>/settings[/<section>]`, over the
    * task view's key): its section, "" for the first one.
    */
   settings?: string;
+  /** A project page's tab other than Overview (`…/projects/i/<number>/activity` or `/tasks`). */
+  tab?: ProjectTab;
 }
+
+/** A project page's tabs that have an address of their own (Overview is the item's address). */
+export type ProjectTab = "activity" | "tasks";
 
 /** The address of a board view: tasks at `#/b/<slug>`, projects at `#/b/<slug>/projects`. */
 export function boardHash(slug: string, kind: ItemKind): string {
   return `#/b/${encodeURIComponent(slug)}${kind === "project" ? "/projects" : ""}`;
 }
 
-/** The address of an item's detail panel over a board view: `#/b/<slug>[/projects]/i/<number>`. */
-export function itemHash(slug: string, kind: ItemKind, item: number): string {
-  return `${boardHash(slug, kind)}/i/${item}`;
+/** An item's address: the project tab, if any, comes before the attachment preview. */
+export function itemHash(slug: string, kind: ItemKind, item: number, tab?: ProjectTab, attachment?: string): string {
+  return `${boardHash(slug, kind)}/i/${item}${kind === "project" && tab ? `/${tab}` : ""}${attachment ? `/a/${attachment}` : ""}`;
+}
+
+export function panelItemHash(board: { slug: () => string; addressBoard?: string | undefined }, kind: ItemKind, item: number, tab?: ProjectTab, attachment?: string): string {
+  return itemHash(board.addressBoard ?? board.slug(), kind, item, tab, attachment);
 }
 
 /** The address of a board's settings page, or one of its sections: `#/b/<slug>/settings[/<section>]`. */
@@ -72,8 +81,9 @@ const pathOf = (hash: string): string => {
 /** The board view a hash names (with an open item), or null for the board picker. */
 export function parseRoute(rawHash: string): BoardRoute | null {
   const hash = pathOf(rawHash);
-  const match = /^#\/b\/([^/?&#]+)(?:(\/settings)(?:\/([a-z]{1,32}))?|(\/projects)?(?:\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?)\/?$/.exec(hash);
-  if (!match?.[1]) return null;
+  const match = /^#\/b\/([^/?&#]+)(?:(\/settings)(?:\/([a-z]{1,32}))?|(\/projects)?(?:\/i\/([1-9][0-9]{0,15})(?:\/(activity|tasks))?(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?)\/?$/.exec(hash);
+  // Only a project page has tabs.
+  if (!match?.[1] || (match[6] !== undefined && !match[4])) return null;
   try {
     // A slug is lowercase letters, digits and `-`, which redaction never
     // changes; an unknown slug that holds a token reaches no link (gate G3).
@@ -82,7 +92,8 @@ export function parseRoute(rawHash: string): BoardRoute | null {
     const item = match[5] === undefined ? undefined : Number(match[5]);
     if (item !== undefined && Number.isSafeInteger(item)) {
       route.item = item;
-      if (match[6]) route.attachment = match[6];
+      if (match[6]) route.tab = match[6] as ProjectTab;
+      if (match[7]) route.attachment = match[7];
     }
     return route;
   } catch {
@@ -127,28 +138,31 @@ export function unifiedItemHash(slug: string, item: number): string {
   return `${UNIFIED_HASH}/b/${encodeURIComponent(slug)}/i/${item}`;
 }
 
-/** The unified view a hash names (with an open item), or null for any other address. */
-export function parseUnifiedRoute(rawHash: string): UnifiedRoute | null {
+/**
+ * The unified view (`#/unified`), or with `view` "waiting" the "Waiting on
+ * you" view (`#/waiting`), that a hash names, with its item and the
+ * attachment previewed over it; null for any other address.
+ */
+export function parseUnifiedRoute(rawHash: string, view: "unified" | "waiting" = "unified"): UnifiedRoute | null {
   const hash = pathOf(rawHash);
-  const match = /^#\/unified(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
-  if (!match) return null;
-  if (match[1] === undefined || match[2] === undefined) return {};
+  const match = /^#\/(unified|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
+  if (!match || match[1] !== view) return null;
+  if (match[2] === undefined || match[3] === undefined) return {};
   try {
-    const number = Number(match[2]);
+    const number = Number(match[3]);
     if (!Number.isSafeInteger(number)) return {};
-    return { item: { slug: redactText(decodeURIComponent(match[1])), number, ...(match[3] ? { attachment: match[3] } : {}) } };
+    return { item: { slug: redactText(decodeURIComponent(match[2])), number, ...(match[4] ? { attachment: match[4] } : {}) } };
   } catch {
     return {};
   }
 }
 
 
-const ATTACHMENT_SUFFIX = /\/a\/(att_[0-9A-Za-z]{1,64})\/?$/;
+const ITEM_SUFFIX = /(\/i\/[1-9][0-9]{0,15}|\/projects\/i\/[1-9][0-9]{0,15}\/(?:activity|tasks))(?:\/a\/(att_[0-9A-Za-z]{1,64}))?\/?$/;
 
-/** The attachment a board or unified item address previews (`…/i/<number>/a/<att_…>`), or null. */
+/** The attachment a board or unified item address previews, or null. */
 export function attachmentInHash(rawHash: string): string | null {
-  const hash = pathOf(rawHash);
-  return /\/i\/[1-9][0-9]{0,15}\/a\/att_/.test(hash) ? (ATTACHMENT_SUFFIX.exec(hash)?.[1] ?? null) : null;
+  return ITEM_SUFFIX.exec(pathOf(rawHash))?.[2] ?? null;
 }
 
 /**
@@ -160,7 +174,8 @@ export function withAttachment(rawHash: string, attachment: string | null): stri
   // The search (`?q=`) follows the path and is kept as it is.
   const hash = pathOf(rawHash);
   const search = rawHash.slice(hash.length);
-  if (!/\/i\/[1-9][0-9]{0,15}(?:\/a\/att_[0-9A-Za-z]{1,64})?\/?$/.test(hash)) return rawHash;
-  const bare = hash.replace(ATTACHMENT_SUFFIX, "").replace(/\/$/, "");
+  const match = ITEM_SUFFIX.exec(hash);
+  if (!match?.[1]) return rawHash;
+  const bare = hash.slice(0, match.index) + match[1];
   return (attachment === null ? bare : `${bare}/a/${attachment}`) + search;
 }

@@ -71,17 +71,33 @@ Each `messages[]` entry of a JSON payload (exec, webhook, fleet
 feature `delivery.urgency` also `event_id` (the message id: stable through
 retries, on every notice, so a receiver deduplicates by it), `seq` (the
 board event, absent for direct, escalation and overflow notices), `role`
-and `urgency` (`immediate` or `digest`). All are optional: a relay must
-ignore fields it does not know. Shadow mode: `urgency` is information
-only; every notice is still delivered as before.
+and `urgency` (`immediate` or `digest`). With feature `delivery.lanes` a digest
+batch's payload also has `lane: "digest"`; an immediate batch's payload has
+no `lane`. An agent that turned digests on (`board agent update
+--digest 30m`) gets its routine notices in one `digest` batch at its digest
+time; immediate notices never wait behind it. A fleet channel's `quiet=N`
+holds for digests too: a digest notice goes out at the first digest time at
+least N seconds after it was queued. All are optional: a relay must
+ignore fields it does not know.
 
 Fleet's default text prompt has a framed header, one metadata line per message
 with its sender, topic, item reference and title, and the status transition for
-status notices. It ends with a ready-to-run `board inbox read <ids>` command.
+status notices. Comment notices use the author's `@name` on this line.
+Exec and webhook payloads carry that handle in `sender_name`.
+A `mentioned` or `comment` notice includes the full `cmt_…` ID
+on that message's metadata line when it references a comment. Notices
+without a comment reference omit it. The prompt ends with a ready-to-run
+`board inbox read <ids>` command.
 In `notice` mode, fleet receives item titles and refs but no message subject or
 body. `content=summary` adds the newest subject and bounded body excerpt under
-the untrusted-input frame. `format=json` keeps the JSON envelope for relays that
-consume the previous format.
+the untrusted-input frame. If that newest message is a `comment` notice with
+a comment reference, the summary previews the excerpt's first line. If it is
+a `mentioned` notice, the summary previews the current first line of the
+exact referenced comment. The label names the message ID and the comment ID.
+The preview escapes controls and fits in 128 UTF-8 bytes. There is no preview
+for a missing comment reference, unavailable text, a blank first line, or a
+redaction placeholder. Use `board comment show <cmt_id>` to read the exact
+comment. `format=json` keeps the existing JSON envelope with no preview field.
 
 `agent show` displays configured routes and their health. `agent test-delivery`
 probes all configured channels for the caller when using an agent token. A
@@ -96,8 +112,12 @@ hold a secret or echoed message text. The one exception is fleet's caller
 refusal, for which boardd writes `fleet refused the caller: session ses_…,
 target mode M, caller floor F` only when fleet's stderr is exactly its refusal line for this channel's session. `agent show` prints the same line under the channel, with
 `since <age>`, until a delivery or a successful probe clears it. Reasons are
-`unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed`,
-`fleet_not_found`, `http_status`, `network` and `refused`.
+`unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
+program did not start), `maybe_started` (it may have started and may have
+delivered, so the same messages may arrive again; boardd stopped the process
+before the retry, except for a batch that a restart or an expired lease
+reclaimed, whose process was not observed), `fleet_not_found`,
+`http_status`, `network` and `refused`.
 `unauthorized_caller` means that fleetd refused boardd as an unverified
 caller: fleet exited 1 and printed exactly its refusal line (`fleet: send turn: Unauthorized: Refused to act on session …`) for this channel's session. Any other failure, one that quotes that text included, is `exit_status`. It is
 `dead` at once, not retried, and the channel degrades at once. Its notices

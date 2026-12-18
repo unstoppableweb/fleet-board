@@ -1,5 +1,5 @@
 use board_core::{
-    ActorRef, AgentKind, AgentName, AgentRef, BoardSlug, CommentBody, CommentKind, Cursor,
+    ActorRef, AgentKind, AgentName, AgentRef, BoardId, BoardSlug, CommentBody, CommentKind, Cursor,
     Description, ItemKey, ItemKind, ItemTitle, NewAgent, PageRequest, Priority, StatusCategory,
     StatusName, Timestamp, TokenDigest,
     input::{
@@ -7,12 +7,17 @@ use board_core::{
         Precondition, SetOwner,
     },
 };
-use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx};
-use board_store_sqlite::{SCHEMA_VERSION, SqliteStore, test_support::CompactionCounts};
+use board_store::{
+    EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance::fixture_blob_digest,
+};
+use board_store_sqlite::{
+    SCHEMA_VERSION, SqliteStore,
+    test_support::{self, CompactionCounts},
+};
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Undoes `0014` (item fields) and `0013` (subscription levels); every
 /// downgrade below version 13 runs it after the newer migrations.
@@ -235,6 +240,7 @@ async fn reopen_preserves_store_and_data() -> TestResult {
                 now: Timestamp(42),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewBoard {
                 instructions: board_core::Instructions::empty(),
@@ -255,6 +261,1616 @@ async fn reopen_preserves_store_and_data() -> TestResult {
     );
     assert_eq!(reopened.head().await?, result.cursor);
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
+    use board_core::{DeliveryChannelRegistration, DeliveryContent, InboxEventBody, MessageBody};
+    use board_store::{ChannelExclusion, DeliveryOutcome, SendMessage};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-restart.db");
+    let mut store = SqliteStore::open(&path)?;
+    let actor = named_actor(&store, "delivery-restart", 43).await?;
+    let agent = actor.id().ok_or("a registered agent has an id")?;
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(1),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".into()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    let sent = store
+        .send_message(
+            &WriteCtx {
+                actor,
+                now: Timestamp(2),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: MessageBody::parse("delivery restart")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?
+        .value;
+    let excluded = ChannelExclusion::new();
+    let first = store
+        .claim_delivery(Timestamp(3), &excluded)
+        .await?
+        .ok_or("a queued batch is claimable")?;
+    assert_eq!(first.attempt, 1);
+    assert_eq!(first.payload.message_ids, sent.ids);
+    let start = Cursor::start(store.store_id());
+    let now = Timestamp(4);
+    for _ in 0..2 {
+        store.close().await?;
+        store = SqliteStore::open(&path)?;
+        assert!(store.claim_delivery(now, &excluded).await?.is_none());
+        assert!(
+            !store
+                .inbox_after(agent, &start, 500)
+                .await?
+                .iter()
+                .any(|event| matches!(&event.body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        );
+    }
+    assert!(!store.renew_delivery(&first, now).await?);
+    store
+        .finish_delivery(
+            &first,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(0),
+            },
+            now,
+        )
+        .await?;
+    assert!(store.claim_delivery(now, &excluded).await?.is_none());
+    assert!(
+        !store
+            .inbox_after(agent, &start, 500)
+            .await?
+            .iter()
+            .any(|event| matches!(&event.body, InboxEventBody::DeliveryMaybeStarted { .. }))
+    );
+    store.maintain_deliveries(now).await?;
+    store.maintain_deliveries(now).await?;
+    let retry = store
+        .claim_delivery(now, &excluded)
+        .await?
+        .ok_or("a reclaimed batch is immediately claimable")?;
+    assert_eq!(retry.key, first.key);
+    assert_eq!(retry.attempt, 2);
+    let notices: Vec<_> = store
+        .inbox_after(agent, &start, 500)
+        .await?
+        .into_iter()
+        .map(|event| event.body.clone())
+        .filter(|body| matches!(body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        .collect();
+    assert_eq!(
+        notices,
+        [InboxEventBody::DeliveryMaybeStarted {
+            channel: first.channel.id,
+            batch: first.key,
+            attempt: 1,
+            message_ids: sent.ids,
+        }]
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
+    use board_core::{DeliveryChannelRegistration, DeliveryContent, InboxEventBody, MessageBody};
+    use board_store::{ChannelExclusion, SendMessage};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-zero-lease.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = named_actor(&store, "delivery-zero-lease", 43).await?;
+    let agent = actor.id().ok_or("a registered agent has an id")?;
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(0),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".into()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    let sent = store
+        .send_message(
+            &WriteCtx {
+                actor,
+                now: Timestamp(0),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: MessageBody::parse("delivery lease")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?
+        .value;
+    let excluded = ChannelExclusion::new();
+    let batch = store
+        .claim_delivery(Timestamp(0), &excluded)
+        .await?
+        .ok_or("a batch due at time zero is claimable")?;
+    assert_eq!(batch.attempt, 1);
+    let start = Cursor::start(store.store_id());
+    let now = Timestamp(1);
+    store.maintain_deliveries(now).await?;
+    assert!(
+        !store
+            .inbox_after(agent, &start, 500)
+            .await?
+            .iter()
+            .any(|event| matches!(&event.body, InboxEventBody::DeliveryMaybeStarted { .. }))
+    );
+    assert!(store.claim_delivery(now, &excluded).await?.is_none());
+    assert!(store.renew_delivery(&batch, now).await?);
+
+    store.close().await?;
+    let store = SqliteStore::open(&path)?;
+    store.maintain_deliveries(now).await?;
+    let retry = store
+        .claim_delivery(now, &excluded)
+        .await?
+        .ok_or("a reclaimed batch is immediately claimable")?;
+    assert_eq!(retry.key, batch.key);
+    assert_eq!(retry.attempt, 2);
+    let notices: Vec<_> = store
+        .inbox_after(agent, &start, 500)
+        .await?
+        .into_iter()
+        .map(|event| event.body.clone())
+        .filter(|body| matches!(body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        .collect();
+    assert_eq!(
+        notices,
+        [InboxEventBody::DeliveryMaybeStarted {
+            channel: batch.channel.id,
+            batch: batch.key,
+            attempt: 1,
+            message_ids: sent.ids,
+        }]
+    );
+    store.close().await?;
+    Ok(())
+}
+
+struct DeliveryRow {
+    agent: board_core::AgentId,
+    batch: String,
+    claimed: board_store::DeliveryBatch,
+}
+
+/// A registered agent with an exec channel and one queued message.
+async fn queued_agent(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
+    queued_agent_with(store, name, digest, 1).await
+}
+
+/// A registered agent with an exec channel and `messages` queued messages.
+async fn queued_agent_with(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    messages: u8,
+) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
+    use board_core::{DeliveryChannelRegistration, DeliveryContent, MessageBody};
+    use board_store::SendMessage;
+
+    let actor = named_actor(store, name, digest).await?;
+    let agent = actor.id().ok_or("a registered agent has an id")?;
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(1),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".into()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    for number in 0..messages {
+        store
+            .send_message(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    now: Timestamp(2),
+                    idempotency: None,
+                    surface: None,
+                    client_session: None,
+                },
+                SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: MessageBody::parse(&format!("row isolation {number}"))?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+    }
+    Ok(agent)
+}
+
+/// A registered agent with an exec channel, one message and a claimed batch.
+async fn delivery_row(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    claimed_at: i64,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    delivery_row_with(store, name, digest, claimed_at, 1).await
+}
+
+/// The same with `messages` messages, so the batch has that many rows.
+async fn delivery_row_with(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    claimed_at: i64,
+    messages: u8,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    use board_store::ChannelExclusion;
+
+    let agent = queued_agent_with(store, name, digest, messages).await?;
+    let batch = store
+        .claim_delivery(Timestamp(claimed_at), &ChannelExclusion::new())
+        .await?
+        .ok_or("a queued batch is claimable")?;
+    Ok(DeliveryRow {
+        agent,
+        batch: batch.key.clone(),
+        claimed: batch,
+    })
+}
+
+/// Two in-flight batches in a closed database; `damage` edits it; the store
+/// is opened again, which marks both rows for the first maintenance pass.
+async fn two_rows_after(
+    path: &std::path::Path,
+    damage: impl FnOnce(&Connection, &DeliveryRow) -> Result<(), rusqlite::Error>,
+) -> Result<(SqliteStore, DeliveryRow, DeliveryRow), Box<dyn std::error::Error>> {
+    let store = SqliteStore::open(path)?;
+    let damaged = delivery_row(&store, "row-damaged", 61, 3).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    store.close().await?;
+    damage(&Connection::open(path)?, &damaged)?;
+    Ok((SqliteStore::open(path)?, damaged, sound))
+}
+
+fn delivery_state(path: &std::path::Path, batch: &str) -> Result<String, rusqlite::Error> {
+    Connection::open(path)?.query_row(
+        "SELECT state FROM deliveries WHERE batch_key=? LIMIT 1",
+        [batch],
+        |row| row.get(0),
+    )
+}
+
+async fn maybe_started_notices(
+    store: &SqliteStore,
+    agent: board_core::AgentId,
+) -> Result<usize, Box<dyn std::error::Error>> {
+    use board_core::InboxEventBody;
+
+    let start = Cursor::start(store.store_id());
+    Ok(store
+        .inbox_after(agent, &start, 500)
+        .await?
+        .iter()
+        .filter(|event| matches!(&event.body, InboxEventBody::DeliveryMaybeStarted { .. }))
+        .count())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_that_cannot_be_decoded_does_not_block_the_other_reclaims() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-undecodable.db");
+    let mut original = String::new();
+    let (store, damaged, sound) = two_rows_after(&path, |conn, damaged| {
+        original = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? LIMIT 1",
+            [&damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await?;
+    store.maintain_deliveries(Timestamp(10)).await?;
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET batch_data=? WHERE batch_key=?",
+        params![original, damaged.batch],
+    )?;
+    store.maintain_deliveries(Timestamp(20)).await?;
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 1);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_notice_leaves_no_trace_and_does_not_block_the_other_reclaims() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-failed-notice.db");
+    let (store, damaged, sound) = two_rows_after(&path, |conn, damaged| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_notice BEFORE INSERT ON inbox_events WHEN NEW.recipient='{}' BEGIN SELECT RAISE(ABORT,'failed'); END",
+            damaged.agent
+        ))?;
+        Ok(())
+    })
+    .await?;
+    store.maintain_deliveries(Timestamp(10)).await?;
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    store.close().await?;
+    Ok(())
+}
+
+/// The write that fails comes after the notice was emitted: the notice is not
+/// published, the sequence has no gap, and the next pass reclaims the row.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_skipped_row_publishes_nothing_and_the_next_pass_reclaims_it() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-skipped-row.db");
+    let (store, damaged, sound) = two_rows_after(&path, |conn, damaged| {
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER fail_channel BEFORE UPDATE ON delivery_channels WHEN NEW.agent='{}' BEGIN SELECT RAISE(ABORT,'failed'); END",
+            damaged.agent
+        ))?;
+        Ok(())
+    })
+    .await?;
+    let mut feed = store.inbox_feed();
+    store.maintain_deliveries(Timestamp(10)).await?;
+    let mut published = Vec::new();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::from_millis(0), feed.recv()).await
+    {
+        published.push(event.recipient);
+    }
+    assert!(published.contains(&sound.agent));
+    assert!(!published.contains(&damaged.agent));
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    Connection::open(&path)?.execute_batch("DROP TRIGGER fail_channel")?;
+    store.maintain_deliveries(Timestamp(20)).await?;
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 1);
+    let start = Cursor::start(store.store_id());
+    let sequence: Vec<u64> = store
+        .inbox_after(damaged.agent, &start, 500)
+        .await?
+        .iter()
+        .map(|event| event.seq.0)
+        .collect();
+    assert!(sequence.windows(2).all(|pair| pair[1] == pair[0] + 1));
+    store.close().await?;
+    Ok(())
+}
+
+/// Two in-flight batches; the store stays open while `damage` edits the
+/// database, and the damaged batch has an expired lease of its own. One pass:
+/// the sound batch is reclaimed with one notice, the damaged one stays in
+/// flight with no notice.
+async fn pass_over_damage(
+    name: &str,
+    damage: impl FnOnce(&Connection, &DeliveryRow, &DeliveryRow) -> Result<(), rusqlite::Error>,
+) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join(format!("{name}.db"));
+    let (store, damaged, sound) = two_rows_after(&path, |_, _| Ok(())).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute(
+        "UPDATE deliveries SET started_at=1 WHERE batch_key=?",
+        params![damaged.batch],
+    )?;
+    damage(&conn, &damaged, &sound)?;
+    store.maintain_deliveries(Timestamp(200_000)).await?;
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_record_that_is_not_json_does_not_block_the_other_reclaims() -> TestResult {
+    pass_over_damage("channel-not-json", |conn, damaged, _| {
+        conn.execute(
+            "UPDATE delivery_channels SET data='{not json' WHERE agent=?",
+            params![damaged.agent.to_string()],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_stored_as_a_blob_does_not_block_the_other_reclaims() -> TestResult {
+    pass_over_damage("batch-blob", |conn, damaged, _| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=CAST(batch_data AS BLOB) WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_attempt_out_of_range_does_not_block_the_other_reclaims() -> TestResult {
+    for (name, attempt) in [("attempt-negative", -1_i64), ("attempt-too-large", 1 << 32)] {
+        pass_over_damage(name, |conn, damaged, _| {
+            conn.execute(
+                "UPDATE deliveries SET attempt=? WHERE batch_key=?",
+                params![attempt, damaged.batch],
+            )?;
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_with_invalid_text_does_not_block_the_other_reclaims() -> TestResult {
+    pass_over_damage("batch-invalid-text", |conn, damaged, _| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=CAST(x'ff7b7d' AS TEXT) WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// Two batches of two channels that carry one batch key are reclaimed by
+/// their own channels, each with its own notice.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_channels_with_one_batch_key_are_reclaimed_each_by_its_own_channel() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-shared-key.db");
+    let (store, first, second) = two_rows_after(&path, |_, _| Ok(())).await?;
+    let conn = Connection::open(&path)?;
+    let data: String = conn.query_row(
+        "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+        params![second.batch],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE deliveries SET batch_key=?, batch_data=? WHERE batch_key=?",
+        params![
+            first.batch,
+            data.replace(&second.batch, &first.batch),
+            second.batch
+        ],
+    )?;
+    store.maintain_deliveries(Timestamp(10)).await?;
+    for row in [&first, &second] {
+        let state: String = conn.query_row(
+            "SELECT state FROM deliveries WHERE batch_key=? AND channel_id=(SELECT id FROM delivery_channels WHERE agent=?)",
+            params![first.batch, row.agent.to_string()],
+            |found| found.get(0),
+        )?;
+        assert_eq!(state, "retrying");
+        assert_eq!(maybe_started_notices(&store, row.agent).await?, 1);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch record that names another agent as its owner is skipped: no notice
+/// goes to that agent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_that_names_another_owner_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-owner", |conn, damaged, sound| {
+        let data: String = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![
+                data.replace(&damaged.agent.to_string(), &sound.agent.to_string()),
+                damaged.batch
+            ],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A channel record that names another channel than its row is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_channel_record_of_another_channel_is_skipped() -> TestResult {
+    pass_over_damage("channel-other-record", |conn, damaged, sound| {
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![sound.agent.to_string(), damaged.agent.to_string()],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// The claim path reads a channel record as it always did: a due head row whose
+/// channel record names another channel does not stop the claims of the healthy
+/// channels behind it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_damaged_head_row_does_not_stop_the_claim_loop() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-claim-loop.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = queued_agent(&store, "claim-damaged", 63).await?;
+    let sound = queued_agent(&store, "claim-sound", 64).await?;
+    Connection::open(&path)?.execute(
+        "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+        params![sound.to_string(), damaged.to_string()],
+    )?;
+    let mut claimed = Vec::new();
+    for _ in 0..3 {
+        if let Ok(Some(batch)) = store
+            .claim_delivery(Timestamp(10), &ChannelExclusion::new())
+            .await
+        {
+            claimed.push(batch.agent.id);
+        }
+    }
+    assert!(claimed.contains(&sound), "the healthy channel is claimed");
+    store.close().await?;
+    Ok(())
+}
+
+/// Two claimed batches of two channels that carry one batch key.
+async fn two_claimed_with_one_key(
+    store: &SqliteStore,
+    path: &std::path::Path,
+) -> Result<(DeliveryRow, DeliveryRow), Box<dyn std::error::Error>> {
+    let first = delivery_row(store, "key-first", 71, 3).await?;
+    let mut second = delivery_row(store, "key-second", 72, 4).await?;
+    Connection::open(path)?.execute(
+        "UPDATE deliveries SET batch_key=? WHERE batch_key=?",
+        params![first.batch, second.batch],
+    )?;
+    // The claimed copy follows the key that the rows now carry.
+    second.batch.clone_from(&first.batch);
+    second.claimed.key.clone_from(&first.batch);
+    Ok((first, second))
+}
+
+/// The state and the failing time of the rows of one channel.
+fn rows_of_channel(
+    path: &std::path::Path,
+    row: &DeliveryRow,
+) -> Result<Vec<(String, i64, Option<i64>)>, rusqlite::Error> {
+    let conn = Connection::open(path)?;
+    let mut statement = conn.prepare(
+        "SELECT state,failing_ms,started_at FROM deliveries WHERE channel_id=? ORDER BY seq",
+    )?;
+    statement
+        .query_map([&row.claimed.channel.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect()
+}
+
+/// A finish reads and changes the rows of its own channel only, also when
+/// another channel carries the same batch key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_leaves_the_batch_of_another_channel_with_the_same_key_alone() -> TestResult {
+    use board_store::DeliveryOutcome;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-finish-scope.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, second) = two_claimed_with_one_key(&store, &path).await?;
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET interval_at=NULL WHERE channel_id=?",
+        params![second.claimed.channel.id],
+    )?;
+    // The second batch finishes while the first is still in flight: it has no
+    // interval start, so its failing time counts from its own start (4), and
+    // the first batch stays as it was.
+    store
+        .finish_delivery(
+            &second.claimed,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(100),
+            },
+            Timestamp(10),
+        )
+        .await?;
+    let rows = rows_of_channel(&path, &second)?;
+    assert_eq!((rows[0].0.as_str(), rows[0].1), ("retrying", 6));
+    assert_eq!(rows_of_channel(&path, &first)?[0].0, "in_flight");
+    store
+        .finish_delivery(&first.claimed, DeliveryOutcome::Delivered, Timestamp(11))
+        .await?;
+    assert_eq!(rows_of_channel(&path, &first)?[0].0, "delivered");
+    assert_eq!(rows_of_channel(&path, &second)?[0].0, "retrying");
+    store.close().await?;
+    Ok(())
+}
+
+/// A renew reads and changes the rows of its own channel only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renew_leaves_the_batch_of_another_channel_with_the_same_key_alone() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-renew-scope.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, second) = two_claimed_with_one_key(&store, &path).await?;
+    let started = rows_of_channel(&path, &first)?[0].2;
+    assert!(store.renew_delivery(&second.claimed, Timestamp(7)).await?);
+    assert_eq!(rows_of_channel(&path, &first)?[0].2, started);
+    assert_eq!(rows_of_channel(&path, &second)?[0].2, Some(7));
+    Connection::open(&path)?.execute(
+        "UPDATE delivery_channels SET state='degraded' WHERE id=?",
+        params![second.claimed.channel.id],
+    )?;
+    assert!(!store.renew_delivery(&second.claimed, Timestamp(8)).await?);
+    assert_eq!(rows_of_channel(&path, &second)?[0].0, "retrying");
+    assert_eq!(rows_of_channel(&path, &first)?[0].0, "in_flight");
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch is current by its own rows: a row of another channel with the same
+/// key does not make a finished batch current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_is_not_current_because_another_channel_has_its_key() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-current-scope.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, _second) = two_claimed_with_one_key(&store, &path).await?;
+    assert!(store.delivery_is_current(&first.claimed).await?);
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='delivered',started_at=NULL WHERE channel_id=?",
+        params![first.claimed.channel.id],
+    )?;
+    assert!(!store.delivery_is_current(&first.claimed).await?);
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch record whose attempt differs from the attempt column is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_with_another_attempt_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-attempt", |conn, damaged, _| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=json_set(batch_data,'$.attempt',9) WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A batch record whose payload names another recipient than the owner of the
+/// channel is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_for_another_recipient_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-recipient", |conn, damaged, sound| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.agent.id',?) WHERE batch_key=?",
+            params![sound.agent.to_string(), damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A probe claim skips a channel whose record names another channel and
+/// still claims the others; it writes nothing for the skipped one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_skips_a_channel_whose_record_names_another_channel() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-claim.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = queued_agent(&store, "probe-damaged", 73).await?;
+    let sound = queued_agent(&store, "probe-sound", 74).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    conn.execute(
+        "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+        params![sound.to_string(), damaged.to_string()],
+    )?;
+    let before: (String, Option<i64>) = conn.query_row(
+        "SELECT data,next_probe_at FROM delivery_channels WHERE agent=?",
+        params![damaged.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let probes = store.claim_channel_probes(Timestamp(10), None, 10).await?;
+    assert_eq!(probes.len(), 1, "one channel is claimed");
+    assert_eq!(probes[0].agent.id, sound);
+    let after: (String, Option<i64>) = conn.query_row(
+        "SELECT data,next_probe_at FROM delivery_channels WHERE agent=?",
+        params![damaged.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(before, after, "the skipped channel is not written");
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch with a member of another attempt stays whole: no member changes
+/// and no notice is sent for it; the sound batch is reclaimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_a_member_of_another_attempt_stays_intact_in_recovery() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-member-attempt.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row_with(&store, "row-damaged", 61, 3, 2).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    store.close().await?;
+    let store = SqliteStore::open(&path)?;
+    let conn = Connection::open(&path)?;
+    conn.execute(
+        "UPDATE deliveries SET started_at=1 WHERE batch_key=?",
+        params![damaged.batch],
+    )?;
+    conn.execute(
+        "UPDATE deliveries SET attempt=9 WHERE batch_key=? AND batch_data IS NULL",
+        params![damaged.batch],
+    )?;
+    store.maintain_deliveries(Timestamp(200_000)).await?;
+    let members: Vec<(String, i64)> = conn
+        .prepare("SELECT state,attempt FROM deliveries WHERE batch_key=? ORDER BY seq")?
+        .query_map(params![damaged.batch], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        members,
+        vec![("in_flight".to_owned(), 1), ("in_flight".to_owned(), 9)]
+    );
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    store.close().await?;
+    Ok(())
+}
+
+/// A probe claim goes on past the channels it skips until it has claimed the
+/// number asked for, in due order; the skipped channels are not written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_goes_on_past_skipped_channels_to_the_number_asked_for() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-limit.db");
+    let store = SqliteStore::open(&path)?;
+    let bad_first = queued_agent(&store, "probe-bad-first", 75).await?;
+    let bad_second = queued_agent(&store, "probe-bad-second", 76).await?;
+    let good_first = queued_agent(&store, "probe-good-first", 77).await?;
+    let good_second = queued_agent(&store, "probe-good-second", 78).await?;
+    let good_third = queued_agent(&store, "probe-good-third", 79).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in [
+        (1, bad_first),
+        (2, bad_second),
+        (3, good_first),
+        (4, good_second),
+        (5, good_third),
+    ] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    for agent in [bad_first, bad_second] {
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    let skipped_rows = |conn: &Connection| -> Result<Vec<(String, Option<i64>)>, rusqlite::Error> {
+        conn.prepare("SELECT data,next_probe_at FROM delivery_channels WHERE agent IN (?,?) ORDER BY next_probe_at")?
+            .query_map(
+                params![bad_first.to_string(), bad_second.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+    };
+    let before = skipped_rows(&conn)?;
+    let probes = store.claim_channel_probes(Timestamp(10), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    assert_eq!(skipped_rows(&conn)?, before);
+    // The third sound channel is past the number asked for: it is not touched,
+    // and the next claim takes it.
+    let third_due: Option<i64> = conn.query_row(
+        "SELECT next_probe_at FROM delivery_channels WHERE agent=?",
+        params![good_third.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(third_due, Some(5));
+    let next = store.claim_channel_probes(Timestamp(10), None, 2).await?;
+    let claimed: Vec<_> = next.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_third]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A probe claim reads the due channels page by page: damaged channels that
+/// fill more than a page, one with an id that cannot be read, do not keep the
+/// sound channels behind them from being claimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_goes_on_past_a_page_of_skipped_channels() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-pages.db");
+    let store = SqliteStore::open(&path)?;
+    let mut bad = Vec::new();
+    for number in 0..34_u8 {
+        bad.push(queued_agent(&store, &format!("probe-page-bad-{number}"), 100 + number).await?);
+    }
+    let good_first = queued_agent(&store, "probe-page-good-first", 150).await?;
+    let good_second = queued_agent(&store, "probe-page-good-second", 151).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in bad.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+        // Every damaged channel carries the record of a sound one, so its own
+        // id does not match; the first one has an id that is not text.
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    // A hand-damaged database does not keep its references: the id of the
+    // first damaged channel is set to bytes that are not text.
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    conn.execute(
+        "UPDATE delivery_channels SET id=CAST(x'ff' AS BLOB) WHERE agent=?",
+        params![bad[0].to_string()],
+    )?;
+    for (due, agent) in [(100, good_first), (101, good_second)] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    let probes = store.claim_channel_probes(Timestamp(200), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A sound channel at the end of a page and one at the start of the next page
+/// are both claimed, behind damaged channels that were read before them: the
+/// next page starts after the skipped channels, not after every channel read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_pages_on_after_a_claim_at_the_end_of_a_page() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-boundary.db");
+    let store = SqliteStore::open(&path)?;
+    let mut bad = Vec::new();
+    for number in 0..31_u8 {
+        bad.push(queued_agent(&store, &format!("probe-edge-bad-{number}"), 100 + number).await?);
+    }
+    let good_first = queued_agent(&store, "probe-edge-good-first", 150).await?;
+    let good_second = queued_agent(&store, "probe-edge-good-second", 151).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in bad.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    // 31 damaged channels, then the first sound one is the 32nd row of the
+    // first page and the second sound one the first row of the next page.
+    for (due, agent) in [(32, good_first), (33, good_second)] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    let probes = store.claim_channel_probes(Timestamp(200), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A scheduled claim at the last timestamp, where a claimed channel stays due,
+/// returns each channel once, also over more than one page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_at_the_last_timestamp_returns_each_channel_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-last-time.db");
+    let store = SqliteStore::open(&path)?;
+    let mut agents = Vec::new();
+    for number in 0..34_u8 {
+        agents.push(queued_agent(&store, &format!("probe-late-{number}"), 100 + number).await?);
+    }
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in agents.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+    }
+    let probes = store
+        .claim_channel_probes(Timestamp(i64::MAX), None, 40)
+        .await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, agents);
+    store.close().await?;
+    Ok(())
+}
+
+/// A claimed batch that went back to retrying, due from time 10.
+async fn retrying_row(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    use board_store::DeliveryOutcome;
+
+    let row = delivery_row(store, name, digest, 3).await?;
+    store
+        .finish_delivery(
+            &row.claimed,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(10),
+            },
+            Timestamp(6),
+        )
+        .await?;
+    Ok(row)
+}
+
+/// Rewrites a retrying batch into a Fleet summary comment batch so retry-path
+/// message reads run on its claim.
+fn fleet_comment_batch(
+    conn: &Connection,
+    row: &DeliveryRow,
+) -> TestResult<board_store::DeliveryBatch> {
+    let mut batch = row.claimed.clone();
+    batch.channel.registration = board_core::DeliveryChannelRegistration::Fleet {
+        session: "ses_test".into(),
+        fleet_home: None,
+        wake: vec![board_core::FleetSessionState::Idle],
+        content: board_core::DeliveryContent::Summary,
+        format_json: false,
+        quiet_secs: 0,
+        escalate_to: None,
+    };
+    batch.payload.messages[0].topic = Some(board_core::Topic::Comment);
+    batch.payload.summary = Some(board_core::DeliverySummary {
+        preamble: "frame".into(),
+        subject: None,
+        body_excerpt: "old".into(),
+    });
+    conn.execute(
+        "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+        params![serde_json::to_string(&batch)?, row.batch],
+    )?;
+    Ok(batch)
+}
+
+/// A claim that finds a damaged head channel skips it for this call and goes
+/// on in `seq` order: the other channels claim in the same call, the damaged
+/// rows stay as they were, and a call with nothing else due is not an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others() -> TestResult {
+    use board_store::ChannelExclusion;
+    type BadRow = (String, String, i64, String, String, String);
+
+    let dir = tempfile::tempdir()?;
+    for (index, name) in [
+        "undecodable",
+        "missing",
+        "another attempt",
+        "another recipient",
+        "another channel",
+        "another key",
+        "a text attempt",
+        "negative failing_ms",
+        "a text failing_ms",
+        "retrying without batch key",
+        "pending with batch key",
+        "fleet comment excerpt message decode",
+        "hosted scope summary message decode",
+        "hosted scope item decode",
+        "hosted scope wait event json",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("claim-skip-{index}.db"));
+        let store = SqliteStore::open(&path)?;
+        let bad = retrying_row(&store, "claim-bad", 81).await?;
+        let first = retrying_row(&store, "claim-good-a", 82).await?;
+        let second = retrying_row(&store, "claim-good-b", 83).await?;
+        let conn = Connection::open(&path)?;
+        if name == "fleet comment excerpt message decode" {
+            let batch = fleet_comment_batch(&conn, &bad)?;
+            conn.execute(
+                "UPDATE messages SET data='{not json' WHERE id=?",
+                params![batch.payload.messages[0].id.to_string()],
+            )?;
+        } else if name == "hosted scope summary message decode" {
+            store.set_admin_grants_only(true);
+            conn.execute(
+                "UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.content','summary') WHERE batch_key=? AND batch_data IS NOT NULL",
+                params![bad.batch],
+            )?;
+            conn.execute(
+                "UPDATE messages SET data=CAST(x'ff' AS BLOB) WHERE id=?",
+                params![bad.claimed.payload.messages[0].id.to_string()],
+            )?;
+        } else if matches!(
+            name,
+            "hosted scope item decode" | "hosted scope wait event json"
+        ) {
+            let admin = WriteCtx {
+                actor: test_actor(&store).await?,
+                now: Timestamp(11),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            };
+            let board = scoped_fixture_board(&store, &admin, "scope").await?;
+            let item = store
+                .create_item(&admin, marker_new_item(board, "Scope target")?, None)
+                .await?;
+            store.set_admin_grants_only(true);
+            let mut batch = bad.claimed.clone();
+            batch.payload.messages[0].reference = Some(board_core::MessageRef {
+                board: Some(board),
+                item: Some(item.value.item.id),
+                seq: Some(item.cursor.seq),
+                ..board_core::MessageRef::default()
+            });
+            if name == "hosted scope item decode" {
+                conn.execute(
+                    "UPDATE items SET number='x' WHERE id=?",
+                    params![item.value.item.id.to_string()],
+                )?;
+            } else {
+                batch.payload.messages[0].topic = Some(board_core::Topic::WaitingOn);
+                conn.execute(
+                    "INSERT INTO board_members(board_id,agent_id,joined_at) VALUES(?,?,12)",
+                    params![board.to_string(), bad.agent.to_string()],
+                )?;
+                conn.execute(
+                    "UPDATE events SET kind='item_updated',data='{not json' WHERE seq=?",
+                    params![i64::try_from(item.cursor.seq.0)?],
+                )?;
+            }
+            conn.execute(
+                "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+                params![serde_json::to_string(&batch)?, bad.batch],
+            )?;
+        } else {
+            let damage = match name {
+                "undecodable" => "batch_data='{not json'".to_owned(),
+                "missing" => "batch_data=NULL".to_owned(),
+                "another attempt" => "batch_data=json_set(batch_data,'$.attempt',9)".to_owned(),
+                "another recipient" => format!(
+                    "batch_data=json_set(batch_data,'$.payload.agent.id','{}')",
+                    first.agent
+                ),
+                "another channel" => format!(
+                    "batch_data=json_set(batch_data,'$.channel.id','{}')",
+                    first.claimed.channel.id
+                ),
+                "a text attempt" => "attempt='x'".to_owned(),
+                "negative failing_ms" => "failing_ms=-1".to_owned(),
+                "a text failing_ms" => "failing_ms='x'".to_owned(),
+                "retrying without batch key" => "batch_key=NULL,batch_data=NULL".to_owned(),
+                "pending with batch key" => "state='pending'".to_owned(),
+                _ => "batch_data=json_set(batch_data,'$.key','batch_elsewhere')".to_owned(),
+            };
+            conn.execute(
+                &format!("UPDATE deliveries SET {damage} WHERE batch_key=?"),
+                params![bad.batch],
+            )?;
+        }
+        let rows_of_bad = |conn: &Connection| -> Result<Vec<BadRow>, rusqlite::Error> {
+            conn.prepare(
+                    "SELECT state,quote(attempt),next_at,quote(batch_data),quote(failing_ms),quote(batch_key) FROM deliveries WHERE channel_id=?",
+                )?
+                .query_map(params![bad.claimed.channel.id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                })?
+                .collect()
+        };
+        let before = rows_of_bad(&conn)?;
+        for (turn, expected) in [first.agent, second.agent].into_iter().enumerate() {
+            let claimed = store
+                .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+                .await
+                .map_err(|error| format!("{name}, claim {turn}: {error}"))?
+                .ok_or_else(|| format!("{name}, claim {turn}: nothing was claimed"))?;
+            assert_eq!(claimed.agent.id, expected, "{name}, claim {turn}");
+            assert_eq!(claimed.attempt, 2, "{name}, claim {turn}");
+        }
+        assert!(
+            store
+                .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+                .await
+                .map_err(|error| format!("{name}, last claim: {error}"))?
+                .is_none(),
+            "{name}: only the damaged channel is left"
+        );
+        assert_eq!(rows_of_bad(&conn)?, before, "{name}: the damaged rows");
+        store.close().await?;
+    }
+    Ok(())
+}
+
+/// Claims that run at once while invalid heads are due (unreadable batch
+/// data, negative or text `failing_ms`, and a keyless retrying head): each
+/// healthy batch is claimed by exactly one call, and the invalid rows stay as
+/// they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claim-skip-concurrent.db");
+    let store = std::sync::Arc::new(SqliteStore::open(&path)?);
+    let bad_json = retrying_row(&store, "claim-bad-json", 91).await?;
+    let bad_failing = retrying_row(&store, "claim-bad-failing", 95).await?;
+    let bad_keyless = retrying_row(&store, "claim-bad-keyless", 96).await?;
+    let mut healthy = Vec::new();
+    for (name, digest) in [("claim-ok-a", 92), ("claim-ok-b", 93), ("claim-ok-c", 94)] {
+        healthy.push(retrying_row(&store, name, digest).await?.agent);
+    }
+    let bad_fresh = queued_agent(&store, "claim-bad-fresh", 97).await?;
+    let conn = Connection::open(&path)?;
+    for (sql, key) in [
+        (
+            "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
+            &bad_json.batch,
+        ),
+        (
+            "UPDATE deliveries SET failing_ms=-1 WHERE batch_key=?",
+            &bad_failing.batch,
+        ),
+        (
+            "UPDATE deliveries SET batch_key=NULL,batch_data=NULL WHERE batch_key=?",
+            &bad_keyless.batch,
+        ),
+    ] {
+        conn.execute(sql, params![key])?;
+    }
+    let bad_fresh_channel: String = conn.query_row(
+        "SELECT id FROM delivery_channels WHERE agent=?",
+        params![bad_fresh.to_string()],
+        |row| row.get(0),
+    )?;
+    let fresh_state: (String, Option<String>) = conn.query_row(
+        "SELECT state,batch_key FROM deliveries WHERE channel_id=?",
+        params![bad_fresh_channel],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(fresh_state, ("pending".to_owned(), None));
+    conn.execute(
+        "UPDATE deliveries SET failing_ms='x' WHERE channel_id=?",
+        params![bad_fresh_channel],
+    )?;
+    let rows = |conn: &Connection| -> Result<Vec<String>, rusqlite::Error> {
+        conn.prepare(
+            "SELECT channel_id||':'||state||':'||quote(attempt)||':'||next_at||':'||quote(batch_data)||':'||quote(failing_ms)||':'||quote(batch_key) FROM deliveries WHERE channel_id IN (?1,?2,?3,?4) ORDER BY seq",
+        )?
+        .query_map(
+            params![
+                bad_json.claimed.channel.id,
+                bad_failing.claimed.channel.id,
+                bad_keyless.claimed.channel.id,
+                bad_fresh_channel
+            ],
+            |row| row.get(0),
+        )?
+        .collect()
+    };
+    let before = rows(&conn)?;
+    assert_eq!(before.len(), 4);
+    let calls: Vec<_> = (0..5)
+        .map(|_| {
+            let store = std::sync::Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+                    .await
+            })
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    for call in calls {
+        if let Some(batch) = call.await?? {
+            claimed.push(batch.agent.id);
+        }
+    }
+    claimed.sort();
+    healthy.sort();
+    assert_eq!(claimed, healthy, "each healthy batch is claimed once");
+    assert_eq!(rows(&conn)?, before, "the damaged rows");
+    Ok(())
+}
+
+/// Two retrying batches of two channels that carry one batch key: each claim
+/// serves the record of its own channel and moves only its own rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_serves_each_channel_its_own_record_when_two_channels_share_a_key() -> TestResult {
+    use board_store::{ChannelExclusion, DeliveryOutcome};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claim-shared-key.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, second) = two_claimed_with_one_key(&store, &path).await?;
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET batch_data=json_set(batch_data,'$.key',?) WHERE batch_data IS NOT NULL",
+        params![first.batch],
+    )?;
+    for row in [&first, &second] {
+        store
+            .finish_delivery(
+                &row.claimed,
+                DeliveryOutcome::Retry {
+                    next_at: Timestamp(10),
+                },
+                Timestamp(6),
+            )
+            .await?;
+    }
+    // The failing time of each batch counts from its own claim (3 and 4).
+    for (turn, (expected, failing_ms)) in [(&first, 3), (&second, 2)].into_iter().enumerate() {
+        let claimed = store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await?
+            .ok_or_else(|| format!("claim {turn}: nothing was claimed"))?;
+        assert_eq!(
+            claimed.channel.id, expected.claimed.channel.id,
+            "claim {turn}"
+        );
+        assert_eq!(claimed.attempt, 2, "claim {turn}");
+        assert_eq!(claimed.failing_ms, failing_ms, "claim {turn}");
+    }
+    // Each channel keeps its own record, written by its own claim.
+    let conn = Connection::open(&path)?;
+    for row in [&first, &second] {
+        let (channel, attempt): (String, i64) = conn.query_row(
+            "SELECT json_extract(batch_data,'$.channel.id'),json_extract(batch_data,'$.attempt') FROM deliveries WHERE channel_id=? AND batch_data IS NOT NULL",
+            params![row.claimed.channel.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((channel, attempt), (row.claimed.channel.id.clone(), 2));
+        let stored = store
+            .delivery_batch(&row.claimed.channel.id, &first.batch)
+            .await?
+            .ok_or("each channel reads its own batch record")?;
+        assert_eq!(stored.channel.id, row.claimed.channel.id);
+        assert_eq!(stored.agent.id, row.agent);
+        let states: Vec<(String, i64)> = conn
+            .prepare("SELECT state,attempt FROM deliveries WHERE channel_id=?")?
+            .query_map(params![row.claimed.channel.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(states, vec![("in_flight".to_owned(), 2)]);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// A fresh head (no batch yet) whose channel record or agent record cannot be
+/// read is skipped, and the next channel claims in the same call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    for (index, (name, damage)) in [
+        (
+            "channel record",
+            "UPDATE delivery_channels SET data='{not json' WHERE agent=?",
+        ),
+        (
+            "agent record",
+            "UPDATE agents SET data='{not json' WHERE id=?",
+        ),
+        (
+            "channel record of another channel",
+            "UPDATE delivery_channels SET data=(SELECT c.data FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE a.name='claim-good') WHERE agent=?",
+        ),
+        (
+            "agent record of another agent",
+            "UPDATE agents SET data=(SELECT data FROM agents WHERE name='claim-good') WHERE id=?",
+        ),
+        (
+            "negative failing_ms",
+            "UPDATE deliveries SET failing_ms=-1 WHERE channel_id IN (SELECT id FROM delivery_channels WHERE agent=?)",
+        ),
+        (
+            "text failing_ms",
+            "UPDATE deliveries SET failing_ms='x' WHERE channel_id IN (SELECT id FROM delivery_channels WHERE agent=?)",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("claim-fresh-{index}.db"));
+        let store = SqliteStore::open(&path)?;
+        let bad = queued_agent(&store, "claim-bad", 81).await?;
+        let good = queued_agent(&store, "claim-good", 82).await?;
+        let conn = Connection::open(&path)?;
+        conn.execute(damage, params![bad.to_string()])?;
+        let claimed = store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await
+            .map_err(|error| format!("{name}: {error}"))?
+            .ok_or_else(|| format!("{name}: nothing was claimed"))?;
+        assert_eq!(claimed.agent.id, good, "{name}");
+        let states: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT d.state,d.batch_key FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id WHERE c.agent=?")?
+            .query_map(params![bad.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(states, vec![("pending".to_owned(), None)], "{name}");
+        store.close().await?;
+    }
+    Ok(())
+}
+
+/// A failure of the store is not a damaged record: the claim fails, and no
+/// channel is skipped for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_fails_when_a_write_of_the_store_fails() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claim-store-failure.db");
+    let store = SqliteStore::open(&path)?;
+    let bad = retrying_row(&store, "claim-bad", 81).await?;
+    let _good = retrying_row(&store, "claim-good", 82).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_freeze BEFORE UPDATE ON deliveries WHEN NEW.batch_key='{}' AND NEW.state='in_flight' BEGIN SELECT RAISE(ABORT,'failed'); END",
+        bad.batch
+    ))?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await
+            .is_err(),
+        "a failing write fails the claim"
+    );
+    store.close().await?;
+
+    // A real SQLite failure on a retry-path read is also a store failure, not
+    // a per-channel record skip.
+    let read_path = dir.path().join("claim-store-read-failure.db");
+    let store = SqliteStore::open(&read_path)?;
+    let bad = retrying_row(&store, "claim-bad-read", 83).await?;
+    let _good = retrying_row(&store, "claim-good-read", 84).await?;
+    let conn = Connection::open(&read_path)?;
+    fleet_comment_batch(&conn, &bad)?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE messages RENAME TO messages_gone;")?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await
+            .is_err(),
+        "a failing retry-path read fails the claim"
+    );
+    store.close().await?;
+    Ok(())
+}
+
+/// A finish whose agent record names another agent is an error and writes
+/// nothing: the other agent's record and the batch stay as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_with_an_agent_record_of_another_agent_writes_nothing() -> TestResult {
+    use board_store::DeliveryOutcome;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-agent-record.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row(&store, "row-damaged", 61, 3).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    let conn = Connection::open(&path)?;
+    let before: String = conn.query_row(
+        "SELECT data FROM agents WHERE id=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE agents SET data=replace(data,?,?) WHERE id=?",
+        params![
+            damaged.agent.to_string(),
+            sound.agent.to_string(),
+            damaged.agent.to_string()
+        ],
+    )?;
+    let finished = store
+        .finish_delivery(&damaged.claimed, DeliveryOutcome::Delivered, Timestamp(10))
+        .await;
+    assert!(finished.is_err());
+    let after: String = conn.query_row(
+        "SELECT data FROM agents WHERE id=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(after, before);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    store.close().await?;
+    Ok(())
+}
+
+/// A finish whose channel record names another channel is an error and writes
+/// nothing: the other channel's record and the batch stay as they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_with_a_channel_record_of_another_channel_writes_nothing() -> TestResult {
+    use board_store::DeliveryOutcome;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-channel-record.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row(&store, "row-damaged", 61, 3).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    let conn = Connection::open(&path)?;
+    let before: String = conn.query_row(
+        "SELECT data FROM delivery_channels WHERE agent=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    conn.execute(
+        "UPDATE delivery_channels SET data=? WHERE agent=?",
+        params![before, damaged.agent.to_string()],
+    )?;
+    let finished = store
+        .finish_delivery(&damaged.claimed, DeliveryOutcome::Delivered, Timestamp(10))
+        .await;
+    assert!(finished.is_err());
+    let after: String = conn.query_row(
+        "SELECT data FROM delivery_channels WHERE agent=?",
+        params![sound.agent.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(after, before);
+    assert_eq!(delivery_state(&path, &damaged.batch)?, "in_flight");
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch record that names the key of another batch than its own row's is
+/// skipped, and the other batch is not touched by it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_that_names_another_batch_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-key", |conn, damaged, sound| {
+        let data: String = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![data.replace(&damaged.batch, &sound.batch), damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A batch record that names the channel of another batch than its own row's
+/// is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_of_another_channel_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-channel", |conn, damaged, sound| {
+        let own: String = conn.query_row(
+            "SELECT channel_id FROM deliveries WHERE batch_key=? LIMIT 1",
+            params![damaged.batch],
+            |row| row.get(0),
+        )?;
+        let other: String = conn.query_row(
+            "SELECT channel_id FROM deliveries WHERE batch_key=? LIMIT 1",
+            params![sound.batch],
+            |row| row.get(0),
+        )?;
+        let data: String = conn.query_row(
+            "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![damaged.batch],
+            |row| row.get(0),
+        )?;
+        conn.execute(
+            "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+            params![data.replace(&own, &other), damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -297,6 +1913,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                     fingerprint: board_core::Fingerprint::from_bytes([21; 32]),
                 }),
                 surface: None,
+                client_session: None,
             },
             NewBoard {
                 instructions: board_core::Instructions::empty(),
@@ -319,6 +1936,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                     fingerprint: board_core::Fingerprint::from_bytes([22; 32]),
                 }),
                 surface: None,
+                client_session: None,
             },
             NewItem {
                 estimate: None,
@@ -402,6 +2020,53 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
     Ok(())
 }
 
+/// The newest-first comment and history pages are index range scans in
+/// descending order, with no sort and no table scan (no extra index).
+#[test]
+fn newest_first_queries_use_the_item_indexes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("plan.db");
+    let store = SqliteStore::open(&path)?;
+    let connection = Connection::open(&path)?;
+    // The statements come from the builders that the production reads call:
+    // every first page and continuation, and the history with a time `since`.
+    let mut queries = Vec::new();
+    for continuation in [false, true] {
+        queries.push((
+            test_support::comments_newest_first_sql(continuation),
+            "comments_item",
+        ));
+        for since_at in [false, true] {
+            queries.push((
+                test_support::history_sql(true, continuation, since_at),
+                "events_item",
+            ));
+        }
+    }
+    assert_eq!(queries.len(), 6);
+    for (sql, index) in queries {
+        let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(
+                    rusqlite::types::Null,
+                    stmt.parameter_count(),
+                )),
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<Result<_, _>>()?;
+        let plan = plan.join(" | ");
+        assert!(
+            plan.contains(&format!("USING INDEX {index}")),
+            "{sql}\n  -> {plan}"
+        );
+        assert!(!plan.contains("SCAN"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("USE TEMP B-TREE"), "{sql}\n  -> {plan}");
+    }
+    drop(store);
+    Ok(())
+}
+
 /// Every per-column query the writer and readers run is an index range
 /// scan, never a full-table scan (ARCHITECTURE §10).
 #[test]
@@ -461,8 +2126,89 @@ fn column_queries_use_the_column_index() -> TestResult {
     Ok(())
 }
 
+/// The lookup of the latest cleared wait of an item (`get_wait`,
+/// `reactivate_wait`) reads a bounded range of the item's events through the
+/// `events(item_id, seq)` index: no table scan, no sort, never the whole
+/// history of the item or of the board.
 #[test]
-fn item_searches_use_their_lookup_indexes() -> TestResult {
+fn wait_lookup_uses_the_item_event_index() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wait-plan.db");
+    let store = SqliteStore::open(&path)?;
+    let connection = Connection::open(&path)?;
+    let scoped = format!(
+        "SELECT wait_id {} ORDER BY ended_seq DESC,wait_id DESC LIMIT 1",
+        test_support::BOARD_ENDED_SOURCE
+    );
+    let cascade = "SELECT wait_id FROM item_waits WHERE item_id=?";
+    let mut plans = Vec::new();
+    for sql in [
+        board_store_sqlite::test_support::WAIT_BOUND_SQL,
+        board_store_sqlite::test_support::ENDED_WAIT_SQL,
+        test_support::MARK_ENDED_SQL,
+        &scoped,
+        cascade,
+    ] {
+        let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let plan: Vec<String> = stmt
+            .query_map(
+                rusqlite::params_from_iter(std::iter::repeat_n(
+                    rusqlite::types::Null,
+                    stmt.parameter_count(),
+                )),
+                |row| row.get::<_, String>(3),
+            )?
+            .collect::<Result<_, _>>()?;
+        let plan = plan.join(" | ");
+        if sql == scoped || sql == cascade {
+            plans.push(plan);
+            continue;
+        }
+        if sql == test_support::MARK_ENDED_SQL {
+            assert!(plan.contains("item_waits_item_ended (item_id=?)"), "{plan}");
+            assert!(!plan.contains("SCAN item_waits"), "{plan}");
+            continue;
+        }
+        assert!(plan.contains("SEARCH events"), "{sql}\n  -> {plan}");
+        assert!(plan.contains("item_id=?"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("SCAN events"), "{sql}\n  -> {plan}");
+        assert!(!plan.contains("USE TEMP B-TREE"), "{sql}\n  -> {plan}");
+    }
+    assert!(
+        plans[0].contains("item_waits_board_ended (item_id=? AND board_id=?)")
+            && !plans[0].contains("TEMP B-TREE")
+            && plans[1].contains("item_waits_item (item_id=?)"),
+        "{plans:?}"
+    );
+    drop(store);
+    Ok(())
+}
+
+#[test]
+fn clear_event_answers_is_idempotent() {
+    let mut change = serde_json::json!({
+        "field": "waiting_on",
+        "comment": "cmt_00000000000000000000000001",
+        "answers": [{"question_id": "q1", "selected": [], "freeform": "secret"}]
+    });
+    let map = change.as_object_mut().expect("change object");
+    assert!(test_support::clear_event_answers(map));
+    assert_eq!(map.get("answers"), Some(&serde_json::json!([])));
+    let after_first = map.clone();
+    assert!(!test_support::clear_event_answers(map));
+    assert_eq!(*map, after_first);
+
+    let mut plain = serde_json::json!({
+        "field": "waiting_on",
+        "comment": "cmt_00000000000000000000000002"
+    });
+    let plain_map = plain.as_object_mut().expect("plain change object");
+    assert!(!test_support::clear_event_answers(plain_map));
+    assert!(plain_map.get("answers").is_none());
+}
+
+#[tokio::test]
+async fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("search-plan.db");
     let store = SqliteStore::open(&path)?;
@@ -489,12 +2235,6 @@ fn item_searches_use_their_lookup_indexes() -> TestResult {
             "SELECT i.card FROM items AS i INDEXED BY items_owner_board_number
              WHERE i.owner=?1 ORDER BY i.board_id,i.number LIMIT ?2",
             "items_owner_board_number",
-        ),
-        (
-            "waiting_on",
-            "SELECT i.card FROM items AS i INDEXED BY items_waiting_on
-             WHERE i.waiting_on=?1 ORDER BY i.board_id,i.number LIMIT ?2",
-            "items_waiting_on",
         ),
         (
             "category",
@@ -595,6 +2335,147 @@ fn item_searches_use_their_lookup_indexes() -> TestResult {
         );
         assert!(!plan.contains("TEMP B-TREE"), "{name} search sorts: {plan}");
     }
+    let reader = fixture_actor(&store, "title-reader", 22, 10).await?;
+    let member = reader.id().ok_or("missing reader")?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
+    scoped_fixture_board(&store, &admin, "title-private").await?;
+    let waiting = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        waiting_on: Some(member),
+        ..Default::default()
+    });
+    for after in [None, Some((board, 1))] {
+        let plan = test_support::find_rank_plan(&connection, &waiting, None, after)?;
+        let range = if after.is_some() {
+            "(agent_id=? AND (board_id,item_number)>(?,?))"
+        } else {
+            "(agent_id=?)"
+        };
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH w ")
+                && step.contains("item_waits_active_agent_rank")
+                && step.contains(range)),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+    for granted in [false, true] {
+        if granted {
+            store
+                .add_member(&admin, board, board_core::AgentLookup::Id(member), None)
+                .await?;
+        }
+        let plan = test_support::hosted_title_plan(&connection, member)?;
+        assert!(plan[0].contains("board_members_agent"), "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i ") && step.contains("(board_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN i ")),
+            "{plan:?}"
+        );
+    }
+    let mut task = task_input(board, "Fresh wait")?;
+    task.owner = admin.actor.id();
+    task.pull_requests
+        .push(board_core::PullRequestRef::parse("wait/repo#1")?);
+    let item = store.create_item(&admin, task, None).await?.value.item;
+    store
+        .set_waiting(
+            &admin,
+            item.id,
+            board_core::SetWaiting {
+                agent: member,
+                question: board_core::WaitingQuestion::parse("Ready?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let mut stale = waiting.clone();
+    stale.active_before = Some(Timestamp(admin.now.0 + 1));
+    let page = store
+        .find_items(stale.clone(), PageRequest::first())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, item.id);
+    stale.active_before = Some(admin.now);
+    assert_eq!(
+        store
+            .find_items(stale.clone(), PageRequest::first())
+            .await?
+            .items,
+        []
+    );
+    let plan = test_support::find_rank_plan(&connection, &stale, None, None)?;
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i ")
+            && step.contains("items_activity")
+            && step.contains("<?")),
+        "stale rank search must seek the activity cutoff: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("item_waits_active_item")),
+        "stale rank search must check the recipient by item: {plan:?}"
+    );
+    let mut exact = waiting.clone();
+    exact.selector = Some(board_store::FindItemsSelector::PullRequest(
+        board_core::PullRequestRef::parse("wait/repo#99")?,
+    ));
+    let mut repo = waiting.clone();
+    repo.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/missing")?,
+    ));
+    stale.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/repo")?,
+    ));
+    let mut state = waiting.clone();
+    state.owner_state = Some(board_core::AgentState::Active);
+    let mut category = state.clone();
+    category.owner_state = Some(board_core::AgentState::Disabled);
+    category.search.category = Some(StatusCategory::Backlog);
+    let mut field = waiting.clone();
+    field.search.fields.push("scope=missing".parse()?);
+    let mut title = waiting;
+    title.search.title = Some(board_core::TitleQuery::parse("Absent title")?);
+    let since = "item_waits_active_agent_since";
+    let rank = "item_waits_active_agent_rank";
+    let mut failures = Vec::new();
+    for (name, query, index) in [
+        ("exact", exact, "item_pull_requests_ref"),
+        ("repo", repo, "item_pull_requests_repo"),
+        ("repo-cutoff", stale, "items_activity"),
+        ("state", state, since),
+        ("state-category", category, since),
+        ("field", field, since),
+        ("title", title, rank),
+    ] {
+        let plan = test_support::find_rank_plan(&connection, &query, None, None)?;
+        let page = store.find_items(query, PageRequest::first()).await?;
+        let expected_len = usize::from(name == "state");
+        assert_eq!(page.items.len(), expected_len, "{name}");
+        let uses_index = plan.iter().any(|step| {
+            step.starts_with("SEARCH ")
+                && step.contains(index)
+                && (name != "repo-cutoff" || step.contains("<?"))
+        });
+        if !uses_index || plan.iter().any(|step| step.contains(rank)) != (index == rank) {
+            failures.push(format!("{name} expected {index}: {plan:?}"));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new(), "{}", failures.join("\n"));
     drop(store);
     Ok(())
 }
@@ -612,6 +2493,7 @@ async fn keyed_update_replays_a_result_stored_before_mentions() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -707,6 +2589,7 @@ async fn v13_upgrade_backfills_searchable_link_columns() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -811,6 +2694,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target = store
         .register_agent(
@@ -819,6 +2703,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("legacy-target")?,
@@ -1051,6 +2936,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target = fixture_actor(&store, "saver-target", 31, 10).await?;
     let target_id = target.id().ok_or("target agent")?;
@@ -1106,6 +2992,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         now: Timestamp(20),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&commenter_ctx, board.id).await?;
     store
@@ -1175,6 +3062,7 @@ async fn v20_upgrade_adds_task_relations_without_seeding_statuses() -> TestResul
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -1412,6 +3300,7 @@ async fn v21_upgrade_preserves_data_through_watch_unified_and_attribution_migrat
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -1598,6 +3487,7 @@ async fn v24_upgrade_adds_board_aliases_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -1814,6 +3704,993 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
     })
 }
 
+struct ScopedReadFixture {
+    dir: tempfile::TempDir,
+    store: SqliteStore,
+    admin: WriteCtx,
+}
+
+impl ScopedReadFixture {
+    async fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(&dir.path().join("board.db"))?;
+        let admin = WriteCtx {
+            actor: test_actor(&store).await?,
+            now: Timestamp(10),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        Ok(Self { dir, store, admin })
+    }
+}
+
+async fn scoped_fixture_board(
+    store: &SqliteStore,
+    admin: &WriteCtx,
+    slug: &str,
+) -> TestResult<BoardId> {
+    Ok(store
+        .create_board(admin, board_input(slug)?)
+        .await?
+        .value
+        .board
+        .id)
+}
+
+/// The inbox scoping reads each message's item from the item's row: a
+/// message about an item that has no row has no item and board reference, as
+/// has a message about an item on a board without a grant. A direct message
+/// keeps its subject and a board-generated notice does not.
+#[tokio::test]
+async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
+    use board_store::{SendMessage, Store};
+    use board_store_sqlite::test_support::{self, Step};
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let reader = fixture_actor(&store, "inbox-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "inbox-scoped").await?;
+    let lookup = board_core::AgentLookup::Id(reader);
+    store.add_member(&admin, board, lookup, None).await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Present title")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let direct = SendMessage {
+        recipients: vec![reader],
+        subject: Some(board_core::MessageSubject::parse("Written subject")?),
+        body: board_core::MessageBody::parse("about")?,
+        reference: Some(board_core::MessageRef {
+            board: Some(board),
+            item: Some(item),
+            ..board_core::MessageRef::default()
+        }),
+        urgent: false,
+    };
+    store.send_message(&admin, direct).await?;
+    let page = store
+        .list_inbox(
+            reader,
+            board_store::InboxFilter::default(),
+            board_core::PageRequest::first(),
+        )
+        .await?;
+    let mut rows: Vec<_> = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .collect();
+    let row = rows
+        .iter()
+        .find(|row| row.kind == board_core::MessageKind::Direct)
+        .cloned()
+        .ok_or("missing direct message")?;
+    let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
+    assert_eq!(scoped, std::slice::from_ref(&row), "an item with a grant");
+
+    let mut missing = row.clone();
+    if let Some(reference) = missing.reference.as_mut() {
+        reference.item = Some(board_core::ItemId::Task(board_core::TaskId::new()));
+    }
+    let mut notice = missing.clone();
+    notice.kind = board_core::MessageKind::Notification;
+    rows = store
+        .scope_inbox_items(reader, vec![missing, notice])
+        .await?;
+    for row in &rows {
+        let reference = row.reference.as_ref().ok_or("missing reference")?;
+        assert!(
+            reference.item.is_none() && reference.board.is_none(),
+            "{row:?}"
+        );
+    }
+    assert_eq!(rows[0].subject, row.subject, "a direct message");
+    assert!(rows[1].subject.is_none(), "a notice");
+
+    // The read has its own time budget. A probe that pauses at the end of
+    // the read's work spends it: the page budget does not apply.
+    let pause = std::time::Duration::from_millis(400);
+    test_support::set_scope_budget(&store, std::time::Duration::from_millis(300));
+    let (_, probe) = watch(Step::End, 1, pause);
+    test_support::set_query_probe(&store, Some(probe));
+    let spent = store.scope_inbox_items(reader, vec![row.clone()]).await;
+    test_support::set_query_probe(&store, None);
+    assert!(
+        matches!(spent, Err(StoreError::QueryBudget(_))),
+        "{spent:?}"
+    );
+    test_support::set_scope_budget(&store, std::time::Duration::from_secs(60));
+    let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
+    assert_eq!(scoped, std::slice::from_ref(&row), "within the budget");
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "audited").await?;
+    let other = scoped_fixture_board(&store, &admin, "other").await?;
+    let retained = fixture_actor(&store, "retained", 12, 10).await?;
+    let removed = fixture_actor(&store, "removed", 13, 10).await?;
+    for actor in [&retained, &removed] {
+        store
+            .join_board(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    ..admin.clone()
+                },
+                board,
+            )
+            .await?;
+    }
+    let retained = retained.id().ok_or("missing retained agent")?;
+    let removed = removed.id().ok_or("missing removed agent")?;
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
+    let cursor = store.head().await?;
+    store.close().await?;
+
+    let store = SqliteStore::open(&path)?;
+    store.set_admin_grants_only(true);
+    assert_eq!(store.head().await?, cursor);
+    assert_eq!(
+        store
+            .get_board_for_member(board, retained)
+            .await?
+            .value
+            .board
+            .id,
+        board
+    );
+    assert!(matches!(
+        store.get_board_for_member(board, removed).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
+    store.close().await?;
+    Ok(())
+}
+
+/// A blocker row with a malformed board id fails the write that clears the
+/// last open blocker; the write changes nothing, and the same write succeeds
+/// after the row is repaired.
+#[tokio::test]
+async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -> TestResult {
+    for corrupt_first in [false, true] {
+        malformed_blocker_board_case(corrupt_first).await?;
+    }
+    Ok(())
+}
+
+/// One run of the malformed blocker board case. The blocker with the
+/// malformed board id is created first or second.
+async fn malformed_blocker_board_case(corrupt_first: bool) -> TestResult {
+    use board_core::{AgentLookup, ItemId};
+    use board_store::write_scope::{Target, run};
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let admin_id = admin.actor.id().ok_or("admin id")?;
+    let reader = fixture_actor(&store, "deps-reader", 14, 10).await?;
+    let reader_id = reader.id().ok_or("reader id")?;
+    let granted = scoped_fixture_board(&store, &admin, "deps-granted").await?;
+    let remote = scoped_fixture_board(&store, &admin, "deps-remote").await?;
+    store
+        .add_member(&admin, granted, AgentLookup::Id(reader_id), None)
+        .await?;
+    let done = |board| {
+        let store = &store;
+        async move {
+            Ok::<_, board_store::StoreError>(
+                store.get_board(board).await?.value.task_statuses[5].id,
+            )
+        }
+    };
+    let task = |item: board_core::ItemId| match item {
+        ItemId::Task(task) => Ok(task),
+        ItemId::Project(_) => Err("task expected"),
+    };
+    let open = store
+        .create_item(&admin, task_input(granted, "Open blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    // Two closed blockers on the board without a grant: one keeps its board;
+    // the other gets a malformed board id below.
+    let mut remote_blockers = Vec::new();
+    for title in ["Closed blocker", "Corrupted blocker"] {
+        let item = store
+            .create_item(&admin, task_input(remote, title)?, None)
+            .await?
+            .value
+            .item
+            .id;
+        store
+            .move_item(
+                &admin,
+                item,
+                MoveTo {
+                    status: done(remote).await?,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        remote_blockers.push(item);
+    }
+    let closed = remote_blockers[usize::from(!corrupt_first)];
+    let mut dependent = task_input(granted, "Blocked task")?;
+    dependent.subscribers = vec![reader_id];
+    dependent.dependencies = vec![
+        task(open)?,
+        task(remote_blockers[0])?,
+        task(remote_blockers[1])?,
+    ];
+    let dependent = store
+        .create_item(&admin, dependent, None)
+        .await?
+        .value
+        .item
+        .id;
+    let raw = Connection::open(dir.path().join("board.db"))?;
+    raw.pragma_update(None, "foreign_keys", false)?;
+    let set_board = |board: &str| {
+        raw.execute(
+            "UPDATE items SET board_id=? WHERE id=?",
+            params![board, closed.to_string()],
+        )
+    };
+    set_board("not-a-board")?;
+    store.set_admin_grants_only(true);
+    let close_open = || async {
+        let to = MoveTo {
+            status: done(granted).await?,
+            position: Position::Bottom,
+        };
+        let target = Target::Item(board_core::ItemRef::Id(open), None);
+        let moved = store.move_item(&admin, open, to, None, Precondition::default());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            run(admin_id, "move_item", target, moved),
+        )
+        .await
+        .map_err(|_| board_store::StoreError::Internal("timed out".into()))?
+    };
+    let head = store.head().await?;
+    let failed = close_open().await;
+    assert!(
+        matches!(failed, Err(StoreError::Invalid(_))),
+        "{:?}",
+        failed.map(|_| ())
+    );
+    assert_eq!(store.head().await?, head, "a failed write adds no event");
+    let unchanged = store.get_item(open).await?.value;
+    assert_ne!(unchanged.card.status_id, done(granted).await?);
+    assert_eq!(
+        store.get_item(dependent).await?.value.card.open_deps,
+        Some(1)
+    );
+    set_board(&remote.to_string())?;
+    close_open().await?;
+    assert_eq!(
+        store.get_item(dependent).await?.value.card.open_deps,
+        Some(0)
+    );
+    let notices = store
+        .list_inbox(
+            reader_id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::DepsCleared),
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        notices.items.is_empty(),
+        "the reader has no grant on the remote board"
+    );
+    Ok(())
+}
+
+/// A `deps_cleared` notice for a recipient at the unread limit is counted in the
+/// overflow digest only when the recipient has a grant on every blocker board.
+#[tokio::test]
+async fn deps_cleared_overflow_digest_counts_only_recipients_with_every_blocker_board() -> TestResult
+{
+    use board_core::{AgentLookup, ItemId};
+    use board_store::write_scope::{Target, run};
+    // The topic counts, the digest item count and the message count.
+    type Digest = (Vec<(String, i64)>, i64, i64);
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let admin_id = admin.actor.id().ok_or("admin id")?;
+    let inside = fixture_actor(&store, "digest-inside", 14, 10).await?;
+    let outside = fixture_actor(&store, "digest-outside", 15, 10).await?;
+    let ids = [inside.id().ok_or("inside id")?, outside.id().ok_or("id")?];
+    let granted = scoped_fixture_board(&store, &admin, "digest-granted").await?;
+    let remote = scoped_fixture_board(&store, &admin, "digest-remote").await?;
+    for (agent, boards) in [(ids[0], vec![granted, remote]), (ids[1], vec![granted])] {
+        for board in boards {
+            store
+                .add_member(&admin, board, AgentLookup::Id(agent), None)
+                .await?;
+        }
+    }
+    let done = store.get_board(granted).await?.value.task_statuses[5].id;
+    let remote_done = store.get_board(remote).await?.value.task_statuses[5].id;
+    let mut ends = Vec::new();
+    for (board, status) in [(granted, done), (remote, remote_done)] {
+        let item = store
+            .create_item(&admin, task_input(board, "Blocker")?, None)
+            .await?
+            .value
+            .item
+            .id;
+        ends.push((item, status));
+    }
+    // The blocker on the remote board is closed; the one on the granted board
+    // is open.
+    let (remote_item, remote_status) = ends[1];
+    let move_to = |status| MoveTo {
+        status,
+        position: Position::Bottom,
+    };
+    store
+        .move_item(
+            &admin,
+            remote_item,
+            move_to(remote_status),
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let ItemId::Task(open) = ends[0].0 else {
+        return Err("task expected".into());
+    };
+    let ItemId::Task(closed) = remote_item else {
+        return Err("task expected".into());
+    };
+    let mut dependent = task_input(granted, "Blocked task")?;
+    dependent.subscribers = ids.to_vec();
+    dependent.dependencies = vec![open, closed];
+    store.create_item(&admin, dependent, None).await?;
+
+    let raw = Connection::open(dir.path().join("board.db"))?;
+    for agent in ids {
+        raw.execute(
+            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            [agent.to_string()],
+        )?;
+    }
+    let digest = |agent: board_core::AgentId| -> TestResult<Digest> {
+        let who = agent.to_string();
+        let mut topics = raw.prepare(
+            "SELECT topic,count FROM inbox_overflow_topics WHERE recipient=? ORDER BY topic",
+        )?;
+        let topics = topics
+            .query_map([&who], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = raw.query_row(
+            "SELECT overflow_item_count FROM agents WHERE id=?",
+            [&who],
+            |row| row.get(0),
+        )?;
+        let messages = raw.query_row(
+            "SELECT COUNT(*) FROM messages WHERE recipient=?",
+            [&who],
+            |row| row.get(0),
+        )?;
+        Ok((topics, items, messages))
+    };
+    let before = (digest(ids[0])?, digest(ids[1])?);
+    store.set_admin_grants_only(true);
+    let target = Target::Item(board_core::ItemRef::Id(ends[0].0), None);
+    let moved = store.move_item(
+        &admin,
+        ends[0].0,
+        move_to(ends[0].1),
+        None,
+        Precondition::default(),
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        run(admin_id, "move_item", target, moved),
+    )
+    .await
+    .map_err(|_| board_store::StoreError::Internal("timed out".into()))??;
+
+    let (topics, items, messages) = digest(ids[0])?;
+    assert_eq!(topics, vec![("deps_cleared".to_owned(), 1)]);
+    assert_eq!(items, before.0.1 + 1, "the item is counted in the digest");
+    assert_eq!(messages, before.0.2 + 1, "one digest message");
+    assert_eq!(
+        digest(ids[1])?,
+        before.1,
+        "no digest change without a grant"
+    );
+    store.close().await?;
+    Ok(())
+}
+
+/// A read watch that a revoking write ends is pending from before the
+/// commit until the writer settles it: a check right after the commit never
+/// sees the access open, and a waiting check answers once the watch settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&dir.path().join("board.db"))?);
+    let agent = fixture_actor(&store, "watched-reader", 31, 10)
+        .await?
+        .id()
+        .ok_or("missing agent")?;
+    let scope = board_store::VisibilityScope::grants(agent, &[]);
+    let watch = store.watch_visibility(scope).await?;
+    assert!(watch.is_open());
+    let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
+    let disable = tokio::spawn({
+        let store = Arc::clone(&store);
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(11),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        async move { store.disable_agent(&admin, agent).await }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    assert!(!watch.is_open(), "the committed revocation reads as open");
+    let mut check = tokio::spawn({
+        let watch = Arc::clone(&watch);
+        async move { watch.revoked().await }
+    });
+    let short = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(short, &mut check).await.is_err());
+    release.send(())?;
+    assert!(tokio::time::timeout(wait, check).await??);
+    tokio::time::timeout(wait, disable).await???;
+    Ok(())
+}
+
+/// `ReadWatch::ended` waits while the access is open and through a
+/// rolled-back end, and returns after a committed end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, .. } = fixture;
+    let agent = fixture_actor(&store, "ended-reader", 31, 10).await?;
+    let agent = agent.id().ok_or("missing agent")?;
+    let scope = board_store::VisibilityScope::grants(agent, &[]);
+    let watch = store.watch_visibility(scope).await?;
+    let ended = tokio::spawn({
+        let watch = Arc::clone(&watch);
+        async move { watch.ended().await }
+    });
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(11),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let short = std::time::Duration::from_millis(100);
+    tokio::time::sleep(short).await;
+    assert!(!ended.is_finished(), "an open watch");
+    test_support::fail_next_revoking_commit(&store);
+    assert!(store.disable_agent(&admin, agent).await.is_err());
+    tokio::time::sleep(short).await;
+    assert!(watch.is_open() && !ended.is_finished(), "a rolled-back end");
+    store.disable_agent(&admin, agent).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), ended).await??;
+    Ok(())
+}
+
+/// A redacting commit publishes its redaction generation before the read
+/// watches that it ends settle: a reader that `ReadWatch::ended` wakes
+/// sees the committed delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle() -> TestResult {
+    use board_store::{ItemVisibility::Items, VisibilityScope};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "redacted").await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let scope = VisibilityScope::hosted(reader, vec![], Items(vec![item]));
+    let watch = store.watch_visibility(scope).await?;
+    let noted = store.redaction_generation();
+    let ended = tokio::spawn({
+        let watch = Arc::clone(&watch);
+        async move { watch.ended().await }
+    });
+    let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
+    let delete = tokio::spawn({
+        let store = Arc::clone(&store);
+        let precondition = Precondition::default();
+        async move {
+            store
+                .delete_item(&admin, item, false, false, precondition)
+                .await
+        }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    let generation = store.redaction_generation();
+    let published = generation.committed_since(noted.finished) && generation.settled();
+    release.send(())?;
+    assert!(published, "the generation before the watch settles");
+    tokio::time::timeout(std::time::Duration::from_secs(2), ended).await??;
+    tokio::time::timeout(wait, delete).await???;
+    Ok(())
+}
+
+/// An item change reads the members of its board only while a watch
+/// follows item changes on every board its agent reads, once per board in
+/// a batch, and a failed read ends every such watch, of every agent.
+#[tokio::test]
+async fn item_watches_read_board_members_once_per_board() -> TestResult {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let reader = fixture_actor(&store, "member-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let hidden = scoped_fixture_board(&store, &admin, "hidden").await?;
+    let task = async |title, parent| -> TestResult<board_core::ItemId> {
+        let mut input = task_input(hidden, title)?;
+        input.parent = parent;
+        Ok(store.create_item(&admin, input, None).await?.value.item.id)
+    };
+    let mut ids = Vec::new();
+    for title in ["Grants only", "Failed read", "Parent"] {
+        ids.push(task(title, None).await?);
+    }
+    let board_core::ItemId::Task(parent) = ids[2] else {
+        return Err("the parent is not a task".into());
+    };
+    for title in ["Child one", "Child two"] {
+        task(title, Some(parent)).await?;
+    }
+    let delete = |item, cascade| {
+        let precondition = Precondition::default();
+        store.delete_item(&admin, item, cascade, false, precondition)
+    };
+    let other = fixture_actor(&store, "member-other", 13, 10).await?;
+    let other = other.id().ok_or("missing other")?;
+    let all = |agent| store.watch_visibility(VisibilityScope::hosted(agent, vec![], AllItemMoves));
+
+    let grants = store
+        .watch_visibility(VisibilityScope::grants(reader, &[]))
+        .await?;
+    delete(ids[0], false).await?;
+    assert_eq!(test_support::reader_queries(&store), 0, "a grant watch");
+    let watch = all(reader).await?;
+    delete(ids[2], true).await?;
+    let reads = test_support::reader_queries(&store);
+    assert_eq!(reads, 1, "one read per board");
+    let checks = test_support::roster_checks(&store);
+    assert_eq!(checks, 1, "one check per board");
+    assert!(watch.is_open() && grants.is_open(), "an unread board");
+    let other_watch = all(other).await?;
+    test_support::fail_next_reader_query(&store);
+    delete(ids[1], false).await?;
+    assert!(watch.revoked().await, "a failed read ends the watch");
+    assert!(other_watch.revoked().await, "another agent's watch");
+    Ok(())
+}
+
+/// A write-reply watch skips the move of an item off a board that its agent
+/// does not read. A failed board member read, alone or among the reads of
+/// one batch for that board, keeps the move: the keys of the moved items
+/// end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_member_read_ends_the_keys_of_a_write_reply_watch() -> TestResult {
+    use board_store::{ItemVisibility::WriteReply, VisibilityScope, WriteDependency::Item};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "reply-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let source = scoped_fixture_board(&store, &admin, "reply-source").await?;
+    let target = scoped_fixture_board(&store, &admin, "reply-target").await?;
+    let mut tasks = Vec::new();
+    for title in ["Read", "Failed read", "First of batch", "Second of batch"] {
+        let input = task_input(source, title)?;
+        tasks.push(store.create_item(&admin, input, None).await?.value.item.id);
+    }
+    let move_off = |item| {
+        let precondition = Precondition::default();
+        store.move_item_board(
+            &admin,
+            item,
+            target,
+            None,
+            None,
+            None,
+            precondition,
+            u64::MAX,
+        )
+    };
+    let reply = store
+        .watch_visibility(VisibilityScope::hosted(reader, vec![], WriteReply))
+        .await?;
+    let key = |index: usize| reply.dependency(Item(tasks[index]));
+
+    move_off(tasks[0]).await?;
+    assert_eq!(test_support::reader_queries(&store), 1, "one read");
+    assert!(key(0).is_open(), "a board that the agent does not read");
+    test_support::fail_next_reader_query(&store);
+    move_off(tasks[1]).await?;
+    assert!(!key(1).is_open(), "a failed read");
+
+    // Two moves from one board in one batch: the first member read fails
+    // and the second succeeds.
+    let (entered, held) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(std::sync::Mutex::new(Some((entered, released))));
+    test_support::set_commit_probe(
+        &store,
+        Some(Arc::new({
+            let gate = Arc::clone(&gate);
+            move |_, _| {
+                let taken = gate.lock().ok().and_then(|mut slot| slot.take());
+                if let Some((entered, released)) = taken {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                }
+            }
+        })),
+    );
+    let holder = {
+        let (store, admin) = (Arc::clone(&store), admin.clone());
+        let input = task_input(source, "Holds the writer")?;
+        tokio::spawn(async move { store.create_item(&admin, input, None).await })
+    };
+    tokio::task::spawn_blocking(move || held.recv()).await??;
+    let before = test_support::reader_queries(&store);
+    let queued = async { tokio::join!(move_off(tasks[2]), move_off(tasks[3])) };
+    let mut queued = std::pin::pin!(queued);
+    // One poll sends both moves to the writer queue.
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    test_support::fail_next_reader_query(&store);
+    release.send(())?;
+    holder.await??;
+    let (first, second) = queued.await;
+    test_support::set_commit_probe(&store, None);
+    first?;
+    second?;
+    let reads = test_support::reader_queries(&store) - before;
+    assert_eq!(reads, 2, "one read for each move of the batch");
+    assert!(!key(2).is_open(), "the move of the failed read");
+    assert!(!key(3).is_open(), "the move after the failed read");
+    Ok(())
+}
+
+/// A watch that registers while the writer reads board members, with no
+/// watch lock held, ends with the item change of that batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_registered_during_the_member_read_ends_with_the_batch() -> TestResult {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let actor = fixture_actor(&store, "gap-reader", 12, 10).await?;
+    let reader = actor.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "gap").await?;
+    let member = WriteCtx {
+        actor,
+        ..admin.clone()
+    };
+    store.join_board(&member, board).await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let first = all().await?;
+    let (at_hold, release) = test_support::hold_next_member_read(&store);
+    let delete = tokio::spawn({
+        let store = Arc::clone(&store);
+        let precondition = Precondition::default();
+        async move {
+            store
+                .delete_item(&admin, item, false, false, precondition)
+                .await
+        }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    let registration = tokio::time::timeout(wait, all()).await;
+    release.send(())?;
+    tokio::time::timeout(wait, delete).await???;
+    let late = registration??;
+    assert!(first.revoked().await, "a watch from before the batch");
+    assert!(late.revoked().await, "a watch from the member read");
+    Ok(())
+}
+
+/// An item change on an unknown board ends every watch over item moves,
+/// on named boards or not, and an attachment watch on an unknown item
+/// ends with every item change.
+#[test]
+fn item_changes_on_unknown_boards_or_items_end_the_watch() {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let agent = board_core::AgentId::new();
+    let (named, other) = (BoardId::new(), BoardId::new());
+    let item = board_core::ItemId::Task(board_core::TaskId::new());
+    let on_named = VisibilityScope::hosted(agent, vec![named], AllItemMoves);
+    let on_all = VisibilityScope::hosted(agent, vec![], AllItemMoves);
+    let ends = test_support::item_change_ends;
+    assert!(ends(&on_named, None, item), "a named watch, unknown board");
+    assert!(ends(&on_all, None, item), "a watch on all boards");
+    assert!(!ends(&on_named, Some(other), item), "another board");
+    let any_item = VisibilityScope::Attachment {
+        agent,
+        board: named,
+        item: None,
+        attachment: board_core::AttachmentId::new(),
+    };
+    assert!(ends(&any_item, Some(other), item), "an unknown item");
+}
+
+/// A rolled-back redacting delete advances `started` and `finished`, and
+/// leaves `committed` as it was until a retry commits.
+#[tokio::test]
+async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "rolled-back").await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
+    let noted = store.redaction_generation();
+    let reader = store.redaction_settled();
+    test_support::fail_next_revoking_commit(&store);
+    assert!(delete().await.is_err(), "the commit rolls back");
+    tokio::time::timeout(std::time::Duration::from_secs(1), reader).await?;
+    let failed = store.redaction_generation();
+    assert!(failed.started > noted.started && failed.finished > noted.finished);
+    assert_eq!(failed.committed, noted.committed);
+    assert!(!failed.committed_since(noted.finished));
+    delete().await?;
+    let done = store.redaction_generation();
+    assert!(done.started > failed.started && done.settled());
+    assert_eq!(done.committed, done.started);
+    assert!(done.committed_since(noted.finished));
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let path = fixture.dir.path().join("board.db");
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let visible = scoped_fixture_board(&store, &admin, "visible").await?;
+    let private = scoped_fixture_board(&store, &admin, "private").await?;
+    let reader = fixture_actor(&store, "saved-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    for board in [visible, private] {
+        store
+            .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+            .await?;
+    }
+    let blocker = store
+        .create_item(&admin, task_input(private, "Private blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let mut parent = blocker;
+    for (board, title) in [(visible, "Visible task"), (private, "Private dependent")] {
+        let mut task = task_input(board, title)?;
+        task.dependencies.push(parent.to_string().parse()?);
+        parent = store.create_item(&admin, task, None).await?.value.item.id;
+    }
+    let item = store.resolve_item(&"visible#1".parse()?).await?;
+
+    let legacy = store.get_item(item).await?.value;
+    assert_eq!(legacy.dependencies.len(), 1);
+    assert_eq!(legacy.dependents.len(), 1);
+    assert_eq!(
+        Connection::open(&path)?.execute(
+            "UPDATE items SET data=?1 WHERE id=?2",
+            params![serde_json::to_string(&legacy)?, item.to_string()],
+        )?,
+        1
+    );
+    let reference = board_core::ItemRef::Id(item);
+    let before = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(before.dependencies, legacy.dependencies);
+    assert_eq!(before.dependents, legacy.dependents);
+
+    store
+        .remove_member(&admin, private, board_core::AgentLookup::Id(reader), false)
+        .await?;
+    let after = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(after.card.id, item);
+    assert_eq!(after.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(after.dependents, [] as [board_core::DependencyRef; 0]);
+    assert_eq!((after.card.dep_count, after.card.open_deps), (None, None));
+
+    let patch = ItemPatch {
+        title: Some(ItemTitle::parse("Renamed task")?),
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&admin, item, patch, Precondition::default())
+        .await?;
+    let data: String = Connection::open(&path)?.query_row(
+        "SELECT data FROM items WHERE id=?1",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    let saved: board_core::ItemDetail = serde_json::from_str(&data)?;
+    assert_eq!(saved.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(saved.dependents, [] as [board_core::DependencyRef; 0]);
+    store.close().await?;
+    Ok(())
+}
+
+#[test]
+fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    for method in ["unknown", "create_item", "read_messages"] {
+        assert!(matches!(
+            test_support::hosted_reply(&conn, method, serde_json::Value::Null),
+            Err(StoreError::Internal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "before-move").await?;
+    let destination = scoped_fixture_board(&store, &admin, "after-move").await?;
+    let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Before move")?, None)
+        .await?
+        .value
+        .item;
+    let alias = format!("before-move#{}", item.number).parse()?;
+    for body in ["First", "Second"] {
+        store
+            .add_comment(
+                &admin,
+                item.id,
+                CommentBody::parse(body)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let first = store
+        .list_comments_for_member(&alias, PageRequest::new(Some(1), None)?, false, reader)
+        .await?;
+    let page = PageRequest::new(Some(1), first.next)?;
+    let (item_ready, recv_item) = tokio::sync::oneshot::channel();
+    let (comments_ready, recv_comments) = tokio::sync::oneshot::channel();
+    let (release_item, wait_item) = std::sync::mpsc::channel();
+    let (release_comments, wait_comments) = std::sync::mpsc::channel();
+    let probe = |ready: tokio::sync::oneshot::Sender<()>,
+                 wait: std::sync::mpsc::Receiver<()>|
+     -> Arc<dyn Fn() + Send + Sync> {
+        let gate = std::sync::Mutex::new(Some((ready, wait)));
+        Arc::new(move || {
+            let Ok(mut gate) = gate.lock() else {
+                return;
+            };
+            if let Some((ready, wait)) = gate.take() {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        })
+    };
+    let statuses = ["Done".parse()?, "Queued".parse()?];
+    let resolve = |status| store.resolve_status(board, ItemKind::Task, status);
+    let expected = [resolve(&statuses[0]).await?, resolve(&statuses[1]).await?];
+    let prepared = test_support::interleave_member_read(
+        probe(item_ready, wait_item),
+        store.get_item_and_statuses_for_member(&alias, statuses.each_ref().map(Some), reader),
+    );
+    let project_page = test_support::interleave_member_read(
+        probe(comments_ready, wait_comments),
+        store.list_comments_for_member(&alias, page.clone(), false, reader),
+    );
+    let revoke_and_move = async {
+        recv_item.await?;
+        recv_comments.await?;
+        store
+            .remove_member(&admin, board, board_core::AgentLookup::Id(reader), false)
+            .await?;
+        store
+            .move_item_board(
+                &admin,
+                item.id,
+                destination,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        for (id, name) in expected.into_iter().zip(["Renamed done", "Renamed queued"]) {
+            let patch = board_core::input::StatusPatch {
+                name: Some(name.parse()?),
+                ..Default::default()
+            };
+            store.update_status(&admin, id, patch).await?;
+        }
+        release_item.send(())?;
+        release_comments.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (prepared, comments, changed) = tokio::join!(prepared, project_page, revoke_and_move);
+    changed?;
+    assert_eq!(comments?.items.len(), 1);
+    let (prepared, resolved) = prepared?;
+    assert_eq!(prepared.value.card.board_id, board);
+    assert_eq!(resolved, expected.map(Some));
+    assert!(matches!(
+        store.get_item_for_member(&alias, reader).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        store
+            .list_comments_for_member(&alias, page, false, reader)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.close().await?;
+    Ok(())
+}
+
 /// SQL itself keeps a board's current slug from being another board's alias:
 /// writes that bypass `save_board` are refused, and a
 /// clash on the alias primary key maps to `slug_reserved`, never `internal`.
@@ -1827,6 +4704,7 @@ async fn alias_triggers_refuse_direct_writes_that_bypass_the_store() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("trig-a")?)
@@ -1925,6 +4803,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("key-trig-source")?)
@@ -2108,6 +4987,7 @@ async fn item_key_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> 
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("adapter-key-source")?)
@@ -2233,6 +5113,7 @@ async fn move_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> Test
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("drift-source")?)
@@ -2355,6 +5236,7 @@ async fn v25_upgrade_adds_alias_triggers_preserving_data_and_store_id() -> TestR
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v25-a")?)
@@ -2473,6 +5355,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -2496,6 +5379,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
             &EventFilter {
                 boards: vec![board.id],
                 item: None,
+                member: None,
             },
             20,
         )
@@ -2523,6 +5407,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
             &EventFilter {
                 boards: vec![board.id],
                 item: None,
+                member: None,
             },
             20,
         )
@@ -2558,6 +5443,7 @@ async fn v26_upgrade_adds_item_aliases_preserving_data_and_store_id() -> TestRes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -2729,6 +5615,7 @@ async fn v27_upgrade_adds_item_key_alias_triggers_preserving_data_and_store_id()
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("v27-key-source")?)
@@ -2914,6 +5801,7 @@ async fn v28_upgrade_adds_item_key_alias_guard_triggers_preserving_data_and_stor
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("v28-key-source")?)
@@ -3142,6 +6030,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_input("v29-query")?,
         )
@@ -3161,6 +6050,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                     now: Timestamp(now),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewItem {
                     estimate: None,
@@ -3275,6 +6165,7 @@ async fn v30_upgrade_adds_query_items_order_indexes_preserving_data_and_store_id
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v30-orders")?)
@@ -3440,6 +6331,7 @@ async fn budget_fixture(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input(slug)?)
@@ -3688,8 +6580,10 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         .query_items_in_scope(
             board_store::CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: false,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             Box::new(move |scope| {
                 Ok(board_store::FilterQuery {
@@ -3772,7 +6666,7 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         Ok((count, timeout))
     })
     .await?;
-    assert_eq!(readers, vec![(200_000, 5_000); 4]);
+    assert_eq!(readers, vec![(200_000, 5_000); 5]);
 
     // With the production budget, the same pages run to their end.
     test_support::set_query_budget(
@@ -3847,6 +6741,7 @@ async fn the_probe_counts_at_most_eight_candidates() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let rare = fixture_actor(&store, "probe-rare", 50, 11).await?;
     let rare_id = rare.id().ok_or("an agent actor")?;
@@ -4051,12 +6946,16 @@ async fn a_small_set_reads_only_the_counted_range() -> TestResult {
 
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("counted-range.db"))?;
+    // The test counts steps, not time: a loaded machine must not stop a page
+    // at the production budget.
+    test_support::set_query_budget(&store, std::time::Duration::from_secs(60));
     let actor = test_actor(&store).await?;
     let ctx = |actor: &ActorRef, now: i64| WriteCtx {
         actor: actor.clone(),
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(&actor, 10), board_input("counted-range")?)
@@ -4263,6 +7162,7 @@ async fn query_small_set_cap_boundary_gives_the_same_pages() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     // Created out of slug order, so creation order is not the board order.
     let mut boards = Vec::new();
@@ -4547,8 +7447,10 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     // The catalog read of each scoped read is inside the budget.
     let every_board = board_store::CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let (seen, probe) = watch(Step::Catalog, 1, PAUSE);
     test_support::set_query_probe(&store, Some(probe));
@@ -4791,6 +7693,57 @@ async fn a_budgeted_replay_waits_for_a_query_permit_within_its_budget() -> TestR
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn hosted_event_reads_require_a_budget_without_client_opt_in() -> TestResult {
+    use board_store_sqlite::test_support;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("hosted-replay.db"))?;
+    let board = budget_fixture(&store, "hosted-replay", 3).await?;
+    let member = board_core::AgentId::new();
+    let start = board_core::Cursor::start(store.store_id());
+    let filter = EventFilter {
+        member: Some(member),
+        ..EventFilter::default()
+    };
+    test_support::set_query_budget(&store, Duration::from_millis(50));
+    let held = test_support::hold_query_permits(&store).await?;
+    assert!(matches!(
+        store.events_after(&start, &filter, 10).await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    assert!(matches!(
+        store
+            .item_history_for_member(
+                board_core::ItemId::Task(board_core::TaskId::new()),
+                None,
+                PageRequest::first(),
+                true,
+                member
+            )
+            .await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    assert!(matches!(
+        store
+            .activity_for_member(
+                board_core::ActivityQuery {
+                    scope: board_core::ActivityScope::Board(board),
+                    kinds: Vec::new(),
+                    since: None,
+                    filters: board_core::ActivityFilters::default(),
+                },
+                PageRequest::first(),
+                member
+            )
+            .await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    drop(held);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn budgeted_pages_leave_read_connections_for_other_reads() -> TestResult {
     use board_core::filter::{Direction, QueryOrder, ResolvedFilter};
     use board_store_sqlite::test_support::{self, Step};
@@ -5014,7 +7967,7 @@ async fn query_budget_ends_a_late_lock_wait_at_the_deadline() -> TestResult {
             .map_err(|e| StoreError::Internal(e.to_string()))
     })
     .await?;
-    assert_eq!(readers, vec![5_000; 4]);
+    assert_eq!(readers, vec![5_000; 5]);
     Ok(())
 }
 
@@ -5055,8 +8008,10 @@ async fn query_items_scope_reads_no_board_record() -> TestResult {
 
     let scoped = |boards: Option<Vec<board_core::BoardRef>>| board_store::CatalogQuery {
         boards,
+        member: None,
         statuses: true,
         labels: true,
+        item_names: std::collections::BTreeSet::new(),
     };
     let resolve = || -> board_store::ScopeResolver {
         Box::new(|scope| {
@@ -5136,6 +8091,7 @@ async fn v31_upgrade_adds_comment_thread_fields_preserving_data_and_store_id() -
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v31-comment-threads")?)
@@ -5270,6 +8226,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v34-participants")?)
@@ -5314,6 +8271,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         now: Timestamp(11),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&reply_ctx, board.id).await?;
     let comment = store
@@ -5441,6 +8399,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_input("v32-groups")?,
         )
@@ -5460,6 +8419,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                     now: Timestamp(now),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewItem {
                     estimate: None,
@@ -5588,6 +8548,7 @@ async fn failed_first_duplicate_mark_rolls_back_lazy_status_seed() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -5709,6 +8670,7 @@ async fn v14_upgrade_adds_waiting_fields_and_keeps_history() -> TestResult {
         now: Timestamp(77),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -5900,6 +8862,7 @@ async fn v10_owner_activity_migration_backfills_claimed_and_unclaimed_owners() -
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -6105,6 +9068,7 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut jobs = vec![];
     for i in 0..32 {
@@ -6156,6 +9120,7 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
             &board_store::EventFilter {
                 boards: vec![],
                 item: None,
+                member: None,
             },
             500,
         )
@@ -6181,6 +9146,7 @@ async fn retention_uses_write_time_and_prunes_at_most_hourly() -> TestResult {
             fingerprint: board_core::Fingerprint::from_bytes([1; 32]),
         }),
         surface: None,
+        client_session: None,
     };
     let result = store
         .create_board(
@@ -6247,6 +9213,7 @@ async fn commit_failure_publishes_nothing_and_writer_recovers() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let baseline = store.head().await?;
     let mut feed = store.feed();
@@ -6309,6 +9276,7 @@ async fn close_drains_accepted_commands_after_caller_cancellation() -> TestResul
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut command = store.create_board(
         &ctx,
@@ -6352,6 +9320,7 @@ pub(crate) async fn test_actor(
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -6394,6 +9363,7 @@ async fn fixture_actor(
                 now: Timestamp(now),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -6441,6 +9411,7 @@ async fn v11_board_roles_upgrade_backfills_creator_and_longest_standing_admin() 
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let active_board = store
         .create_board(&create(&active_creator, 30), board("active-creator")?)
@@ -6648,6 +9619,7 @@ async fn status_transitions_record_display_changes_on_primary_events() -> TestRe
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -6976,6 +9948,7 @@ async fn v2_reset_preserves_agents_and_wal_backup_rotates_timeline() -> TestResu
         created_at: Timestamp(1),
         last_seen_at: None,
         delivery: None,
+        delivery_prefs: board_core::DeliveryPrefs::default(),
     };
     conn.execute("INSERT INTO agents(id,name,token_sha256,kind,state,created_at,data) VALUES(?,?,?,'agent','active',1,?)",rusqlite::params![agent.id.to_string(),agent.name.as_str(),[77_u8;32].as_slice(),serde_json::to_string(&agent)?])?;
     conn.execute_batch("INSERT INTO projects(id,slug,name,description,version,created_at,updated_at,data) VALUES('old','old','Old','',1,0,0,'{}'); INSERT INTO events(tag,at,project_id,actor_name,kind,data) VALUES(7,1,'old','retained','project_created','{}');")?;
@@ -7063,6 +10036,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -7087,6 +10061,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
                 now: Timestamp(42),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("revision-editor")?,
@@ -7110,6 +10085,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         now: Timestamp(43),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&editor_ctx, board.id).await?;
     store
@@ -7248,6 +10224,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
         now: Timestamp(100),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let sent = store
         .send_message(
@@ -7293,6 +10270,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
         now: Timestamp(200),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let registration: board_core::DeliveryChannelRegistration =
         serde_json::from_value(serde_json::json!({"kind":"exec","argv":["/unused/relay"]}))?;
@@ -7478,6 +10456,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
         now: Timestamp(50),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let actor = ctx.actor.id().ok_or("agent id")?;
     let subscriber = store
@@ -7487,6 +10466,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
                 now: Timestamp(50),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("upgrade-subscriber")?,
@@ -7820,6 +10800,7 @@ async fn v6_upgrade_adds_pull_requests_and_keeps_data_and_timeline() -> TestResu
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -7930,6 +10911,7 @@ async fn v8_upgrade_adds_dependencies_and_keeps_data_and_timeline() -> TestResul
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8047,6 +11029,7 @@ async fn v12_upgrade_adds_default_subscription_levels_and_keeps_history() -> Tes
         now: Timestamp(77),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8188,6 +11171,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8441,6 +11425,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 scope: board_core::ActivityScope::Project(project_a),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             board_core::PageRequest::first(),
         )
@@ -8451,6 +11436,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 scope: board_core::ActivityScope::Project(project_b),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             board_core::PageRequest::first(),
         )
@@ -8502,6 +11488,7 @@ async fn v16_attachment_upgrade_preserves_rows_and_initializes_counters() -> Tes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8623,6 +11610,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: Some(board_core::Surface::Web),
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v32-children")?)
@@ -8740,6 +11728,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
             &EventFilter {
                 boards: vec![board.board.id],
                 item: None,
+                member: None,
             },
             100,
         )
@@ -8859,7 +11848,8 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
                 &Cursor::start(store_id),
                 &EventFilter {
                     boards: vec![board.board.id],
-                    item: None
+                    item: None,
+                    member: None,
                 },
                 100
             )
@@ -8943,6 +11933,7 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v33-surface")?)
@@ -8952,6 +11943,7 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -9029,6 +12021,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v35-estimate")?)
@@ -9092,6 +12085,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -9195,6 +12189,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v38-due")?)
@@ -9266,6 +12261,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -9275,6 +12271,10 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
 
     // Back to version 38: the documented 40 → 39 and 39 → 38 downgrades,
     // read from ARCHITECTURE (no `due` column or indexes).
+    fixture_at_v43(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
     Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
     Connection::open(&path)?.execute_batch(&runbook_39_to_38()?)?;
     assert_eq!(
@@ -9484,6 +12484,7 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let scale = |board, scale| {
         (
@@ -9629,6 +12630,92 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn legacy_attachment_blob_key_survives_store_operations() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: named_actor(&store, "legacy-uploader", 12).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("legacy")?)
+        .await?
+        .value;
+    let task = task_input(board.board.id, "Legacy attachment")?;
+    let item = store.create_item(&ctx, task, None).await?.value.item.id;
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse("legacy-upload")?,
+            method: "attachment.add".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([1; 32]),
+        }),
+        ..ctx.clone()
+    };
+    let mut input = board_store::NewAttachment {
+        item,
+        comment: None,
+        blob: fixture_blob_digest("legacy-file", 4)?,
+        name: board_core::AttachmentName::sanitize("file.bin"),
+        content_type: board_core::ContentType::parse("application/octet-stream")?,
+        quota_bytes: u64::MAX,
+        total_quota_bytes: u64::MAX,
+        if_owner: None,
+    };
+    let written = store.add_attachment(&keyed, input.clone()).await?;
+    let attachment = written.value;
+    store.close().await?;
+
+    let legacy = "legacy-key".to_owned();
+    assert_eq!(Connection::open(&path)?.execute(
+        "INSERT OR REPLACE INTO attachments
+         (id,board_id,item_id,comment_id,blob_key,name,size,content_type,sha256,uploader,uploader_name,created_at)
+         SELECT id,board_id,item_id,comment_id,?1,name,size,content_type,sha256,uploader,uploader_name,created_at
+         FROM attachments WHERE id=?2",
+        params![legacy, attachment.id.to_string()],
+    )?, 1);
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.get_attachment(attachment.id).await?.value, attachment);
+    let listed = store
+        .list_attachments(item, None, PageRequest::first())
+        .await?;
+    assert_eq!(listed.items.as_slice(), std::slice::from_ref(&attachment));
+    assert_eq!(
+        store.attachment_blob(attachment.id).await?.value,
+        (attachment.clone(), legacy.clone())
+    );
+    let keys = std::slice::from_ref(&legacy);
+    assert_eq!(
+        store.attachment_keys_referenced(keys).await?,
+        [legacy.clone()].into()
+    );
+
+    input.blob.key = legacy.clone();
+    let replay = store.add_attachment(&keyed, input).await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.cursor, written.cursor);
+    assert_eq!(replay.value, attachment);
+
+    let deleted = store.delete_attachment(&ctx, attachment.id, None).await?;
+    assert_eq!(deleted.value, attachment);
+    assert_eq!(
+        store.attachment_keys_referenced(keys).await?,
+        std::collections::BTreeSet::new()
+    );
+    store.record_blob_erasure(legacy.clone()).await?;
+    assert_eq!(store.pending_blob_erasures().await?, vec![legacy.clone()]);
+    store
+        .finish_blob_erasures(vec![board_store::BlobErasure::Erased(legacy)])
+        .await?;
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    store.close().await?;
+    Ok(())
+}
+
 async fn named_actor(
     store: &SqliteStore,
     name: &str,
@@ -9641,6 +12728,7 @@ async fn named_actor(
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -9708,6 +12796,7 @@ async fn v37_upgrade_adds_comment_edits_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let store_id = store.store_id();
     let board = store
@@ -9844,6 +12933,57 @@ async fn v37_upgrade_adds_comment_edits_preserving_data_and_store_id() -> TestRe
     Ok(())
 }
 
+fn seed_attachment_copies(path: &std::path::Path, file: &str) -> TestResult {
+    let db = Connection::open(path)?;
+    let full = format!("private-folder/{file}");
+    assert_eq!(
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.attachment.name',?1,'$.attachment.path',?2) \
+         WHERE kind='attachment_added' AND json_extract(data,'$.attachment.id')=\
+         (SELECT json_extract(result,'$.id') FROM idempotency WHERE key='secret-upload')",
+            [file, &full],
+        )?,
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE idempotency SET result=json_set(result,'$.name',?1,'$.path',?2) \
+         WHERE key='secret-upload'",
+            [file, &full],
+        )?,
+        1
+    );
+    Ok(())
+}
+
+fn assert_attachment_copies_redacted(path: &std::path::Path) -> TestResult {
+    let db = Connection::open(path)?;
+    let (event, ledger): (String, String) = db.query_row(
+        "SELECT json_extract(data,'$.attachment'),result FROM events JOIN idempotency \
+         ON json_extract(data,'$.attachment.id')=json_extract(result,'$.id') \
+         WHERE kind='attachment_added' AND key='secret-upload'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let copies = [
+        serde_json::from_str::<serde_json::Value>(&event)?,
+        serde_json::from_str(&ledger)?,
+    ];
+    assert_eq!(
+        copies.each_ref().map(|value| value.get("path").is_some()),
+        [false, false],
+        "delete must remove path from both event and upload ledger"
+    );
+    for copy in copies {
+        assert_eq!(copy["name"], "deleted-attachment");
+        let decoded: board_core::Attachment = serde_json::from_value(copy)?;
+        let mut placeholder = decoded.clone();
+        placeholder.redact_file_metadata();
+        assert_eq!(decoded, placeholder);
+    }
+    Ok(())
+}
+
 /// Security boundary: after a delete, a token-shaped secret that
 /// was edited, mentioned, reacted to, notified and written with a key is in
 /// no table of the database file, and in no byte of the file.
@@ -9878,6 +13018,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "delete-watcher", 21).await?,
@@ -9909,6 +13050,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             watcher_id,
             board_core::AgentPatch {
@@ -9988,12 +13130,8 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         Ok(board_store::NewAttachment {
             item: item.id,
             comment: Some(comment.id),
-            blob: board_core::BlobDigest {
-                key: "lvp08-secret-blob".to_owned(),
-                size: 4,
-                sha256: board_core::Sha256Hex::parse(&"b".repeat(64))?,
-            },
-            name: board_core::AttachmentName::sanitize(FILE_NAME),
+            blob: fixture_blob_digest("lvp08-secret-blob", 4)?,
+            name: board_core::AttachmentName::sanitize(&format!("private-folder/{FILE_NAME}")),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
             total_quota_bytes: u64::MAX,
@@ -10001,6 +13139,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         })
     };
     store.add_attachment(&upload_ctx, upload()?).await?;
+    seed_attachment_copies(&path, FILE_NAME)?;
     let keyed_edit = WriteCtx {
         idempotency: Some(Idempotency {
             key: board_core::IdempotencyKey::parse("secret-edit")?,
@@ -10145,6 +13284,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
                 now: Timestamp(13),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::SettingsPatch {
                 inbox: board_core::InboxSettingsPatch {
@@ -10156,7 +13296,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         )
         .await?;
     let later = 3 * 3_600_000;
-    store
+    let removed = store
         .delete_comment(
             &WriteCtx {
                 now: Timestamp(later),
@@ -10165,6 +13305,10 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
             comment.id,
         )
         .await?;
+    assert_attachment_copies_redacted(&path)?;
+    let placeholder = serde_json::json!(&removed.value.removed_attachments[0]);
+    assert_eq!(placeholder["name"], "deleted-attachment");
+    assert!(placeholder.get("path").is_none());
     store
         .delete_comment(
             &WriteCtx {
@@ -10508,6 +13652,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "item-delete-watcher", 21).await?,
@@ -10557,6 +13702,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             watcher_id,
             board_core::AgentPatch {
@@ -10646,6 +13792,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             Timestamp(10),
         )
         .await?;
+    let exclusive_key = fixture_blob_digest("item112-exclusive-blob", 4)?.key;
     // Two attachments: an exclusive file, and a file that a remaining item
     // on another board also uses (D5).
     let other = store
@@ -10655,17 +13802,13 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         .item;
     let attachment = |item: board_core::ItemId,
                       comment: Option<board_core::CommentId>,
-                      key: &str|
+                      label: &str|
      -> Result<board_store::NewAttachment, Box<dyn std::error::Error>> {
         Ok(board_store::NewAttachment {
             item,
             comment,
-            blob: board_core::BlobDigest {
-                key: key.to_owned(),
-                size: 4,
-                sha256: board_core::Sha256Hex::parse(&"c".repeat(64))?,
-            },
-            name: board_core::AttachmentName::sanitize(FILE_NAME),
+            blob: fixture_blob_digest(label, 4)?,
+            name: board_core::AttachmentName::sanitize(&format!("private-folder/{FILE_NAME}")),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
             total_quota_bytes: u64::MAX,
@@ -10678,6 +13821,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             attachment(item.id, Some(comment.id), "item112-exclusive-blob")?,
         )
         .await?;
+    seed_attachment_copies(&path, FILE_NAME)?;
     store
         .add_attachment(&author, attachment(item.id, None, "item112-shared-blob")?)
         .await?;
@@ -10810,17 +13954,18 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         )
         .await?;
     assert_eq!(deleted.value, 1);
+    assert_attachment_copies_redacted(&path)?;
     // D5: the exclusive file waits for erasure, owned by this delete; the
     // shared file stays.
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["item112-exclusive-blob".to_owned()]
+        vec![exclusive_key.clone()]
     );
     assert_eq!(
         store
             .delete_blob_erasures(board_store::ErasureSource::Item(item.id))
             .await?,
-        vec!["item112-exclusive-blob".to_owned()]
+        vec![exclusive_key.clone()]
     );
     // R1-D01: a reopen of the duplicate after the delete clears the
     // relation and writes its transfer record into a new event.
@@ -10844,10 +13989,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
 
     // The record survives a restart (the daemon erases it at its start).
     let store = SqliteStore::open(&path)?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        vec!["item112-exclusive-blob".to_owned()]
-    );
+    assert_eq!(store.pending_blob_erasures().await?, vec![exclusive_key]);
     // D2: a board delete removes the board's text and its items' text.
     let remaining = store
         .create_item(&author, task_input(board.id, OTHER_TITLE)?, None)
@@ -10908,6 +14050,7 @@ async fn a_clipped_delivery_summary_keeps_no_deleted_title_fragment() -> TestRes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let member = WriteCtx {
         actor: named_actor(&store, "clip-member", 31).await?,
@@ -11046,6 +14189,7 @@ async fn delivery_claim_cleanup_leaves_excluded_stale_rows() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut channels = Vec::new();
     for (name, digest) in [("stale-excluded", 41), ("stale-admitted", 42)] {
@@ -11122,6 +14266,7 @@ async fn a_comment_delete_never_shares_a_writer_batch_with_an_edit() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("comment-batch")?)
@@ -11360,6 +14505,7 @@ async fn a_busy_wal_truncate_after_a_delete_is_retried() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("wal-retry")?)
@@ -11496,6 +14642,7 @@ async fn a_wal_truncate_due_at_close_finishes_after_the_next_open() -> TestResul
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("reopen")?)
@@ -11577,6 +14724,7 @@ async fn a_busy_truncate_after_the_upgrade_vacuum_finishes_with_the_store_open()
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .create_board(&ctx, board_input("busy-vacuum")?)
@@ -11647,6 +14795,7 @@ async fn the_upgrade_to_38_vacuums_text_freed_before_secure_delete() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.create_board(&ctx, board_input("free-pages")?).await?;
     store.close().await?;
@@ -11736,6 +14885,7 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v39-owner-rank")?)
@@ -11775,6 +14925,10 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     };
     // Back to version 39: the documented 40 → 39 downgrade, read from
     // ARCHITECTURE.
+    fixture_at_v43(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
+    Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
     Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
     assert_eq!(
         Connection::open(&path)?
@@ -11870,6 +15024,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v40-waiting-order")?)
@@ -11884,6 +15039,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
                 now: Timestamp(11),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("v40-waiter")?,
@@ -11941,6 +15097,8 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
+    fixture_at_v43(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
     // refuses unless the store is at exactly 41: a store above 41 must run
     // the steps above it first. `execute_batch` stops at the first error,
@@ -11985,7 +15143,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         .ok_or("The step refuses a store at 42 that has an extra schema object.")?;
     assert_eq!(user_version(&extra)?, 42);
     assert_eq!(index_count(&extra)?, 1);
-    // The 42 → 41 step runs first.
+    // The 42 → 41 step runs before 41 → 40.
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     // Back to version 40 from exactly 41. The step leaves no temporary
     // table, so the next step can run on the same connection.
@@ -12055,6 +15213,600 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
     Ok(())
 }
 
+/// Version 42 to 43 adds `deliveries.lane` and the lane-aware live head
+/// index. Existing rows become `immediate`, the store id and the cursor stay.
+/// The documented 43 → 42 step releases a pending digest row at once and
+/// removes the column; its guard refuses a database that is not at version
+/// 43. The schema-42 database it leaves keeps `0041`'s index.
+#[tokio::test(flavor = "multi_thread")]
+async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("v42-delivery-lanes.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let store_id = store.store_id();
+    store
+        .update_agent(
+            &WriteCtx {
+                actor: board_core::ActorRef::LocalAdmin,
+                now: Timestamp(10),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".to_owned()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: board_core::DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    let mut sent = Vec::new();
+    for now in [20, 30] {
+        sent.extend(
+            store
+                .send_message(
+                    &WriteCtx {
+                        actor: actor.clone(),
+                        now: Timestamp(now),
+                        idempotency: None,
+                        surface: None,
+                        client_session: None,
+                    },
+                    board_store::SendMessage {
+                        recipients: vec![agent],
+                        subject: None,
+                        body: board_core::MessageBody::parse("lane upgrade")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?
+                .value
+                .ids,
+        );
+    }
+    store.close().await?;
+    // One row waits in the digest lane.
+    fixture_at_v43(&path)?;
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
+        [sent[1].to_string()],
+    )?;
+    let has_lane = |path: &std::path::Path| -> Result<bool, rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('deliveries') WHERE name='lane')",
+            [],
+            |row| row.get(0),
+        )
+    };
+    let index_count = |path: &std::path::Path, name: &str| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?",
+            [name],
+            |row| row.get(0),
+        )
+    };
+    let version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
+        Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
+    };
+
+    let digest_row = |path: &std::path::Path| -> Result<(String, i64), rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT lane,next_at FROM deliveries WHERE message_id=?",
+            [sent[1].to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    };
+
+    // The guard refuses a copy of the store that is not at version 43 in
+    // the operator's sqlite3 shell, its error
+    // says to run the steps above it first, and nothing changes: not the
+    // version, the schema or the data.
+    let above = dir.path().join("above-43.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [above.to_str().ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    Connection::open(&above)?.pragma_update(None, "user_version", 44)?;
+    refused_43_to_42(
+        &above,
+        "this step needs user_version 43: run the steps above it first",
+    )?;
+    assert_eq!(version(&above)?, 44);
+    assert!(has_lane(&above)?);
+    assert_eq!(index_count(&above, "deliveries_live_head_lane")?, 1);
+    assert_eq!(index_count(&above, "deliveries_live_head")?, 0);
+    assert_eq!(digest_row(&above)?, ("digest".to_owned(), 9_000_000));
+
+    // The guard also refuses while a frozen digest
+    // batch is live, since a schema-42 binary would retry its payload without
+    // `lane` under the same key. Nothing changes; once the batch is gone the
+    // step runs.
+    let freeze = |state: &str, key: Option<&str>| -> Result<usize, rusqlite::Error> {
+        Connection::open(&path)?.execute(
+            "UPDATE deliveries SET state=?,batch_key=? WHERE message_id=?",
+            params![state, key, sent[1].to_string()],
+        )
+    };
+    for state in ["pending", "retrying", "in_flight"] {
+        freeze(state, Some("batch_frozen_digest"))?;
+        refused_43_to_42(&path, "wait_for_the_live_frozen_digest_batches")?;
+        assert_eq!(version(&path)?, 43);
+        assert!(has_lane(&path)?);
+        assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+        assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
+    }
+    freeze("pending", None)?;
+
+    // The guard also refuses while a live frozen batch
+    // of either lane holds a `role_changed` notice, since a schema-42 binary
+    // reads its topic as unknown and would resend another body under the
+    // same key. Here a frozen immediate batch holds one; nothing changes.
+    let notices = dir.path().join("role-changed.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [notices
+            .to_str()
+            .ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    let role = sent[0].to_string();
+    Connection::open(&notices)?.execute(
+        "UPDATE messages SET topic='role_changed',data=json_set(data,'$.topic','role_changed') WHERE id=?",
+        [&role],
+    )?;
+    let frozen = SqliteStore::open(&notices)?;
+    let batch = frozen
+        .claim_delivery(Timestamp(35), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("no immediate batch to freeze")?;
+    assert_eq!(batch.payload.message_ids, [sent[0]]);
+    frozen.close().await?;
+    fixture_at_v43(&notices)?;
+    let row = |path: &std::path::Path| -> Result<(String, String, String), rusqlite::Error> {
+        Connection::open(path)?.query_row(
+            "SELECT state,lane,batch_data FROM deliveries WHERE message_id=?",
+            [&role],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+    };
+    let before = row(&notices)?;
+    assert_eq!(before.0, "in_flight");
+    refused_43_to_42(
+        &notices,
+        "wait_for_the_live_batches_with_role_changed_notices",
+    )?;
+    assert_eq!(version(&notices)?, 43);
+    assert!(has_lane(&notices)?);
+    assert_eq!(index_count(&notices, "deliveries_live_head_lane")?, 1);
+    assert!(row(&notices)? == before, "frozen_row_unchanged=false");
+    assert_eq!(digest_row(&notices)?, ("digest".to_owned(), 9_000_000));
+    Connection::open(&notices)?.execute(
+        "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,started_at=NULL,interval_at=NULL,failing_ms=0 WHERE message_id=?",
+        [&role],
+    )?;
+    let notice_read_at = || -> Result<Option<i64>, rusqlite::Error> {
+        Connection::open(&notices)?.query_row(
+            "SELECT read_at FROM messages WHERE id=? AND topic='role_changed'",
+            [&role],
+            |row| row.get(0),
+        )
+    };
+    assert_eq!(notice_read_at()?, None);
+    refused_43_to_42(&notices, "read_the_role_changed_notices_first")?;
+    assert_eq!(version(&notices)?, 43);
+    assert!(has_lane(&notices)?);
+    assert_eq!(index_count(&notices, "deliveries_live_head_lane")?, 1);
+    assert_eq!(digest_row(&notices)?, ("digest".to_owned(), 9_000_000));
+    assert_eq!(notice_read_at()?, None);
+
+    let recipient_store = SqliteStore::open(&notices)?;
+    let marked = recipient_store
+        .mark_read(
+            &WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp(36),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            Some(vec![sent[0]]),
+        )
+        .await?;
+    assert!(marked.value == [sent[0]], "notice_marked_read=false");
+    recipient_store.close().await?;
+    fixture_at_v43(&notices)?;
+    run_in_sqlite3_shell(&notices, &runbook_43_to_42()?)?;
+    assert_eq!(version(&notices)?, 42);
+    assert!(!has_lane(&notices)?);
+    assert_eq!(notice_read_at()?, Some(36));
+
+    // The guard also refuses while an agent has
+    // non-default `delivery_prefs`, which a schema-42 binary drops. Nothing
+    // changes; once the agent resets them the step runs. A topic list alone
+    // (digests off) is non-default too.
+    let prefs = |digest_topics: Vec<board_core::Topic>| board_core::AgentPatch {
+        delivery_prefs: Some(board_core::DeliveryPrefsPatch {
+            digest_secs: Some(0),
+            immediate_topics: Some(vec![]),
+            digest_topics: Some(digest_topics),
+        }),
+        ..board_core::AgentPatch::default()
+    };
+    let set_prefs = |digest_topics: Vec<board_core::Topic>| {
+        let path = path.clone();
+        let actor = actor.clone();
+        async move {
+            let store = SqliteStore::open(&path)?;
+            let ctx = WriteCtx {
+                actor,
+                now: Timestamp(36),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            };
+            store
+                .update_agent(&ctx, agent, prefs(digest_topics))
+                .await?;
+            store.close().await?;
+            fixture_at_v43(&path)?;
+            Ok::<_, Box<dyn std::error::Error>>(())
+        }
+    };
+    set_prefs(vec![board_core::Topic::Comment]).await?;
+    refused_43_to_42(&path, "reset_the_agents_delivery_prefs_first")?;
+    assert_eq!(version(&path)?, 43);
+    assert!(has_lane(&path)?);
+    assert_eq!(digest_row(&path)?, ("digest".to_owned(), 9_000_000));
+    set_prefs(vec![]).await?;
+
+    // The guard also refuses while a pending row that no batch holds is
+    // older than a live frozen batch of its channel. Here, on a copy, an
+    // older pending digest row is in front of a retrying immediate batch,
+    // with a newer immediate message behind it. Nothing changes.
+    let behind = dir.path().join("frozen-behind-digest.db");
+    Connection::open(&path)?.execute(
+        "VACUUM INTO ?1",
+        [behind
+            .to_str()
+            .ok_or("a temporary path that is not UTF-8")?],
+    )?;
+    {
+        let connection = Connection::open(&behind)?;
+        connection.execute(
+            "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
+            [sent[0].to_string()],
+        )?;
+        connection.execute(
+            "UPDATE deliveries SET lane='immediate',state='retrying',batch_key='batch_frozen_immediate',batch_data='{\"payload\":{\"messages\":[]}}',attempt=1 WHERE message_id=?",
+            [sent[1].to_string()],
+        )?;
+    }
+    {
+        let store = SqliteStore::open(&behind)?;
+        store
+            .send_message(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    now: Timestamp(37),
+                    idempotency: None,
+                    surface: None,
+                    client_session: None,
+                },
+                board_store::SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: board_core::MessageBody::parse("behind the frozen batch")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        store.close().await?;
+    }
+    fixture_at_v43(&behind)?;
+    let queue =
+        |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
+            Connection::open(path)?
+                .prepare("SELECT lane,state,batch_key FROM deliveries ORDER BY seq")?
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+                .collect()
+        };
+    let before = queue(&behind)?;
+    assert_eq!(
+        before,
+        [
+            ("digest".to_owned(), "pending".to_owned(), None),
+            (
+                "immediate".to_owned(),
+                "retrying".to_owned(),
+                Some("batch_frozen_immediate".to_owned())
+            ),
+            ("immediate".to_owned(), "pending".to_owned(), None),
+        ]
+    );
+    refused_43_to_42(
+        &behind,
+        "wait_for_the_frozen_batches_behind_older_pending_rows",
+    )?;
+    assert_eq!(version(&behind)?, 43);
+    assert!(has_lane(&behind)?);
+    assert_eq!(queue(&behind)?, before);
+
+    // The two updates are events: the cursor the upgrade keeps is this one.
+    let head = {
+        let store = SqliteStore::open(&path)?;
+        let head = store.head().await?;
+        store.close().await?;
+        fixture_at_v43(&path)?;
+        head
+    };
+
+    // A frozen immediate batch that is retrying with
+    // an open interval (one a degrade of the digest lane left open) keeps its
+    // key and payload, and the step closes its interval, since schema 42
+    // would charge the whole wait to its retry budget.
+    let frozen_row = |path: &std::path::Path| -> Result<
+        (String, String, String, i64, Option<i64>),
+        rusqlite::Error,
+    > {
+        Connection::open(path)?.query_row(
+            "SELECT state,batch_key,batch_data,failing_ms,interval_at FROM deliveries WHERE message_id=?",
+            [&role],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+        )
+    };
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='retrying',batch_key='batch_frozen_immediate',batch_data='{\"payload\":{\"messages\":[]}}',attempt=1,failing_ms=7,interval_at=37 WHERE message_id=?",
+        [&role],
+    )?;
+    let open = frozen_row(&path)?;
+    assert_eq!(open.4, Some(37));
+
+    // The documented 43 → 42 step removes lanes and keeps the 0042 migration.
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    let closed = (open.0, open.1, open.2, open.3, None);
+    assert_eq!(
+        frozen_row(&path)?,
+        closed,
+        "the step closes the interval and keeps the batch"
+    );
+    assert_eq!(version(&path)?, 42);
+    assert!(!has_lane(&path)?);
+    assert_eq!(index_count(&path, "items_waiting_since")?, 1, "0041 stays");
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 1);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 0);
+    let released = || -> Result<i64, rusqlite::Error> {
+        Connection::open(&path)?.query_row(
+            "SELECT next_at FROM deliveries WHERE message_id=?",
+            [sent[1].to_string()],
+            |row| row.get(0),
+        )
+    };
+    assert_eq!(released()?, 0, "digest_row_due=false");
+    refused_43_to_42(
+        &path,
+        "this step needs user_version 43: run the steps above it first",
+    )?;
+    assert_eq!(version(&path)?, 42);
+    assert!(!has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 1);
+    assert!(frozen_row(&path)? == closed, "frozen_row_unchanged=false");
+    assert_eq!(released()?, 0, "digest_row_unchanged=false");
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='pending',batch_key=NULL,batch_data=NULL,attempt=0,failing_ms=0 WHERE message_id=?",
+        [&role],
+    )?;
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    let batch = upgraded
+        .claim_delivery(Timestamp(40), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("no batch after the upgrade")?;
+    assert_eq!(batch.payload.message_ids, sent);
+    // An immediate batch names no lane, as before lanes.
+    assert_eq!(batch.payload.lane, None);
+    upgraded.close().await?;
+    assert_eq!(version(&path)?, SCHEMA_VERSION);
+    assert!(dir.path().join("v42-delivery-lanes.db.pre-43.bak").exists());
+    assert!(has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+    let lanes: Vec<String> = {
+        let connection = Connection::open(&path)?;
+        let mut statement = connection.prepare("SELECT DISTINCT lane FROM deliveries")?;
+        statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?
+    };
+    assert_eq!(lanes, ["immediate"]);
+
+    // A database at version 42 that already has the
+    // `lane` column (a partial manual change) but not the lane index gets
+    // the index on open, which every claim needs by name, and loses the old
+    // head index.
+    {
+        let connection = Connection::open(&path)?;
+        connection.execute_batch(
+            "DROP INDEX deliveries_live_head_lane;
+             CREATE INDEX deliveries_live_head ON deliveries(channel_id,seq) WHERE state IN ('pending','retrying','in_flight');",
+        )?;
+        connection.pragma_update(None, "user_version", 42)?;
+    }
+    SqliteStore::open(&path)?.close().await?;
+    assert_eq!(version(&path)?, SCHEMA_VERSION);
+    assert!(has_lane(&path)?);
+    assert_eq!(index_count(&path, "deliveries_live_head")?, 0);
+    assert_eq!(index_count(&path, "deliveries_live_head_lane")?, 1);
+    Ok(())
+}
+
+/// A `digest_secs` change moves only the pending,
+/// unbatched digest rows whose due time is earlier, in one statement per
+/// channel inside the agent update's transaction. Of 300 rows, 5 can move:
+/// they move to the next digest time; the overdue rows, the rows already due
+/// before it, an immediate row and a frozen digest row keep their `next_at`.
+/// A refused update moves nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn digest_prefs_change_moves_only_movable_rows() -> TestResult {
+    const ROWS: usize = 300;
+    const NOW: i64 = 1_000_000_000;
+    const FAR: i64 = NOW + 2 * 86_400_000;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("digest-lower.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let ctx = |actor: board_core::ActorRef, now: i64| WriteCtx {
+        actor,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    store
+        .update_agent(
+            &ctx(board_core::ActorRef::LocalAdmin, 10),
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                    argv: vec!["/unused/test-relay".to_owned()],
+                    cwd: None,
+                    timeout_secs: 30,
+                    env: vec![],
+                    content: board_core::DeliveryContent::Notice,
+                    escalate_to: None,
+                }]),
+                ..board_core::AgentPatch::default()
+            },
+        )
+        .await?;
+    for n in 0..ROWS {
+        store
+            .send_message(
+                &ctx(actor.clone(), 20 + i64::try_from(n)?),
+                board_store::SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: board_core::MessageBody::parse("digest backlog")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+    }
+    // Rows in `seq` order: 290 overdue digest rows, 5 movable ones, one
+    // immediate row and one frozen digest row due as late, and 3 digest rows
+    // due before the next digest time.
+    let movable = 290..295;
+    {
+        let connection = Connection::open(&path)?;
+        let seqs: Vec<i64> = connection
+            .prepare("SELECT seq FROM deliveries ORDER BY seq")?
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(seqs.len(), ROWS);
+        for (n, seq) in seqs.iter().enumerate() {
+            let (lane, next_at, state, key) = match n {
+                0..290 => ("digest", NOW - 1_000, "pending", None),
+                290..295 => ("digest", FAR, "pending", None),
+                295 => ("immediate", FAR, "pending", None),
+                296 => ("digest", FAR, "retrying", Some("batch_frozen")),
+                _ => ("digest", NOW + 1, "pending", None),
+            };
+            connection.execute(
+                "UPDATE deliveries SET lane=?,next_at=?,state=?,batch_key=? WHERE seq=?",
+                params![lane, next_at, state, key, seq],
+            )?;
+        }
+    }
+    let next_at = || -> Result<Vec<i64>, rusqlite::Error> {
+        Connection::open(&path)?
+            .prepare("SELECT next_at FROM deliveries ORDER BY seq")?
+            .query_map([], |row| row.get(0))?
+            .collect()
+    };
+    let before = next_at()?;
+    let patch = |digest_secs| board_core::AgentPatch {
+        delivery_prefs: Some(board_core::DeliveryPrefsPatch {
+            digest_secs: Some(digest_secs),
+            ..board_core::DeliveryPrefsPatch::default()
+        }),
+        ..board_core::AgentPatch::default()
+    };
+    assert!(matches!(
+        store
+            .update_agent(&ctx(actor.clone(), NOW), agent, patch(59))
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert_eq!(next_at()?, before, "a refused update moves nothing");
+    let prefs = store
+        .update_agent(&ctx(actor.clone(), NOW), agent, patch(600))
+        .await?
+        .value
+        .delivery_prefs;
+    let due = prefs.next_digest_at(agent, Timestamp(NOW)).0;
+    assert!(NOW + 1 < due && due < FAR);
+    let after = next_at()?;
+    for (n, (old, new)) in before.iter().zip(&after).enumerate() {
+        let expected = if movable.contains(&n) { due } else { *old };
+        assert_eq!(*new, expected, "row {n}");
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// Runs a runbook script the way the `sqlite3` shell runs it: statement by
+/// statement, and after a failed statement it goes on with the next one
+/// unless `.bail on` came first. With bail on it stops and closes the
+/// connection, which rolls back an open transaction.
+// shortcut: a statement ends at a line that ends in `;`, as in every runbook
+// step; use a real SQL splitter if a step puts `;` inside a string.
+fn run_in_sqlite3_shell(
+    path: &std::path::Path,
+    script: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let connection = Connection::open(path)?;
+    let mut bail = false;
+    let mut first_error = None;
+    let mut statement = String::new();
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed == ".bail on" {
+            bail = true;
+            continue;
+        }
+        if statement.is_empty() && (trimmed.is_empty() || trimmed.starts_with("--")) {
+            continue;
+        }
+        statement.push_str(line);
+        statement.push('\n');
+        if !trimmed.ends_with(';') {
+            continue;
+        }
+        if let Err(error) = connection.execute_batch(&statement) {
+            if bail {
+                return Err(error.into());
+            }
+            first_error.get_or_insert(error);
+        }
+        statement.clear();
+    }
+    first_error.map_or(Ok(()), |error| Err(error.into()))
+}
+
 /// One SQL step of the ARCHITECTURE runbook, from its first line to the end
 /// of its code block, read from the file so a test runs what an operator runs.
 fn runbook_step(first_line: &str) -> Result<String, Box<dyn std::error::Error>> {
@@ -12062,11 +15814,18 @@ fn runbook_step(first_line: &str) -> Result<String, Box<dyn std::error::Error>> 
         "{}/../../docs/ARCHITECTURE.md",
         env!("CARGO_MANIFEST_DIR")
     ))?;
-    let start = doc
-        .find(first_line)
+    let lines: Vec<&str> = doc.lines().collect();
+    let at = lines
+        .iter()
+        .position(|line| *line == first_line)
         .ok_or_else(|| format!("the runbook has no step {first_line:?}"))?;
+    let open = lines[..at]
+        .iter()
+        .rposition(|line| line.trim_start().starts_with("```"))
+        .filter(|open| lines[*open].trim() == "```sql")
+        .ok_or_else(|| format!("the step {first_line:?} is not in a sql code block"))?;
     let mut sql = String::new();
-    for line in doc[start..].lines() {
+    for line in &lines[open + 1..] {
         if line.trim() == "```" {
             break;
         }
@@ -12091,9 +15850,1018 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn runbook_48_to_47() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 48 → 47: drop the event actor index.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("activity.db");
+    let store = SqliteStore::open(&path)?;
+    test_actor(&store).await?;
+    let head = store.head().await?;
+    store.close().await?;
+
+    let step = runbook_48_to_47()?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 48", 47)?;
+    let index_keys = || -> TestResult<Option<String>> {
+        Ok(Connection::open(&path)?.query_row(
+            "SELECT group_concat(name) FROM (SELECT name FROM \
+             pragma_index_info('events_actor') ORDER BY seqno)",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(index_keys()?, None);
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    assert_eq!(index_keys()?.as_deref(), Some("actor,seq"));
+    upgraded.close().await?;
+    Ok(())
+}
+
+fn downgrade_to_waits(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_48_to_47()?)?;
+    run_in_sqlite3_shell(path, &favorites_downgrade()?)
+}
+
+fn favorites_downgrade() -> TestResult<String> {
+    runbook_step("  -- Remove the empty favorites table.")
+}
+
+#[tokio::test]
+async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "favorites").await?;
+    let agent = admin.actor.id().ok_or("agent")?;
+    let task = store
+        .create_item(&admin, task_input(board, "Task")?, None)
+        .await?
+        .value
+        .item;
+    let head = store.head().await?;
+    let private = store.inbox_head(agent).await?;
+    store.close().await?;
+    let step = favorites_downgrade()?;
+    run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
+    let version = 47_i64;
+    let conn = Connection::open(&path)?;
+    conn.pragma_update(None, "user_version", version + 1)?;
+    refused_44_to_43(&path, &step, "wrong favorites schema", version + 1)?;
+    conn.pragma_update(None, "user_version", version)?;
+    conn.execute(
+        "INSERT INTO favorites(agent,item) VALUES(?,?)",
+        params![agent.to_string(), task.id.to_string()],
+    )?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    conn.execute("DELETE FROM favorites", [])?;
+    drop(conn);
+    run_in_sqlite3_shell(&path, &step)?;
+    let predecessor = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (number, _) = name.to_str()?.split_once('_')?;
+            number.parse::<u32>().ok()
+        })
+        .filter(|number| i64::from(*number) < version)
+        .max()
+        .ok_or("missing predecessor")?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, predecessor);
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.store_id(), head.store_id);
+    assert_eq!(store.head().await?, head);
+    assert_eq!(store.inbox_head(agent).await?, private);
+    assert_eq!(store.get_item(task.id).await?.value.card, task);
+    let mut keyed = admin;
+    keyed.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("favorite-key")?,
+        method: "favorite".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([5; 32]),
+    });
+    store
+        .favorite(&keyed, board_core::ItemRef::Id(task.id))
+        .await?;
+    store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
+    let conn = Connection::open(&path)?;
+    conn.execute("DELETE FROM favorites", [])?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE saved_events AS SELECT * FROM inbox_events; DELETE FROM inbox_events;",
+    )?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    conn.execute("DELETE FROM idempotency WHERE method='favorite'", [])?;
+    conn.execute("INSERT INTO inbox_events SELECT * FROM saved_events", [])?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> TestResult {
+    use board_core::{InboxEventBody, ItemId, ItemRef};
+
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "favorites").await?;
+    let first = WriteCtx {
+        actor: fixture_actor(&store, "first-reader", 23, 11).await?,
+        ..admin.clone()
+    };
+    let second = WriteCtx {
+        actor: fixture_actor(&store, "second-reader", 24, 11).await?,
+        ..admin.clone()
+    };
+    let reader = first.actor.id().ok_or("reader")?;
+    let other = second.actor.id().ok_or("other")?;
+    let observer = admin.actor.id().ok_or("observer")?;
+    let parent = store
+        .create_item(&admin, task_input(board, "Parent")?, None)
+        .await?
+        .value
+        .item;
+    let ItemId::Task(parent_id) = parent.id else {
+        return Err("expected task".into());
+    };
+    let mut input = task_input(board, "Child")?;
+    input.parent = Some(parent_id);
+    let child = store.create_item(&admin, input, None).await?.value.item;
+    let path = dir.path().join("board.db");
+    let before = store.inbox_head(reader).await?;
+    Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER reject_favorite AFTER INSERT ON inbox_events
+         WHEN NEW.kind='favorites_changed' BEGIN SELECT RAISE(ABORT,'rollback'); END;",
+    )?;
+    assert!(store.favorite(&first, ItemRef::Id(child.id)).await.is_err());
+    Connection::open(&path)?.execute_batch("DROP TRIGGER reject_favorite;")?;
+    let empty = store
+        .list_favorites(&first.actor, false, None, None)
+        .await?;
+    assert_eq!(empty.items.len(), 0);
+    assert_eq!(empty.inbox_cursor, before);
+    assert_eq!(store.inbox_after(reader, &before, 10).await?.len(), 0);
+    let unread = store.unread_count(reader).await?;
+    store.favorite(&first, ItemRef::Id(child.id)).await?;
+    store.favorite(&first, ItemRef::Id(parent.id)).await?;
+    store.favorite(&second, ItemRef::Id(child.id)).await?;
+    assert_eq!(store.unread_count(reader).await?, unread);
+    let current = store.get_item(child.id).await?.value.card;
+    assert_eq!(current.version, child.version);
+    for bulk in [false, true] {
+        if bulk {
+            let single = store
+                .create_item(&admin, task_input(board, "Single")?, None)
+                .await?
+                .value
+                .item;
+            store.favorite(&first, ItemRef::Id(single.id)).await?;
+            let cursor = store.inbox_head(reader).await?;
+            store
+                .delete_item(&admin, single.id, false, false, Precondition::default())
+                .await?;
+            let events = store.inbox_after(reader, &cursor, 10).await?;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
+            let page = store
+                .list_favorites(&first.actor, false, None, None)
+                .await?;
+            assert_eq!(page.items.len(), 0);
+            for title in ["One", "Two"] {
+                let item = store
+                    .create_item(&admin, task_input(board, title)?, None)
+                    .await?
+                    .value
+                    .item;
+                for ctx in [&first, &second] {
+                    store.favorite(ctx, ItemRef::Id(item.id)).await?;
+                }
+            }
+        }
+        let heads = [
+            (&first.actor, reader, store.inbox_head(reader).await?),
+            (&second.actor, other, store.inbox_head(other).await?),
+            (&admin.actor, observer, store.inbox_head(observer).await?),
+        ];
+        if bulk {
+            store.delete_board(&admin, board).await?;
+        } else {
+            store
+                .delete_item(&admin, parent.id, true, false, Precondition::default())
+                .await?;
+        }
+        for (actor, agent, cursor) in heads {
+            let events = store.inbox_after(agent, &cursor, 10).await?;
+            assert_eq!(events.len(), usize::from(agent != observer));
+            for event in events {
+                assert_eq!(event.recipient, agent);
+                assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
+            }
+            let page = store.list_favorites(actor, false, None, None).await?;
+            assert_eq!(page.items.len(), 0);
+        }
+        let rows: i64 =
+            Connection::open(&path)?
+                .query_row("SELECT count(*) FROM favorites", [], |row| row.get(0))?;
+        assert_eq!(rows, 0);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
+    use board_core::{AgentLookup, BoardRef, InboxEventBody, ItemRef};
+    use board_store::write_scope::{Target, run};
+
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "hidden-favorite-delete").await?;
+    let reader = WriteCtx {
+        actor: fixture_actor(&store, "former-reader", 25, 11).await?,
+        ..admin.clone()
+    };
+    let reader_id = reader.actor.id().ok_or("reader")?;
+    let owner = admin.actor.id().ok_or("owner")?;
+    store
+        .add_member(&admin, board, AgentLookup::Id(reader_id), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Hidden")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store.set_admin_grants_only(true);
+    for (agent, ctx) in [(reader_id, &reader), (owner, &admin)] {
+        run(
+            agent,
+            "favorite",
+            Target::Item(ItemRef::Id(item), None),
+            store.favorite(ctx, ItemRef::Id(item)),
+        )
+        .await?;
+    }
+    run(
+        owner,
+        "remove_member",
+        Target::AdminBoard(BoardRef::Id(board)),
+        store.remove_member(&admin, board, AgentLookup::Id(reader_id), false),
+    )
+    .await?;
+    let page = store
+        .list_favorites(&reader.actor, true, Some(item), None)
+        .await?;
+    assert_eq!(page.items.len(), 0);
+    let before = store.inbox_head(owner).await?;
+    run(
+        owner,
+        "delete_item",
+        Target::Item(ItemRef::Id(item), None),
+        store.delete_item(&admin, item, false, false, Precondition::default()),
+    )
+    .await?;
+    assert_eq!(
+        store.inbox_head(reader_id).await?,
+        page.inbox_cursor,
+        "a hidden favorite delete must not advance the former member's inbox"
+    );
+    let events = store.inbox_after(owner, &before, 10).await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
+    let rows: i64 = Connection::open(dir.path().join("board.db"))?.query_row(
+        "SELECT count(*) FROM favorites WHERE item=?",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 0);
+    store.close().await?;
+    Ok(())
+}
+
+fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
+}
+
+fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> TestResult {
+    let before = std::fs::read(path)?;
+    refused_44_to_43(path, &runbook_46_to_45()?, guard, version)?;
+    assert!(
+        before == std::fs::read(path)?,
+        "downgrade fixture {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
+    downgrade_to_waits(source)?;
+    let projected = "active wait projections must match";
+    let expiry = "the upgrade must reproduce active wait expiry";
+    let original = Connection::open(source)?;
+    for (index, (setup, guard)) in [
+        ("UPDATE items SET card=json_remove(card,'$.wait_id')", projected),
+        ("UPDATE items SET data=json_remove(data,'$.waiting_questions')", projected),
+        ("UPDATE items SET data=json_set(data,'$.wait_id','other')", projected),
+        ("UPDATE items SET card=json_remove(card,'$.waiting_on')", projected),
+        ("UPDATE items SET data=json_remove(data,'$.waiting_by')", projected),
+        ("UPDATE items SET card=json_set(card,'$.waiting_question','other')", projected),
+        ("UPDATE items SET data=json_set(data,'$.waiting_since',0)", projected),
+        ("UPDATE items SET waiting_on=waiting_by", projected),
+        ("UPDATE items SET waiting_by=NULL", projected),
+        ("UPDATE items SET waiting_question=NULL", projected),
+        ("UPDATE items SET waiting_since=0", projected),
+        ("DELETE FROM item_waits WHERE target_expired=0", projected),
+        ("UPDATE item_waits SET target_expired=0 WHERE target_expired=1", expiry),
+        (
+            "INSERT INTO events(tag,at,board_id,item_id,actor_name,kind,data) \
+             SELECT tag,at+1,board_id,item_id,actor_name,kind,json_set(\
+             json_remove(data,'$.changes[0].target_expired','$.changes[0].from'),\
+             '$.changes[0].to.agent.id',json_extract(data,'$.changes[0].to.asker.id'),\
+             '$.changes[0].to.wait_id',(SELECT wait_id FROM item_waits WHERE target_expired=0 LIMIT 1)) \
+             FROM events WHERE json_extract(data,'$.changes[0].target_expired')=1",
+            expiry,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = source.with_extension(format!("active-{index}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        assert!(Connection::open(&path)?.execute(setup, [])? > 0);
+        assert_wait_refusal(&path, guard, 46)?;
+    }
+    Ok(())
+}
+
+fn check_wait_downgrade_guards(
+    source: &std::path::Path,
+    recipient: board_core::AgentId,
+    asker: board_core::AgentId,
+    member: board_core::AgentId,
+) -> TestResult {
+    use board_core::WaitClearKind::{Answered, Cleared, Commented, Duplicate, Forced, Replaced};
+    downgrade_to_waits(source)?;
+    let ended = "schema 45 must reproduce each ended wait";
+    let single = "items must have at most one wait";
+    let cases = [
+        (
+            "PRAGMA user_version=45",
+            "this step needs user_version 46",
+            45,
+        ),
+        (
+            "UPDATE item_waits SET state='active',agent_id=asker_id,\
+          item_id=(SELECT item_id FROM item_waits WHERE state='active') WHERE state='cleared'",
+            single,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET data=json_set(data,'$.questions',json((SELECT json_extract(data,'$.questions') \
+          FROM item_waits WHERE state='answered'))) WHERE state='active'",
+            "structured project waits must be absent",
+            46,
+        ),
+        (
+            "UPDATE item_waits SET state='forced' WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET state='withdrawn' WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET target_expired=1 WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET data=json_set(data,'$.clear_kind','commented') WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_set(data,'$.changes[0].clear_kind','withdrawn') \
+             WHERE item_id=(SELECT item_id FROM item_waits WHERE state='cleared') \
+             AND json_extract(data,'$.changes[0].clear_kind')='cleared'; \
+             DELETE FROM item_waits WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_remove(data,'$.changes[0].from.questions') \
+          WHERE json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_remove(data,'$.changes[0].answers') \
+          WHERE json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            ended,
+            46,
+        ),
+        (
+            "WITH RECURSIVE pages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pages WHERE n<500) \
+          INSERT INTO events(tag,at,actor_name,item_id,kind,data) SELECT 1,50,'fixture',item_id,\
+          'item_updated','{}' FROM pages CROSS JOIN item_waits WHERE state='cleared'",
+            ended,
+            46,
+        ),
+    ];
+    let original = Connection::open(source)?;
+    // Schema 45 must reproduce the Rust outcome for both the row and the event.
+    for (index, (recorded, actor)) in [
+        (Cleared, Some(recipient)),
+        (Cleared, Some(asker)),
+        (Cleared, Some(member)),
+        (Cleared, None),
+        (Answered, Some(member)),
+        (Forced, Some(member)),
+        (Duplicate, Some(member)),
+        (Commented, Some(member)),
+        (Replaced, Some(member)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = board_store::effective_wait_clear_kind(
+            Some(recorded),
+            actor,
+            recipient,
+            Some(asker),
+            None,
+        );
+        let state = if recorded == Answered {
+            "answered"
+        } else {
+            "cleared"
+        };
+        for event in [false, true] {
+            let path = source.with_extension(format!("kind-{index}-{event}.db"));
+            original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+            let copy = Connection::open(&path)?;
+            let actor = actor.map(|id| id.to_string());
+            let rows = copy.execute(
+                "UPDATE item_waits SET ended_by=CASE WHEN ?1 THEN ended_by ELSE ?2 END,\
+                 data=json_set(data,'$.clear_kind',?3) WHERE state=?4",
+                params![event, actor, recorded.as_str(), state],
+            )?;
+            let events = copy.execute(
+                "UPDATE events SET actor=CASE WHEN ?1 THEN ?2 ELSE actor END,\
+                 data=json_set(data,'$.changes[0].clear_kind',?3) \
+                 WHERE json_extract(data,'$.changes[0].clear_kind')=?4",
+                params![event, actor, recorded.as_str(), state],
+            )?;
+            assert_eq!((rows, events), (1, 1));
+            drop(copy);
+            if matches!(kind, Cleared | Commented | Duplicate | Answered) {
+                run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+            } else {
+                assert_wait_refusal(&path, ended, 46)?;
+            }
+        }
+    }
+    for (newer, older) in [
+        ("active", "cleared"),
+        ("answered", "cleared"),
+        ("answered", "forced"),
+        ("answered", "withdrawn"),
+    ] {
+        let path = source.with_extension(format!("{newer}-{older}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        let changed = Connection::open(&path)?.execute(
+            "UPDATE item_waits SET item_id=(SELECT item_id FROM item_waits WHERE state=?1),\
+             ended_seq=0,state=?2,data=json_set(data,'$.clear_kind',?2) WHERE state='cleared'",
+            [newer, older],
+        )?;
+        assert_eq!(changed, 1);
+        assert_wait_refusal(&path, single, 46)?;
+    }
+    for (index, (setup, guard, version)) in cases.into_iter().enumerate() {
+        let path = source.with_extension(format!("{index}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        Connection::open(&path)?.execute_batch(setup)?;
+        assert_wait_refusal(&path, guard, version)?;
+    }
+    Ok(())
+}
+
+fn fixture_at_v45(path: &std::path::Path) -> TestResult {
+    downgrade_to_waits(path)?;
+    run_in_sqlite3_shell(path, &runbook_46_to_45()?)
+}
+
+fn fixture_at_v44(path: &std::path::Path) -> TestResult {
+    fixture_at_v45(path)?;
+    let connection = Connection::open(path)?;
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM events WHERE client_session IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0, "historical fixture contains client_session data");
+    connection.execute_batch(
+        "BEGIN; ALTER TABLE events DROP COLUMN client_session; PRAGMA user_version=44; COMMIT;",
+    )?;
+    Ok(())
+}
+
+fn fixture_at_v43(path: &std::path::Path) -> TestResult {
+    fixture_at_v44(path)?;
+    let connection = Connection::open(path)?;
+    for table in ["wiki_revisions", "wiki_pages", "wiki_vault_usage"] {
+        let count: i64 =
+            connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0, "historical fixture contains {table} data");
+    }
+    connection.execute_batch(
+        "BEGIN; DROP TABLE wiki_revisions; DROP TABLE wiki_pages;
+         DROP TABLE wiki_vault_usage; PRAGMA user_version=43; COMMIT;",
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-upgrade")?,
+                name: "Wiki upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let head = store.head().await?;
+    store.close().await?;
+    fixture_at_v45(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
+    let downgrade = runbook_44_to_43()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 43);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(upgraded.get_board(board.id).await?.value.board, board);
+    let created = upgraded
+        .create_wiki_page(
+            &ctx,
+            board.id,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            board_core::WikiLimits::default(),
+        )
+        .await?;
+    assert_eq!(created.value.revision, 1);
+    upgraded.close().await?;
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        SCHEMA_VERSION
+    );
+    assert!(
+        directory
+            .path()
+            .join("wiki-upgrade.db.pre-44.bak")
+            .is_file()
+    );
+    Ok(())
+}
+
+fn runbook_45_to_44() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 45 → 44: remove the events.client_session column.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_session_v44_upgrade_preserves_store_and_records_session() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("client-session-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let ctx = WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(1),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("session-upgrade")?,
+                name: "Session upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let task = store
+        .create_item(
+            &ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                kind: ItemKind::Task,
+                board: board.id,
+                title: ItemTitle::parse("Before upgrade")?,
+                description: Description::empty(),
+                status: None,
+                position: board_core::input::Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                project: None,
+                parent: None,
+                key: None,
+                pull_requests: Vec::new(),
+                dependencies: Vec::new(),
+                fields: board_core::ItemFields::default(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let head = store.head().await?;
+    store.close().await?;
+
+    fixture_at_v45(&path)?;
+    let downgrade = runbook_45_to_44()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 45", 44)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 44);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+
+    let before_history = upgraded.item_history(task.id, PageRequest::first()).await?;
+    assert_ne!(before_history.items.len(), 0);
+    assert!(
+        before_history
+            .items
+            .iter()
+            .all(|event| event.client_session.is_none())
+    );
+
+    let session_ctx = WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(2),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: Some("ses_upgrade_45".into()),
+    };
+    let comment_written = upgraded
+        .add_comment(
+            &session_ctx,
+            task.id,
+            CommentBody::parse("after upgrade")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        comment_written.value.comment.client_session.as_deref(),
+        Some("ses_upgrade_45")
+    );
+    assert!(
+        comment_written
+            .events
+            .iter()
+            .all(|event| event.client_session.as_deref() == Some("ses_upgrade_45"))
+    );
+
+    // A token-shaped client_session is rejected by WriteCtx::stored_client_session.
+    let token_ctx = WriteCtx {
+        actor,
+        now: Timestamp(3),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: Some(format!("bat_{}", "a".repeat(52))),
+    };
+    let token_written = upgraded
+        .add_comment(
+            &token_ctx,
+            task.id,
+            CommentBody::parse("token session filtered")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(token_written.value.comment.client_session, None);
+    assert!(
+        token_written
+            .events
+            .iter()
+            .all(|event| event.client_session.is_none())
+    );
+
+    let after_comments = upgraded
+        .list_comments(task.id, PageRequest::first())
+        .await?;
+    assert_eq!(
+        after_comments.items[0].client_session.as_deref(),
+        Some("ses_upgrade_45")
+    );
+    assert_eq!(after_comments.items[1].client_session, None);
+
+    let after_history = upgraded.item_history(task.id, PageRequest::first()).await?;
+    assert!(
+        after_history
+            .items
+            .iter()
+            .any(|event| event.client_session.as_deref() == Some("ses_upgrade_45"))
+    );
+    upgraded.close().await?;
+
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        SCHEMA_VERSION
+    );
+    assert!(
+        directory
+            .path()
+            .join("client-session-upgrade.db.pre-45.bak")
+            .is_file()
+    );
+    fixture_at_v45(&path)?;
+    refused_44_to_43(&path, &downgrade, "client_session data must be absent", 45)?;
+    Ok(())
+}
+
+fn runbook_44_to_43() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 44 → 43: remove the empty wiki tables.")
+}
+
+fn refused_44_to_43(
+    path: &std::path::Path,
+    step: &str,
+    constraint: &str,
+    version: i64,
+) -> TestResult {
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "expected {constraint}: {error}"
+        );
+        let connection = Connection::open(path)?;
+        assert_eq!(
+            connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            version
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-downgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let mut ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-downgrade")?,
+                name: "Wiki downgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board
+        .id;
+    let limits = board_core::WikiLimits::default();
+    let page = store
+        .create_wiki_page(
+            &ctx,
+            board,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            limits,
+        )
+        .await?
+        .value;
+    ctx.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("wiki-downgrade-edit")?,
+        method: "wiki.update".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([23; 32]),
+    });
+    store
+        .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
+        .await?;
+    store.close().await?;
+    fixture_at_v45(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
+
+    let step = runbook_44_to_43()?;
+    let connection = Connection::open(&path)?;
+    let counts = || {
+        connection.query_row(
+            "SELECT (SELECT count(*) FROM wiki_pages),
+                (SELECT count(*) FROM wiki_revisions),
+                (SELECT count(*) FROM wiki_vault_usage),
+                (SELECT count(*) FROM events WHERE kind GLOB 'wiki_*'),
+                (SELECT count(*) FROM idempotency WHERE method GLOB 'wiki.*')",
+            [],
+            |row| {
+                Ok([
+                    row.get::<_, i64>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+    };
+    refused_44_to_43(&path, &step, "wiki data must be absent", 44)?;
+    assert_eq!(counts()?, [1, 1, 1, 2, 1]);
+    connection.execute_batch(
+        "DELETE FROM wiki_revisions; DELETE FROM wiki_pages; DELETE FROM wiki_vault_usage;",
+    )?;
+    refused_44_to_43(&path, &step, "wiki events must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 2, 1]);
+    connection.execute("DELETE FROM events WHERE kind GLOB 'wiki_*'", [])?;
+    refused_44_to_43(&path, &step, "wiki retry results must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 0, 1]);
+    Ok(())
+}
+
+/// The 43 → 42 step (delivery lanes), which runs before 42 → 41.
+fn runbook_43_to_42() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 43 → 42: release digest rows and remove the delivery lane.")
+}
+
+/// Runs the 43 → 42 step as the operator's `sqlite3` shell does and checks
+/// that its guard refuses it with the named constraint.
+fn refused_43_to_42(
+    path: &std::path::Path,
+    constraint: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let step = runbook_43_to_42()?;
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "constraint={constraint}: matched=false"
+        );
+    }
+    Ok(())
+}
+
+/// The 41 → 40 step (the waiting order index), which runs before 40 → 39.
+fn runbook_41_to_40() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 41 → 40: drop the 0041 waiting order index.")
+}
+
 /// The 42 → 41 step, which runs before 41 → 40.
 fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 42 → 41: only version-41 inbox kinds; set the version back.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_plain_channels_remain_readable() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-channel.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let mut ctx = WriteCtx {
+        actor,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let sent = store
+        .send_message(
+            &ctx,
+            board_store::SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: board_core::MessageBody::parse("stored message")?,
+                reference: Some(board_core::MessageRef {
+                    channel: Some("chn_123".into()),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let [id] = sent.value.ids.as_slice() else {
+        return Err("expected one sent message".into());
+    };
+    store.close().await?;
+
+    let channel = "chn_\0\nbad";
+    let json = serde_json::to_string(channel)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE messages SET data=json_set(data,'$.ref.channel',json(?1)) WHERE id=?2",
+                params![json, id.to_string()],
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE inbox_events SET data=json_set(data,'$.data.message.ref.channel',json(?1)) \
+                 WHERE recipient=?2 AND kind='message_received'",
+                params![json, agent.to_string()],
+            )?,
+            1
+        );
+    }
+
+    let store = SqliteStore::open(&path)?;
+    let page = store
+        .list_inbox(
+            agent,
+            board_store::InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    let [listed] = page.items.as_slice() else {
+        return Err("expected one listed message".into());
+    };
+    let has_legacy_channel = |reference: Option<&board_core::MessageRef>| {
+        reference.and_then(|reference| reference.channel.as_deref()) == Some(channel)
+    };
+    assert!(listed.id == *id && has_legacy_channel(listed.reference.as_ref()));
+
+    ctx.now = Timestamp(11);
+    let read = store.read_messages(&ctx, vec![*id]).await?;
+    let [message] = read.value.as_slice() else {
+        return Err("expected one read message".into());
+    };
+    assert!(message.id == *id && has_legacy_channel(message.reference.as_ref()));
+
+    let replay = store
+        .inbox_after(agent, &Cursor::start(store.store_id()), 10)
+        .await?;
+    assert!(replay.iter().any(|event| matches!(
+        &event.body,
+        board_core::InboxEventBody::MessageReceived { message }
+            if message.id == *id && has_legacy_channel(message.reference.as_ref())
+    )));
+    store.close().await?;
+    Ok(())
 }
 
 /// Version 41 to 42 changes only the version, and keeps the data, the store
@@ -12118,6 +16886,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_store::SendMessage {
                 recipients: vec![agent],
@@ -12133,6 +16902,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     let kept = store.inbox_after(agent, &start, 10).await?;
     assert_eq!(kept.len(), 1);
     store.close().await?;
+    fixture_at_v43(&path)?;
     let connection = Connection::open(&path)?;
     let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
         Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -12152,10 +16922,9 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
             Err(error) => Ok(error.to_string()),
         }
     };
-    assert_eq!(user_version(&path)?, 42);
+    assert_eq!(user_version(&path)?, 43);
     // The guard refuses a database above version 42: its newer downgrade
     // steps run first.
-    connection.execute_batch("PRAGMA user_version=43;")?;
     let refused = refusal(&connection)?;
     assert!(refused.contains(version_refusal), "{refused}");
     assert!(!refused.contains(kind_refusal), "{refused}");
@@ -12173,6 +16942,8 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     assert!(refused.contains(version_refusal), "{refused}");
     drop(connection);
     assert_eq!(user_version(&path)?, 43, "the refused step changed nothing");
+    run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+    assert_eq!(user_version(&path)?, 42);
     // The step refuses a store at 42 that has an extra schema object.
     let extra = dir.path().join("extra-42.db");
     Connection::open(&path)?.execute(
@@ -12180,7 +16951,6 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
         [extra.to_str().ok_or("a temporary path that is not UTF-8")?],
     )?;
     let extra_connection = Connection::open(&extra)?;
-    extra_connection.pragma_update(None, "user_version", 42)?;
     extra_connection.execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
     refusal(&extra_connection)?;
     drop(extra_connection);
@@ -12286,12 +17056,13 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     Ok(())
 }
 
-/// The 38 → 37 downgrade runs only before any comment-history data exists:
-/// a schema-37 binary cannot read the new event kinds or keyed methods. The
-/// guard refuses a store with an edited comment and leaves it at schema 38;
-/// a store without such data steps down and upgrades again.
+/// Schema 37 cannot read the new comment history.
+/// Each guard clause can stop the downgrade on its own.
+/// A store that passes the guard can downgrade to 37 and upgrade again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
+    const COMPACTION_REFUSAL: &str =
+        "CHECK constraint failed: Compaction is not complete. Finish it and retry.";
     // The comment-history data in each store: none, an edited comment, a reaction on
     // the description, or a reaction that was removed again (only its
     // events stay).
@@ -12312,6 +17083,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
             now: Timestamp(10),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let board = store
             .create_board(&ctx, board_input("downgrade-guard")?)
@@ -12355,8 +17127,12 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
                 .await?;
         }
         store.close().await?;
-        // The runbook steps down newest first: 40 → 39, then 39 → 38 (due
-        // dates), before 38 → 37.
+        // The runbook steps down newest first: 43 → 42, 42 → 41, 41 → 40,
+        // 40 → 39, then 39 → 38 (due dates), before 38 → 37.
+        fixture_at_v43(&path)?;
+        run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
+        Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
+        Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
         Connection::open(&path)?.execute_batch(&runbook_40_to_39()?)?;
         Connection::open(&path)?.execute_batch(&runbook_39_to_38()?)?;
         Ok::<_, Box<dyn std::error::Error>>((dir, path))
@@ -12369,9 +17145,27 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
     let (_edited_dir, edited) = comment_store("edited.db", Data::Edit).await?;
     {
         let connection = Connection::open(&edited)?;
+        connection.execute_batch(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');",
+        )?;
+        let refused = connection
+            .execute_batch(&sql)
+            .expect_err("the step must refuse");
+        assert!(refused.to_string().contains(COMPACTION_REFUSAL));
+    }
+    {
+        let connection = Connection::open(&edited)?;
+        assert_eq!(
+            connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
+            1
+        );
+        let refused = connection
+            .execute_batch(&sql)
+            .expect_err("the step must refuse");
         assert!(
-            connection.execute_batch(&sql).is_err(),
-            "the guard refuses a store with an edited comment"
+            refused
+                .to_string()
+                .contains("CHECK constraint failed: safe=1")
         );
     }
     assert_eq!(version(&edited)?, 38);
@@ -12379,6 +17173,28 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         Connection::open(&edited)?
             .query_row("SELECT revision FROM comments", [], |row| row.get(0))?;
     assert_eq!(revision, 1, "the refused step kept the 0038 columns");
+
+    // The step refuses such a store also with check constraints off.
+    let (_unchecked_dir, unchecked) = comment_store("unchecked.db", Data::Edit).await?;
+    {
+        let connection = Connection::open(&unchecked)?;
+        connection.pragma_update(None, "ignore_check_constraints", true)?;
+        assert!(
+            connection.execute_batch(&sql).is_err(),
+            "the step refuses a store at 38 with an edited comment and check constraints off"
+        );
+    }
+    assert_eq!(version(&unchecked)?, 38);
+
+    // The step refuses a store at 38 that has an extra schema object.
+    let (_extra_dir, extra) = comment_store("extra.db", Data::None).await?;
+    Connection::open(&extra)?
+        .execute_batch("CREATE TABLE pragma_user_version (user_version INTEGER);")?;
+    assert!(
+        Connection::open(&extra)?.execute_batch(&sql).is_err(),
+        "the step refuses a store at 38 that has an extra schema object"
+    );
+    assert_eq!(version(&extra)?, 38);
 
     // Without comment-history data: it steps down, and the store upgrades again.
     // Reactions are the only comment-history data: refused too, with a reaction row
@@ -12395,8 +17211,62 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         assert_eq!(version(&path)?, 38);
     }
 
+    // Fail one guard clause at a time.
+    for (clause, change) in [
+        ("user_version", "PRAGMA user_version=39;"),
+        (
+            "redacted event",
+            "UPDATE events SET redacted=1 WHERE seq=(SELECT MAX(seq) FROM events);",
+        ),
+        (
+            "event kind",
+            "UPDATE events SET kind='comment_edited' WHERE seq=(SELECT MAX(seq) FROM events);",
+        ),
+        (
+            "idempotency method",
+            "INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
+             SELECT id,'guard-key','react','f','{}','c',1 FROM agents LIMIT 1;",
+        ),
+        ("comment revision", "UPDATE comments SET revision=1;"),
+        ("deleted comment", "UPDATE comments SET deleted_at=1;"),
+        (
+            "comment_reactions",
+            "INSERT INTO comment_reactions(item,comment_id,agent,name,at) \
+             SELECT items.id,NULL,agents.id,'eyes',1 FROM items, agents LIMIT 1;",
+        ),
+        (
+            "blob_erasures",
+            "INSERT INTO blob_erasures(key,at) VALUES('guard-key',1);",
+        ),
+    ] {
+        let (_dir, path) = comment_store("clause.db", Data::None).await?;
+        Connection::open(&path)?.execute_batch(change)?;
+        let before = version(&path)?;
+        assert!(
+            Connection::open(&path)?.execute_batch(&sql).is_err(),
+            "the {clause} clause alone refuses the step"
+        );
+        assert_eq!(version(&path)?, before, "{clause}: nothing changed");
+    }
+
     let (_plain_dir, plain) = comment_store("plain.db", Data::None).await?;
-    Connection::open(&plain)?.execute_batch(&sql)?;
+    let connection = Connection::open(&plain)?;
+    connection
+        .execute_batch("INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');")?;
+    let refused = match connection.execute_batch(&sql) {
+        Ok(()) => return Err("the step ran while compaction was pending".into()),
+        Err(error) => error.to_string(),
+    };
+    assert!(refused.contains(COMPACTION_REFUSAL), "{refused}");
+    drop(connection);
+    assert_eq!(version(&plain)?, 38);
+    let connection = Connection::open(&plain)?;
+    assert_eq!(
+        connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
+        1
+    );
+    connection.execute_batch(&sql)?;
+    drop(connection);
     assert_eq!(version(&plain)?, 37);
     let reopened = SqliteStore::open(&plain)?;
     assert_eq!(version(&plain)?, SCHEMA_VERSION);
@@ -12636,6 +17506,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
         now: Timestamp(now.load(Relaxed)),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "sweep-watcher", 31).await?,
@@ -12866,11 +17737,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
                         board_store::NewAttachment {
                             item: item.id,
                             comment: Some(comment.id),
-                            blob: board_core::BlobDigest {
-                                key: format!("sweep-{seed}-blob-{key}"),
-                                size: 4,
-                                sha256: board_core::Sha256Hex::parse(&"d".repeat(64))?,
-                            },
+                            blob: fixture_blob_digest(&format!("sweep-{seed}-blob-{key}"), 4)?,
                             name: board_core::AttachmentName::sanitize(&format!(
                                 "{}.txt",
                                 markers.text(doomed)
@@ -13440,6 +18307,7 @@ async fn every_delete_kind_records_the_vacuum_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("marker")?)
@@ -13523,6 +18391,7 @@ async fn the_idle_compaction_runs_at_most_once_per_interval() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("interval")?)
@@ -13609,6 +18478,7 @@ async fn a_compaction_on_low_disk_skips_and_keeps_the_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("low-disk")?)
@@ -13811,6 +18681,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let admin = WriteCtx {
         actor: test_actor(&store).await?,
@@ -13940,11 +18811,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
                     board_store::NewAttachment {
                         item,
                         comment: Some(comment),
-                        blob: board_core::BlobDigest {
-                            key: format!("rowid-blob-{n}-{k}"),
-                            size: 4,
-                            sha256: board_core::Sha256Hex::parse(&"e".repeat(64))?,
-                        },
+                        blob: fixture_blob_digest(&format!("rowid-blob-{n}-{k}"), 4)?,
                         name: board_core::AttachmentName::sanitize(&format!("f{n}{k}.txt")),
                         content_type: board_core::ContentType::parse("text/plain")?,
                         quota_bytes: u64::MAX,
@@ -14090,6 +18957,7 @@ async fn a_compaction_needs_twice_the_database_free() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("headroom")?)
@@ -14167,6 +19035,7 @@ async fn no_compaction_starts_while_its_truncate_is_pending() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("pinned")?)
@@ -14240,6 +19109,7 @@ async fn the_truncate_after_the_marker_removal_does_not_stall_the_writer() -> Te
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("short-truncate")?)
@@ -14315,6 +19185,7 @@ async fn a_delete_is_pending_compaction_before_it_returns() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("pending-first")?)
@@ -14383,6 +19254,7 @@ async fn a_delete_during_a_pending_truncate_keeps_its_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("busy-compaction")?)
@@ -14516,6 +19388,7 @@ async fn a_failed_compaction_truncates_keeps_the_marker_and_backs_off() -> TestR
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("failed-vacuum")?)
@@ -14692,6 +19565,7 @@ async fn a_writer_compaction_over_its_budget_stops_and_backs_off() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("writer-budget")?)
@@ -15036,6 +19910,7 @@ async fn the_token_count_finds_stored_tokens_by_place_and_a_clean_store_has_none
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut input = board_input("count-clean")?;
     input.description = "a board with no token".into();
@@ -15365,6 +20240,7 @@ async fn the_token_count_makes_no_sidecar_file_and_counts_a_copy_twice() -> Test
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .create_item(
@@ -15505,5 +20381,2800 @@ async fn the_token_count_refuses_a_wal_copy_and_a_file_that_is_not_a_board_datab
         Some("refused: the database copy is not a regular file"),
         "a named pipe"
     );
+    Ok(())
+}
+
+/// The erase syncs the WAL file that SQLite writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wal_sync_covers_the_wal_file_that_sqlite_writes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real");
+    let links = dir.path().join("links");
+    std::fs::create_dir(&real)?;
+    std::fs::create_dir(&links)?;
+    std::fs::File::create(real.join("board.db"))?;
+    let link = links.join("board.db");
+    std::os::unix::fs::symlink(real.join("board.db"), &link)?;
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&link)).await??);
+    board_store::conformance::attachment_usage_contract(Arc::clone(&store)).await?;
+    assert!(
+        real.join("board.db-wal").exists(),
+        "SQLite writes its WAL next to the resolved database file"
+    );
+    drop(store);
+    Ok(())
+}
+
+#[test]
+fn wal_path_keeps_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = board_store_sqlite::test_support::wal_path_of(b"/tmp/d\xff/board.db");
+    assert_eq!(path.as_os_str().as_bytes(), b"/tmp/d\xff/board.db-wal");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wal_sync_uses_os_path_bytes() -> TestResult {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join(OsStr::from_bytes(b"d\xff"));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("board.db");
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    board_store::conformance::attachment_usage_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listing_pending_blob_erasures_does_not_sync_the_wal() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+    let key = "pending-key".to_owned();
+    store.record_blob_erasure(key.clone()).await?;
+    board_store_sqlite::test_support::fail_wal_sync(&store, true);
+    assert_eq!(store.pending_blob_erasures().await?, vec![key]);
+    assert!(matches!(
+        store.checked_blob_erasures().await,
+        Err(StoreError::Unavailable(message)) if message == "the erasure records are not on disk yet"
+    ));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> TestResult {
+    const EXPECTED_REFUSAL: &str = "the stored wait text cannot be used again";
+    let refused_text = format!("bat_{}", "a".repeat(52));
+    assert!(
+        board_core::holds_token(&refused_text),
+        "replayed_answer_wait: fixture has the refused shape"
+    );
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("answer-replay.db");
+    let store = SqliteStore::open(&path)?;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let asker_agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("answer-replay-asker")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([31; 32]),
+        )
+        .await?
+        .value;
+    let target_agent = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("answer-replay-target")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([32; 32]),
+        )
+        .await?
+        .value;
+    let target_id = target_agent.id;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker_agent),
+            token_digest: TokenDigest::new([31; 32]),
+        },
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target_agent),
+            token_digest: TokenDigest::new([32; 32]),
+        },
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("answer-replay")?,
+                name: "Answer replay".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+
+    let new_task = |title: &str| -> Result<NewItem, Box<dyn std::error::Error>> {
+        Ok(NewItem {
+            estimate: None,
+            due: None,
+            creator_level: None,
+            board: board.id,
+            kind: ItemKind::Task,
+            title: ItemTitle::parse(title)?,
+            description: Description::empty(),
+            status: None,
+            position: Position::Bottom,
+            owner: None,
+            subscribers: Vec::new(),
+            priority: Priority::None,
+            labels: Vec::new(),
+            create_missing: false,
+            links: Vec::new(),
+            fields: board_core::ItemFields::new(),
+            pull_requests: Vec::new(),
+            key: None,
+            project: None,
+            parent: None,
+            dependencies: Vec::new(),
+        })
+    };
+    let clean_task = store
+        .create_item(&asker_ctx, new_task("Clean answer replay")?, None)
+        .await?
+        .value
+        .item;
+    let active_task = store
+        .create_item(&asker_ctx, new_task("Active answer replay")?, None)
+        .await?
+        .value
+        .item;
+    let (questions, rendered) =
+        board_core::render_wait_questions(vec![board_core::WaitQuestion {
+            id: "choice".to_owned(),
+            header: "Choice".to_owned(),
+            question: "Pick one option".to_owned(),
+            options: vec![board_core::WaitOption {
+                label: "Safe option".to_owned(),
+                description: None,
+            }],
+            multi_select: false,
+            recommended: None,
+            context: None,
+        }])?;
+    let clean_wait = store
+        .set_waiting(
+            &asker_ctx,
+            clean_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: rendered.clone(),
+                questions: Some(questions.clone()),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    let clean_key = board_core::IdempotencyKey::parse("answer-replay-clean")?;
+    let clean_fp = board_core::Fingerprint::from_bytes([61; 32]);
+    let clean_ctx = WriteCtx {
+        actor: target_ctx.actor.clone(),
+        now: Timestamp(20),
+        idempotency: Some(Idempotency {
+            key: clean_key.clone(),
+            method: "answer_wait".into(),
+            fingerprint: clean_fp.clone(),
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let clean_answer = board_core::AnswerWait {
+        wait: clean_wait,
+        answers: vec![board_core::WaitAnswer {
+            question_id: "choice".to_owned(),
+            selected: vec![0],
+            freeform: None,
+        }],
+    };
+    let clean_written = store
+        .answer_wait(
+            &clean_ctx,
+            clean_task.id,
+            clean_answer.clone(),
+            Precondition::default(),
+        )
+        .await?;
+    let active_wait = store
+        .set_waiting(
+            &asker_ctx,
+            active_task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: rendered,
+                questions: Some(questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store.close().await?;
+
+    let connection = Connection::open(&path)?;
+    let (clean_result, clean_cursor, clean_inbox_cursor): (String, String, Option<String>) =
+        connection.query_row(
+            "SELECT result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=?",
+            params![target_id.to_string(), clean_key.as_str()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    let base_answered: board_store::WaitAnswered = serde_json::from_str(&clean_result)?;
+    let rows = [
+        ("label", 62_u8),
+        ("body", 63),
+        ("freeform", 64),
+        ("author-name", 65),
+        ("card-title", 66),
+        ("card-key", 67),
+        ("card-owner-name", 68),
+    ];
+    for (what, fp_byte) in rows {
+        let mut mutated = base_answered.clone();
+        match what {
+            "label" => {
+                let group = mutated
+                    .comment
+                    .structured
+                    .as_mut()
+                    .ok_or("label: missing structured")?;
+                group.answers[0].selected[0].label = format!("option {refused_text}");
+            }
+            "body" => {
+                mutated.comment.body = CommentBody::parse(&format!("body {refused_text}"))?;
+            }
+            "freeform" => {
+                let group = mutated
+                    .comment
+                    .structured
+                    .as_mut()
+                    .ok_or("freeform: missing structured")?;
+                group.answers[0].freeform = Some(format!("note {refused_text}"));
+            }
+            "author-name" => {
+                mutated.comment.author.name = AgentName::parse(&refused_text)?;
+            }
+            "card-title" => {
+                mutated.item.title = ItemTitle::parse(&format!("title {refused_text}"))?;
+            }
+            "card-key" => {
+                mutated.item.key = Some(ItemKey::parse(&refused_text)?);
+            }
+            "card-owner-name" => {
+                mutated.item.owner = Some(AgentRef {
+                    name: AgentName::parse(&refused_text)?,
+                    ..mutated.comment.author.clone()
+                });
+            }
+            _ => return Err(format!("unexpected row {what}").into()),
+        }
+        let key = format!("answer-replay-{what}");
+        let fp = board_core::Fingerprint::from_bytes([fp_byte; 32]);
+        connection.execute(
+            "INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,\
+             inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",
+            params![
+                target_id.to_string(),
+                key,
+                "answer_wait",
+                fp.to_string(),
+                serde_json::to_string(&mutated)?,
+                &clean_cursor,
+                20_i64,
+                &clean_inbox_cursor,
+            ],
+        )?;
+    }
+    drop(connection);
+
+    let reopened = SqliteStore::open(&path)?;
+    let clean_lookup = reopened
+        .lookup_idempotency(
+            target_id,
+            &clean_key,
+            "answer_wait",
+            &clean_fp,
+            Timestamp(30),
+        )
+        .await?
+        .ok_or("clean lookup: missing stored result")?;
+    let clean_decoded: board_store::WaitAnswered = serde_json::from_value(clean_lookup.value)?;
+    assert_eq!(
+        clean_decoded.comment, clean_written.value.comment,
+        "clean lookup: comment mismatch"
+    );
+    let clean_replay = reopened
+        .answer_wait(
+            &clean_ctx,
+            clean_task.id,
+            clean_answer,
+            Precondition::default(),
+        )
+        .await?;
+    assert!(
+        clean_replay.replayed,
+        "clean writer replay: expected replayed"
+    );
+    assert_eq!(
+        clean_replay.value.comment, clean_written.value.comment,
+        "clean writer replay: comment mismatch"
+    );
+
+    for (what, fp_byte) in rows {
+        let key = board_core::IdempotencyKey::parse(&format!("answer-replay-{what}"))?;
+        let fp = board_core::Fingerprint::from_bytes([fp_byte; 32]);
+        let before_head = reopened.head().await?;
+        let before_card = reopened.get_item(active_task.id).await?.value.card;
+
+        match reopened
+            .lookup_idempotency(target_id, &key, "answer_wait", &fp, Timestamp(30))
+            .await
+        {
+            Err(StoreError::Invalid(message)) => {
+                assert!(
+                    !message.contains(&refused_text),
+                    "{what} lookup: echoed stored text"
+                );
+                assert_eq!(
+                    message, EXPECTED_REFUSAL,
+                    "{what} lookup: unexpected refusal text"
+                );
+            }
+            Ok(_) => return Err(format!("{what} lookup: accepted refused stored result").into()),
+            Err(error) => return Err(format!("{what} lookup: unexpected error: {error}").into()),
+        }
+
+        let replay_ctx = WriteCtx {
+            actor: target_ctx.actor.clone(),
+            now: Timestamp(30),
+            idempotency: Some(Idempotency {
+                key,
+                method: "answer_wait".into(),
+                fingerprint: fp,
+            }),
+            surface: None,
+            client_session: None,
+        };
+        match reopened
+            .answer_wait(
+                &replay_ctx,
+                active_task.id,
+                board_core::AnswerWait {
+                    wait: active_wait,
+                    answers: vec![board_core::WaitAnswer {
+                        question_id: "choice".to_owned(),
+                        selected: vec![0],
+                        freeform: None,
+                    }],
+                },
+                Precondition::default(),
+            )
+            .await
+        {
+            Err(StoreError::Invalid(message)) => {
+                assert!(
+                    !message.contains(&refused_text),
+                    "{what} writer replay: echoed stored text"
+                );
+                assert_eq!(
+                    message, EXPECTED_REFUSAL,
+                    "{what} writer replay: unexpected refusal text"
+                );
+            }
+            Ok(_) => {
+                return Err(format!("{what} writer replay: accepted refused stored result").into());
+            }
+            Err(error) => {
+                return Err(format!("{what} writer replay: unexpected error: {error}").into());
+            }
+        }
+        assert_eq!(
+            reopened.head().await?,
+            before_head,
+            "{what} writer replay: changed store head"
+        );
+        assert_eq!(
+            reopened.get_item(active_task.id).await?.value.card,
+            before_card,
+            "{what} writer replay: changed active task"
+        );
+    }
+    Ok(())
+}
+
+/// Polls a future once. A write puts its job in the writer queue on that
+/// first poll; `unconstrained` keeps the task budget from ending the poll
+/// early.
+async fn poll_once<F: std::future::Future + ?Sized>(mut future: std::pin::Pin<&mut F>) {
+    tokio::task::unconstrained(std::future::poll_fn(move |cx| {
+        let _ = future.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    }))
+    .await;
+}
+
+/// Writes queue behind a held writer while the writer clock is before a
+/// delegate expiry. The clock then passes the expiry, and the writer runs
+/// them: credential, admin, member and parent checks use the writer clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
+    use board_core::{AgentLookup, AgentPatch, BoardRole, ConflictReason};
+    use std::future::Future;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Mutex, mpsc};
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(
+        &dir.path().join("writer-clock-expiry.db"),
+    )?);
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let reader = Arc::clone(&clock);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(reader.load(Ordering::SeqCst))),
+    );
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(10_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let mut ctxs = Vec::new();
+    for (name, ttl, byte) in [
+        ("clock-owner", None, 91),
+        ("clock-member", None, 92),
+        ("clock-backup", Some(60), 93),
+    ] {
+        let digest = TokenDigest::new([byte; 32]);
+        let new = NewAgent {
+            name: AgentName::parse(name)?,
+            parent: None,
+            ttl_secs: ttl,
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+        };
+        let agent = store.register_agent(&local, new, digest).await?.value;
+        ctxs.push((
+            agent.id,
+            WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: AgentRef::from(&agent),
+                    token_digest: digest,
+                },
+                ..local.clone()
+            },
+        ));
+    }
+    let [
+        (owner, owner_ctx),
+        (member, member_ctx),
+        (backup, backup_ctx),
+    ] = <[_; 3]>::try_from(ctxs).map_err(|_| "three agents")?;
+    let board = |slug: &str| -> TestResult<NewBoard> {
+        Ok(NewBoard {
+            slug: BoardSlug::parse(slug)?,
+            name: slug.into(),
+            description: String::new(),
+            instructions: board_core::Instructions::empty(),
+            task_statuses: None,
+            project_statuses: None,
+        })
+    };
+    let shared = store
+        .create_board(&owner_ctx, board("clock-shared")?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .add_member(
+            &owner_ctx,
+            shared,
+            AgentLookup::Id(backup),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    let handoff = store
+        .create_board(&backup_ctx, board("clock-handoff")?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member_ctx, handoff).await?;
+    let third = store
+        .create_board(&owner_ctx, board("clock-third")?)
+        .await?
+        .value
+        .board
+        .id;
+
+    // The next commit holds the writer thread until the test releases it.
+    let (entered, held) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered, released))));
+    {
+        let gate = Arc::clone(&gate);
+        test_support::set_commit_probe(
+            &store,
+            Some(Arc::new(move |_, _| {
+                let taken = gate.lock().ok().and_then(|mut slot| slot.take());
+                if let Some((entered, released)) = taken {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                }
+            })),
+        );
+    }
+    let holder = {
+        let (store, ctx) = (Arc::clone(&store), owner_ctx.clone());
+        tokio::spawn(async move {
+            store
+                .update_agent(
+                    &ctx,
+                    owner,
+                    AgentPatch {
+                        display_name: Some(Some("holds the writer".into())),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || held.recv()).await??;
+    let before = store.head().await?;
+    let child = NewAgent {
+        name: AgentName::parse("clock-child")?,
+        parent: Some(AgentLookup::Id(backup)),
+        ttl_secs: Some(60),
+        kind: AgentKind::Agent,
+        display_name: None,
+        harness: None,
+        harness_ref: None,
+        delivery_channels: Vec::new(),
+    };
+    let (late, demoted, removed, added, registered) = {
+        let queued = async {
+            tokio::join!(
+                store.update_agent(
+                    &backup_ctx,
+                    backup,
+                    AgentPatch {
+                        display_name: Some(Some("too late".into())),
+                        ..Default::default()
+                    },
+                ),
+                store.set_member_role(
+                    &owner_ctx,
+                    shared,
+                    AgentLookup::Id(owner),
+                    BoardRole::Member,
+                ),
+                store.remove_member(&local, handoff, AgentLookup::Id(backup), false),
+                store.add_member(&owner_ctx, third, AgentLookup::Id(backup), None),
+                store.register_agent(&local, child, TokenDigest::new([94; 32])),
+            )
+        };
+        let mut queued = std::pin::pin!(queued);
+        // One poll sends each write to the writer queue, at writer clock
+        // 10 000.
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The backup expires at 70 000. The request times stay at 10 000.
+        clock.store(80_000, Ordering::SeqCst);
+        release.send(())?;
+        holder.await??;
+        queued.await
+    };
+    test_support::set_commit_probe(&store, None);
+    assert!(matches!(late, Err(StoreError::Unauthorized)), "{late:?}");
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == shared),
+        "{demoted:?}"
+    );
+    assert!(
+        matches!(&removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "{removed:?}"
+    );
+    assert!(matches!(added, Err(StoreError::Invalid(_))), "{added:?}");
+    assert!(
+        matches!(registered, Err(StoreError::Invalid(_))),
+        "{registered:?}"
+    );
+    assert_eq!(
+        store.head().await?,
+        before,
+        "refused writes append no event"
+    );
+
+    let swept = store
+        .expire_agents(
+            &WriteCtx {
+                now: Timestamp(80_000),
+                ..local
+            },
+            10,
+        )
+        .await?;
+    assert!(swept.value.contains(&backup));
+    let roles = store
+        .list_members(handoff, PageRequest::first())
+        .await?
+        .items
+        .iter()
+        .map(|row| (row.agent.id, row.role))
+        .collect::<Vec<_>>();
+    assert_eq!(roles, vec![(member, BoardRole::Admin)]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_pick_check_uses_writer_clock() -> TestResult {
+    const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("writer-clock.db");
+    let store = SqliteStore::open(&path)?;
+    let clock_now = Arc::new(std::sync::atomic::AtomicI64::new(10_000));
+    let clock_reader = Arc::clone(&clock_now);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(clock_reader.load(std::sync::atomic::Ordering::SeqCst))),
+    );
+
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(10_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let asker = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("clock-wait-asker")?,
+                parent: None,
+                ttl_secs: None,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([41; 32]),
+        )
+        .await?
+        .value;
+    let target = store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse("clock-wait-target")?,
+                parent: None,
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([42; 32]),
+        )
+        .await?
+        .value;
+    let target_id = target.id;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([41; 32]),
+        },
+        now: Timestamp(20_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([42; 32]),
+        },
+        now: Timestamp(20_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("writer-clock")?,
+                name: "Writer clock".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let task = store
+        .create_item(
+            &asker_ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                board: board.id,
+                kind: ItemKind::Task,
+                title: ItemTitle::parse("Writer clock wait check")?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                fields: board_core::ItemFields::new(),
+                pull_requests: Vec::new(),
+                key: None,
+                project: None,
+                parent: None,
+                dependencies: Vec::new(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+
+    // Writer clock before expiry (70_000): set_waiting and reactivate_wait both work.
+    clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let wait_id = store
+        .set_waiting(
+            &asker_ctx,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("Before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id;
+    store
+        .clear_waiting(&asker_ctx, task.id, wait_id, Precondition::default())
+        .await?;
+    let asker_mid = WriteCtx {
+        now: Timestamp(30_000),
+        ..asker_ctx.clone()
+    };
+    store
+        .reactivate_wait(&asker_mid, task.id, wait_id, Precondition::default())
+        .await?;
+    store
+        .clear_waiting(&asker_mid, task.id, wait_id, Precondition::default())
+        .await?;
+
+    // The writes are queued while the clock reads BEFORE the expiry; the clock
+    // moves AFTER the expiry while they wait; the writer starts them later and
+    // refuses both. A check that read the clock when the write was submitted
+    // would accept them. The steps follow each other without a pause: the
+    // commit probe says the writer is held, and the first poll of a write
+    // puts its job in the queue.
+    clock_now.store(50_000, std::sync::atomic::Ordering::SeqCst);
+    let paused = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (paused, held) = (Arc::clone(&paused), Arc::clone(&held));
+        let armed = std::sync::atomic::AtomicBool::new(true);
+        test_support::set_commit_probe(
+            &store,
+            Some(Arc::new(move |_, _| {
+                // The first commit holds the writer until the test releases it.
+                if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    held.store(true, std::sync::atomic::Ordering::SeqCst);
+                    while paused.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                }
+            })),
+        );
+    }
+    let asker_before = WriteCtx {
+        now: Timestamp(40_000),
+        ..asker_ctx.clone()
+    };
+    let (held_write, set_refused, reactivate_refused) = {
+        let hold = store.add_comment(
+            &asker_ctx,
+            task.id,
+            CommentBody::parse("Holds the writer")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        );
+        let set = store.set_waiting(
+            &asker_before,
+            task.id,
+            board_core::SetWaiting {
+                agent: target_id,
+                question: board_core::WaitingQuestion::parse("After writer clock?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        );
+        let reactivate =
+            store.reactivate_wait(&asker_before, task.id, wait_id, Precondition::default());
+        tokio::pin!(hold, set, reactivate);
+        poll_once(hold.as_mut()).await;
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !held.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| "the writer did not reach the commit probe")?;
+        poll_once(set.as_mut()).await;
+        poll_once(reactivate.as_mut()).await;
+        clock_now.store(75_000, std::sync::atomic::Ordering::SeqCst);
+        paused.store(false, std::sync::atomic::Ordering::SeqCst);
+        tokio::join!(hold, set, reactivate)
+    };
+    held_write?;
+    assert!(
+        matches!(
+            &set_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal from set_waiting, got {set_refused:?}"
+    );
+    assert!(
+        matches!(
+            &reactivate_refused,
+            Err(StoreError::Invalid(message)) if message == EXPIRED_TARGET_REFUSAL
+        ),
+        "expected invalid refusal from reactivate_wait, got {reactivate_refused:?}"
+    );
+    test_support::set_commit_probe(&store, None);
+    store.close().await?;
+    Ok(())
+}
+
+/// The notice of an expired wait target is frozen for delivery without the
+/// item title, also when the title is the question; the notice of an ordinary
+/// wait keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-title.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let register = |name: &'static str, ttl: Option<u64>, byte: u8| {
+        let admin = admin.clone();
+        let store = &store;
+        async move {
+            store
+                .register_agent(
+                    &admin,
+                    NewAgent {
+                        name: AgentName::parse(name)?,
+                        parent: None,
+                        ttl_secs: ttl,
+                        kind: AgentKind::Agent,
+                        display_name: None,
+                        harness: None,
+                        harness_ref: None,
+                        delivery_channels: Vec::new(),
+                    },
+                    TokenDigest::new([byte; 32]),
+                )
+                .await
+                .map(|written| written.value)
+        }
+    };
+    let asker = register("title-asker", None, 81).await?;
+    let target = register("title-target", Some(60), 82).await?;
+    let asker_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&asker),
+            token_digest: TokenDigest::new([81; 32]),
+        },
+        now: Timestamp(base_now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let target_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&target),
+            token_digest: TokenDigest::new([82; 32]),
+        },
+        ..asker_ctx.clone()
+    };
+    let board = store
+        .create_board(
+            &asker_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("marker-title")?,
+                name: "Marker title".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let question = "Which option should we use for this change?";
+    let item = store
+        .create_item(
+            &asker_ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                board: board.id,
+                kind: ItemKind::Task,
+                title: ItemTitle::parse(question)?,
+                description: Description::empty(),
+                status: None,
+                position: Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                fields: board_core::ItemFields::new(),
+                pull_requests: Vec::new(),
+                key: None,
+                project: None,
+                parent: None,
+                dependencies: Vec::new(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &asker_ctx,
+            item.id,
+            board_core::SetWaiting {
+                agent: target.id,
+                question: board_core::WaitingQuestion::parse(question)?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 60_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    store.expire_agents(&sweep, 10).await?;
+
+    let waiting_on = |agent| {
+        let store = &store;
+        async move {
+            store
+                .list_inbox(
+                    agent,
+                    board_store::InboxFilter {
+                        topic: Some(board_core::Topic::WaitingOn),
+                        ..board_store::InboxFilter::default()
+                    },
+                    PageRequest::first(),
+                )
+                .await
+                .map(|page| page.items)
+        }
+    };
+    let marker_notice = waiting_on(asker.id).await?;
+    assert_eq!(marker_notice.len(), 1);
+    let marker_seq = marker_notice[0]
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq);
+    assert_eq!(
+        marker_notice[0].reference.as_ref().and_then(|r| r.item),
+        Some(item.id)
+    );
+    let ordinary_notice = waiting_on(target.id).await?;
+    assert_eq!(ordinary_notice.len(), 1);
+    let ordinary_seq = ordinary_notice[0]
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.seq);
+
+    let conn = Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let waiting_on_topic = Some(board_core::Topic::WaitingOn);
+    assert!(test_support::hides_item_title(
+        &conn,
+        waiting_on_topic,
+        marker_seq
+    )?);
+    assert!(!test_support::hides_item_title(
+        &conn,
+        waiting_on_topic,
+        ordinary_seq
+    )?);
+    assert!(!test_support::hides_item_title(
+        &conn,
+        Some(board_core::Topic::Status),
+        marker_seq
+    )?);
+    store.close().await?;
+    Ok(())
+}
+
+fn marker_context(agent: &board_core::Agent, byte: u8, now: i64) -> WriteCtx {
+    WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(agent),
+            token_digest: TokenDigest::new([byte; 32]),
+        },
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    }
+}
+
+async fn marker_agent(
+    store: &SqliteStore,
+    name: &str,
+    ttl_secs: Option<u64>,
+    byte: u8,
+    now: i64,
+) -> Result<board_core::Agent, Box<dyn std::error::Error>> {
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    Ok(store
+        .register_agent(
+            &admin,
+            NewAgent {
+                name: AgentName::parse(name)?,
+                parent: None,
+                ttl_secs,
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            TokenDigest::new([byte; 32]),
+        )
+        .await?
+        .value)
+}
+
+fn marker_new_item(
+    board: board_core::BoardId,
+    title: &str,
+) -> Result<NewItem, Box<dyn std::error::Error>> {
+    Ok(NewItem {
+        estimate: None,
+        due: None,
+        creator_level: None,
+        board,
+        kind: ItemKind::Task,
+        title: ItemTitle::parse(title)?,
+        description: Description::empty(),
+        status: None,
+        position: Position::Bottom,
+        owner: None,
+        subscribers: Vec::new(),
+        priority: Priority::None,
+        labels: Vec::new(),
+        create_missing: false,
+        links: Vec::new(),
+        fields: board_core::ItemFields::new(),
+        pull_requests: Vec::new(),
+        key: None,
+        project: None,
+        parent: None,
+        dependencies: Vec::new(),
+    })
+}
+
+/// The write of an expiry marker reads the card of the item and the asker
+/// only. The marker of an item whose subscriber record is damaged still
+/// commits, and the marker of an item whose stored data is damaged still
+/// commits when the inbox of the asker is full. An ordinary event of an item
+/// with a subscriber still notifies that subscriber.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_reads_only_card_and_asker() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-reads.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let subscriber = marker_agent(&store, "reads-subscriber", None, 91, base_now).await?;
+    let asker_a = marker_agent(&store, "reads-asker-a", None, 92, base_now).await?;
+    let asker_b = marker_agent(&store, "reads-asker-b", None, 93, base_now).await?;
+    let target_a = marker_agent(&store, "reads-target-a", Some(60), 94, base_now).await?;
+    let target_b = marker_agent(&store, "reads-target-b", Some(120), 95, base_now).await?;
+    let ctx_a = marker_context(&asker_a, 92, base_now + 1);
+    let ctx_b = marker_context(&asker_b, 93, base_now + 1);
+    let board = store
+        .create_board(
+            &ctx_a,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("marker-reads")?,
+                name: "Marker reads".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    for (agent, byte) in [
+        (&subscriber, 91),
+        (&asker_b, 93),
+        (&target_a, 94),
+        (&target_b, 95),
+    ] {
+        store
+            .join_board(&marker_context(agent, byte, base_now + 2), board.id)
+            .await?;
+    }
+    let inbox_of = |agent: board_core::AgentId, topic: Option<board_core::Topic>| {
+        let store = &store;
+        async move {
+            store
+                .list_inbox(
+                    agent,
+                    board_store::InboxFilter {
+                        topic,
+                        ..board_store::InboxFilter::default()
+                    },
+                    PageRequest::first(),
+                )
+                .await
+                .map(|page| page.items)
+        }
+    };
+
+    // An ordinary event of an item with a subscriber notifies the subscriber.
+    let plain = store
+        .create_item(&ctx_a, marker_new_item(board.id, "Ordinary event")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &ctx_a,
+            plain.id,
+            vec![subscriber.id],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    let notices_before = inbox_of(subscriber.id, None).await?.len();
+    store
+        .add_comment(
+            &ctx_b,
+            plain.id,
+            CommentBody::parse("An ordinary comment")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        inbox_of(subscriber.id, None).await?.len(),
+        notices_before + 1,
+        "an ordinary event still notifies the subscriber of the item"
+    );
+
+    // The subscriber record of the first item is damaged: the marker must not
+    // read it.
+    let item_a = store
+        .create_item(&ctx_a, marker_new_item(board.id, "Subscribed wait")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .add_subscribers(
+            &ctx_a,
+            item_a.id,
+            vec![subscriber.id],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .set_waiting(
+            &ctx_a,
+            item_a.id,
+            board_core::SetWaiting {
+                agent: target_a.id,
+                question: board_core::WaitingQuestion::parse("Can you answer before expiry?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    // The inbox of the second asker is full and the stored data of the second
+    // item is damaged: the overflow count needs no more than the board slug
+    // and the item number.
+    let item_b = store
+        .create_item(&ctx_b, marker_new_item(board.id, "Full inbox wait")?, None)
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &ctx_b,
+            item_b.id,
+            board_core::SetWaiting {
+                agent: target_b.id,
+                question: board_core::WaitingQuestion::parse("Can you answer this too?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    {
+        let connection = Connection::open(&path)?;
+        connection.execute(
+            "UPDATE agents SET data='damaged' WHERE id=?",
+            [subscriber.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            [asker_b.id.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET data='damaged' WHERE id=?",
+            [item_b.id.to_string()],
+        )?;
+    }
+
+    let sweep_at = |offset: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + offset),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let first = store
+        .expire_agents(&sweep_at(61_000), 10)
+        .await
+        .map_err(|error| format!("sweep with a damaged subscriber record: {error}"))?;
+    assert_eq!(first.value, vec![target_a.id]);
+    let notices = inbox_of(asker_a.id, Some(board_core::Topic::WaitingOn)).await?;
+    assert_eq!(notices.len(), 1, "the asker is notified once");
+    assert_eq!(
+        notices[0].reference.as_ref().and_then(|r| r.item),
+        Some(item_a.id)
+    );
+
+    let second = store
+        .expire_agents(&sweep_at(121_000), 10)
+        .await
+        .map_err(|error| format!("sweep with a full inbox and damaged item data: {error}"))?;
+    assert_eq!(second.value, vec![target_b.id]);
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let counted: (String, i64, i64) = connection.query_row(
+        "SELECT board_slug,number,count FROM inbox_overflow_items WHERE recipient=? AND item=?",
+        [asker_b.id.to_string(), item_b.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    assert_eq!(
+        counted,
+        ("marker-reads".to_owned(), i64::try_from(item_b.number)?, 1)
+    );
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}
+
+/// The marker events stored for an item.
+fn stored_markers(connection: &Connection, item: &str) -> Result<i64, rusqlite::Error> {
+    connection.query_row(
+        "SELECT count(*) FROM events e WHERE e.item_id=?1 AND e.kind='item_updated' \
+         AND EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
+                     WHERE json_extract(c.value,'$.target_expired')=1)",
+        [item],
+        |row| row.get(0),
+    )
+}
+
+/// The messages stored for an item and one recipient.
+fn stored_messages(
+    connection: &Connection,
+    item: &str,
+    recipient: board_core::AgentId,
+) -> Result<i64, rusqlite::Error> {
+    connection.query_row(
+        "SELECT count(*) FROM messages WHERE item=?1 AND recipient=?2",
+        [item, &recipient.to_string()],
+        |row| row.get(0),
+    )
+}
+
+/// The unread count, the inbox sequence, the messages and the inbox events of
+/// an agent.
+fn inbox_state(
+    connection: &Connection,
+    agent: board_core::AgentId,
+) -> Result<(i64, i64, i64, i64), rusqlite::Error> {
+    connection.query_row(
+        "SELECT unread_count,inbox_seq,\
+         (SELECT count(*) FROM messages WHERE recipient=agents.id),\
+         (SELECT count(*) FROM inbox_events WHERE recipient=agents.id) \
+         FROM agents WHERE id=?1",
+        [agent.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+    )
+}
+
+/// No step of a marker stops the expiry sweep. One expiring agent has a wait
+/// on each of five boards. On four of them one thing is damaged: the status
+/// rows are missing, the card is unreadable, the slug is invalid, or the board
+/// data is unreadable. The sweep still commits: the agent is disabled, it has
+/// no membership, and each wait that can be shown gets its marker and one
+/// notice. A wait whose card or board slug cannot be read is skipped and
+/// leaves no event and no notice. The status rows and the board data are not
+/// read for a marker, so those two waits are marked. A sixth wait has an asker
+/// whose agent row is damaged: it is skipped, and no inbox event is published
+/// for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_never_fails_the_sweep() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-never-fails.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let asker = marker_agent(&store, "never-asker", None, 96, base_now).await?;
+    let target = marker_agent(&store, "never-target", Some(60), 97, base_now).await?;
+    let ctx = marker_context(&asker, 96, base_now + 1);
+    let target_ctx = marker_context(&target, 97, base_now + 1);
+    let mut cases = Vec::new();
+    for (index, name) in ["control", "status", "card", "slug", "data"]
+        .into_iter()
+        .enumerate()
+    {
+        let board = store
+            .create_board(
+                &ctx,
+                NewBoard {
+                    instructions: board_core::Instructions::empty(),
+                    project_statuses: None,
+                    slug: BoardSlug::parse(&format!("never-{name}"))?,
+                    name: format!("Never {name}"),
+                    description: String::new(),
+                    task_statuses: None,
+                },
+            )
+            .await?
+            .value
+            .board;
+        store.join_board(&target_ctx, board.id).await?;
+        let item = store
+            .create_item(
+                &ctx,
+                marker_new_item(board.id, &format!("Never {name}"))?,
+                None,
+            )
+            .await?
+            .value
+            .item;
+        store
+            .set_waiting(
+                &ctx,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target.id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {index}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        cases.push((name, board.id, item.id));
+    }
+    {
+        let connection = Connection::open(&path)?;
+        for (name, board, item) in &cases {
+            match *name {
+                "status" => {
+                    connection.pragma_update(None, "foreign_keys", false)?;
+                    connection
+                        .execute("DELETE FROM statuses WHERE board_id=?", [board.to_string()])?
+                }
+                "card" => connection.execute(
+                    "UPDATE items SET card='damaged' WHERE id=?",
+                    [item.to_string()],
+                )?,
+                "slug" => connection.execute(
+                    "UPDATE boards SET slug='not a slug!' WHERE id=?",
+                    [board.to_string()],
+                )?,
+                "data" => connection.execute(
+                    "UPDATE boards SET data='damaged' WHERE id=?",
+                    [board.to_string()],
+                )?,
+                _ => 0,
+            };
+        }
+    }
+    // A wait whose asker row is damaged is skipped and has no inbox event.
+    let damaged_asker = marker_agent(&store, "never-asker-b", None, 98, base_now).await?;
+    let damaged_ctx = marker_context(&damaged_asker, 98, base_now + 1);
+    let damaged_board = store
+        .create_board(
+            &damaged_ctx,
+            NewBoard {
+                instructions: board_core::Instructions::empty(),
+                project_statuses: None,
+                slug: BoardSlug::parse("never-asker")?,
+                name: "Never asker".into(),
+                description: String::new(),
+                task_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, damaged_board.id).await?;
+    let damaged_item = store
+        .create_item(
+            &damaged_ctx,
+            marker_new_item(damaged_board.id, "Never asker")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    store
+        .set_waiting(
+            &damaged_ctx,
+            damaged_item.id,
+            board_core::SetWaiting {
+                agent: target.id,
+                question: board_core::WaitingQuestion::parse("Question asker?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    Connection::open(&path)?.execute(
+        "UPDATE agents SET data='damaged' WHERE id=?",
+        [damaged_asker.id.to_string()],
+    )?;
+    let damaged_before = inbox_state(&Connection::open(&path)?, damaged_asker.id)?;
+    let mut inbox_feed = store.inbox_feed();
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 61_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let swept = store
+        .expire_agents(&sweep, 10)
+        .await
+        .map_err(|error| format!("a damaged row stopped the sweep: {error}"))?;
+    assert_eq!(swept.value, vec![target.id]);
+    // The feed holds every event of the commit before the call returns.
+    let mut published = Vec::new();
+    while let Ok(Ok(event)) =
+        tokio::time::timeout(std::time::Duration::ZERO, inbox_feed.recv()).await
+    {
+        published.push(event.recipient);
+    }
+    assert!(
+        !published.contains(&damaged_asker.id),
+        "a skipped wait has no inbox event"
+    );
+    assert!(
+        published.contains(&asker.id),
+        "the notices of the other waits are published"
+    );
+
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let (state, memberships): (String, i64) = connection.query_row(
+        "SELECT state,(SELECT count(*) FROM board_members WHERE agent_id=agents.id) \
+         FROM agents WHERE id=?",
+        [target.id.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!((state.as_str(), memberships), ("disabled", 0));
+    // The rollback is durable: a skipped wait leaves no stored event, no
+    // message, no inbox event and no change of the counters of its asker.
+    assert_eq!(
+        inbox_state(&connection, damaged_asker.id)?,
+        damaged_before,
+        "a skipped wait changes nothing for its asker"
+    );
+    for (name, _, item) in &cases {
+        let shown = i64::from(!matches!(*name, "card" | "slug"));
+        assert_eq!(
+            stored_markers(&connection, &item.to_string())?,
+            shown,
+            "stored markers of the {name} wait"
+        );
+        assert_eq!(
+            stored_messages(&connection, &item.to_string(), asker.id)?,
+            shown,
+            "stored messages of the {name} wait"
+        );
+    }
+    assert_eq!(
+        (
+            stored_markers(&connection, &damaged_item.id.to_string())?,
+            stored_messages(&connection, &damaged_item.id.to_string(), damaged_asker.id)?
+        ),
+        (0, 0),
+        "a skipped wait has no stored marker and no message"
+    );
+    let marked: Vec<board_core::ItemId> = swept
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                item,
+                ..
+            } if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let notified: Vec<board_core::ItemId> = store
+        .list_inbox(
+            asker.id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::WaitingOn),
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?
+        .items
+        .iter()
+        .filter_map(|notice| notice.reference.as_ref().and_then(|r| r.item))
+        .collect();
+    for (name, _, item) in &cases {
+        let shown = !matches!(*name, "card" | "slug");
+        assert_eq!(
+            marked.contains(item),
+            shown,
+            "the marker of the {name} wait: expected {shown}"
+        );
+        assert_eq!(
+            notified.contains(item),
+            shown,
+            "the notice of the {name} wait: expected {shown}"
+        );
+    }
+    assert_eq!(marked.len(), 3);
+    assert_eq!(notified.len(), 3);
+    assert!(
+        !swept
+            .events
+            .iter()
+            .any(|event| event.item == Some(damaged_item.id)),
+        "the skipped wait has no event"
+    );
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}
+
+/// The marker pass reads each wait row on its own and checks it against its
+/// card. One expiring agent has thirteen waits: each wait whose row or card
+/// does not match is skipped and leaves nothing stored; the three valid waits,
+/// around the others, each get one marker and one message, in the order the
+/// waits began.
+#[tokio::test(flavor = "multi_thread")]
+async fn wait_marker_checks_each_wait_row() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("marker-rows.db");
+    let store = SqliteStore::open(&path)?;
+    let base_now = Timestamp::now().0;
+    let asker = marker_agent(&store, "rows-asker", None, 101, base_now).await?;
+    let target = marker_agent(&store, "rows-target", Some(60), 102, base_now).await?;
+    let other = marker_agent(&store, "rows-other", None, 103, base_now).await?;
+    let ctx = marker_context(&asker, 101, base_now + 1);
+    let target_ctx = marker_context(&target, 102, base_now + 1);
+    let new_board = |slug: &str| -> Result<NewBoard, Box<dyn std::error::Error>> {
+        Ok(NewBoard {
+            instructions: board_core::Instructions::empty(),
+            project_statuses: None,
+            slug: BoardSlug::parse(slug)?,
+            name: slug.into(),
+            description: String::new(),
+            task_statuses: None,
+        })
+    };
+    let board = store
+        .create_board(&ctx, new_board("rows-board")?)
+        .await?
+        .value
+        .board;
+    let elsewhere = store
+        .create_board(&ctx, new_board("rows-elsewhere")?)
+        .await?
+        .value
+        .board;
+    store.join_board(&target_ctx, board.id).await?;
+    let names = [
+        "first",
+        "bad-id",
+        "null-id",
+        "second",
+        "blob-id",
+        "other-target",
+        "no-wait",
+        "other-board",
+        "other-item",
+        "other-asker",
+        "other-question",
+        "other-start",
+        "third",
+    ];
+    let mut items = Vec::new();
+    for (index, name) in names.into_iter().enumerate() {
+        let item = store
+            .create_item(&ctx, marker_new_item(board.id, name)?, None)
+            .await?
+            .value
+            .item;
+        let at = marker_context(&asker, 101, base_now + 10 + i64::try_from(index)?);
+        store
+            .set_waiting(
+                &at,
+                item.id,
+                board_core::SetWaiting {
+                    agent: target.id,
+                    question: board_core::WaitingQuestion::parse(&format!("Question {name}?"))?,
+                    questions: None,
+                },
+                Precondition::default(),
+            )
+            .await?;
+        items.push((name, item.id));
+    }
+    let id_of = |name: &str| {
+        items
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, id)| *id)
+    };
+    {
+        let connection = Connection::open(&path)?;
+        connection.pragma_update(None, "foreign_keys", false)?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.waiting_on.id',?,'$.waiting_on.name','rows-other') \
+             WHERE id=?",
+            [other.id.to_string(), id_of("other-target").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_remove(card,'$.waiting_on') WHERE id=?",
+            [id_of("no-wait").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.board_id',?) WHERE id=?",
+            [
+                elsewhere.id.to_string(),
+                id_of("other-board").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET card=json_set(card,'$.id',?) WHERE id=?",
+            [
+                id_of("first").ok_or("item")?.to_string(),
+                id_of("other-item").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_by=? WHERE id=?",
+            [
+                other.id.to_string(),
+                id_of("other-asker").ok_or("item")?.to_string(),
+            ],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_question='Another question?' WHERE id=?",
+            [id_of("other-question").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET waiting_since=waiting_since+1000 WHERE id=?",
+            [id_of("other-start").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id='not an id' WHERE id=?",
+            [id_of("bad-id").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id=NULL WHERE id=?",
+            [id_of("null-id").ok_or("item")?.to_string()],
+        )?;
+        connection.execute(
+            "UPDATE items SET id=x'0102' WHERE id=?",
+            [id_of("blob-id").ok_or("item")?.to_string()],
+        )?;
+    }
+    let sweep = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(base_now + 61_000),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let swept = store
+        .expire_agents(&sweep, 10)
+        .await
+        .map_err(|error| format!("a damaged wait row stopped the sweep: {error}"))?;
+    assert_eq!(swept.value, vec![target.id]);
+    let marked: Vec<board_core::ItemId> = swept
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            board_core::EventBody::ItemUpdated {
+                changes: Some(changes),
+                item,
+                ..
+            } if changes.iter().any(|change| {
+                matches!(
+                    change,
+                    board_core::ItemChange::WaitingOn {
+                        target_expired: true,
+                        ..
+                    }
+                )
+            }) =>
+            {
+                Some(item.id)
+            }
+            _ => None,
+        })
+        .collect();
+    let valid: Vec<board_core::ItemId> = ["first", "second", "third"]
+        .into_iter()
+        .filter_map(id_of)
+        .collect();
+    assert_eq!(
+        marked, valid,
+        "the valid waits get a marker, in the order the waits began"
+    );
+    let connection =
+        Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    for (name, id) in &items {
+        let shown = i64::from(matches!(*name, "first" | "second" | "third"));
+        let stored = id.to_string();
+        assert_eq!(
+            stored_markers(&connection, &stored)?,
+            shown,
+            "stored markers of the {name} wait"
+        );
+        assert_eq!(
+            stored_messages(&connection, &stored, asker.id)?,
+            shown,
+            "stored messages of the {name} wait"
+        );
+    }
+    drop(connection);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&dir.path().join("board.db"))?);
+    let clock = Arc::new(AtomicI64::new(0));
+    let reader = Arc::clone(&clock);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(reader.load(Ordering::Relaxed))),
+    );
+    let store: Arc<dyn Store> = store;
+    board_store::conformance::write_time_expiry_contract((store, clock)).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult {
+    use board_core::WaitClearKind::{Cleared, Commented, Unknown, Withdrawn};
+    use board_store::write_scope::{Target, run};
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("waits-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let asker = test_actor(&store).await?;
+    let recipient = named_actor(&store, "upgrade-wait-target", 77).await?;
+    let second_asker = named_actor(&store, "upgrade-wait-asker2", 78).await?;
+    let recipient_id = recipient.id().ok_or("recipient id")?;
+    let ctx = |actor: ActorRef, now: i64| WriteCtx {
+        actor,
+        now: Timestamp(now),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&ctx(asker.clone(), 2), board_input("waits-upgrade")?)
+        .await?
+        .value
+        .board;
+    store
+        .join_board(&ctx(second_asker.clone(), 3), board.id)
+        .await?;
+    let mut proj_in = task_input(board.id, "Waiting project")?;
+    proj_in.kind = ItemKind::Project;
+    let task_struct = store
+        .create_item(
+            &ctx(asker.clone(), 4),
+            task_input(board.id, "Structured task")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let task_plain = store
+        .create_item(
+            &ctx(asker.clone(), 5),
+            task_input(board.id, "Plain task")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let proj = store
+        .create_item(&ctx(asker.clone(), 6), proj_in, None)
+        .await?
+        .value
+        .item;
+    let questions = vec![board_core::WaitQuestion {
+        id: "q1".into(),
+        header: "Choice".into(),
+        question: "Pick one".into(),
+        options: vec![board_core::WaitOption {
+            label: "A".into(),
+            description: Some("First choice".into()),
+        }],
+        multi_select: false,
+        recommended: Some(0),
+        context: Some("https://example.test/choices".into()),
+    }];
+    let wait_in = |q: &str, qs| -> Result<board_core::SetWaiting, Box<dyn std::error::Error>> {
+        Ok(board_core::SetWaiting {
+            agent: recipient_id,
+            question: board_core::WaitingQuestion::parse(q)?,
+            questions: qs,
+        })
+    };
+    let w_struct = store
+        .set_waiting(
+            &ctx(asker.clone(), 10),
+            task_struct.id,
+            wait_in("placeholder", Some(questions))?,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    let w_plain = store
+        .set_waiting(
+            &ctx(asker.clone(), 20),
+            task_plain.id,
+            wait_in("Pre-identity plain question", None)?,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    let w_proj = store
+        .set_waiting(
+            &ctx(asker.clone(), 30),
+            proj.id,
+            wait_in("Project question", None)?,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    let (head, store_id) = (store.head().await?, store.store_id());
+    let struct_wait_id = w_struct.wait_id.ok_or("missing structured wait_id")?;
+    store.close().await?;
+
+    fixture_at_v45(&path)?;
+    assert_eq!(
+        board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?.schema_version,
+        45
+    );
+    Connection::open(&path)?.execute(
+        "UPDATE items SET card=json_remove(card,'$.wait_id'), data=json_remove(data,'$.wait_id') WHERE id=?1",
+        [task_plain.id.to_string()],
+    )?;
+    let fixture = Connection::open(&path)?;
+    let markers = fixture.execute(
+        "UPDATE events SET data=json_set(data,'$.changes[0].target_expired',json('true'),\
+         '$.changes[0].from',json_extract(data,'$.changes[0].to')) \
+         WHERE item_id=? AND json_extract(data,'$.changes[0].field')='waiting_on'",
+        [proj.id.to_string()],
+    )?;
+    assert_eq!(markers, 1);
+
+    let legacy = dir.path().join("expiry-without-id.db");
+    fixture.execute("VACUUM INTO ?", [legacy.to_str().ok_or("fixture path")?])?;
+    Connection::open(&legacy)?.execute_batch(
+        "UPDATE items SET card=json_remove(card,'$.wait_id'),data=json_remove(data,'$.wait_id') WHERE kind='project';
+         UPDATE events SET data=json_remove(data,'$.changes[0].from.wait_id','$.changes[0].to.wait_id')
+         WHERE json_extract(data,'$.changes[0].target_expired')=1",
+    )?;
+    let migrated = SqliteStore::open(&legacy)?;
+    let expired = migrated
+        .get_wait(proj.id)
+        .await?
+        .wait
+        .ok_or("expired project wait")?;
+    assert!(expired.target_expired);
+    let expiry_copy = dir.path().join("expiry-copy.db");
+    migrated.backup(&expiry_copy).await?;
+    migrated.close().await?;
+    downgrade_to_waits(&expiry_copy)?;
+    assert_wait_refusal(
+        &expiry_copy,
+        "the upgrade must reproduce active wait expiry",
+        46,
+    )?;
+
+    let mut sources = Vec::new();
+    for card in [&w_struct, &w_plain, &w_proj] {
+        let json: String = fixture.query_row(
+            "SELECT card FROM items WHERE id=?",
+            [card.id.to_string()],
+            |row| row.get(0),
+        )?;
+        let source: board_core::ItemCard = serde_json::from_str(&json)?;
+        assert_eq!(source.waiting_questions, card.waiting_questions);
+        sources.push((source, card.waits[0].clone()));
+    }
+    let last: String = fixture.query_row(
+        "SELECT max(id) FROM items WHERE waiting_on IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    let projections = || {
+        fixture.query_row(
+            "SELECT group_concat(hex(card)||':'||hex(data),',') FROM (SELECT card,data FROM items ORDER BY id)",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    let mut diagnostics = Vec::new();
+    for column in ["card", "data"] {
+        let original: String = fixture.query_row(
+            &format!("SELECT {column} FROM items WHERE id=?"),
+            [&last],
+            |row| row.get(0),
+        )?;
+        let expected =
+            format!("cannot decode items.{column} for item {last} during wait migration");
+        for (shape, value) in [
+            ("shape", "'[]'"),
+            ("blob", "X'7B7D'"),
+            ("utf8", "CAST(X'FF' AS TEXT)"),
+        ] {
+            fixture.execute(
+                &format!("UPDATE items SET {column}={value} WHERE id=?"),
+                [&last],
+            )?;
+            let before = projections()?;
+            if !matches!(SqliteStore::open(&path), Err(StoreError::Internal(message)) if message == expected)
+            {
+                diagnostics.push((column, shape));
+            }
+            let rolled_back: bool = fixture.query_row(
+                "SELECT user_version=45 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='item_waits') \
+                 FROM pragma_user_version",
+                [], |row| row.get(0),
+            )?;
+            assert!(rolled_back && projections()? == before);
+            fixture.execute(
+                &format!("UPDATE items SET {column}=? WHERE id=?"),
+                [&original, &last],
+            )?;
+        }
+    }
+    assert!(
+        diagnostics.is_empty(),
+        "migration diagnostics: {diagnostics:?}"
+    );
+
+    let columns = dir.path().join("wait-from-columns.db");
+    fixture.execute("VACUUM INTO ?", [columns.to_str().ok_or("fixture path")?])?;
+    let changed = Connection::open(&columns)?.execute(
+        "UPDATE items SET waiting_by=NULL,\
+         card=json_remove(card,'$.waiting_on','$.waiting_by','$.waiting_question','$.waiting_since','$.wait_id'),\
+         data=json_remove(data,'$.waiting_on','$.waiting_by','$.waiting_question','$.waiting_since','$.wait_id') \
+         WHERE id=?",
+        [task_plain.id.to_string()],
+    )?;
+    assert_eq!(changed, 1);
+    let column_store = SqliteStore::open(&columns)?;
+    let detail = column_store.get_item(task_plain.id).await?.value;
+    let wait = column_store
+        .get_wait(task_plain.id)
+        .await?
+        .wait
+        .ok_or("wait from columns")?;
+    assert_eq!(column_store.store_id(), store_id);
+    assert_eq!(column_store.head().await?, head);
+    assert_eq!(detail.card.version, w_plain.version);
+    assert_eq!(wait.agent.id, recipient_id);
+    assert_eq!(wait.asker, None);
+    assert_eq!(Some(&wait.question), w_plain.waiting_question.as_ref());
+    assert_eq!(wait.since, w_plain.waiting_since);
+    assert_eq!(
+        detail.card.waiting_on.as_ref(),
+        Some(&wait.agent),
+        "recipient from item column"
+    );
+    assert_eq!(detail.card.waiting_by, None);
+    assert_eq!(detail.card.waiting_question, w_plain.waiting_question);
+    assert_eq!(detail.card.waiting_since, wait.since);
+    assert_eq!(detail.card.wait_id, Some(wait.wait_id));
+    assert_eq!(detail.card.waits[0].wait_id, wait.wait_id);
+    let column_copy = dir.path().join("column-copy.db");
+    column_store.backup(&column_copy).await?;
+    column_store.close().await?;
+    fixture_at_v45(&column_copy)?;
+    let again = SqliteStore::open(&column_copy)?;
+    assert_eq!(again.get_wait(task_plain.id).await?.wait, Some(wait));
+    again.close().await?;
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), store_id);
+    assert_eq!(upgraded.head().await?, head);
+
+    let mut plain = None;
+    for (source, mut preview) in sources {
+        let detail = upgraded.get_item(source.id).await?.value;
+        let read = upgraded.get_wait(source.id).await?;
+        let wait = read.wait.ok_or("migrated wait")?;
+        assert_eq!(read.cursor, head);
+        assert_eq!(detail.card.id, source.id);
+        assert_eq!(detail.card.version, source.version);
+        assert_eq!(detail.card.wait_id, Some(wait.wait_id));
+        assert_eq!(wait.state, board_core::WaitState::Active);
+        assert_eq!(Some(&wait.agent), source.waiting_on.as_ref());
+        assert_eq!(wait.asker, source.waiting_by);
+        assert_eq!(Some(&wait.question), source.waiting_question.as_ref());
+        assert_eq!(wait.questions, source.waiting_questions);
+        assert_eq!(wait.since, source.waiting_since);
+        if source.id == task_plain.id {
+            assert_eq!(source.wait_id, None);
+            plain = Some(wait.wait_id);
+            preview.wait_id = wait.wait_id;
+        } else {
+            assert_eq!(source.wait_id, Some(wait.wait_id));
+        }
+        preview.target_expired = source.id == proj.id;
+        assert_eq!(wait.target_expired, preview.target_expired);
+        assert_eq!(detail.card.waits, [preview]);
+        assert_eq!(detail.active_waits, read.waits);
+        assert_eq!(read.waits, [wait]);
+    }
+    let ranked = || {
+        fixture.query_row(
+            "SELECT count(*) FROM item_waits w INDEXED BY item_waits_active_agent_rank \
+             JOIN items i ON i.id=w.item_id AND i.board_id=w.board_id AND i.number=w.item_number \
+             AND i.waiting_by IS w.asker_id AND i.waiting_since=w.since AND i.waiting_question=w.question \
+             WHERE w.state='active' AND w.agent_id=?",
+            [recipient_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(ranked()?, 3);
+    assert_eq!(
+        fixture.query_row("SELECT count(*) FROM item_waits", [], |row| row
+            .get::<_, i64>(0))?,
+        3
+    );
+
+    let key: String = fixture.query_row(
+        "SELECT group_concat(coalesce(name,'expression')) FROM (SELECT name FROM \
+         pragma_index_info('item_waits_active_key') ORDER BY seqno) WHERE EXISTS(SELECT 1 FROM \
+         pragma_index_list('item_waits') WHERE name='item_waits_active_key' AND [unique] AND partial)",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(key, "item_id,agent_id");
+    let found = upgraded
+        .find_items(
+            board_store::FindItemsQuery {
+                sort: board_core::ItemSort::Waiting,
+                ..board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+                    waiting_on: Some(recipient_id),
+                    ..board_store::ItemSearch::default()
+                })
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let found_ids: Vec<_> = found.items.iter().map(|c| c.id).collect();
+    assert_eq!(found_ids, vec![task_struct.id, task_plain.id, proj.id]);
+    assert_eq!(found.items[1].wait_id, plain);
+
+    assert_eq!(ranked()?, 3);
+    let second = ctx(second_asker, 40);
+    let added = upgraded
+        .set_waiting_with_replace(
+            &second,
+            task_struct.id,
+            wait_in("Second asker question", None)?,
+            None,
+            Precondition::default(),
+        )
+        .await;
+    assert!(
+        matches!(added, Err(StoreError::Conflict(board_core::ConflictReason::WaitExists { wait_id, .. })) if wait_id == struct_wait_id)
+    );
+    assert_eq!(upgraded.head().await?, head);
+    let writer = ctx(asker, 41);
+    let pages = async |agent, prefer_board, expected: &[board_core::ItemId]| -> TestResult {
+        let mut query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            waiting_on: Some(agent),
+            ..Default::default()
+        });
+        query.prefer_board = prefer_board;
+        let all = upgraded
+            .find_items(query.clone(), PageRequest::first())
+            .await?;
+        assert_eq!(
+            all.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            expected
+        );
+        let mut after = None;
+        for id in expected {
+            let page = upgraded
+                .find_items(query.clone(), PageRequest { limit: 1, after })
+                .await?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].id, *id);
+            after = page.next;
+        }
+        assert!(after.is_none());
+        Ok(())
+    };
+    pages(recipient_id, None, &found_ids).await?;
+    pages(recipient_id, Some(board.id), &found_ids).await?;
+    let reader = named_actor(&upgraded, "destination-reader", 79).await?;
+    let viewer = reader.id().ok_or("reader")?;
+    let dest = upgraded
+        .create_board(&writer, board_input("wait-destination")?)
+        .await?
+        .value
+        .board
+        .id;
+    let reader = ctx(reader, 42);
+    let target = ctx(recipient, 43);
+    upgraded.join_board(&reader, dest).await?;
+    upgraded.join_board(&target, dest).await?;
+    let structured = task_struct.id;
+    let answer = |wait| board_core::AnswerWait {
+        wait,
+        answers: vec![board_core::WaitAnswer {
+            question_id: "q1".into(),
+            selected: vec![0],
+            freeform: None,
+        }],
+    };
+    let answer_path = dir.path().join("answer.db");
+    upgraded.backup(&answer_path).await?;
+    check_active_wait_guards(&answer_path)?;
+    let answers = SqliteStore::open(&answer_path)?;
+    let written = answers
+        .answer_wait(
+            &target,
+            structured,
+            answer(w_struct.wait_id),
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    let resolved = written.comment.structured.ok_or("structured answer")?;
+    assert_eq!(written.comment.item_id, structured);
+    assert_eq!(resolved.wait_id, struct_wait_id);
+    assert_eq!(resolved.answers[0].selected[0].label, "A");
+    assert_eq!(
+        answers
+            .get_wait(structured)
+            .await?
+            .wait
+            .ok_or("answer")?
+            .state,
+        board_core::WaitState::Answered
+    );
+    answers
+        .clear_waiting(&target, task_plain.id, plain, Precondition::default())
+        .await?;
+    let cursor = answers.head().await?;
+    let compatible = dir.path().join("compatible.db");
+    answers.backup(&compatible).await?;
+    answers.close().await?;
+    fixture_at_v45(&compatible)?;
+    assert_eq!(
+        Connection::open(&compatible)?
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        45
+    );
+    for (index, (source, actor, expected)) in [
+        (&compatible, target.actor.id(), Commented),
+        (&compatible, writer.actor.id(), Withdrawn),
+        (&compatible, None, Unknown),
+        (&answer_path, target.actor.id(), Cleared),
+        (&answer_path, writer.actor.id(), Withdrawn),
+        (&answer_path, second.actor.id(), Unknown),
+        (&answer_path, None, Unknown),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sample = source.with_extension(format!("history-{index}.db"));
+        Connection::open(source)?
+            .execute("VACUUM INTO ?", [sample.to_str().ok_or("fixture path")?])?;
+        let actor = actor.map(|id| id.to_string());
+        let connection = Connection::open(&sample)?;
+        let count = connection.execute(
+            "UPDATE events SET actor=?1,data=json_remove(\
+             CASE WHEN ?2 THEN data ELSE json_remove(data,'$.changes[0].comment') END,\
+             '$.changes[0].answers','$.changes[0].clear_kind') \
+             WHERE item_id=?3 AND kind='item_updated' AND json_extract(data,'$.changes[0].from.wait_id')=?4 \
+             AND json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            params![
+                actor,
+                source == &compatible && matches!(expected, Commented | Unknown),
+                structured.to_string(),
+                struct_wait_id.to_string()
+            ],
+        )?;
+        assert_eq!(count, 1, "structured answer event in {}", source.display());
+        if source.as_path() == answer_path.as_path() {
+            let changed = connection.execute(
+                "UPDATE item_waits SET ended_by=?1,state='cleared',ended_comment=NULL,\
+                 data=json_set(data,'$.clear_kind','cleared') WHERE wait_id=?2",
+                params![actor, struct_wait_id.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+            let changed = connection.execute(
+                "UPDATE events SET data=json_set(data,'$.changes[0].clear_kind','cleared') \
+                 WHERE item_id=? AND json_extract(data,'$.changes[0].from.wait_id')=?",
+                params![structured.to_string(), struct_wait_id.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+        }
+        drop(connection);
+        let history = SqliteStore::open(&sample)?;
+        let read = history
+            .get_wait(structured)
+            .await?
+            .wait
+            .ok_or("wait history")?;
+        assert_eq!(read.clear_kind, Some(expected), "wait history kind");
+        let copy = sample.with_extension("check.db");
+        history.backup(&copy).await?;
+        downgrade_to_waits(&copy)?;
+        let pre = Precondition::default();
+        if matches!(expected, Commented | Cleared) {
+            run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
+            history
+                .answer_wait(&target, structured, answer(w_struct.wait_id), pre)
+                .await?;
+        } else {
+            assert_wait_refusal(&copy, "schema 45 must reproduce each ended wait", 46)?;
+            let results = [
+                history
+                    .answer_wait(&target, structured, answer(w_struct.wait_id), pre)
+                    .await
+                    .err(),
+                history
+                    .reactivate_wait(&second, structured, w_struct.wait_id, pre)
+                    .await
+                    .err(),
+            ];
+            for result in results {
+                assert!(matches!(
+                    result,
+                    Some(StoreError::Conflict(
+                        board_core::ConflictReason::WaitCleared
+                    ))
+                ));
+            }
+            assert_eq!(history.head().await?, cursor);
+            let result = history
+                .reactivate_wait(&writer, structured, w_struct.wait_id, pre)
+                .await;
+            if expected == Withdrawn {
+                assert_eq!(result?.value.wait_id, w_struct.wait_id);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StoreError::Conflict(
+                        board_core::ConflictReason::WaitCleared
+                    ))
+                ));
+            }
+        }
+        history.close().await?;
+    }
+    let reopened = SqliteStore::open(&compatible)?;
+    assert_eq!(reopened.head().await?, cursor);
+    let answered = reopened.get_wait(structured).await?.wait.ok_or("answer")?;
+    assert_eq!(answered.state, board_core::WaitState::Answered);
+    assert_eq!(answered.wait_id, struct_wait_id);
+    assert_eq!(answered.questions, w_struct.waiting_questions);
+    let cleared = reopened
+        .get_wait(task_plain.id)
+        .await?
+        .wait
+        .ok_or("clear")?;
+    assert_eq!(cleared.state, board_core::WaitState::Cleared);
+    assert_eq!(Some(cleared.wait_id), plain);
+    assert!(
+        reopened
+            .get_wait(proj.id)
+            .await?
+            .wait
+            .ok_or("project")?
+            .target_expired
+    );
+    reopened.close().await?;
+    check_wait_downgrade_guards(
+        &answer_path,
+        recipient_id,
+        writer.actor.id().ok_or("asker")?,
+        second.actor.id().ok_or("member")?,
+    )?;
+    let projects = SqliteStore::open(&answer_path)?;
+    let mut project = task_input(board.id, "Structured project")?;
+    project.kind = ItemKind::Project;
+    let project_id = projects
+        .create_item(&writer, project, None)
+        .await?
+        .value
+        .item
+        .id;
+    let project_wait = projects
+        .set_waiting(
+            &writer,
+            project_id,
+            wait_in("Choice", w_struct.waiting_questions.clone())?,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    projects
+        .clear_waiting(
+            &target,
+            project_id,
+            project_wait.wait_id,
+            Precondition::default(),
+        )
+        .await?;
+    let project_copy = dir.path().join("project-copy.db");
+    projects.backup(&project_copy).await?;
+    projects.close().await?;
+    downgrade_to_waits(&project_copy)?;
+    assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
+    for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
+        upgraded
+            .clear_waiting(&target, item, wait, Precondition::default())
+            .await?;
+    }
+    let events_only = Connection::open(&path)?.execute(
+        "DELETE FROM item_waits WHERE item_id=?",
+        [structured.to_string()],
+    )?;
+    assert_eq!(events_only, 1);
+    upgraded.set_admin_grants_only(true);
+    for (item, id) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
+        let reference = board_core::ItemRef::Id(item);
+        let scope = Target::Item(reference.clone(), None);
+        let same = upgraded
+            .get_wait_for_member(&reference, None, recipient_id)
+            .await?;
+        assert_eq!(same.wait.ok_or("ended wait")?.wait_id, id.ok_or("wait id")?);
+        upgraded
+            .move_item_board(
+                &ctx(ActorRef::LocalAdmin, 44),
+                item,
+                dest,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        let head = upgraded.head().await?;
+        let card = upgraded.get_item(item).await?.value.card;
+        for wait in [None, id] {
+            let filter = board_store::WaitFilter {
+                wait,
+                ..Default::default()
+            };
+            let read = upgraded
+                .get_wait_filtered_for_member(&reference, None, filter, viewer)
+                .await?;
+            let restore = run(
+                viewer,
+                "reactivate_wait",
+                scope.clone(),
+                upgraded.reactivate_wait(&reader, item, wait, Precondition::default()),
+            )
+            .await;
+            let hidden = read.wait.is_none() && read.waits.is_empty();
+            let refused = matches!(
+                restore,
+                Err(StoreError::Conflict(
+                    board_core::ConflictReason::WaitCleared
+                ))
+            );
+            assert_eq!((hidden, refused), (true, true));
+        }
+        assert!(matches!(
+            run(
+                recipient_id,
+                "answer_wait",
+                scope,
+                upgraded.answer_wait(&target, item, answer(id), Precondition::default())
+            )
+            .await,
+            Err(StoreError::Conflict(
+                board_core::ConflictReason::WaitCleared
+            ))
+        ));
+        assert_eq!(upgraded.head().await?, head);
+        assert_eq!(upgraded.get_item(item).await?.value.card, card);
+        if item == task_plain.id {
+            let moved = dir.path().join("moved-end.db");
+            upgraded.backup(&moved).await?;
+            downgrade_to_waits(&moved)?;
+            assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
+        }
+    }
+    assert_eq!(ranked()?, 1);
+    let admin = ctx(
+        ActorRef::LocalAdminOnBehalfOf {
+            agent: w_plain.waiting_on.ok_or("recipient")?,
+        },
+        45,
+    );
+    upgraded
+        .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
+        .await?;
+    assert_eq!(ranked()?, 2);
+    pages(recipient_id, Some(dest), &[task_plain.id, proj.id]).await?;
+    upgraded
+        .move_item_board(
+            &admin,
+            task_plain.id,
+            board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    assert_eq!(ranked()?, 2);
+    let copy = dir.path().join("waits-upgrade-clean.db");
+    upgraded.backup(&copy).await?;
+    let other = second.actor.id().ok_or("second recipient")?;
+    upgraded
+        .set_waiting_with_replace(
+            &admin,
+            proj.id,
+            board_core::SetWaiting {
+                agent: other,
+                ..wait_in("Project status", None)?
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    pages(recipient_id, None, &[proj.id, task_plain.id]).await?;
+    pages(other, None, &[proj.id]).await?;
+    upgraded.close().await?;
+    downgrade_to_waits(&copy)?;
+    assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
+    assert_eq!(
+        board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
+        46
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_item_is_omitted_like_a_missing_one() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let vis_b = scoped_fixture_board(&store, &admin, "visible").await?;
+    let hid_b = scoped_fixture_board(&store, &admin, "hidden").await?;
+    let viewer = fixture_actor(&store, "scoped-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, vis_b, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let vis = store
+        .create_item(&admin, task_input(vis_b, "V")?, None)
+        .await?
+        .value
+        .item;
+    let hid = store
+        .create_item(&admin, task_input(hid_b, "H")?, None)
+        .await?
+        .value
+        .item;
+    // Stored JSON on the ungranted board and item does not decode; the batch
+    // omits the item.
+    Connection::open(dir.path().join("board.db"))?.execute_batch(&format!(
+        "UPDATE items SET card='{{bad' WHERE id='{}';\
+         UPDATE boards SET data='{{bad' WHERE id='{hid_b}';",
+        hid.id
+    ))?;
+    let vis_ref = format!("visible#{}", vis.number);
+    let refs = [
+        hid.id.to_string(),
+        format!("hidden#{}", hid.number),
+        format!("{hid_b}#{}", hid.number),
+        vis_ref.clone(),
+    ];
+    let out = store.resolve_items(&refs, Some(viewer)).await?.value;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].reference.as_str(), out[0].item.id),
+        (vis_ref.as_str(), vis.id)
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_item_alias_is_unreadable_without_destination_membership() -> TestResult {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let source = scoped_fixture_board(&store, &admin, "alias-source").await?;
+    let target = scoped_fixture_board(&store, &admin, "alias-target").await?;
+    let viewer = fixture_actor(&store, "alias-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, source, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let mut input = task_input(source, "Moved task")?;
+    input.key = Some(ItemKey::parse("moved-key")?);
+    let item = store
+        .create_item(
+            &admin,
+            input,
+            Some(board_core::Fingerprint::from_bytes([1; 32])),
+        )
+        .await?
+        .value
+        .item;
+    store
+        .move_item_board(
+            &admin,
+            item.id,
+            target,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+
+    let statements = Arc::new(AtomicUsize::new(0));
+    let trace_count = Arc::clone(&statements);
+    test_support::on_every_reader(&store, move |connection| {
+        let count = Arc::clone(&trace_count);
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: TraceEvent<'_>| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .map_err(|error| StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    for (alias, missing) in [
+        (format!("alias-source#{}", item.number), "alias-source#999"),
+        ("alias-source/moved-key".to_owned(), "alias-source/absent"),
+    ] {
+        let mut counts = [0; 2];
+        for (reference, count) in [alias, missing.to_owned()].into_iter().zip(&mut counts) {
+            let batch = store.resolve_items(&[reference], Some(viewer)).await?;
+            assert_eq!(batch.value, [] as [board_core::ResolvedRef; 0]);
+            *count = statements.swap(0, Ordering::Relaxed);
+        }
+        assert!(counts[0] > 0);
+        assert_eq!(counts[0], counts[1]);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_or_oversized_batch_is_refused() -> TestResult {
+    use std::task::{Context, Poll, Waker};
+
+    let ScopedReadFixture {
+        dir: _dir, store, ..
+    } = ScopedReadFixture::new().await?;
+    let permits = test_support::hold_read_permits(&store).await?;
+    let mut context = Context::from_waker(Waker::noop());
+    let over = vec!["ops#1".to_owned(); board_core::limits::MAX_RESOLVE_REFS + 1];
+    for batch in [&[][..], &over[..]] {
+        let mut read = store.resolve_items(batch, None);
+        assert!(matches!(
+            read.as_mut().poll(&mut context),
+            Poll::Ready(Err(StoreError::Invalid(_)))
+        ));
+    }
+    drop(permits);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_between_two_lookups_keeps_one_snapshot() -> TestResult {
+    use std::time::Duration;
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let src = scoped_fixture_board(&store, &admin, "snap-source").await?;
+    let dst = scoped_fixture_board(&store, &admin, "snap-target").await?;
+    let item = store
+        .create_item(&admin, task_input(src, "Snap")?, None)
+        .await?
+        .value
+        .item;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let hold = std::sync::Mutex::new(Some((ready_tx, go_rx)));
+    let probe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(mut slot) = hold.lock()
+            && let Some((ready, go)) = slot.take()
+        {
+            let _ = ready.send(());
+            let _ = go.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let refs = [format!("snap-source#{}", item.number), item.id.to_string()];
+    let batch = test_support::interleave_member_read(probe, store.resolve_items(&refs, None));
+    let writer = async {
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .map_err(|_| "snapshot probe did not run")??;
+        let pre = Precondition::default();
+        let moved = store
+            .move_item_board(&admin, item.id, dst, None, None, None, pre, u64::MAX)
+            .await?;
+        go_tx.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(moved.cursor)
+    };
+    let (resolved, move_cursor) = tokio::join!(batch, writer);
+    let (resolved, move_cursor) = (resolved?, move_cursor?);
+    assert_eq!(resolved.value.len(), 2);
+    for e in &resolved.value {
+        assert_eq!(e.item.board_id, src);
+        assert_eq!(e.item.board_slug.as_str(), "snap-source");
+        assert_eq!(e.item.number, item.number);
+    }
+    assert!(resolved.cursor.seq < move_cursor.seq);
+    store.close().await?;
     Ok(())
 }

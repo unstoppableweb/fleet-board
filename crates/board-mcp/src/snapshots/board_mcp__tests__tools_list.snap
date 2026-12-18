@@ -1990,7 +1990,7 @@ expression: listed
           "type": "string"
         },
         "from": {
-          "description": "Eligible source statuses; empty means every queued task status.",
+          "description": "Eligible sources; empty uses queued statuses or the named Backlog fallback.",
           "items": {
             "description": "A status: its id (`sts_…`) or case-insensitive name.",
             "type": "string"
@@ -2086,6 +2086,113 @@ expression: listed
       "type": "object"
     },
     "name": "board_task_claim_next",
+    "x-toolset": "core"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Atomically move the next unblocked task you already own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Parameters for `claim_next_owned_task`.",
+      "properties": {
+        "board": {
+          "description": "Board id or slug.",
+          "type": "string"
+        },
+        "from": {
+          "description": "Eligible sources; empty uses queued statuses or the named Backlog fallback.",
+          "items": {
+            "description": "A status: its id (`sts_…`) or case-insensitive name.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "idempotency_key": {
+          "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
+          "type": "string"
+        },
+        "labels": {
+          "description": "Required label refs.",
+          "items": {
+            "description": "A label: its id (`lbl_…`) or case-insensitive name.",
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "message": {
+          "description": "Optional status-change explanation.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "min_priority": {
+          "anyOf": [
+            {
+              "description": "How urgent an item is. Unknown future values sort lowest.",
+              "oneOf": [
+                {
+                  "const": "none",
+                  "description": "No priority set.",
+                  "type": "string"
+                },
+                {
+                  "const": "low",
+                  "description": "Low priority.",
+                  "type": "string"
+                },
+                {
+                  "const": "medium",
+                  "description": "Medium priority.",
+                  "type": "string"
+                },
+                {
+                  "const": "high",
+                  "description": "High priority.",
+                  "type": "string"
+                },
+                {
+                  "const": "urgent",
+                  "description": "Urgent priority.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Lowest accepted priority."
+        },
+        "project": {
+          "description": "Restrict claims to tasks in this project item.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "reopen": {
+          "description": "Allow selecting a task whose source status category is done.",
+          "type": "boolean"
+        },
+        "to_status": {
+          "description": "Destination status; absent chooses the first active status.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "board"
+      ],
+      "type": "object"
+    },
+    "name": "board_task_claim_next_owned",
     "x-toolset": "core"
   },
   {
@@ -2901,7 +3008,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Mark an item as waiting on an agent or a question.",
+    "description": "Ask an agent a question on an item. You can replace your sole wait. Another asker's active wait returns `conflict/wait_exists`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `set_waiting`.",
@@ -3115,7 +3222,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Clear an item's waiting state. `wait` (the card's `wait_id`) clears only that wait: another wait or no wait is `conflict` with `wait_cleared`.",
+    "description": "The recipient can clear without answering. The asker withdraws the wait. Everyone else, including administrators, needs force, which this tool does not offer. Set `wait` to the card's `wait_id` to clear only that wait. A different or absent wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `clear_waiting`.",
@@ -3229,7 +3336,7 @@ expression: listed
           "description": "Expected item kind."
         },
         "wait": {
-          "description": "Clear only this wait (feature `wait.identity`): the `wait_id` from the\ncard that the caller read. A non-null `wait` turns on the identity\ncheck: another wait, or no wait, is `conflict/wait_cleared` and writes\nnothing. A missing or null `wait` turns the check off and clears any\ncurrent wait; null never means \"this wait has no `wait_id`\".\n`if_version` works with or without `wait`, and a replacement wait\nchanges the version. Every wait set after the change has a `wait_id`,\nand so does every structured wait, also one set before the change. Only\na plain wait set before the change (before the daemon announced\n`wait.identity`) has none: for it, the guard is `if_version` (MCP and\nRPC), and the CLI has no guard.",
+          "description": "Clear only this wait (feature `wait.identity`): the `wait_id` from the\ncard that the caller read. A non-null `wait` turns on the identity\ncheck: another wait, or no wait, is `conflict/wait_cleared` and writes\nnothing. A missing or null `wait` turns off only the identity check.\nThe recipient clears, the asker withdraws and others need force.\n`if_version` works with or without `wait`, and a replacement wait\nchanges the version. Every wait set after the change has a `wait_id`,\nand so does every structured wait, also one set before the change. Only\na plain wait set before the change (before the daemon announced\n`wait.identity`) has none: for it, the guard is `if_version` (MCP and\nRPC, and `--if-version` in the CLI).",
           "type": [
             "string",
             "null"
@@ -3250,7 +3357,189 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Answer a structured wait addressed to you and clear it. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.",
+    "description": "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, an eligible cleared wait returns `conflict/wait_exists`. A missing or ineligible wait returns `conflict/wait_cleared`.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nselected eligible wait of an item back as its active wait.",
+      "properties": {
+        "idempotency_key": {
+          "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
+          "type": "string"
+        },
+        "if_owner": {
+          "additionalProperties": false,
+          "description": "Apply only when the current owner matches; null requires an unowned item.",
+          "properties": {
+            "id": {
+              "description": "Stable id.",
+              "type": "string"
+            },
+            "name": {
+              "description": "Current normalized name.",
+              "type": "string"
+            },
+            "presence": {
+              "additionalProperties": false,
+              "description": "Daemon-derived presence; omitted from stored and historical projections.\nAccepted and ignored on input, so an owner read from an item can be\npassed back as a guard unchanged.",
+              "properties": {
+                "last_seen_at": {
+                  "description": "The most recent authenticated request, rounded down to a minute.",
+                  "format": "int64",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
+                },
+                "state": {
+                  "description": "The state derived by the daemon.",
+                  "oneOf": [
+                    {
+                      "const": "active",
+                      "description": "Seen recently or holding an open stream.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "inactive",
+                      "description": "No recent request and no open stream.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "disabled",
+                      "description": "Authentication has been disabled.",
+                      "type": "string"
+                    },
+                    {
+                      "const": "expired",
+                      "description": "The agent's configured expiry has passed.",
+                      "type": "string"
+                    }
+                  ]
+                }
+              },
+              "required": [
+                "state"
+              ],
+              "type": [
+                "object",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "name"
+          ],
+          "type": [
+            "object",
+            "null"
+          ]
+        },
+        "if_version": {
+          "description": "Apply only when the item still has this version.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "item": {
+          "description": "Item id, board-local number or key.",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "description": "Whether a status belongs to tasks or projects.",
+              "oneOf": [
+                {
+                  "const": "task",
+                  "description": "A task item.",
+                  "type": "string"
+                },
+                {
+                  "const": "project",
+                  "description": "A project item.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Expected item kind."
+        },
+        "wait": {
+          "description": "The wait to re-activate: the `wait_id` that the caller read (from\n`get_wait`, a notice or an event). An active match changes nothing.\nOmitted: select the active wait or the latest end. Only the asker or\na local administrator can reactivate a withdrawal. A missing or\nineligible wait returns `conflict/wait_cleared` and writes nothing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "name": "board_item_reactivate_wait",
+    "x-toolset": "core"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": true
+    },
+    "description": "Read `wait_id`, questions and `state` (`active`, `cleared` or `answered`). For `cleared`, check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening allow late answers and reactivation. `withdrawn` permits only reactivation by the asker or a local administrator. `forced`, `replaced`, `answered` and unknown kinds permit neither. No `wait` means no wait can be named.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "description": "Parameters for `get_wait` (feature `wait.reactivate`).",
+      "properties": {
+        "item": {
+          "description": "Item id, board-local number or key.",
+          "type": "string"
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "description": "Whether a status belongs to tasks or projects.",
+              "oneOf": [
+                {
+                  "const": "task",
+                  "description": "A task item.",
+                  "type": "string"
+                },
+                {
+                  "const": "project",
+                  "description": "A project item.",
+                  "type": "string"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Expected item kind."
+        }
+      },
+      "required": [
+        "item"
+      ],
+      "type": "object"
+    },
+    "name": "board_item_get_wait",
+    "x-toolset": "core"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "openWorldHint": false,
+      "readOnlyHint": false
+    },
+    "description": "Answer a structured wait addressed to you while active or after a recipient clear, comment or reopening a duplicate. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `answer_wait`.",
@@ -3374,6 +3663,10 @@ expression: listed
             "integer",
             "null"
           ]
+        },
+        "newest_first": {
+          "description": "List the newest events first (feature `list.newest_first`). The\nnext token then pages to older events, and `since` is still the\nlower bound. Send the same item and `since` with each `next` token:\na token of the other order, or one that another item or `since`\nmade, is `invalid_request`.",
+          "type": "boolean"
         },
         "since": {
           "anyOf": [
@@ -3576,6 +3869,10 @@ expression: listed
             "integer",
             "null"
           ]
+        },
+        "newest_first": {
+          "description": "List the newest comments first (feature `list.newest_first`). The\nnext token then pages to older comments. Send the same item with\neach `next` token: a token of the other order, or one that another\nitem made, is `invalid_request`.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -4144,6 +4441,11 @@ expression: listed
                   "const": "reaction",
                   "description": "An agent reacted to the recipient's comment.",
                   "type": "string"
+                },
+                {
+                  "const": "role_changed",
+                  "description": "The recipient's role on a board changed.",
+                  "type": "string"
                 }
               ]
             },
@@ -4538,6 +4840,11 @@ expression: listed
                 {
                   "const": "reaction",
                   "description": "An agent reacted to the recipient's comment.",
+                  "type": "string"
+                },
+                {
+                  "const": "role_changed",
+                  "description": "The recipient's role on a board changed.",
                   "type": "string"
                 }
               ]
@@ -5284,7 +5591,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "A board's activity feed, grouped by kind, since a cursor or time.",
+    "description": "Read activity for one board, project, item or all readable boards. Filter by source, boards, projects, kind and time.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `activity`.",
@@ -5296,10 +5603,28 @@ expression: listed
             "null"
           ]
         },
+        "all_boards": {
+          "description": "Select all readable boards as the scope.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "board": {
           "description": "Board whose activity is requested; exactly one scope is required.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "boards": {
+          "description": "Restrict the scope to 1 to 200 boards.",
+          "items": {
+            "description": "A board: its id (`brd_…`) or slug.",
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },
@@ -5393,6 +5718,17 @@ expression: listed
             "null"
           ]
         },
+        "projects": {
+          "description": "Match 1 to 50 projects at the time of the event.",
+          "items": {
+            "description": "An item: its id (`tsk_…` or `prj_…`), `board#number` (such as `web#42`), or `board/key`.",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "since": {
           "anyOf": [
             {
@@ -5414,6 +5750,13 @@ expression: listed
             }
           ],
           "description": "Return events after this board cursor or Unix timestamp in milliseconds."
+        },
+        "source": {
+          "description": "Event author by name or ID, or `me` for the caller.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"
@@ -6883,11 +7226,255 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Change your own display name (null clears it).",
+    "description": "Change your own display name (null clears it) or delivery preferences (lanes and digests).",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Arguments of `board_agent_update`: the caller's own display name only.",
+      "description": "Arguments of `board_agent_update`: the caller's own display name and\ndelivery preferences only.",
       "properties": {
+        "delivery_prefs": {
+          "additionalProperties": false,
+          "default": null,
+          "description": "Delivery lanes and digests: `digest_secs` (0 = off, else 60 to\n86400), `immediate_topics`, `digest_topics`; each present field\nreplaces that field. A preference never drops a notice.",
+          "properties": {
+            "digest_secs": {
+              "description": "New digest period in seconds: 0 turns digests off; else 60 to 86400.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "digest_topics": {
+              "description": "New list of topics that may wait for the digest (an empty list clears it).",
+              "items": {
+                "description": "A leaf category for board-generated notifications.",
+                "oneOf": [
+                  {
+                    "const": "comment",
+                    "description": "A comment or progress note was added.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "status",
+                    "description": "An item changed status.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "owner",
+                    "description": "An item's owner changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "deps_cleared",
+                    "description": "All of an item's open dependencies were cleared.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "waiting_on",
+                    "description": "An item began or stopped waiting on an agent.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "subscribe",
+                    "description": "An agent was added as a subscriber.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board_joined",
+                    "description": "An agent was automatically added to a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "instructions_changed",
+                    "description": "Board instructions changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "overflow",
+                    "description": "Notifications were folded into an overflow digest.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_degraded",
+                    "description": "An agent's delivery channel degraded (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_recovered",
+                    "description": "A degraded delivery channel recovered (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repointed",
+                    "description": "A fleet delivery channel accepted a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repoint_refused",
+                    "description": "A fleet delivery channel refused a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "mentioned",
+                    "description": "An agent was named in an item's title, description or comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "item_created",
+                    "description": "A new item was created on a watched board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "duplicate",
+                    "description": "A task was marked as a duplicate.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board",
+                    "description": "An item moved to another board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "member_removed",
+                    "description": "An administrator removed the recipient from a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "reaction",
+                    "description": "An agent reacted to the recipient's comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "role_changed",
+                    "description": "The recipient's role on a board changed.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            },
+            "immediate_topics": {
+              "description": "New list of topics delivered at once (an empty list clears it).",
+              "items": {
+                "description": "A leaf category for board-generated notifications.",
+                "oneOf": [
+                  {
+                    "const": "comment",
+                    "description": "A comment or progress note was added.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "status",
+                    "description": "An item changed status.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "owner",
+                    "description": "An item's owner changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "deps_cleared",
+                    "description": "All of an item's open dependencies were cleared.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "waiting_on",
+                    "description": "An item began or stopped waiting on an agent.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "subscribe",
+                    "description": "An agent was added as a subscriber.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board_joined",
+                    "description": "An agent was automatically added to a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "instructions_changed",
+                    "description": "Board instructions changed.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "overflow",
+                    "description": "Notifications were folded into an overflow digest.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_degraded",
+                    "description": "An agent's delivery channel degraded (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_recovered",
+                    "description": "A degraded delivery channel recovered (sent to its escalation agent).",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repointed",
+                    "description": "A fleet delivery channel accepted a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "delivery_repoint_refused",
+                    "description": "A fleet delivery channel refused a session repoint.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "mentioned",
+                    "description": "An agent was named in an item's title, description or comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "item_created",
+                    "description": "A new item was created on a watched board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "duplicate",
+                    "description": "A task was marked as a duplicate.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "board",
+                    "description": "An item moved to another board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "member_removed",
+                    "description": "An administrator removed the recipient from a board.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "reaction",
+                    "description": "An agent reacted to the recipient's comment.",
+                    "type": "string"
+                  },
+                  {
+                    "const": "role_changed",
+                    "description": "The recipient's role on a board changed.",
+                    "type": "string"
+                  }
+                ]
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "type": [
+            "object",
+            "null"
+          ]
+        },
         "display_name": {
           "default": null,
           "description": "New display name; null clears it; absent leaves it unchanged.",

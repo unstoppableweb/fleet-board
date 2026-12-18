@@ -1,6 +1,6 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { admin, authorize, boardUrl, column, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc } from "../helpers";
+import { admin, authorize, blockLiveUpdates, boardUrl, column, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc } from "../helpers";
 import { E2E_HUMAN } from "../rpc";
 
 const signedIn = (page: Page) => page.locator('[data-testid="signed-in"]');
@@ -47,7 +47,7 @@ test("a rotated token shows the new-link view on the next request", async ({ pag
   // A member, so the UI lets it drag (non-members join first).
   await joinBoard(state, board, human);
   // No event stream: the only request after the rotation is the move below.
-  await page.route("**/api/v1/events**", (route) => route.abort());
+  await blockLiveUpdates(page);
   await authorize(page, state, human);
   await page.goto(`${state.httpUrl}/#/b/${encodeURIComponent(board)}`);
   await expect(page.locator('main.board[data-loaded="true"][data-member="true"]')).toBeVisible();

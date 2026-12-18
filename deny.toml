@@ -4,14 +4,7 @@ all-features = false
 [advisories]
 version = 2
 yanked = "deny"
-# RUSTSEC-2026-0543: chrono is unmaintained. This is an unmaintained advisory,
-# not a vulnerability. chrono is transitive, through rmcp (board-mcp,
-# board-http) and schemars (board-core's json-schema feature); fleet-board has
-# no direct use. Revisit by 2026-12-15. Follow-up: check whether rmcp
-# and schemars can drop their chrono feature.
-ignore = [
-    { id = "RUSTSEC-2026-0543", reason = "unmaintained advisory, not a vulnerability; transitive via rmcp and schemars, no direct use; revisit by 2026-12-15" },
-]
+ignore = []
 
 [licenses]
 version = 2

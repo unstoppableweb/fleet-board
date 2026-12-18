@@ -1,0 +1,20 @@
+{
+  "errors": [
+    {
+      "channel": "<busy>",
+      "error": {
+        "code": "unavailable",
+        "message": "the channel is busy; retry later",
+        "retryable": true
+      }
+    }
+  ],
+  "results": [
+    {
+      "channel": "<free>",
+      "cursor": "<cursor>",
+      "outcome": "delivered",
+      "replayed": false
+    }
+  ]
+}

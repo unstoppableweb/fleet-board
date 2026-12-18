@@ -11,9 +11,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use board_client::{AttachmentDownload, AttachmentUploaded, Client, ClientError, UploadAttachment};
 use board_core::{AttachmentId, AttachmentName, CommentBody, CommentId, IdempotencyKey, ItemRef};
 use board_protocol::rpc::{
-    AddCommentMethod, AddCommentParams, BackupMethod, BackupParams, DeleteAttachmentMethod,
-    DeleteAttachmentParams, DeliveryReportMethod, DeliveryReportParams, GetAttachmentMethod,
-    GetAttachmentParams, ListAttachmentsMethod, ListAttachmentsParams,
+    AddCommentParams, BackupMethod, BackupParams, DeleteAttachmentMethod, DeleteAttachmentParams,
+    DeliveryReportMethod, DeliveryReportParams, GetAttachmentMethod, GetAttachmentParams,
+    ListAttachmentsMethod, ListAttachmentsParams,
 };
 use board_protocol::{ApiError, ErrorCode};
 use serde_json::{Value, json};
@@ -394,6 +394,8 @@ fn api_error(error: &anyhow::Error, context: &str) -> ApiError {
             ClientError::Forbidden => ApiError::forbidden(client.to_string()),
             ClientError::Unsupported(message) => ApiError::unsupported(message.clone()),
             ClientError::NotRunning => ApiError::unavailable(client.to_string(), false),
+            // Nothing went out, so a retry cannot apply the upload twice.
+            ClientError::NotSent(_) => ApiError::unavailable(format!("{context}: {error:#}"), true),
             _ => ApiError::unavailable(format!("{context}: {error:#}"), false),
         };
     }
@@ -404,13 +406,42 @@ fn api_error(error: &anyhow::Error, context: &str) -> ApiError {
     }
 }
 
-fn upload_values(outcomes: &[UploadOutcome]) -> Result<(Vec<Value>, Vec<Value>, Option<u8>)> {
+fn attachment_result(client: &Client, mut value: Value) -> Value {
+    if !client
+        .welcome()
+        .manifest
+        .has_feature(board_protocol::feature::ATTACHMENT_PATHS)
+    {
+        if let Some(items) = value.get_mut("items").and_then(Value::as_array_mut) {
+            for item in items.iter_mut().filter_map(Value::as_object_mut) {
+                item.remove("path");
+            }
+        } else if let Some(file) = value.get_mut("attachment").and_then(Value::as_object_mut) {
+            file.remove("path");
+        }
+    }
+    value
+}
+
+fn display_name(file: &Value) -> &str {
+    file["path"]
+        .as_str()
+        .or_else(|| file["name"].as_str())
+        .unwrap_or("attachment")
+}
+
+fn upload_values(
+    client: &Client,
+    outcomes: &[UploadOutcome],
+) -> Result<(Vec<Value>, Vec<Value>, Option<u8>)> {
     let mut successes = Vec::new();
     let mut failures = Vec::new();
     let mut first_error = None;
     for outcome in outcomes {
         match outcome {
-            UploadOutcome::Success { result, .. } => successes.push(serde_json::to_value(result)?),
+            UploadOutcome::Success { result, .. } => {
+                successes.push(attachment_result(client, serde_json::to_value(result)?));
+            }
             UploadOutcome::Failure {
                 file,
                 error,
@@ -496,7 +527,7 @@ pub(crate) async fn run(app: &App, client: &Client, command: Attach) -> Result<u
                     .await
             };
             let outcomes = finish_with_spool(outcomes, spool).await?;
-            let (successes, failures, code) = upload_values(&outcomes)?;
+            let (successes, failures, code) = upload_values(client, &outcomes)?;
             if app.json {
                 if files.len() == 1 && failures.is_empty() {
                     println!("{}", serde_json::to_string(&successes[0])?);
@@ -529,6 +560,7 @@ pub(crate) async fn run(app: &App, client: &Client, command: Attach) -> Result<u
                 },
             )
             .await?;
+            let value = attachment_result(client, value);
             if app.json {
                 println!("{}", serde_json::to_string(&value)?);
             } else {
@@ -557,12 +589,13 @@ pub(crate) async fn run(app: &App, client: &Client, command: Attach) -> Result<u
                 },
             )
             .await?;
+            let value = attachment_result(client, value);
             if app.json {
                 println!("{}", serde_json::to_string(&value)?);
             } else {
                 println!(
                     "removed {} ({})",
-                    value["attachment"]["name"].as_str().unwrap_or("attachment"),
+                    display_name(&value["attachment"]),
                     value["attachment"]["id"].as_str().unwrap_or("")
                 );
             }
@@ -581,7 +614,7 @@ fn print_attachment_page(value: &Value) {
             println!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 item["id"].as_str().unwrap_or(""),
-                item["name"].as_str().unwrap_or("attachment"),
+                display_name(item),
                 format_size(item["size"].as_u64().unwrap_or(0)),
                 item["content_type"]
                     .as_str()
@@ -605,7 +638,7 @@ enum GetTarget {
     File { path: PathBuf, automatic: bool },
 }
 
-fn get_target(output: Option<PathBuf>, attachment_name: &str) -> GetTarget {
+fn get_target(output: Option<PathBuf>, attachment_name: &AttachmentName) -> GetTarget {
     match output {
         Some(path) if is_stdin(&path) => GetTarget::Stdout,
         Some(path) => GetTarget::File {
@@ -613,12 +646,14 @@ fn get_target(output: Option<PathBuf>, attachment_name: &str) -> GetTarget {
             automatic: false,
         },
         None if std::io::stdout().is_terminal() => {
-            let name = AttachmentName::sanitize(attachment_name);
+            let name = attachment_name.download_name();
             let name = if let Some(rest) = name.as_str().strip_prefix('.') {
                 format!("_{rest}")
             } else {
                 name.into_string()
             };
+            #[cfg(windows)]
+            let name = name.replace(':', "_");
             GetTarget::File {
                 path: PathBuf::from(".").join(name),
                 automatic: true,
@@ -640,12 +675,14 @@ async fn get(
     let writes_to_file = output.as_deref().is_some_and(|path| !is_stdin(path))
         || (output.is_none() && std::io::stdout().is_terminal());
     let metadata = if app.json && writes_to_file {
-        Some(crate::value::<GetAttachmentMethod>(client, GetAttachmentParams { attachment }).await?)
+        let value =
+            crate::value::<GetAttachmentMethod>(client, GetAttachmentParams { attachment }).await?;
+        Some(attachment_result(client, value))
     } else {
         None
     };
     let mut download = client.download_attachment(attachment).await?;
-    let target = get_target(output, download.attachment.name.as_str());
+    let target = get_target(output, &download.attachment.name);
     if let GetTarget::File { path, .. } = &target
         && tokio::fs::try_exists(path).await?
     {
@@ -791,6 +828,7 @@ pub(crate) async fn comment_add(app: &App, client: &Client, command: Comment) ->
         body,
         reply_to,
         if_version,
+        mentions_members_only,
         progress,
         owner_guard,
         attachments,
@@ -824,16 +862,10 @@ pub(crate) async fn comment_add(app: &App, client: &Client, command: Comment) ->
             reply_to,
             if_version,
             if_owner,
+            mentions_members_only,
+            clear_wait: None,
         };
-        // A guarded comment checks `comment.if_version` on the connection
-        // that sends it, as `comment add` without attachments does.
-        let comment = if params.if_version.is_some() {
-            client
-                .call_checked::<AddCommentMethod>(params, crate::comment_if_version)
-                .await?
-        } else {
-            client.call::<AddCommentMethod>(params).await?
-        };
+        let comment = crate::add_comment(client, params).await?;
         let batch = UploadBatch {
             client,
             item: &item_ref,
@@ -848,7 +880,7 @@ pub(crate) async fn comment_add(app: &App, client: &Client, command: Comment) ->
     }
     .await;
     let (comment, outcomes) = finish_with_spool(result, spool).await?;
-    let (successes, failures, code) = upload_values(&outcomes)?;
+    let (successes, failures, code) = upload_values(client, &outcomes)?;
     let mut value = serde_json::to_value(&comment)?;
     let result = value
         .as_object_mut()

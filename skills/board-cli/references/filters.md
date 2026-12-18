@@ -221,6 +221,9 @@ board task list [flags...] --filter FILTER
   with the error of `task list`), and the one label. `--label` with a label
   group that has member labels exits 64, because a filter term on a group
   matches its members too: write `label:GROUP` in the filter for that.
+  If the board's statuses or labels change while a `--status` or `--label`
+  flag is read, the CLI queries again (three times at most), and then exits 1
+  with `unavailable` (`retryable: true`).
 - A daemon without the `query` feature fails with `unsupported` and exits 1.
 
 ## Recipes

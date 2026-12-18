@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 96] = [
+pub const METHOD_NAMES: [&str; 102] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -111,6 +111,7 @@ pub const METHOD_NAMES: [&str; 96] = [
     "delete_label",
     "create_item",
     "get_item",
+    "resolve_items",
     "list_items",
     "find_items",
     "mentions_of",
@@ -118,6 +119,7 @@ pub const METHOD_NAMES: [&str; 96] = [
     "parse_filter",
     "query_items",
     "facet_counts",
+    "stats",
     "get_board_view",
     "update_item",
     "move_item",
@@ -129,11 +131,14 @@ pub const METHOD_NAMES: [&str; 96] = [
     "set_waiting",
     "clear_waiting",
     "answer_wait",
+    "reactivate_wait",
+    "get_wait",
     "add_subscribers",
     "set_subscription_level",
     "remove_subscribers",
     "claim_item",
     "claim_next_task",
+    "claim_next_owned_task",
     "release_item",
     "heartbeat_item",
     "delete_item",
@@ -170,6 +175,7 @@ pub const METHOD_NAMES: [&str; 96] = [
     "react",
     "unreact",
     "list_reactions",
+    "get_comment",
 ];
 
 macro_rules! method {
@@ -309,6 +315,11 @@ pub struct UpdateAgentParams {
     /// Replace every channel; an empty array removes all channels. Local administrator only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_channels: Option<Vec<board_core::DeliveryChannelRegistration>>,
+    /// Change delivery lanes and digests (feature `delivery.lanes`): each
+    /// present field replaces that field. The agent itself or the local
+    /// administrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_prefs: Option<board_core::DeliveryPrefsPatch>,
 }
 
 /// Parameters for `rotate_agent_token`.
@@ -801,6 +812,17 @@ pub struct GetItemParams {
     pub item: ItemRef,
 }
 
+/// Parameters for `resolve_items` (feature `item.resolve_refs`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveItemsParams {
+    /// 1 to 100 item references, each in a form that `get_item` takes (an
+    /// item id, `<board>#<number>` or `<board>/<key>`). A reference stays
+    /// text here: one that does not parse or is too long is left out of the
+    /// result, not refused.
+    pub refs: Vec<String>,
+}
+
 /// Parameters for `list_items`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1160,6 +1182,40 @@ pub struct FacetCountsParams {
 /// hidden_by_filters, truncated?, cursor}`.
 pub type FacetCountsResult = board_core::filter::FacetCounts;
 
+/// Parameters for `stats` (feature `stats`): day series of item counts and
+/// activity over a date range, for the items that match the filters now.
+/// Every filter uses the item's CURRENT board, project and owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatsParams {
+    /// Only these boards (ids or slugs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boards: Vec<BoardRef>,
+    /// Every board. Exactly one of `boards` and `all_boards` is set.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all_boards: bool,
+    /// Only tasks in one of these projects (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<ItemRef>,
+    /// Only items that one of these agents owns (at most 50).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub owners: Vec<AgentLookup>,
+    /// Tasks (the default) or projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    /// The first day of the range, in the caller's offset.
+    pub from: board_core::DueDate,
+    /// The last day of the range (at most 180 days in all).
+    pub to: board_core::DueDate,
+    /// The caller's offset from UTC in minutes, east positive (-840 to 840;
+    /// default 0). A day starts at midnight in this offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tz_offset_min: Option<i32>,
+}
+
+/// The result of `stats`: `{days: [{day, created, completed, scope, done,
+/// comments, status_changes}], waits_open_now, truncated?, cursor}`.
+pub type StatsResult = board_core::Stats;
+
 /// Parameters for `get_board_view`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1498,6 +1554,12 @@ pub struct SetWaitingParams {
     /// Structured question group; absent for a legacy plain wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<WaitQuestion>>,
+    /// Replace only this existing active wait by the same asker for the same
+    /// recipient (feature `wait.multi`). A missing or mismatched wait is
+    /// `conflict/wait_cleared` and writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub replace_wait: Option<WaitId>,
     /// Apply only when the item still has this version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_version: Option<u64>,
@@ -1543,14 +1605,60 @@ pub struct ClearWaitingParams {
     /// Clear only this wait (feature `wait.identity`): the `wait_id` from the
     /// card that the caller read. A non-null `wait` turns on the identity
     /// check: another wait, or no wait, is `conflict/wait_cleared` and writes
-    /// nothing. A missing or null `wait` turns the check off and clears any
-    /// current wait; null never means "this wait has no `wait_id`".
+    /// nothing. A missing or null `wait` turns off only the identity check.
+    /// The recipient clears, the asker withdraws and others need force.
     /// `if_version` works with or without `wait`, and a replacement wait
     /// changes the version. Every wait set after the change has a `wait_id`,
     /// and so does every structured wait, also one set before the change. Only
     /// a plain wait set before the change (before the daemon announced
     /// `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    /// RPC), and the CLI has no guard.
+    /// RPC, and `--if-version` in the CLI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitId>,
+    /// Target recipient whose active wait is cleared (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub agent: Option<AgentLookup>,
+    /// Target asker whose active wait is cleared or withdrawn (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub asker: Option<AgentLookup>,
+    /// Deliberately clear another user's wait (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub force: bool,
+    /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub reason: Option<String>,
+    /// Apply only when the item still has this version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_version: Option<u64>,
+    /// Apply only when the current owner matches; null requires an unowned item.
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
+    pub if_owner: Option<Option<AgentRef>>,
+}
+
+/// Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the
+/// selected eligible wait of an item back as its active wait.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReactivateWaitParams {
+    /// Item id, board-local number or key.
+    pub item: ItemRef,
+    /// Expected item kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    /// The wait to re-activate: the `wait_id` that the caller read (from
+    /// `get_wait`, a notice or an event). An active match changes nothing.
+    /// Omitted: select the active wait or the latest end. Only the asker or
+    /// a local administrator can reactivate a withdrawal. A missing or
+    /// ineligible wait returns `conflict/wait_cleared` and writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,
     /// Apply only when the item still has this version.
@@ -1565,6 +1673,33 @@ pub struct ClearWaitingParams {
     #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
     pub if_owner: Option<Option<AgentRef>>,
 }
+
+/// Parameters for `get_wait` (feature `wait.reactivate`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetWaitParams {
+    /// Item id, board-local number or key.
+    pub item: ItemRef,
+    /// Expected item kind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ItemKind>,
+    /// Specific wait id to inspect (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub wait: Option<WaitId>,
+    /// Filter active waits by recipient (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub agent: Option<AgentLookup>,
+    /// Filter active waits by asker (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub asker: Option<AgentLookup>,
+}
+
+/// The result of `get_wait`: `{wait?: {state, wait_id, agent, asker?,
+/// question, questions?, since?, ended_at?, comment?, clear_kind?, reason?}, cursor}`.
+pub type GetWaitResult = board_core::WaitRead;
 
 /// Parameters for `remove_subscribers`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
@@ -1644,7 +1779,7 @@ pub struct ClaimNextTaskParams {
     /// Owner; absent means the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<AgentLookup>,
-    /// Eligible source statuses; empty means every queued task status.
+    /// Eligible sources; empty uses queued statuses or the named Backlog fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from: Vec<StatusRef>,
     /// Destination active status; absent chooses the first active status.
@@ -1665,6 +1800,52 @@ pub struct ClaimNextTaskParams {
     /// Allow selecting a task whose source status category is done.
     #[serde(default, skip_serializing_if = "is_false")]
     pub reopen: bool,
+}
+
+/// Parameters for `claim_next_owned_task`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimNextOwnedTaskParams {
+    /// Board id or slug.
+    pub board: BoardRef,
+    /// Eligible sources; empty uses queued statuses or the named Backlog fallback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<StatusRef>,
+    /// Destination status; absent chooses the first active status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_status: Option<StatusRef>,
+    /// Restrict claims to tasks in this project item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ItemRef>,
+    /// Required label refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<LabelRef>,
+    /// Lowest accepted priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_priority: Option<Priority>,
+    /// Optional status-change explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<board_core::StatusMessage>,
+    /// Allow selecting a task whose source status category is done.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reopen: bool,
+}
+
+impl From<ClaimNextOwnedTaskParams> for ClaimNextTaskParams {
+    fn from(params: ClaimNextOwnedTaskParams) -> Self {
+        Self {
+            board: params.board,
+            owner: None,
+            from: params.from,
+            to_status: params.to_status,
+            project: params.project,
+            labels: params.labels,
+            min_priority: params.min_priority,
+            message: params.message,
+            reopen: params.reopen,
+        }
+    }
 }
 
 /// Parameters for `release_item`.
@@ -1759,12 +1940,22 @@ pub struct ItemHistoryParams {
     /// Opaque keyset page token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<PageToken>,
+    /// List the newest events first (feature `list.newest_first`). The
+    /// next token then pages to older events, and `since` is still the
+    /// lower bound. Send the same item and `since` with each `next` token:
+    /// a token of the other order, or one that another item or `since`
+    /// made, is `invalid_request`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
 }
 
 /// Parameters for `activity`.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityParams {
+    /// Select all readable boards as the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_boards: Option<bool>,
     /// Board whose activity is requested; exactly one scope is required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardRef>,
@@ -1774,6 +1965,15 @@ pub struct ActivityParams {
     /// Item whose activity is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<ItemRef>,
+    /// Event author by name or ID, or `me` for the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Restrict the scope to 1 to 200 boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards: Option<Vec<BoardRef>>,
+    /// Match 1 to 50 projects at the time of the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ItemRef>>,
     /// Optional event groups to include.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<ActivityKind>>,
@@ -1834,6 +2034,17 @@ pub struct AddCommentParams {
     )]
     #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
     pub if_owner: Option<Option<AgentRef>>,
+    /// Restrict mention side effects to current board members for this write
+    /// (feature `comment.mentions_members_only`). Defaults to false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    // MCP needs a feature check on the connection that sends this field.
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub mentions_members_only: bool,
+    /// Clear this exact active wait addressed to the commenting agent in the
+    /// same transaction (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub clear_wait: Option<WaitId>,
 }
 
 /// Parameters for `list_comments`.
@@ -1848,6 +2059,20 @@ pub struct ListCommentsParams {
     /// Opaque keyset page token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<PageToken>,
+    /// List the newest comments first (feature `list.newest_first`). The
+    /// next token then pages to older comments. Send the same item with
+    /// each `next` token: a token of the other order, or one that another
+    /// item made, is `invalid_request`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub newest_first: bool,
+}
+
+/// Parameters for `get_comment`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetCommentParams {
+    /// Exact comment id.
+    pub comment: CommentId,
 }
 
 /// Parameters for `list_thread`.
@@ -2030,6 +2255,12 @@ pub struct DaemonStatus {
     pub http_url: Option<String>,
     /// Active SSE subscriber count.
     pub subscribers: u64,
+    /// Delivery channels held until every reap is confirmed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_held: Option<u64>,
+    /// Failed or cancelled delivery reaps since daemon startup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_unresolved: Option<u64>,
     /// The `fleet` executable fleet delivery runs (`--fleet-bin` /
     /// `$BOARD_FLEET_BIN`, or `fleet` found on `PATH` at start); absent when
     /// none was configured or found.
@@ -2400,6 +2631,18 @@ pub struct ItemInfo {
     pub cursor: Cursor,
 }
 
+/// The items that a `resolve_items` batch names, read from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveItemsResult {
+    /// One entry for each reference that names a live readable item, in
+    /// request order. A reference that does not resolve (it does not parse,
+    /// names no item, names a deleted item, or names an unreadable board)
+    /// and a repeated reference are left out, with no reason.
+    pub items: Vec<board_core::ResolvedRef>,
+    /// Cursor of the snapshot.
+    pub cursor: Cursor,
+}
+
 /// A status column in a board-view snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardColumn {
@@ -2604,8 +2847,15 @@ pub struct BackupResult {
 pub struct EventBatch {
     /// Events in sequence order.
     pub events: Vec<EventEnvelope>,
-    /// Last returned event cursor, or requested cursor when empty.
+    /// Last scanned event cursor, or the requested cursor if no row was read.
     pub cursor: Cursor,
+    /// The scan may have more rows, even if none on this page were visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    /// Some rows concerned a visible board but could not be sent. Read a new
+    /// snapshot before applying further events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_required: Option<bool>,
 }
 
 method!(
@@ -2856,6 +3106,13 @@ method!(
 );
 method!(GetItemMethod, "get_item", false, GetItemParams, ItemInfo);
 method!(
+    ResolveItemsMethod,
+    "resolve_items",
+    false,
+    ResolveItemsParams,
+    ResolveItemsResult
+);
+method!(
     ListItemsMethod,
     "list_items",
     false,
@@ -2904,6 +3161,7 @@ method!(
     FacetCountsParams,
     FacetCountsResult
 );
+method!(StatsMethod, "stats", false, StatsParams, StatsResult);
 method!(
     GetBoardViewMethod,
     "get_board_view",
@@ -2975,6 +3233,20 @@ method!(
     ItemWritten
 );
 method!(
+    ReactivateWaitMethod,
+    "reactivate_wait",
+    true,
+    ReactivateWaitParams,
+    ItemWritten
+);
+method!(
+    GetWaitMethod,
+    "get_wait",
+    false,
+    GetWaitParams,
+    GetWaitResult
+);
+method!(
     AnswerWaitMethod,
     "answer_wait",
     true,
@@ -3014,6 +3286,13 @@ method!(
     "claim_next_task",
     true,
     ClaimNextTaskParams,
+    Claimed
+);
+method!(
+    ClaimNextOwnedTaskMethod,
+    "claim_next_owned_task",
+    true,
+    ClaimNextOwnedTaskParams,
     Claimed
 );
 method!(
@@ -3072,6 +3351,13 @@ method!(
     false,
     ListCommentsParams,
     Page<Comment>
+);
+method!(
+    GetCommentMethod,
+    "get_comment",
+    false,
+    GetCommentParams,
+    Comment
 );
 method!(
     ListThreadMethod,
@@ -3330,6 +3616,8 @@ pub enum RequestBody {
     CreateItem(CreateItemParams),
     /// Read one item in full.
     GetItem(GetItemParams),
+    /// Resolve a batch of item references to their current display data.
+    ResolveItems(ResolveItemsParams),
     /// List item cards with server-side filters.
     ListItems(ListItemsParams),
     /// Find item cards by pull request or repository across every board.
@@ -3344,6 +3632,8 @@ pub enum RequestBody {
     QueryItems(QueryItemsParams),
     /// Count the cards for each value of one property, under the other filters.
     FacetCounts(FacetCountsParams),
+    /// Day series of item counts and activity over a date range.
+    Stats(StatsParams),
     /// Read a board's columns and label catalog.
     GetBoardView(GetBoardViewParams),
     /// Update item fields.
@@ -3366,6 +3656,10 @@ pub enum RequestBody {
     ClearWaiting(ClearWaitingParams),
     /// Submit structured answers and clear the current wait atomically.
     AnswerWait(AnswerWaitParams),
+    /// Bring an eligible wait back as the active wait.
+    ReactivateWait(ReactivateWaitParams),
+    /// Read the latest wait of an item and its state.
+    GetWait(GetWaitParams),
     /// Add item subscribers.
     AddSubscribers(AddSubscribersParams),
     /// Changes a subscriber's notification level.
@@ -3376,6 +3670,8 @@ pub enum RequestBody {
     ClaimItem(ClaimItemParams),
     /// Atomically claim the next eligible task.
     ClaimNextTask(ClaimNextTaskParams),
+    /// Move the authenticated caller's next eligible task.
+    ClaimNextOwnedTask(ClaimNextOwnedTaskParams),
     /// Release an item owner.
     ReleaseItem(ReleaseItemParams),
     /// Record activity by an item's current owner.
@@ -3394,6 +3690,8 @@ pub enum RequestBody {
     AddComment(AddCommentParams),
     /// List an item's comments.
     ListComments(ListCommentsParams),
+    /// Read one comment by id.
+    GetComment(GetCommentParams),
     /// List one comment thread's replies.
     ListThread(ListThreadParams),
     /// Resolve a comment thread.
@@ -3491,6 +3789,7 @@ impl RequestBody {
             Self::DeleteLabel(_) => "delete_label",
             Self::CreateItem(_) => "create_item",
             Self::GetItem(_) => "get_item",
+            Self::ResolveItems(_) => "resolve_items",
             Self::ListItems(_) => "list_items",
             Self::FindItems(_) => "find_items",
             Self::MentionsOf(_) => "mentions_of",
@@ -3498,6 +3797,7 @@ impl RequestBody {
             Self::ParseFilter(_) => "parse_filter",
             Self::QueryItems(_) => "query_items",
             Self::FacetCounts(_) => "facet_counts",
+            Self::Stats(_) => "stats",
             Self::GetBoardView(_) => "get_board_view",
             Self::UpdateItem(_) => "update_item",
             Self::MoveItem(_) => "move_item",
@@ -3509,11 +3809,14 @@ impl RequestBody {
             Self::SetWaiting(_) => "set_waiting",
             Self::ClearWaiting(_) => "clear_waiting",
             Self::AnswerWait(_) => "answer_wait",
+            Self::ReactivateWait(_) => "reactivate_wait",
+            Self::GetWait(_) => "get_wait",
             Self::AddSubscribers(_) => "add_subscribers",
             Self::SetSubscriptionLevel(_) => "set_subscription_level",
             Self::RemoveSubscribers(_) => "remove_subscribers",
             Self::ClaimItem(_) => "claim_item",
             Self::ClaimNextTask(_) => "claim_next_task",
+            Self::ClaimNextOwnedTask(_) => "claim_next_owned_task",
             Self::ReleaseItem(_) => "release_item",
             Self::HeartbeatItem(_) => "heartbeat_item",
             Self::DeleteItem(_) => "delete_item",
@@ -3523,6 +3826,7 @@ impl RequestBody {
             Self::PurgeDescriptionRevisions(_) => "purge_description_revisions",
             Self::AddComment(_) => "add_comment",
             Self::ListComments(_) => "list_comments",
+            Self::GetComment(_) => "get_comment",
             Self::ListThread(_) => "list_thread",
             Self::ResolveThread(_) => "resolve_thread",
             Self::ReopenThread(_) => "reopen_thread",
@@ -3590,12 +3894,14 @@ impl RequestBody {
                 | Self::SetOwner(_)
                 | Self::SetWaiting(_)
                 | Self::ClearWaiting(_)
+                | Self::ReactivateWait(_)
                 | Self::AnswerWait(_)
                 | Self::AddSubscribers(_)
                 | Self::SetSubscriptionLevel(_)
                 | Self::RemoveSubscribers(_)
                 | Self::ClaimItem(_)
                 | Self::ClaimNextTask(_)
+                | Self::ClaimNextOwnedTask(_)
                 | Self::ReleaseItem(_)
                 | Self::HeartbeatItem(_)
                 | Self::DeleteItem(_)

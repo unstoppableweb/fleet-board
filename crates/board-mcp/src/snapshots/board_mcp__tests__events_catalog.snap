@@ -267,6 +267,11 @@ expression: "crate::events::descriptors()"
                 "const": "reaction",
                 "description": "An agent reacted to the recipient's comment.",
                 "type": "string"
+              },
+              {
+                "const": "role_changed",
+                "description": "The recipient's role on a board changed.",
+                "type": "string"
               }
             ]
           },

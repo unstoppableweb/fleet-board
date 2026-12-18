@@ -30,6 +30,7 @@ fn admin(now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -325,6 +326,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
                 scope: ActivityScope::Item(item.id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -418,7 +420,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
             &at(&owner, 24),
             ClaimNext {
                 board: board.board.id,
-                owner: owner_id,
+                owner: board_core::ClaimNextOwner::Unowned(owner_id),
                 from: vec![queued],
                 to_status: None,
                 project: None,
@@ -534,6 +536,16 @@ async fn find_all(store: &dyn Store, query: FindItemsQuery) -> CaseResult<Vec<It
 
 /// Stale and owner-state filters use the same keyset ordering for list and find.
 pub async fn owner_activity_queries_contract(store: Arc<dyn Store>) -> CaseResult {
+    activity_queries(store, true).await
+}
+
+/// The list half of the queries contract, for a store without `find_items`.
+#[doc(hidden)]
+pub async fn owner_activity_list_contract(store: Arc<dyn Store>) -> CaseResult {
+    activity_queries(store, false).await
+}
+
+async fn activity_queries(store: Arc<dyn Store>, find: bool) -> CaseResult {
     let creator = context(store.as_ref(), 1).await?;
     let first_owner = context_as(store.as_ref(), "activity-query-first", 1).await?;
     let second_owner = context_as(store.as_ref(), "activity-query-second", 1).await?;
@@ -653,70 +665,72 @@ pub async fn owner_activity_queries_contract(store: Arc<dyn Store>) -> CaseResul
     active_only.owner_state = Some(AgentState::Active);
     assert_eq!(list_all(store.as_ref(), active_only).await?.len(), 4);
     let repo = RepoRef::parse("acme/activity")?;
-    let find_stale = FindItemsQuery {
-        selector: Some(FindItemsSelector::Repo(repo.clone())),
-        active_before: Some(Timestamp(30)),
-        owner_state: Some(AgentState::Active),
-        search: crate::ItemSearch::default(),
-        sort: ItemSort::Activity,
-        kind: None,
-        prefer_board: None,
-    };
-    assert_eq!(
-        find_all(store.as_ref(), find_stale.clone())
-            .await?
-            .iter()
-            .map(|item| item.id)
-            .collect::<Vec<_>>(),
-        expected[..3].to_vec()
-    );
-    let find_all_activity = FindItemsQuery {
-        selector: Some(FindItemsSelector::Repo(repo.clone())),
-        active_before: None,
-        owner_state: None,
-        search: crate::ItemSearch::default(),
-        sort: ItemSort::Activity,
-        kind: None,
-        prefer_board: None,
-    };
-    assert_eq!(
-        find_all(store.as_ref(), find_all_activity)
-            .await?
-            .iter()
-            .map(|item| item.id)
-            .collect::<Vec<_>>(),
-        expected
-    );
-    let find_stale_anywhere = FindItemsQuery {
-        selector: None,
-        active_before: Some(Timestamp(30)),
-        owner_state: Some(AgentState::Active),
-        search: crate::ItemSearch::default(),
-        sort: ItemSort::Activity,
-        kind: None,
-        prefer_board: None,
-    };
-    assert_eq!(
-        find_all(store.as_ref(), find_stale_anywhere)
-            .await?
-            .iter()
-            .map(|item| item.id)
-            .collect::<Vec<_>>(),
-        expected[..3].to_vec()
-    );
-    let find_active_anywhere = FindItemsQuery {
-        selector: None,
-        active_before: None,
-        owner_state: Some(AgentState::Active),
-        search: crate::ItemSearch::default(),
-        sort: ItemSort::Rank,
-        kind: None,
-        prefer_board: None,
-    };
-    assert_eq!(
-        find_all(store.as_ref(), find_active_anywhere).await?.len(),
-        4
-    );
+    if find {
+        let find_stale = FindItemsQuery {
+            selector: Some(FindItemsSelector::Repo(repo.clone())),
+            active_before: Some(Timestamp(30)),
+            owner_state: Some(AgentState::Active),
+            search: crate::ItemSearch::default(),
+            sort: ItemSort::Activity,
+            kind: None,
+            prefer_board: None,
+        };
+        assert_eq!(
+            find_all(store.as_ref(), find_stale.clone())
+                .await?
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            expected[..3].to_vec()
+        );
+        let find_all_activity = FindItemsQuery {
+            selector: Some(FindItemsSelector::Repo(repo.clone())),
+            active_before: None,
+            owner_state: None,
+            search: crate::ItemSearch::default(),
+            sort: ItemSort::Activity,
+            kind: None,
+            prefer_board: None,
+        };
+        assert_eq!(
+            find_all(store.as_ref(), find_all_activity)
+                .await?
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let find_stale_anywhere = FindItemsQuery {
+            selector: None,
+            active_before: Some(Timestamp(30)),
+            owner_state: Some(AgentState::Active),
+            search: crate::ItemSearch::default(),
+            sort: ItemSort::Activity,
+            kind: None,
+            prefer_board: None,
+        };
+        assert_eq!(
+            find_all(store.as_ref(), find_stale_anywhere)
+                .await?
+                .iter()
+                .map(|item| item.id)
+                .collect::<Vec<_>>(),
+            expected[..3].to_vec()
+        );
+        let find_active_anywhere = FindItemsQuery {
+            selector: None,
+            active_before: None,
+            owner_state: Some(AgentState::Active),
+            search: crate::ItemSearch::default(),
+            sort: ItemSort::Rank,
+            kind: None,
+            prefer_board: None,
+        };
+        assert_eq!(
+            find_all(store.as_ref(), find_active_anywhere).await?.len(),
+            4
+        );
+    }
     let disabled_item = create_linked_item(
         store.as_ref(),
         &creator,
@@ -747,19 +761,21 @@ pub async fn owner_activity_queries_contract(store: Arc<dyn Store>) -> CaseResul
         list_all(store.as_ref(), disabled_only).await?,
         Vec::<ItemCard>::new()
     );
-    let find_disabled = FindItemsQuery {
-        selector: Some(FindItemsSelector::Repo(repo)),
-        active_before: Some(Timestamp(40)),
-        owner_state: Some(AgentState::Disabled),
-        search: crate::ItemSearch::default(),
-        sort: ItemSort::Activity,
-        kind: None,
-        prefer_board: None,
-    };
-    assert_eq!(
-        find_all(store.as_ref(), find_disabled).await?,
-        Vec::<ItemCard>::new()
-    );
+    if find {
+        let find_disabled = FindItemsQuery {
+            selector: Some(FindItemsSelector::Repo(repo)),
+            active_before: Some(Timestamp(40)),
+            owner_state: Some(AgentState::Disabled),
+            search: crate::ItemSearch::default(),
+            sort: ItemSort::Activity,
+            kind: None,
+            prefer_board: None,
+        };
+        assert_eq!(
+            find_all(store.as_ref(), find_disabled).await?,
+            Vec::<ItemCard>::new()
+        );
+    }
     Ok(())
 }
 

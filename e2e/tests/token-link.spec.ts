@@ -20,6 +20,19 @@ async function sameDocument(page: Page): Promise<boolean> {
   return page.evaluate(() => (window as unknown as { e2eSameDocument?: boolean }).e2eSameDocument === true);
 }
 
+/** Resolves when no token lock is held or pending: what the tab queued on it has run, and what storage holds then is final. */
+async function lockQueueIdle(page: Page): Promise<void> {
+  await expect
+    .poll(() => page.evaluate(async () => { const q = await navigator.locks.query(); return [...(q.held ?? []), ...(q.pending ?? [])].filter((l) => l.name === "board.token").length; }))
+    .toBe(0);
+}
+
+/** The tab has settled: its token lock queue is idle and two frames have drawn, so a write or a dialog change that was going to happen has happened. */
+async function settled(page: Page): Promise<void> {
+  await lockQueueIdle(page);
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+}
+
 test("a link pasted into an unauthorized tab adopts the new token without a reload", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "paste");
@@ -284,7 +297,7 @@ test("two tabs: a link for the agent another tab switched to still asks in a tab
   // token over the other tab's newer one (PR #93 gate).
   await pasteLink(page, state.token);
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
-  await page.waitForTimeout(300);
+  await settled(page);
   expect(await storedIs(page, other.token), "the tab's own link left the other tab's token stored").toBe(true);
   await pasteLink(page, other.token);
   await expect(switchDialog(page)).toBeVisible();
@@ -366,7 +379,7 @@ test("rapid pastes over an unsaved draft never put a token back in the address, 
     location.hash = `#token=${encodeURIComponent(c)}`;
   }, { a: state.token, b: third.token, c: other.token });
   await expect(page.locator('[data-testid="confirm"]')).toBeVisible();
-  await page.waitForTimeout(300);
+  await settled(page);
   expect(await tokenInAddress(page, tokens), "no token in the address").toBe(false);
   await page.locator('[data-testid="confirm-cancel"]').click();
   expect(await tokenInAddress(page, tokens)).toBe(false);
@@ -382,7 +395,8 @@ test("rapid pastes over an unsaved draft never put a token back in the address, 
   const stop = async (where: RegExp, view: string): Promise<void> => {
     await expect(page).toHaveURL(where);
     await expect(page.locator(view)).toBeVisible();
-    await page.waitForTimeout(250);
+    await settled(page);
+    expect(pastedHellos, "no pasted token was asked about").toBe(0);
     expect(await tokenInAddress(page, tokens), "no token in the address").toBe(false);
     const arrivedWithToken = await page.evaluate(() => (window as unknown as { e2eArrivals: string[] }).e2eArrivals.some((url) => /token=/i.test(url)));
     expect(arrivedWithToken, "no entry the tab arrived at held a token").toBe(false);
@@ -405,10 +419,11 @@ test("rapid pastes over an unsaved draft never put a token back in the address, 
     const before = await page.evaluate(() => history.length);
     const from = await position();
     await page.goForward().catch(() => null);
-    await page.waitForTimeout(250);
+    await settled(page);
     // A real move: the entry's recorded position changed.
     if ((await position()) === from) break;
     visited += 1;
+    expect(pastedHellos, `pasted entry ${k + 1}: no pasted token was asked about`).toBe(0);
     expect(await tokenInAddress(page, tokens), `pasted entry ${k + 1}: no token in the address`).toBe(false);
     const arrivedWithToken = await page.evaluate(() => (window as unknown as { e2eArrivals: string[] }).e2eArrivals.some((url) => /token=/i.test(url)));
     expect(arrivedWithToken, `pasted entry ${k + 1}: arrived without a token`).toBe(false);
@@ -706,17 +721,27 @@ const focusInSwitch = (page: Page): Promise<boolean> => page.evaluate(() => docu
 // Review run 3 on PR #80: the question opened over an attachment preview is
 // drawn on top and takes the keys first: focus in it, Tab kept in it, and
 // Escape answers it (Stay) while the preview stays open.
-test("the switch question over an open attachment preview is on top and owns Escape and Tab", async ({ page }) => {
+for (const start of ["tab", "guest"]) test(`the switch question over an open attachment preview is on top and owns Escape and Tab (${start})`, async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "over-preview");
   const other = await newAgent(state, "over-preview-b", "human");
   await createTask(state, board, "Plan");
-  await upload(state, { item: `${board}#1`, name: "plan.md", type: "text/markdown" }, Buffer.from("# Plan\n\ntext"));
+  await upload(state, { item: `${board}#1`, name: "plan.html", type: "text/html" }, Buffer.from("<!doctype html><button>Plan</button>"));
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
   await page.locator('[data-testid="attachment-open"]').click();
-  const preview = page.locator('[data-testid="attachment-preview-dialog"]');
+  const preview = page.locator('[data-testid="attachment-preview"]');
   await expect(preview).toBeVisible();
+  await expect(preview.getByRole("button", { name: "Check for HTML" }), "HTML report requires an explicit check").toHaveCount(1);
+  await preview.getByRole("button", { name: "Check for HTML" }).click();
+  await expect(preview.getByTestId("report")).toHaveAttribute("data-state", "loaded");
+  const tab = preview.getByRole("tab", { selected: true });
+  const opener = start === "tab" ? tab : preview.frameLocator("iframe").frameLocator("iframe").getByRole("button", { name: "Plan" });
+  const target = start === "tab" ? tab : preview.locator("iframe");
+  await opener.focus();
+  await expect(opener).toBeFocused();
+  await expect(target).toBeFocused();
+  const address = page.url();
 
   await page.evaluate((v) => (location.hash = `#token=${encodeURIComponent(v)}`), other.token);
   await expect(switchDialog(page)).toBeVisible();
@@ -731,9 +756,13 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await page.keyboard.press("Escape");
   await expect(switchDialog(page)).toHaveCount(0);
   await expect(preview, "Escape answered the question, not the preview").toBeVisible();
+  expect(page.url() === address).toBe(true);
+  await expect(tab).toHaveText("plan.html");
+  await expect(target).toBeFocused();
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
   expect(await storedIs(page, other.token)).toBe(false);
   // The next Escape closes the preview.
+  if (start === "guest") await tab.focus();
   await page.keyboard.press("Escape");
   await expect(preview).toHaveCount(0);
 });
@@ -755,14 +784,14 @@ test("Confirm answers only a person: a script's click and a held key's repeat do
   // the arming delay (PR #93 gate).
   await expect(confirm).toHaveAttribute("data-armed", "true");
   await page.evaluate(() => (document.querySelector('[data-testid="token-switch-confirm"]') as HTMLElement).click());
-  await page.waitForTimeout(300);
+  await settled(page);
   await expect(switchDialog(page), "a script's click did not confirm").toBeVisible();
   // What reaches Confirm now is the held key's repeat.
   await confirm.focus();
   await expect(confirm).toHaveAttribute("data-armed", "true");
   await page.keyboard.down("Enter");
   await page.keyboard.up("Enter");
-  await page.waitForTimeout(300);
+  await settled(page);
   await expect(switchDialog(page), "a repeat did not confirm").toBeVisible();
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
   expect(await storedIs(page, state.token)).toBe(true);
@@ -864,6 +893,11 @@ test("a 401 while the switch question is open closes it, and nothing is stored",
   await openBoard(page, state, board);
   await pasteLink(page, other.token);
   await expect(switchDialog(page)).toBeVisible();
+  // A hello with the pasted token from here on would be an adoption starting (the question's own hello is already in).
+  let adoptions = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/v1/hello" && request.headers().authorization === `Bearer ${other.token}`) adoptions += 1;
+  });
   await page.route("**/api/v1/**", async (route) => {
     if (route.request().headers().authorization === `Bearer ${state.token}`) {
       await route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unauthorized", message: "unauthorized", retryable: false } }) });
@@ -872,7 +906,8 @@ test("a 401 while the switch question is open closes it, and nothing is stored",
   await page.evaluate(() => (location.hash = "#/unified"));
   await expect(page.locator('[data-testid="unauthorized"]')).toBeVisible();
   await expect(switchDialog(page)).toHaveCount(0);
-  await page.waitForTimeout(300);
+  await settled(page);
+  expect(adoptions, "no sign-in started for the pasted token").toBe(0);
   await expect(switchDialog(page)).toHaveCount(0);
   await expect(page.locator('[data-testid="signed-in"]')).toHaveCount(0);
   const stored = await page.evaluate((token) => ({ any: localStorage.getItem("board.token") !== null, pasted: localStorage.getItem("board.token") === token }), other.token);
@@ -930,8 +965,11 @@ test("while the questions' chunk loads or fails, nothing is adopted or stored; R
     else await route.fallback();
   });
   const signedIn = page.locator('[data-testid="signed-in"]');
+  // The link's own sign-in check answers while the chunk is held.
+  const answered = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/hello" && response.request().headers().authorization === `Bearer ${other.token}`);
   await pasteLink(page, other.token);
-  await page.waitForTimeout(500);
+  await answered;
+  await settled(page);
   await expect(switchDialog(page), "nothing is asked while the chunk loads").toHaveCount(0);
   expect(await storedIs(page, other.token), "nothing adopted while the chunk loads").toBe(false);
   await expect(signedIn).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
@@ -966,13 +1004,17 @@ test("a link adopted without asking is stored only after its hello names a human
     if (request.headers().authorization === `Bearer ${human.token}`) used.push(new URL(request.url()).pathname);
   });
   let failing = true;
+  let failedHellos = 0;
   await page.route("**/api/v1/hello", async (route) => {
     if (failing && route.request().headers().authorization === `Bearer ${human.token}`) {
+      failedHellos += 1;
       await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unavailable", message: "unavailable", retryable: true } }) });
     } else await route.fallback();
   });
   await openAt(page, state.httpUrl, `#token=${encodeURIComponent(human.token)}`);
-  await page.waitForTimeout(2000);
+  // The first failure was handled in full when the session asks again (its own retry delay is 1 s).
+  await expect.poll(() => failedHellos, { timeout: 15_000 }).toBeGreaterThanOrEqual(2);
+  await settled(page);
   expect(await page.evaluate(() => localStorage.getItem("board.token") === null), "nothing stored while unvetted").toBe(true);
   expect(used.length > 0 && used.every((path) => path === "/api/v1/hello"), "only hello carried the unvetted token").toBe(true);
   await expect(page.locator("main.picker")).toHaveCount(0);
@@ -1019,7 +1061,7 @@ test("a vetted link token never overwrites a token another tab stored while it w
   await second.evaluate((t) => localStorage.setItem("board.token", t), state.token);
   release();
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${human.agent.name} `), { timeout: 15_000 });
-  await page.waitForTimeout(300);
+  await settled(page);
   expect(await storedIs(page, state.token), "the other tab's token stays stored").toBe(true);
   expect(await storedIs(page, human.token), "the vetted token did not overwrite it").toBe(false);
   await second.close();
@@ -1029,6 +1071,15 @@ test("a link with the stored token writes nothing, so it never puts that token b
   const state = readState();
   const other = await newAgent(state, "lock-human", "human");
   await authorize(page, state);
+  // Each tab records the changes of the stored token that the other tab makes, as labels only.
+  await context.addInitScript(([mine, theirs]) => {
+    const label = (v: string | null): string => (v === mine ? "stored token" : v === theirs ? "other token" : v === null ? "nothing" : "another token");
+    const seen: string[] = [];
+    (window as unknown as { tokenChanges: string[] }).tokenChanges = seen;
+    window.addEventListener("storage", (e) => {
+      if (e.key === "board.token" || e.key === null) seen.push(`${label(e.oldValue)} to ${label(e.newValue)}`);
+    });
+  }, [state.token, other.token]);
   // Another tab of this origin holds the token lock (its own write in progress).
   const second = await context.newPage();
   await second.goto(state.httpUrl);
@@ -1051,8 +1102,11 @@ test("a link with the stored token writes nothing, so it never puts that token b
     localStorage.setItem("board.token", t);
     (window as unknown as { releaseTokenLock: () => void }).releaseTokenLock();
   }, other.token);
-  await page.waitForTimeout(300);
-  expect(await storedIs(page, other.token), "the other tab's token stays stored").toBe(true);
+  // The queued write of this tab has run when no token lock is held or pending: what storage holds then is final.
+  await lockQueueIdle(page);
+  const held = await page.evaluate(([mine, theirs]) => { const v = localStorage.getItem("board.token"); return v === mine ? "stored token" : v === theirs ? "other token" : v === null ? "nothing" : "another token"; }, [state.token, other.token]);
+  const changes = (p: Page): Promise<string> => p.evaluate(() => (window as unknown as { tokenChanges?: string[] }).tokenChanges?.join(", ") || "none");
+  expect(held, `storage holds the other tab's token (changes this tab saw: ${await changes(page)}; changes the second tab saw: ${await changes(second)})`).toBe("other token");
   await second.close();
 });
 
@@ -1102,7 +1156,7 @@ test("a stored non-human agent's token under a human's link never runs, and the 
   await authorize(page, state, bot);
   await openAt(page, state.httpUrl, `#token=${encodeURIComponent(human.token)}`);
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${human.agent.name} `), { timeout: 15_000 });
-  await page.waitForTimeout(300);
+  await settled(page);
   expect(await storedIs(page, human.token), "the human's token is stored").toBe(true);
   expect(await tokenInAddress(page, [bot.token, human.token])).toBe(false);
   expect(botCalls(), "no view ran as the non-human agent").toBe(0);
@@ -1142,16 +1196,27 @@ test("a task moved to another board under a comment draft asks once and never bo
   await panel.locator('[data-testid="comment-text"]').fill("Half a thought");
   const before = await page.evaluate(() => ({ i: (history.state as { i?: number } | null)?.i, hash: location.hash, length: history.length }));
   await page.evaluate(() => {
-    const w = window as unknown as { moves: number };
+    const w = window as unknown as { moves: number; calls: Record<string, number> };
     w.moves = 0;
+    w.calls = { go: 0, pushState: 0, replaceState: 0, hashchange: 0 };
     addEventListener("popstate", () => (w.moves += 1));
+    addEventListener("hashchange", () => (w.calls.hashchange += 1));
+    for (const name of ["go", "pushState", "replaceState"] as const) {
+      const original = history[name].bind(history) as (...args: unknown[]) => unknown;
+      (history as unknown as Record<string, unknown>)[name] = (...args: unknown[]) => {
+        w.calls[name] += 1;
+        return original(...args);
+      };
+    }
   });
   await rpc(state, "move_item_board", { item: `${board}#${created.item.number}`, to_board: target });
   await expect(page.locator('[data-testid="confirm"]')).toBeVisible({ timeout: 15_000 });
   await expect(page.locator('[data-testid="unsaved-sections"]')).toContainText("a comment");
-  await page.waitForTimeout(1000);
+  await settled(page);
   const during = await page.evaluate(() => ({ moves: (window as unknown as { moves: number }).moves, i: (history.state as { i?: number } | null)?.i, hash: location.hash }));
   expect(during, "no traversal while it asks").toEqual({ moves: 0, i: before.i, hash: before.hash });
+  const calls = await page.evaluate(() => (window as unknown as { calls: Record<string, number> }).calls);
+  expect(calls, "no history call and no hash change while it asks").toEqual({ go: 0, pushState: 0, replaceState: 0, hashchange: 0 });
   await page.locator('[data-testid="confirm-ok"]').click();
   await expect(page).toHaveURL(new RegExp(`#/b/${target}/i/\\d+$`));
   const after = await page.evaluate(() => ({ i: (history.state as { i?: number } | null)?.i, length: history.length }));
@@ -1177,9 +1242,11 @@ test("a move refused while an earlier undo is in flight ends on the entry shown,
   // never issue a second `history.go` meanwhile (whose distance, from the entry shown, applies
   // after the first and overshoots to an entry before the one shown).
   await page.evaluate(() => {
-    const w = window as unknown as { early: number; lowest: number };
+    const w = window as unknown as { early: number; lowest: number; goCalls: number; released: boolean };
     w.early = 0;
     w.lowest = Number.POSITIVE_INFINITY;
+    w.goCalls = 0;
+    w.released = false;
     addEventListener("popstate", () => {
       const i = (history.state as { i?: unknown } | null)?.i;
       if (typeof i === "number") w.lowest = Math.min(w.lowest, i);
@@ -1187,6 +1254,7 @@ test("a move refused while an earlier undo is in flight ends on the entry shown,
     const go = history.go.bind(history);
     let held: "first" | "holding" | "released" = "first";
     history.go = (delta?: number) => {
+      w.goCalls += 1;
       if (held === "released") return go(delta);
       if (held === "holding") {
         w.early += 1;
@@ -1197,16 +1265,23 @@ test("a move refused while an earlier undo is in flight ends on the entry shown,
         location.hash = "#/unified";
         setTimeout(() => {
           held = "released";
+          w.released = true;
           go(delta);
         }, 200);
       }, 0);
     };
     location.hash = "#/b/nowhere";
   });
-  await page.waitForTimeout(1500);
+  // The undo landed on the entry shown, after the scripted release: nothing follows a landing there.
+  // Two `history.go` calls in all: the held undo, and the one correction that the landing (App's `onPop`) makes
+  // when the held undo arrives on the entry before the target. A missing correction or a late one fails the count.
+  await expect
+    .poll(() => page.evaluate(() => ((window as unknown as { released: boolean }).released ? { i: (history.state as { i?: number } | null)?.i, hash: location.hash } : null)), { timeout: 15_000 })
+    .toEqual(before);
+  await settled(page);
   const after = await page.evaluate(() => ({ i: (history.state as { i?: number } | null)?.i, hash: location.hash }));
-  const seen = await page.evaluate(() => ({ early: (window as unknown as { early: number }).early, lowest: (window as unknown as { lowest: number }).lowest }));
-  expect(seen, "no second undo while the first is in flight, and no entry before the one shown").toEqual({ early: 0, lowest: before.i });
+  const seen = await page.evaluate(() => ({ early: (window as unknown as { early: number }).early, lowest: (window as unknown as { lowest: number }).lowest, goCalls: (window as unknown as { goCalls: number }).goCalls }));
+  expect(seen, "no second undo while the first is in flight, no entry before the one shown, the one correction, and no late undo").toEqual({ early: 0, lowest: before.i, goCalls: 2 });
   expect(after, "back on the entry shown").toEqual(before);
   await expect(page.locator('[data-testid="confirm"]')).toBeVisible();
   await expect(panel.locator('[data-testid="comment-text"]')).toContainText("Half a thought");
@@ -1302,7 +1377,7 @@ test("Discard before the undo of a refused Back lands waits for it, then goes ba
   await page.evaluate(() => history.back());
   await expect(page.locator('[data-testid="confirm"]')).toBeVisible();
   await page.locator('[data-testid="confirm-ok"]').click();
-  await page.waitForTimeout(300);
+  await settled(page);
   expect(await page.evaluate(() => (window as unknown as { early: number }).early), "Discard waited for the undo").toBe(0);
   await page.evaluate(() => (window as unknown as { release: () => void }).release());
   await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));

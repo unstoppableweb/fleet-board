@@ -7,11 +7,12 @@ use board_core::{Agent, Cursor, EventKind, StoreId};
 use crate::rpc::METHOD_NAMES;
 
 /// Private inbox-stream event kinds announced in the manifest.
-pub const INBOX_EVENT_KINDS: [&str; 5] = [
+pub const INBOX_EVENT_KINDS: [&str; 6] = [
     "message_received",
     "messages_read",
     "messages_removed",
     "delivery_failed",
+    "delivery_maybe_started",
     "hook_acknowledged",
 ];
 
@@ -50,8 +51,13 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "last_admin",
     "storage_full",
     "wait_cleared",
+    "wait_exists",
+    "ambiguous_wait",
+    "too_many_waits",
     "comment_deleted",
     "revision_mismatch",
+    "wiki_revision_mismatch",
+    "wiki_vault_not_empty",
 ];
 
 /// Board notification topics understood by this protocol version.
@@ -75,6 +81,7 @@ pub const TOPICS: &[&str] = &[
     "item_created",
     "member_removed",
     "reaction",
+    "role_changed",
 ];
 
 /// Optional protocol behavior advertised during the handshake.
@@ -84,6 +91,13 @@ pub mod feature {
     /// payload message also `event_id` and `seq`; `send_message` takes
     /// `urgent`; `delivery_report`. Delivery timing does not change.
     pub const DELIVERY_URGENCY: &str = "delivery.urgency";
+    /// Delivery lanes and digests: an agent's
+    /// `delivery_prefs` (`digest_secs`, `immediate_topics`, `digest_topics`)
+    /// set through `update_agent`; each outbox row is in the `immediate` or
+    /// the `digest` lane, a delivery payload carries `lane`; the
+    /// `role_changed` topic. With `digest_secs` 0 (the default) delivery
+    /// does not change.
+    pub const DELIVERY_LANES: &str = "delivery.lanes";
     /// Comment replies, thread paging, resolution and reopening.
     pub const COMMENT_THREADS: &str = "comment.threads";
     /// `edit_comment` (author only, with saved revisions) and
@@ -100,6 +114,8 @@ pub mod feature {
     /// comment only when the item is still at that version.
     /// A daemon without this feature ignores the field.
     pub const COMMENT_IF_VERSION: &str = "comment.if_version";
+    /// `add_comment` can restrict mention side effects to current board members.
+    pub const COMMENT_MENTIONS_MEMBERS_ONLY: &str = "comment.mentions_members_only";
     /// Durable opt-in exec, webhook and fleet notifications.
     pub const INBOX_DELIVERY: &str = "inbox.delivery";
     /// Per-harness-session two-step hook cursors.
@@ -129,6 +145,8 @@ pub mod feature {
     pub const INBOX_STREAM: &str = "inbox.stream";
     /// The daemon exposes item and project activity feeds.
     pub const ACTIVITY: &str = "activity";
+    /// Activity supports all readable boards and source, board and project filters.
+    pub const ACTIVITY_FILTERS: &str = "activity.filters";
     /// Item mutations support owner guards and explicit stealing or reopening.
     pub const ITEM_OWNER_GUARD: &str = "item.owner_guard";
     /// Degraded delivery channels are probed and recover; registrations and
@@ -140,6 +158,12 @@ pub mod feature {
     /// finished batch) for the local administrator, the agent itself and an
     /// agent that shares a board with it.
     pub const DELIVERY_SUMMARY: &str = "delivery.summary";
+    /// The failure reason `maybe_started` (the process may have started and the
+    /// same messages may arrive again) and the private inbox event
+    /// `delivery_maybe_started` with the attempt.
+    pub const DELIVERY_MAYBE_STARTED: &str = "delivery.maybe_started";
+    /// Daemon status reports held delivery channels and unresolved reaps.
+    pub const DELIVERY_STATUS: &str = "delivery.status";
     /// `inbox_after` counts only known events toward its limit, returns the
     /// cursor of the last row it read (also on an empty batch) and sets
     /// `more` when more rows may follow.
@@ -178,17 +202,30 @@ pub mod feature {
     pub const ITEM_MOVE_BOARD: &str = "item.move_board";
     /// `list_boards` can filter to the caller's board memberships.
     pub const BOARD_LIST_MEMBER_FILTER: &str = "board.list_member_filter";
+    /// An administrator must grant membership. `join_board` is unavailable
+    /// and `not_a_member` write conflicts carry `details.self_join_allowed: false`.
+    pub const BOARD_JOIN_REQUIRES_GRANT: &str = "board.join_requires_grant";
     /// `update_board` honours `append_instructions` and
     /// `if_instructions_version`.
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
+    pub const ATTACHMENT_PATHS: &str = "attachment.paths";
+    /// The raw Markdown wiki write route is available.
+    pub const WIKI_WRITE: &str = "wiki.write";
+    /// The wiki read and list routes are available.
+    pub const WIKI_READ: &str = "wiki.read";
     /// `get_unified_column` lists one status category's tasks across boards
     /// in priority, board, status and rank order, keyset-paged.
     pub const BOARD_UNIFIED_COLUMN: &str = "board.unified_column";
     /// `find_items` takes `title` (case-insensitive substring), `kind` and
     /// `prefer_board`.
     pub const ITEM_TITLE_SEARCH: &str = "item.title_search";
+    /// `resolve_items` resolves a batch of item references (1 to 100) to
+    /// their current board, number, kind, title and status category, in one
+    /// snapshot. A reference that does not resolve is left out, with no
+    /// reason.
+    pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
     /// Structured questions and one-submit answers for item waits.
     pub const WAIT_QUESTIONS: &str = "wait.questions";
     /// Every wait has a `wait_id`, plain waits too, and a replacement wait
@@ -200,10 +237,36 @@ pub mod feature {
     /// one of its orders, keyset-paged, optionally grouped; `facet_counts`
     /// counts them by the values of one property.
     pub const QUERY: &str = "query";
+    /// `stats` gives day series of item counts and activity over a date
+    /// range (at most 180 days), with board, project and owner filters.
+    pub const STATS: &str = "stats";
+    /// `get_wait` reads the wait and its state. For `cleared`, use
+    /// `clear_kind` to check late answers and reactivation. `reactivate_wait`
+    /// gives an eligible wait the same `wait_id`, questions and asker.
+    /// Its `waiting_on` change has `reactivated: true`.
+    pub const WAIT_REACTIVATE: &str = "wait.reactivate";
+    /// When the expiry sweep disables a non-human agent with active waits,
+    /// each wait stays on its card, receives one `item_updated` event whose
+    /// `waiting_on` change has `target_expired: true` and equal `from`/`to`
+    /// snapshots, and sends one `waiting_on` notice to its asker.
+    /// `set_waiting` and `reactivate_wait` refuse an expired target.
+    pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
+    /// Each task or project holds at most one active wait per recipient.
+    /// Includes structured waits on projects, `ItemCard.waits`,
+    /// `ItemDetail.active_waits`, `WaitRead.waits`, `Topic::WaitRequested`,
+    /// `ItemSort::Waiting`, deliberate third-party clear with `force: true`,
+    /// and `AddCommentParams.clear_wait`.
+    pub const WAIT_MULTI: &str = "wait.multi";
+    /// `list_comments` and `item_history` take `newest_first`: the page
+    /// lists the newest items first, and its `next` token pages to older ones.
+    pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
     /// Events and comments record the client surface of their write
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
     pub const EVENT_SURFACE: &str = "event.surface";
+    /// Events and comments record the caller session reported through the
+    /// `Board-Session` request header (`client_session`).
+    pub const EVENT_CLIENT_SESSION: &str = "event.client_session";
     /// Items have an optional `estimate` in points, and boards an
     /// `estimate_scale` (`off`, `exponential`, `fibonacci`, `linear`,
     /// `tshirt`) that `update_board` sets.
@@ -248,6 +311,9 @@ pub mod feature {
 /// Configured daemon limits, when supplied by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestLimits {
+    /// Maximum UTF-8 Markdown bytes in one wiki page or write body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_max_page_bytes: Option<u64>,
     /// Maximum permitted size of one attachment, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_max_bytes: Option<u64>,
@@ -369,8 +435,12 @@ impl Manifest {
                 feature::INBOX_DELIVERY,
                 feature::INBOX_HOOK,
                 feature::ACTIVITY,
+                feature::ACTIVITY_FILTERS,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
+                feature::ATTACHMENT_PATHS,
+                feature::WIKI_WRITE,
+                feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,
                 feature::DELIVERY_SUMMARY,
                 feature::ITEM_OWNER_ACTIVITY,
@@ -396,12 +466,16 @@ impl Manifest {
                 feature::QUERY,
                 feature::COMMENT_THREADS,
                 feature::EVENT_SURFACE,
+                feature::EVENT_CLIENT_SESSION,
                 feature::ITEM_ESTIMATE,
                 feature::COMMENT_EDIT,
                 feature::COMMENT_DELETE,
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
+                feature::COMMENT_MENTIONS_MEMBERS_ONLY,
                 feature::DELIVERY_URGENCY,
+                feature::DELIVERY_MAYBE_STARTED,
+                feature::DELIVERY_STATUS,
                 feature::INBOX_MORE,
                 feature::ITEM_DUE,
                 feature::QUERY_DUE,
@@ -410,12 +484,19 @@ impl Manifest {
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
                 feature::TASK_WAIT_MISSED,
+                feature::STATS,
+                feature::WAIT_REACTIVATE,
+                feature::DELIVERY_LANES,
+                feature::LIST_NEWEST_FIRST,
+                feature::WAIT_TARGET_EXPIRED,
+                feature::ITEM_RESOLVE_REFS,
             ]
             .into_iter()
             .map(str::to_owned)
             .collect(),
             events,
             limits: Some(ManifestLimits {
+                wiki_max_page_bytes: Some(board_core::limits::DEFAULT_WIKI_PAGE_BYTES),
                 attachment_max_bytes: None,
                 attachment_board_quota_bytes: None,
                 attachment_total_bytes: None,

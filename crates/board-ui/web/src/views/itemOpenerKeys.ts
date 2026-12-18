@@ -14,7 +14,7 @@ export function attachOpenerKeys(o: OpenerOptions, s: OpenerState): void {
       s.focus.back = null;
       // Once the view is shown again (it is inert under the page).
       queueMicrotask(() => {
-        if (back?.isConnected) back.focus({ preventScroll: true });
+        if (back?.isConnected && o.drawer() !== "mine") back.focus({ preventScroll: true });
       });
     }),
   );

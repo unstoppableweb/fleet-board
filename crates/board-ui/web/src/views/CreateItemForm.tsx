@@ -11,12 +11,14 @@
 // Owner, and SelectMany (checkbox rows, led by a label's dot) for Labels and
 // Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
-import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { HiddenDialog, wrapTab } from "../ui/Popover";
+import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
 import { Select, SelectMany, type SelectManyOption, type SelectOption } from "../ui/Select";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { isApiError, newIdempotencyKey } from "../api/client";
+import { allowsBoardSelfJoinAfterRefusal } from "../features";
 import type { Agent, ItemCard, ItemKind, Label, Status, StatusId } from "../api/types";
 import type { ProjectOption } from "../store/board";
 import { agentLabel } from "../store/agents";
@@ -26,9 +28,11 @@ import { MentionField, type MentionDirectory } from "./MentionField";
 import { countEdits, registerDraft } from "../navGuard";
 import { labelColor } from "./properties/model";
 import "./panelStyles";
+import "./sidePanelStyles";
 import "../styles/properties.css";
 
 export interface CreateItemFormProps {
+  hidden?: boolean;
   kind: ItemKind;
   /** The kind's columns, in board order (the Duplicate status excluded). */
   statuses: readonly Status[];
@@ -44,6 +48,7 @@ export interface CreateItemFormProps {
   /** The `@` autocomplete for the description, when the daemon parses mentions. */
   directory: MentionDirectory | undefined;
   create: (draft: CreateDraft, key: string) => Promise<CreateResult>;
+  selfJoinAllowed: boolean;
   /** Joins the board (the view's join), so a non-member can create without leaving the form. */
   join: () => Promise<boolean>;
   onCreated: (item: ItemCard) => void;
@@ -52,7 +57,6 @@ export interface CreateItemFormProps {
 }
 
 const NOUN: Record<ItemKind, string> = { task: "task", project: "project" };
-const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
 
 /** The column a new item goes to by default: the preset, else the first queued one, else the first. */
 export function defaultStatus(statuses: readonly Status[], preset?: StatusId): StatusId | undefined {
@@ -85,12 +89,12 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;
-  onMount(() => titleInput?.focus());
+  createEffect(() => { if (!props.hidden) titleInput?.focus(); });
   // Mod+Enter creates from anywhere in the form, an open picker's menu included: that menu is
   // portaled out of the dialog, so its keys never reach the dialog's own handler (#130 review).
   // The description (the kit TextArea) submits on its own: one submit per press.
   const onModEnter = (e: KeyboardEvent): void => {
-    if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || dialog === undefined) return;
+    if (props.hidden || e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || dialog === undefined) return;
     const target = e.target;
     if (!(target instanceof Element) || (!dialog.contains(target) && target.closest("[data-ui-layer]") === null)) return;
     e.preventDefault();
@@ -150,7 +154,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     };
   };
   const submit = (): void => {
-    if (busy()) return;
+    if (props.hidden || busy()) return;
     const next = draft();
     if (next.title === "") {
       setError(`A ${noun} needs a title.`);
@@ -173,8 +177,11 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       const failure = result.error;
       if (isApiError(failure) && failure.code === "unauthorized") props.onUnauthorized();
       else if (result.notMember) {
-        setNeedsJoin(true);
-        setError(`Join the board to create a ${noun}; your draft is kept.`);
+        const selfJoinAllowed = allowsBoardSelfJoinAfterRefusal(props.selfJoinAllowed, failure);
+        setNeedsJoin(selfJoinAllowed);
+        setError(selfJoinAllowed
+          ? `Join the board to create a ${noun}; your draft is kept.`
+          : "Ask a board administrator for access. Your draft is kept.");
       }
       // The app shows its own "not allowed" toast for every 403.
       else if (isApiError(failure) && failure.code === "forbidden") setError(`You are not allowed to create a ${noun} here.`);
@@ -182,6 +189,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     });
   };
   const onKeyDown = (e: KeyboardEvent): void => {
+    if (props.hidden) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -190,27 +198,17 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       if (!busy()) props.onCancel();
     } else if (e.key === "Tab" && dialog !== undefined) {
       // Focus stays in the dialog: Tab and Shift+Tab wrap around.
-      const focusable = [...dialog.querySelectorAll<HTMLElement>(FOCUSABLE)];
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (first === undefined || last === undefined) return;
-      if (e.shiftKey && document.activeElement === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
+      wrapTab(e, dialog);
     }
   };
 
-  return (
-    <div class="dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy() && props.onCancel()}>
+  return <HiddenDialog.Provider value={() => !!props.hidden}>{
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden} onMouseDown={(e) => e.target === e.currentTarget && !props.hidden && !busy() && props.onCancel()}>
       <form
         ref={(el) => countEdits((dialog = el))}
         class="dialog create-dialog"
         role="dialog"
-        aria-modal="true"
+        aria-modal={props.hidden ? undefined : "true"}
         aria-labelledby="create-item-title"
         data-testid="create-item"
         data-kind={props.kind}
@@ -225,7 +223,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
           {(message) => (
             <p class="notice error" role="alert" data-testid="create-error">
               {message()}{" "}
-              <Show when={needsJoin()}>
+              <Show when={needsJoin() && props.selfJoinAllowed}>
                 <button
                   type="button"
                   class="tool"
@@ -287,7 +285,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
         </div>
       </form>
     </div>
-  );
+  }</HiddenDialog.Provider>;
 }
 
 export default CreateItemForm;

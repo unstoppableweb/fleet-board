@@ -14,6 +14,7 @@ mod mcp;
 mod output;
 mod query;
 mod wait;
+mod wiki;
 
 use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
@@ -48,17 +49,18 @@ use board_protocol::rpc::{
     MarkDuplicateMethod, MarkDuplicateParams, MentionsOfMethod, MentionsOfParams, Method,
     MoveItemBoardMethod, MoveItemBoardParams, MoveItemMethod, MoveItemParams, MoveToParam,
     NewStatusParam, PositionParam, PurgeDescriptionRevisionsMethod,
-    PurgeDescriptionRevisionsParams, RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod,
-    RelateItemsParams, ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod,
-    ReleaseItemParams, RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod,
-    RemoveSubscribersParams, ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod,
-    ReorderStatusesParams, RepointFleetChannelMethod, RepointFleetChannelParams,
-    ResolveThreadMethod, ResolveThreadParams, RotateAgentTokenMethod, RotateAgentTokenParams,
-    SetMemberRoleMethod, SetMemberRoleParams, SetOwnerMethod, SetOwnerParams, SetWaitingMethod,
-    SetWaitingParams, ShutdownMethod, ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod,
-    UnwatchBoardParams, UpdateAgentMethod, UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams,
-    UpdateItemMethod, UpdateItemParams, UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod,
-    UpdateStatusParams, WatchBoardMethod, WatchBoardParams, WhoamiMethod, WhoamiParams,
+    PurgeDescriptionRevisionsParams, ReactivateWaitMethod, ReactivateWaitParams,
+    RegisterAgentMethod, RegisterAgentParams, RelateItemsMethod, RelateItemsParams,
+    ReleaseBoardAliasMethod, ReleaseBoardAliasParams, ReleaseItemMethod, ReleaseItemParams,
+    RemoveMemberMethod, RemoveMemberParams, RemoveSubscribersMethod, RemoveSubscribersParams,
+    ReopenThreadMethod, ReopenThreadParams, ReorderStatusesMethod, ReorderStatusesParams,
+    RepointFleetChannelMethod, RepointFleetChannelParams, ResolveThreadMethod, ResolveThreadParams,
+    RotateAgentTokenMethod, RotateAgentTokenParams, SetMemberRoleMethod, SetMemberRoleParams,
+    SetOwnerMethod, SetOwnerParams, SetWaitingMethod, SetWaitingParams, ShutdownMethod,
+    ShutdownParams, UnrelateItemsMethod, UnwatchBoardMethod, UnwatchBoardParams, UpdateAgentMethod,
+    UpdateAgentParams, UpdateBoardMethod, UpdateBoardParams, UpdateItemMethod, UpdateItemParams,
+    UpdateLabelMethod, UpdateLabelParams, UpdateStatusMethod, UpdateStatusParams, WatchBoardMethod,
+    WatchBoardParams, WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode};
 use clap::{CommandFactory as _, FromArgMatches as _};
@@ -130,6 +132,7 @@ impl App {
             idempotency_key: self.idempotency_key.clone(),
             unread: self.unread.clone(),
             surface: Some(board_core::Surface::Cli),
+            client_session: identity::env_client_session(),
             ..ConnectOptions::new(self.home.clone())
         };
         if let Some(request_timeout) = self.request_timeout {
@@ -155,7 +158,9 @@ impl App {
 
     async fn authenticated(&self) -> Result<Client> {
         let credential = identity::resolve(&self.home, self.agent.as_ref()).await?;
-        Ok(Client::connect(self.options(true, credential)).await?)
+        let client = Client::connect(self.options(true, credential)).await?;
+        identity::verify_selected_identity(&client, self.agent.as_ref())?;
+        Ok(client)
     }
 
     async fn board_membership_client(&self) -> Result<Client> {
@@ -173,10 +178,11 @@ impl App {
         idempotency_key: Option<board_core::IdempotencyKey>,
     ) -> Result<Client> {
         let credential = identity::resolve(&self.home, self.agent.as_ref()).await?;
-        Ok(
+        let client =
             Client::connect(self.options_with_idempotency_key(true, credential, idempotency_key))
-                .await?,
-        )
+                .await?;
+        identity::verify_selected_identity(&client, self.agent.as_ref())?;
+        Ok(client)
     }
 }
 
@@ -202,9 +208,22 @@ async fn main() -> ExitCode {
             error.exit()
         }
         Err(error) => {
+            let wiki_args = args::wiki_invocation()
+                || Cli::command()
+                    .ignore_errors(true)
+                    .try_get_matches()
+                    .is_ok_and(|matches| matches.subcommand_name() == Some("wiki"));
+            let message = if wiki_args {
+                "invalid wiki arguments. See `board wiki --help`.".to_owned()
+            } else {
+                error.to_string()
+            };
+            // Escape terminal controls in both modes (the same JSON value).
             eprintln!(
                 "{}",
-                json!({"error": ApiError::invalid_request(error.to_string())})
+                output::safe_json(
+                    &json!({"error": ApiError::invalid_request(message)}).to_string()
+                )
             );
             return ErrorExitCode::Usage.process_code();
         }
@@ -262,16 +281,15 @@ async fn main() -> ExitCode {
                 ClientError::ResponseLost { method, .. } => Some(*method),
                 _ => None,
             });
-            let unauthenticated = error.downcast_ref::<identity::MissingIdentity>().is_some()
+            let local_auth_error = error.downcast_ref::<identity::MissingIdentity>().is_some()
+                || error
+                    .downcast_ref::<identity::TokenFileDisabled>()
+                    .is_some()
+                || error.downcast_ref::<identity::IdentityMismatch>().is_some();
+            let unauthenticated = local_auth_error
                 || error
                     .downcast_ref::<ClientError>()
                     .is_some_and(|e| matches!(e, ClientError::Unauthorized));
-            let membership =
-                api.and_then(ApiError::conflict_reason)
-                    .and_then(|reason| match reason {
-                        ConflictReason::NotAMember { board } => Some(board),
-                        _ => None,
-                    });
             let admin_required = api.is_some_and(|api| {
                 api.code == ErrorCode::Forbidden
                     && api
@@ -280,9 +298,7 @@ async fn main() -> ExitCode {
                         .and_then(|details| details.get("reason"))
                         == Some(&Value::String("admin_required".to_owned()))
             });
-            let message = if unauthenticated
-                && error.downcast_ref::<identity::MissingIdentity>().is_none()
-            {
+            let message = if unauthenticated && !local_auth_error {
                 format!(
                     "{error:#}; run `board agent register <name>` then `export BOARD_AGENT=<name>`"
                 )
@@ -350,9 +366,7 @@ async fn main() -> ExitCode {
             }
             let code = error_exit_code(&error, &value, context, daemon_status);
             normalize_owner_conflict(&mut value);
-            if let Some(board) = membership {
-                value.message = format!("{}; run `board board join {board}`", value.message);
-            }
+            add_membership_hint(&mut value);
             let line = json!({"error": value}).to_string();
             if json_mode {
                 eprintln!("{line}");
@@ -377,6 +391,10 @@ fn error_exit_code(
         .conflict_reason()
         .is_some_and(|reason| matches!(reason, ConflictReason::TooManyAliases { .. }));
     let unauthenticated = error.downcast_ref::<identity::MissingIdentity>().is_some()
+        || error
+            .downcast_ref::<identity::TokenFileDisabled>()
+            .is_some()
+        || error.downcast_ref::<identity::IdentityMismatch>().is_some()
         || error
             .downcast_ref::<ClientError>()
             .is_some_and(|client| matches!(client, ClientError::Unauthorized));
@@ -403,6 +421,7 @@ fn error_exit_code(
                         | "author_required"
                         | "structured_answer"
                         | "comment_delete_required"
+                        | "wait_clear_requires_force"
                         | "urgent_sender_required"
                 )
             });
@@ -434,6 +453,104 @@ fn error_exit_code(
             }
             _ => ErrorExitCode::Other,
         }
+    }
+}
+
+fn delivery_probe_error(error: &ClientError) -> ApiError {
+    let (code, message, unknown) = match error {
+        ClientError::Api(error) => return error.clone(),
+        ClientError::Unauthorized => (
+            ErrorCode::Unauthorized,
+            "the probe requires a valid credential",
+            None,
+        ),
+        ClientError::Forbidden => (
+            ErrorCode::Forbidden,
+            "the credential cannot probe this channel",
+            None,
+        ),
+        ClientError::NotRunning => (ErrorCode::Unavailable, "boardd is not running", None),
+        ClientError::Timeout { method, .. } => (
+            ErrorCode::Timeout,
+            "the probe timed out; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::ResponseLost { method, .. } => (
+            ErrorCode::Internal,
+            "the probe response was lost; outcome is unknown",
+            Some(*method),
+        ),
+        ClientError::NotSent(_) => (ErrorCode::Internal, "the probe request was not sent", None),
+        ClientError::Spawn(_)
+        | ClientError::Io(_)
+        | ClientError::Protocol(_)
+        | ClientError::Unsupported(_) => (ErrorCode::Internal, "the channel probe failed", None),
+    };
+    ApiError::with_details(
+        code,
+        output::safe_text(message),
+        unknown.map(|method| json!({"outcome":"unknown","method":method})),
+        unknown.is_some(),
+    )
+}
+
+#[test]
+fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
+    for (failure, code, exit) in [
+        (ClientError::NotRunning, ErrorCode::Unavailable, 1),
+        (
+            ClientError::Timeout {
+                method: "test_delivery",
+                timeout: Duration::from_secs(1),
+                log: PathBuf::new(),
+            },
+            ErrorCode::Timeout,
+            9,
+        ),
+    ] {
+        let error = delivery_probe_error(&failure);
+        assert_eq!(error.code, code);
+        assert_eq!(
+            error_exit_code(&failure.into(), &error, "agent", false) as u8,
+            exit
+        );
+    }
+}
+
+fn add_membership_hint(error: &mut ApiError) {
+    if let Some(ConflictReason::NotAMember { board }) = error.conflict_reason()
+        && error
+            .details
+            .as_ref()
+            .and_then(|details| details.get("self_join_allowed"))
+            .and_then(Value::as_bool)
+            != Some(false)
+    {
+        error.message = format!("{}; run `board board join {board}`", error.message);
+    }
+}
+
+#[test]
+fn membership_hint_respects_hosted_grants_without_changing_the_exit_code() {
+    let board = board_core::BoardId::new();
+    let mut local = ApiError::conflict(ConflictReason::NotAMember { board });
+    let mut hosted = local.clone();
+    hosted.details = Some(json!({"reason":"not_a_member","board":board,"self_join_allowed":false}));
+    hosted.message = "ask a board administrator for access".into();
+
+    add_membership_hint(&mut local);
+    add_membership_hint(&mut hosted);
+    assert!(
+        local
+            .message
+            .ends_with(&format!("run `board board join {board}`"))
+    );
+    assert_eq!(hosted.message, "ask a board administrator for access");
+    for error in [local, hosted] {
+        assert_eq!(
+            error_exit_code(&error.clone().into(), &error, "comment", false) as u8,
+            8
+        );
     }
 }
 
@@ -556,6 +673,16 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
             .as_ref()
             .map(|key| attach::child_key(key, "c"))
             .transpose()?
+    } else if let Command::Attach {
+        command: args::Attach::Rm { attachment, .. },
+    } = &cli.command
+        && parent_idempotency_key.is_none()
+    {
+        // A fixed key: the same command replays the remove and finishes a
+        // file erase that failed.
+        Some(board_core::IdempotencyKey::parse(&format!(
+            "attach-rm:{attachment}"
+        ))?)
     } else {
         parent_idempotency_key.clone()
     };
@@ -586,6 +713,11 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
         return inbox::settings(&app, command).await;
     }
     if let Command::Mcp { toolsets, command } = cli.command {
+        let toolsets = toolsets.parse::<board_mcp::Toolsets>().map_err(|_| {
+            ApiError::invalid_request(
+                "unknown toolset; expected core, items, board_admin, agents or all",
+            )
+        })?;
         return match command {
             Some(args::Mcp::Config { client }) => {
                 mcp::config(&app.home, home_given, app.agent.as_ref(), toolsets, client)
@@ -603,6 +735,9 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     // Local query checks exit 64 before credentials, the connection or an
     // autostart.
     query::preflight(&app, &mut cli.command).await?;
+    if let Command::Wiki { command } = cli.command {
+        return wiki::run(&app, command).await;
+    }
     let board_membership_command = matches!(
         &cli.command,
         Command::Board {
@@ -642,19 +777,20 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     ) {
         require_comment_threads(&client)?;
     }
-    // An older daemon ignores `if_version` on `add_comment`, so the guard
-    // would not hold: refuse the flag there. The send checks it again on
-    // its own connection ([`comment_if_version`]).
-    if matches!(
-        &cli.command,
-        Command::Comment {
-            command: Comment::Add {
-                if_version: Some(_),
+    if let Command::Comment {
+        command:
+            Comment::Add {
+                if_version,
+                mentions_members_only,
                 ..
-            }
-        }
-    ) {
-        comment_if_version(&client.welcome().manifest)?;
+            },
+    } = &cli.command
+    {
+        check_comment_features(
+            &client.welcome().manifest,
+            if_version.is_some(),
+            *mentions_members_only,
+        )?;
     }
     if let Command::Comment { command } = &cli.command {
         let needs = match command {
@@ -817,26 +953,27 @@ async fn task_answer(
     let item = checked_item(app, client, &raw_item, ItemKind::Task).await?;
     let snapshot = client.call::<GetItemMethod>(GetItemParams { item }).await?;
     let card = snapshot.item.card;
-    if expected_wait.is_some() && expected_wait != card.wait_id {
-        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
-    }
-    if card.waiting_on.is_none() {
-        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
-    }
-    let questions = card.waiting_questions.as_deref();
-    if questions.is_none() {
+    let card_id = card.id;
+    let (wait_id, questions) = if card.waiting_on.is_some() {
+        if expected_wait.is_some() && expected_wait != card.wait_id {
+            return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+        }
+        (card.wait_id, card.waiting_questions)
+    } else {
+        let (wait_id, questions) = latest_wait(client, card_id, expected_wait).await?;
+        (Some(wait_id), questions)
+    };
+    let Some(questions) = questions else {
         return Err(ApiError::invalid_request(
             "item is not waiting on a structured question group",
         )
         .into());
-    }
+    };
     let answers = match answers_source {
         Some(source) => answer::read_json::<Vec<WaitAnswer>>(&source).await?,
         None if std::io::stdin().is_terminal() => {
-            let questions = questions
-                .context("structured questions are missing")?
-                .to_vec();
-            tokio::task::spawn_blocking(move || answer::prompt(&questions))
+            let prompt_questions = questions.clone();
+            tokio::task::spawn_blocking(move || answer::prompt(&prompt_questions))
                 .await
                 .context("answer prompt task")??
         }
@@ -847,20 +984,59 @@ async fn task_answer(
             .into());
         }
     };
-    let questions = questions.context("structured questions are missing")?;
-    let resolved = board_core::resolve_wait_answers(questions, answers.clone())?;
-    board_core::render_wait_answers(questions, &resolved)?;
+    let resolved = board_core::resolve_wait_answers(&questions, answers.clone())?;
+    board_core::render_wait_answers(&questions, &resolved)?;
     value::<AnswerWaitMethod>(
         client,
         AnswerWaitParams {
-            item: ItemRef::Id(card.id),
+            item: ItemRef::Id(card_id),
             kind: Some(ItemKind::Task),
-            wait: expected_wait.or(card.wait_id),
+            wait: expected_wait.or(wait_id),
             answers,
             if_version: None,
         },
     )
     .await
+}
+
+/// Reads the latest wait for a task with no active wait so an unkeyed
+/// `task answer` can answer an eligible wait when the
+/// daemon announces `wait.reactivate`.
+async fn latest_wait(
+    client: &Client,
+    item_id: board_core::ItemId,
+    expected_wait: Option<board_core::WaitId>,
+) -> Result<(board_core::WaitId, Option<Vec<WaitQuestion>>)> {
+    if !client
+        .welcome()
+        .manifest
+        .has_feature(board_protocol::feature::WAIT_REACTIVATE)
+    {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    let latest = client
+        .call::<rpc::GetWaitMethod>(rpc::GetWaitParams {
+            item: ItemRef::Id(item_id),
+            kind: Some(ItemKind::Task),
+            wait: None,
+            agent: None,
+            asker: None,
+        })
+        .await?;
+    let Some(wait) = latest.wait else {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    };
+    if wait.state == board_core::WaitState::Answered
+        || wait
+            .clear_kind
+            .is_some_and(|kind| !kind.allows_late_answer())
+    {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    if expected_wait.is_some_and(|expected| expected != wait.wait_id) {
+        return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    Ok((wait.wait_id, wait.questions))
 }
 
 async fn description(raw: Option<String>) -> Result<Option<Description>> {
@@ -1593,6 +1769,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
             command:
                 Task::Next {
                     owner,
+                    mine,
                     from,
                     to,
                     project,
@@ -1601,24 +1778,31 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     message: raw,
                     reopen,
                 },
-        } => (
-            value::<ClaimNextTaskMethod>(
-                client,
-                ClaimNextTaskParams {
-                    board: app.board()?,
-                    owner,
-                    from,
-                    to_status: to,
-                    project: app.optional_item(project.as_deref())?,
-                    labels,
-                    min_priority,
-                    message: message(raw).await?,
-                    reopen,
-                },
-            )
-            .await?,
-            "next",
-        ),
+        } => {
+            let params = rpc::ClaimNextOwnedTaskParams {
+                board: app.board()?,
+                from,
+                to_status: to,
+                project: app.optional_item(project.as_deref())?,
+                labels,
+                min_priority,
+                message: message(raw).await?,
+                reopen,
+            };
+            let claimed = if mine {
+                value::<rpc::ClaimNextOwnedTaskMethod>(client, params).await?
+            } else {
+                value::<ClaimNextTaskMethod>(
+                    client,
+                    ClaimNextTaskParams {
+                        owner,
+                        ..params.into()
+                    },
+                )
+                .await?
+            };
+            (claimed, "next")
+        }
         Command::Task {
             command: Task::PurgeRevisions { item, yes: _ },
         } => (
@@ -1637,6 +1821,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 body: raw,
                 reply_to,
                 if_version,
+                mentions_members_only,
                 progress,
                 owner_guard,
                 attachments: _,
@@ -1652,20 +1837,46 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     reply_to,
                     if_version,
                     if_owner: owner_precondition(client, owner_guard).await?,
+                    mentions_members_only,
+                    clear_wait: None,
                 };
-                (add_comment(client, params).await?, "commented")
-            }
-            Comment::List { item, page } => (
-                value::<ListCommentsMethod>(
-                    client,
-                    ListCommentsParams {
-                        item: app.item(&item)?,
-                        limit: page.limit,
-                        after: page.after.map(board_core::PageToken),
-                    },
+                (
+                    serde_json::to_value(add_comment(client, params).await?)?,
+                    "commented",
                 )
-                .await?,
-                "comments",
+            }
+            Comment::List { item, page, last } => {
+                let params = ListCommentsParams {
+                    item: app.item(&item)?,
+                    limit: last.or(page.limit),
+                    after: page.after.map(board_core::PageToken),
+                    newest_first: last.is_some(),
+                };
+                if params.newest_first {
+                    let mut comments = client
+                        .call_checked::<ListCommentsMethod>(params, |manifest| {
+                            let feature = board_protocol::feature::LIST_NEWEST_FIRST;
+                            if manifest.has_feature(feature) {
+                                Ok(())
+                            } else {
+                                Err(ClientError::Unsupported(format!(
+                                    "daemon does not support {feature}"
+                                )))
+                            }
+                        })
+                        .await?;
+                    comments.items.reverse();
+                    (serde_json::to_value(comments)?, "comments-last")
+                } else {
+                    (
+                        value::<ListCommentsMethod>(client, params).await?,
+                        "comments",
+                    )
+                }
+            }
+            Comment::Show { comment } => (
+                value::<rpc::GetCommentMethod>(client, rpc::GetCommentParams { comment }).await?,
+                "comment-shown",
             ),
             Comment::Resolve { root, answer } => (
                 value::<ResolveThreadMethod>(client, ResolveThreadParams { root, answer }).await?,
@@ -1759,6 +1970,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
         Command::Attach { .. } | Command::Admin { .. } => {
             bail!("attachment command escaped its command handler")
         }
+        Command::Wiki { .. } => bail!("wiki command escaped its command handler"),
         Command::View {
             board_ref,
             projects,
@@ -1802,6 +2014,10 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 value::<ActivityMethod>(
                     client,
                     ActivityParams {
+                        all_boards: None,
+                        source: None,
+                        boards: None,
+                        projects: None,
                         board,
                         project,
                         item: None,
@@ -1949,31 +2165,79 @@ fn delivery_urgency(manifest: &board_protocol::Manifest) -> Result<(), ClientErr
     }
 }
 
-/// The check of the `--if-version` flag of `comment add` on any manifest. A
-/// guarded comment runs it on the welcome of the connection that sends it
-/// (`Client::call_checked`): an older daemon that replaced the one this
-/// client connected to would ignore the field and add the comment unguarded.
-pub(crate) fn comment_if_version(manifest: &board_protocol::Manifest) -> Result<(), ClientError> {
-    if manifest.has_feature(board_protocol::feature::COMMENT_IF_VERSION) {
+/// An older daemon would ignore `delivery_prefs` (feature `delivery.lanes`).
+fn require_delivery_lanes(client: &Client) -> Result<()> {
+    Ok(delivery_lanes(&client.welcome().manifest)?)
+}
+
+/// The check of [`require_delivery_lanes`] on any manifest. An update with
+/// `delivery_prefs` also runs it on the welcome of the connection that sends
+/// it ([`update_agent`]), as an urgent send does.
+fn delivery_lanes(manifest: &board_protocol::Manifest) -> Result<(), ClientError> {
+    if manifest.has_feature(board_protocol::feature::DELIVERY_LANES) {
         Ok(())
     } else {
         Err(ClientError::Unsupported(
-            "daemon does not support comment.if_version".into(),
+            "daemon does not support delivery.lanes".into(),
         ))
     }
 }
 
-/// Sends `add_comment`. A guarded comment (`if_version`) checks
-/// [`comment_if_version`] on the connection that carries it.
-pub(crate) async fn add_comment(client: &Client, params: AddCommentParams) -> Result<Value> {
-    let added = if params.if_version.is_some() {
+/// Sends `update_agent`. With `delivery_prefs` it reads `delivery.lanes` in
+/// the welcome of the connection that carries the request: an older daemon
+/// that replaced the one this client connected to would ignore the field.
+async fn update_agent(
+    client: &Client,
+    params: UpdateAgentParams,
+) -> Result<<UpdateAgentMethod as Method>::Result, ClientError> {
+    if params.delivery_prefs.is_some() {
         client
-            .call_checked::<AddCommentMethod>(params, comment_if_version)
+            .call_checked::<UpdateAgentMethod>(params, delivery_lanes)
+            .await
+    } else {
+        client.call::<UpdateAgentMethod>(params).await
+    }
+}
+
+fn check_comment_features(
+    manifest: &board_protocol::Manifest,
+    if_version: bool,
+    mentions_members_only: bool,
+) -> Result<(), ClientError> {
+    for (required, feature) in [
+        (if_version, board_protocol::feature::COMMENT_IF_VERSION),
+        (
+            mentions_members_only,
+            board_protocol::feature::COMMENT_MENTIONS_MEMBERS_ONLY,
+        ),
+    ] {
+        if required && !manifest.has_feature(feature) {
+            return Err(ClientError::Unsupported(format!(
+                "daemon does not support {feature}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Check the manifest on the connection that sends the comment. A daemon
+/// that replaced the startup daemon might ignore the requested guard.
+pub(crate) async fn add_comment(
+    client: &Client,
+    params: AddCommentParams,
+) -> Result<rpc::CommentWritten> {
+    let if_version = params.if_version.is_some();
+    let mentions_members_only = params.mentions_members_only;
+    let added = if if_version || mentions_members_only {
+        client
+            .call_checked::<AddCommentMethod>(params, |manifest| {
+                check_comment_features(manifest, if_version, mentions_members_only)
+            })
             .await?
     } else {
         client.call::<AddCommentMethod>(params).await?
     };
-    Ok(serde_json::to_value(added)?)
+    Ok(added)
 }
 
 /// The check of `task ask --clear --wait` on any manifest (`wait.identity`).
@@ -2523,18 +2787,46 @@ async fn item_command(
         Item::Ask {
             item,
             clear,
+            reactivate,
             wait,
+            if_version,
             agent,
             question,
             questions,
         } => {
             let item = kind_item(app, &item, kind)?;
-            if clear {
+            if reactivate {
+                // An older daemon has no `reactivate_wait`.
+                if !client
+                    .welcome()
+                    .manifest
+                    .has_feature(board_protocol::feature::WAIT_REACTIVATE)
+                {
+                    return Err(ClientError::Unsupported(
+                        "daemon does not support wait.reactivate".into(),
+                    )
+                    .into());
+                }
+                let reactivated = client
+                    .call::<ReactivateWaitMethod>(ReactivateWaitParams {
+                        item,
+                        kind: Some(kind),
+                        wait,
+                        if_version: None,
+                        if_owner: None,
+                    })
+                    .await?;
+                (serde_json::to_value(reactivated)?, "waiting")
+            } else if clear {
                 let params = ClearWaitingParams {
                     item,
                     kind: Some(kind),
                     wait,
-                    if_version: None,
+                    agent: None,
+                    asker: None,
+                    force: false,
+                    reason: None,
+                    if_version,
                     if_owner: None,
                 };
                 // An older daemon ignores `wait`, so the clear would not be
@@ -2569,6 +2861,7 @@ async fn item_command(
                             agent,
                             question,
                             questions,
+                            replace_wait: None,
                             if_version: None,
                             if_owner: None,
                         },
@@ -2603,6 +2896,7 @@ async fn item_command(
                         since,
                         limit: page.limit,
                         after: page.after.map(board_core::PageToken),
+                        newest_first: false,
                     },
                 )
                 .await?;
@@ -2958,8 +3252,17 @@ async fn daemon(app: &App, command: Daemon) -> Result<u8> {
     if app.json {
         println!("{result}");
     } else {
+        let delivery = match (
+            result["delivery_held"].as_u64(),
+            result["delivery_unresolved"].as_u64(),
+        ) {
+            (Some(held), Some(unresolved)) => {
+                format!(" delivery-held={held} delivery-unresolved={unresolved}")
+            }
+            _ => String::new(),
+        };
         println!(
-            "running pid={} {} fleet-bin={}",
+            "running pid={} {} fleet-bin={}{delivery}",
             result["pid"],
             result["http_url"].as_str().unwrap_or(""),
             result["fleet_bin"].as_str().unwrap_or("not found")
@@ -2973,6 +3276,8 @@ async fn foreground(app: &App) -> Result<u8> {
     // Resolving and testing executable files uses filesystem/process operations.
     let binary = board_client::resolve_boardd(None).await?;
     let mut command = tokio::process::Command::new(&binary);
+    // Removes FLEET_*, CLAUDE_* and the four database secret names. The
+    // other BOARD_DATABASE_* names are kept.
     for name in board_client::scrubbed_env_names() {
         command.env_remove(name);
     }
@@ -3087,7 +3392,10 @@ async fn attribution_agent_id(app: &App) -> Result<Option<board_core::AgentId>> 
         Err(error) => return Err(error),
     };
     match Client::connect(app.options(true, credential)).await {
-        Ok(client) => Ok(client.welcome().agent.as_ref().map(|agent| agent.id)),
+        Ok(client) => {
+            identity::verify_selected_identity(&client, app.agent.as_ref())?;
+            Ok(client.welcome().agent.as_ref().map(|agent| agent.id))
+        }
         Err(ClientError::Unauthorized) => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -3142,6 +3450,27 @@ async fn management_client(
         return Err(admin_required_error().into());
     }
     Ok((client, target))
+}
+
+async fn saved_rotation_token(app: &App, name: &AgentName) -> Result<Option<String>> {
+    let Some(token) = identity::saved_token(&app.home, name).await? else {
+        return Ok(None);
+    };
+    let mut options = app.options(false, Credential::Agent(token.clone()));
+    options.unread = board_client::UnreadCount::default();
+    match Client::connect(options).await {
+        Ok(client)
+            if client
+                .welcome()
+                .agent
+                .as_ref()
+                .is_some_and(|a| &a.name == name) =>
+        {
+            Ok(Some(token))
+        }
+        Ok(_) | Err(ClientError::Unauthorized) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn agent_lifetime(agent: &board_core::Agent) -> String {
@@ -3309,12 +3638,18 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             harness,
             harness_ref,
             print_token,
+            no_save,
             deliver,
             yes,
         } => {
             require_admin_selection(app, admin)?;
             let deliver = delivery::confirm(deliver, false, yes).await?;
             let client = admin_client(app, admin).await?;
+            let lock = if no_save {
+                None
+            } else {
+                Some(identity::lock(&app.home).await?)
+            };
             let registered = client
                 .call::<RegisterAgentMethod>(RegisterAgentParams {
                     name,
@@ -3327,25 +3662,45 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     delivery_channels: deliver,
                 })
                 .await?;
-            let credential_file =
-                identity::save(&app.home, &registered.agent.name, registered.token.clone()).await?;
-            if app.json {
-                let mut result = json!({"agent": registered.agent, "cursor": registered.cursor, "credential_file": credential_file});
-                if print_token {
-                    result["token"] = json!(registered.token);
-                }
-                println!("{result}");
-            } else {
-                println!(
-                    "registered {} ({})",
-                    registered.agent.name,
-                    credential_file.display()
-                );
-                if print_token {
+            if no_save {
+                if app.json {
+                    let result = json!({
+                        "agent": registered.agent,
+                        "cursor": registered.cursor,
+                        "token": registered.token,
+                    });
+                    println!("{result}");
+                } else {
+                    println!("registered {} (not saved)", registered.agent.name);
                     println!("{}", registered.token);
                 }
+                eprintln!("board: token not saved; pass BOARD_AGENT_TOKEN to the target session");
+            } else {
+                let credential_file = identity::save(
+                    lock.context("missing registration lock")?,
+                    &app.home,
+                    &registered.agent.name,
+                    registered.token.clone(),
+                )
+                .await?;
+                if app.json {
+                    let mut result = json!({"agent": registered.agent, "cursor": registered.cursor, "credential_file": credential_file});
+                    if print_token {
+                        result["token"] = json!(registered.token);
+                    }
+                    println!("{result}");
+                } else {
+                    println!(
+                        "registered {} ({})",
+                        registered.agent.name,
+                        credential_file.display()
+                    );
+                    if print_token {
+                        println!("{}", registered.token);
+                    }
+                }
+                eprintln!("export BOARD_AGENT={}", registered.agent.name);
             }
-            eprintln!("export BOARD_AGENT={}", registered.agent.name);
             return Ok(0);
         }
         Agent::List {
@@ -3402,7 +3757,18 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             channel,
             clear_delivery,
             yes,
+            digest,
+            immediate,
+            digest_topics,
         } => {
+            let delivery_prefs = (digest.is_some()
+                || immediate.is_some()
+                || digest_topics.is_some())
+            .then(|| board_core::DeliveryPrefsPatch {
+                digest_secs: digest,
+                immediate_topics: immediate.map(|topics| topics.0),
+                digest_topics: digest_topics.map(|topics| topics.0),
+            });
             let self_service = !admin
                 && (identity_supplied(app) || (agent.is_none() && identity_available(app).await?));
             if self_service {
@@ -3411,17 +3777,23 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 }
                 if deliver.is_empty() {
                     let (client, agent) = management_client(app, agent, false).await?;
-                    value::<UpdateAgentMethod>(
-                        &client,
-                        UpdateAgentParams {
-                            agent,
-                            display_name: display_name.map(Some),
-                            harness: None,
-                            harness_ref: harness_ref.map(Some),
-                            delivery_channels: None,
-                        },
-                    )
-                    .await?
+                    if delivery_prefs.is_some() {
+                        require_delivery_lanes(&client)?;
+                    }
+                    serde_json::to_value(
+                        update_agent(
+                            &client,
+                            UpdateAgentParams {
+                                agent,
+                                display_name: display_name.map(Some),
+                                harness: None,
+                                harness_ref: harness_ref.map(Some),
+                                delivery_channels: None,
+                                delivery_prefs: delivery_prefs.clone(),
+                            },
+                        )
+                        .await?,
+                    )?
                 } else {
                     if deliver.len() != 1 {
                         return Err(admin_required_error().into());
@@ -3473,17 +3845,24 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                             }
                         }
                     };
-                    let profile_update = display_name.is_some() || harness_ref.is_some();
+                    let profile_update =
+                        display_name.is_some() || harness_ref.is_some() || delivery_prefs.is_some();
+                    if delivery_prefs.is_some() {
+                        require_delivery_lanes(&client)?;
+                    }
                     if profile_update {
-                        client
-                            .call::<UpdateAgentMethod>(UpdateAgentParams {
+                        update_agent(
+                            &client,
+                            UpdateAgentParams {
                                 agent: target,
                                 display_name: display_name.map(Some),
                                 harness: None,
                                 harness_ref: harness_ref.map(Some),
                                 delivery_channels: None,
-                            })
-                            .await?;
+                                delivery_prefs: delivery_prefs.clone(),
+                            },
+                        )
+                        .await?;
                     }
                     let result = if profile_update {
                         if let Some(key) = repoint_idempotency_key(app)? {
@@ -3526,6 +3905,9 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 return Err(identity::MissingIdentity.into());
             } else {
                 let client = admin_client(app, admin).await?;
+                if delivery_prefs.is_some() {
+                    require_delivery_lanes(&client)?;
+                }
                 let agent = agent.or_else(|| app.agent.clone().map(AgentLookup::Name));
                 let deliver = delivery::confirm(
                     deliver.into_iter().map(|spec| spec.registration).collect(),
@@ -3534,17 +3916,20 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 )
                 .await?;
                 let channels = (clear_delivery || !deliver.is_empty()).then_some(deliver);
-                value::<UpdateAgentMethod>(
-                    &client,
-                    UpdateAgentParams {
-                        agent,
-                        display_name: display_name.map(Some),
-                        harness: harness.map(Some),
-                        harness_ref: harness_ref.map(Some),
-                        delivery_channels: channels,
-                    },
-                )
-                .await?
+                serde_json::to_value(
+                    update_agent(
+                        &client,
+                        UpdateAgentParams {
+                            agent,
+                            display_name: display_name.map(Some),
+                            harness: harness.map(Some),
+                            harness_ref: harness_ref.map(Some),
+                            delivery_channels: channels,
+                            delivery_prefs,
+                        },
+                    )
+                    .await?,
+                )?
             }
         }
         Agent::TestDelivery {
@@ -3568,6 +3953,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     .clone()
                     .context("authenticated agent missing")?,
             };
+            let all = channel.is_none();
             let ids = match channel {
                 Some(id) => vec![id],
                 None => profile
@@ -3580,13 +3966,38 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 return Err(ApiError::invalid_request("agent has no delivery channels").into());
             }
             let mut results = Vec::new();
+            let mut errors = Vec::new();
+            let mut exit = 0;
             for channel in ids {
-                let result = client
+                let result = match client
                     .test_delivery(board_protocol::delivery::TestDeliveryParams {
                         agent: target.clone(),
-                        channel,
+                        channel: channel.clone(),
                     })
-                    .await?;
+                    .await
+                {
+                    Ok(result) => result,
+                    // Without `--channel`, a channel's error is reported and
+                    // the probe goes on; the exit code is the first error's.
+                    Err(failure) if all => {
+                        let error = delivery_probe_error(&failure);
+                        if exit == 0 {
+                            let source = anyhow::Error::new(failure);
+                            exit = error_exit_code(&source, &error, "agent", false) as u8;
+                        }
+                        if !app.json {
+                            let code = serde_json::to_value(error.code)?;
+                            println!(
+                                "{channel} error {}: {}",
+                                code.as_str().unwrap_or("unknown"),
+                                output::safe_text(&error.message)
+                            );
+                        }
+                        errors.push(json!({"channel": channel, "error": error}));
+                        continue;
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 if !app.json {
                     let outcome = serde_json::to_value(result.outcome)?;
                     let outcome = outcome.as_str().unwrap_or("unknown");
@@ -3617,15 +4028,21 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 results.push(result);
             }
             if app.json {
-                println!("{}", serde_json::to_string(&json!({"results":results}))?);
+                let mut value = json!({"results":results});
+                if !errors.is_empty() {
+                    value["errors"] = json!(errors);
+                }
+                println!("{}", serde_json::to_string(&value)?);
             }
-            return Ok(0);
+            return Ok(exit);
         }
         Agent::RotateToken {
             agent,
             admin,
             print_token,
+            no_save,
         } => {
+            let lock = identity::lock(&app.home).await?;
             let (client, agent) = management_client(app, agent, admin).await?;
             let name = match agent.as_ref() {
                 Some(AgentLookup::Name(name)) => Some(name.clone()),
@@ -3655,44 +4072,95 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     }
                 }
             };
-            let local = if let Some(name) = &name {
+            let local = if !no_save && let Some(name) = &name {
                 identity::exists(&app.home, name).await?
             } else {
                 false
             };
-            if !local && !print_token {
+            if !no_save && !local && !print_token {
                 return Err(ApiError::invalid_request(
                     "no local credential file to rewrite; re-run with --print-token and store the new token immediately"
                 )
                 .into());
             }
+            let replaced = if no_save
+                && !identity::require_token_env()
+                && let Some(name) = &name
+            {
+                match client.credential() {
+                    Credential::Agent(token) => Ok(Some(token.clone())),
+                    Credential::LocalAdmin => saved_rotation_token(app, name).await,
+                }
+            } else {
+                Ok(None)
+            };
             let result = client
                 .call::<RotateAgentTokenMethod>(RotateAgentTokenParams { agent })
                 .await?;
-            let local = local || identity::exists(&app.home, &result.agent.name).await?;
-            let credential_file = if local {
-                Some(identity::save(&app.home, &result.agent.name, result.token.clone()).await?)
-            } else {
-                eprintln!(
-                    "board: the new token is not saved; store it now before leaving this session"
-                );
-                None
-            };
-            if app.json {
-                let mut output = json!({"agent": result.agent, "cursor": result.cursor, "credential_file": credential_file});
-                if print_token {
-                    output["token"] = json!(result.token);
-                }
-                println!("{output}");
-            } else {
-                let profile = serde_json::to_value(&result.agent)?;
-                println!(
-                    "{} {}",
-                    result.agent.name,
-                    profile["state"].as_str().unwrap_or("")
-                );
-                if print_token {
+            if no_save {
+                if app.json {
+                    let output = json!({
+                        "agent": result.agent,
+                        "cursor": result.cursor,
+                        "token": result.token,
+                    });
+                    println!("{output}");
+                } else {
+                    let profile = serde_json::to_value(&result.agent)?;
+                    println!(
+                        "{} {}",
+                        result.agent.name,
+                        profile["state"].as_str().unwrap_or("")
+                    );
                     println!("{}", result.token);
+                }
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                eprintln!(
+                    "board: the new token is not saved; pass BOARD_AGENT_TOKEN to the target session"
+                );
+                let cleanup = match replaced {
+                    Ok(Some(token)) => {
+                        identity::remove_matching(lock, &app.home, &result.agent.name, token).await
+                    }
+                    Err(error) => Err(error),
+                    Ok(None) => Ok(()),
+                };
+                if let Err(error) = cleanup {
+                    let file = identity::path(&app.home, &result.agent.name);
+                    eprintln!(
+                        "board: warning: could not check or remove {}: {error:#}. A dead token may remain",
+                        file.display()
+                    );
+                }
+            } else {
+                let local = local || identity::exists(&app.home, &result.agent.name).await?;
+                let credential_file = if local {
+                    Some(
+                        identity::save(lock, &app.home, &result.agent.name, result.token.clone())
+                            .await?,
+                    )
+                } else {
+                    eprintln!(
+                        "board: the new token is not saved; store it now before leaving this session"
+                    );
+                    None
+                };
+                if app.json {
+                    let mut output = json!({"agent": result.agent, "cursor": result.cursor, "credential_file": credential_file});
+                    if print_token {
+                        output["token"] = json!(result.token);
+                    }
+                    println!("{output}");
+                } else {
+                    let profile = serde_json::to_value(&result.agent)?;
+                    println!(
+                        "{} {}",
+                        result.agent.name,
+                        profile["state"].as_str().unwrap_or("")
+                    );
+                    if print_token {
+                        println!("{}", result.token);
+                    }
                 }
             }
             return Ok(0);
@@ -3735,18 +4203,15 @@ async fn web(app: &App) -> Result<u8> {
         ))
         .into());
     }
-    let token = tokio::fs::read_to_string(identity::path(&app.home, &agent.name))
-        .await
-        .map_err(|_| identity::MissingIdentity)?;
-    // Validate the credential that the browser will receive as well. A direct
-    // environment token can select an identity whose local file became stale.
-    Client::connect(app.options(true, Credential::Agent(token.trim().to_owned()))).await?;
+    let Credential::Agent(token) = client.credential() else {
+        return Err(identity::MissingIdentity.into());
+    };
     let base = client
         .daemon_info()
         .http_url
         .as_ref()
         .context("daemon has no HTTP URL")?;
-    let url = format!("{}/#token={}", base.trim_end_matches('/'), token.trim());
+    let url = format!("{}/#token={token}", base.trim_end_matches('/'));
     if app.json {
         println!("{}", json!({"url": url}));
     } else {

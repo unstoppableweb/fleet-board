@@ -70,6 +70,16 @@ impl ErrorCode {
 /// The `details.reason` of [`ApiError::token_in_text`].
 pub const TOKEN_IN_TEXT: &str = "token_in_text";
 
+/// The `details.reason` of [`ApiError::store_unsupported`].
+pub const STORE_UNSUPPORTED: &str = "store_unsupported";
+
+/// The `details.reason` of [`ApiError::malformed_request`].
+pub const MALFORMED_REQUEST: &str = "malformed_request";
+
+/// The fixed message of [`ApiError::malformed_request`].
+const MALFORMED_REQUEST_MESSAGE: &str =
+    "the request does not match the method's schema; compare it with the schema";
+
 /// Error payload returned for a failed RPC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, thiserror::Error)]
 #[error("{message}")]
@@ -149,6 +159,19 @@ impl ApiError {
         Self::new(ErrorCode::Unsupported, message)
     }
 
+    /// Builds the error of an operation the store never serves:
+    /// `unsupported`, with `details.reason` set to `store_unsupported`. The
+    /// error is not retryable. `what` is a label chosen in code, never
+    /// caller text.
+    pub fn store_unsupported(what: &str) -> Self {
+        Self::with_details(
+            ErrorCode::Unsupported,
+            format!("{what} is not supported by this store"),
+            Some(serde_json::json!({ "reason": STORE_UNSUPPORTED })),
+            false,
+        )
+    }
+
     /// Builds an unavailable error.
     pub fn unavailable(message: impl Into<String>, retryable: bool) -> Self {
         let mut error = Self::new(ErrorCode::Unavailable, message);
@@ -224,6 +247,24 @@ impl ApiError {
                  token, break it (for example, add a space after bat_) or shorten it."
             ),
             Some(serde_json::json!({ "reason": TOKEN_IN_TEXT, "field": field })),
+            false,
+        )
+    }
+
+    /// Builds the refusal of a request that does not decode: `invalid_request`
+    /// with a fixed message, `details.reason` `malformed_request` and, when
+    /// known, `details.field`. The reply never holds the decoder's text or
+    /// any part of the input. `field` is a schema position (a header name, a query
+    /// parameter, an argument's schema path), never caller text.
+    pub fn malformed_request(field: Option<&str>) -> Self {
+        let details = match field {
+            Some(field) => serde_json::json!({ "reason": MALFORMED_REQUEST, "field": field }),
+            None => serde_json::json!({ "reason": MALFORMED_REQUEST }),
+        };
+        Self::with_details(
+            ErrorCode::InvalidRequest,
+            MALFORMED_REQUEST_MESSAGE,
+            Some(details),
             false,
         )
     }

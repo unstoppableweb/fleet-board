@@ -83,6 +83,7 @@ fn exit_failure(output: &process::ProcessOutput) -> DeliveryFailure {
 fn run_failure(error: process::RunError) -> DeliveryFailure {
     failure(match error {
         process::RunError::Spawn => DeliveryFailureReason::SpawnFailed,
+        process::RunError::MaybeStarted => DeliveryFailureReason::MaybeStarted,
         process::RunError::Timeout => DeliveryFailureReason::Timeout,
         // A stale run sent nothing; the checked callers never get here.
         process::RunError::Stale => DeliveryFailureReason::Network,
@@ -112,8 +113,55 @@ pub trait DeliveryChannel: Send + Sync + std::fmt::Debug {
 }
 
 /// Direct argv execution (never shell interpolation).
-#[derive(Debug, Default)]
+#[cfg(not(feature = "test-support"))]
+#[derive(Debug, Default, Clone)]
 pub struct ExecChannel;
+
+/// Direct argv execution (never shell interpolation).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default, Clone)]
+pub struct ExecChannel {
+    /// Tests can run the command without a process.
+    /// With `None`, the channel calls `process::run`.
+    runner: Option<std::sync::Arc<dyn ExecRunner>>,
+}
+
+impl ExecChannel {
+    /// The channel that starts the command with `process::run`.
+    #[cfg(not(feature = "test-support"))]
+    pub(super) const fn real() -> Self {
+        Self
+    }
+
+    /// The channel that starts the command with `process::run`.
+    #[cfg(feature = "test-support")]
+    pub(super) fn real() -> Self {
+        Self { runner: None }
+    }
+}
+
+/// Runs an exec delivery without starting a process or sending a signal.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub(super) trait ExecRunner: Send + Sync + std::fmt::Debug {
+    async fn run(
+        &self,
+        command: Command,
+        input: process::Input<'_>,
+        timeout: Duration,
+    ) -> Result<process::ProcessOutput, process::RunError>;
+}
+
+#[cfg(all(test, feature = "test-support"))]
+impl ExecChannel {
+    /// Creates a channel that sends the command to the test runner.
+    pub(super) fn with_runner(runner: std::sync::Arc<dyn ExecRunner>) -> Self {
+        Self {
+            runner: Some(runner),
+        }
+    }
+}
+
 #[async_trait]
 impl DeliveryChannel for ExecChannel {
     async fn deliver(
@@ -154,8 +202,9 @@ impl ExecChannel {
         };
         let mut command = Command::new(program);
         command.env_clear();
-        // FLEET_* and CLAUDE_* never reach a child, even when named: they can
-        // hold the session credential of whoever started boardd.
+        // FLEET_*, CLAUDE_* and BOARD_DATABASE_* never reach a child, even
+        // when named: they may carry the session credential of whoever started
+        // boardd or a database URL.
         for name in ["PATH", "HOME"]
             .into_iter()
             .chain(env.iter().map(String::as_str))
@@ -198,21 +247,24 @@ impl ExecChannel {
             return Ok(Attempt::refused());
         };
         let current = || check.is_current();
-        Ok(
-            match process::run(
-                "exec",
-                command,
-                process::Input::checked(&input, &current),
-                Duration::from_secs(u64::from(*timeout_secs)),
-            )
-            .await
-            {
-                Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                Ok(output) => Attempt::retry(exit_failure(&output)),
-                Err(process::RunError::Stale) => return Err(Stale),
-                Err(error) => Attempt::retry(run_failure(error)),
-            },
-        )
+        let input = process::Input::checked(&input, &current);
+        let timeout = Duration::from_secs(u64::from(*timeout_secs));
+        #[cfg(feature = "test-support")]
+        let ran = match &self.runner {
+            Some(runner) => runner.run(command, input, timeout).await,
+            None => process::run("exec", command, input, timeout).await,
+        };
+        #[cfg(not(feature = "test-support"))]
+        let ran = {
+            let Self = self;
+            process::run("exec", command, input, timeout).await
+        };
+        Ok(match ran {
+            Ok(output) if output.code == Some(0) => Attempt::Delivered,
+            Ok(output) => Attempt::retry(exit_failure(&output)),
+            Err(process::RunError::Stale) => return Err(Stale),
+            Err(error) => Attempt::retry(run_failure(error)),
+        })
     }
 }
 
@@ -730,8 +782,7 @@ impl FleetChannel {
         }
     }
 
-    /// Runs one `fleet` command of a delivery; [`Stale`] when `input` was
-    /// stale after the start, so the command got no payload.
+    /// Runs one `fleet` command.
     async fn run_fleet(
         &self,
         command: Command,
@@ -746,6 +797,14 @@ impl FleetChannel {
             Err(process::RunError::Stale) => Err(Stale),
             output => Ok(output),
         }
+    }
+
+    pub(super) fn lookup_timeout() -> Duration {
+        #[cfg(test)]
+        if let Some(timeout) = process::seams().lookup_timeout {
+            return timeout;
+        }
+        Duration::from_secs(30)
     }
 
     pub(crate) async fn show_session_scope(
@@ -781,11 +840,13 @@ impl FleetChannel {
             command.env("FLEET_HOME", home);
         }
         command.args(["--json", "session", "show", session]);
+        #[cfg(test)]
+        process::attach_lookup_reap().await;
         let output = process::run(
             "fleet",
             command,
             process::Input::plain(&[]),
-            Duration::from_secs(30),
+            Self::lookup_timeout(),
         )
         .await
         .ok()?;
@@ -903,9 +964,15 @@ impl DeliveryChannel for FleetChannel {
         payload: &DeliveryPayload,
         _key: &str,
     ) -> Attempt {
-        self.deliver_checked(registration, channel_id, payload, &super::SendCheck::ALWAYS)
-            .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        self.deliver_checked(
+            registration,
+            channel_id,
+            payload,
+            None,
+            &super::SendCheck::ALWAYS,
+        )
+        .await
+        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 
@@ -920,6 +987,7 @@ impl FleetChannel {
         registration: &DeliveryChannelRegistration,
         channel_id: &str,
         payload: &DeliveryPayload,
+        mention_source: Option<&str>,
         check: &super::SendCheck<'_>,
     ) -> Result<Attempt, Stale> {
         let DeliveryChannelRegistration::Fleet {
@@ -982,6 +1050,10 @@ impl FleetChannel {
         };
         let input = if registration.fleet_format_json() {
             fleet_json_envelope(payload)
+        } else if mention_source.is_some() {
+            Ok(payload
+                .fleet_prompt_with_mention_source(*content, mention_source)
+                .into_bytes())
         } else {
             Ok(payload.fleet_prompt(*content).into_bytes())
         };
@@ -1013,8 +1085,7 @@ impl FleetChannel {
             {
                 Ok(output) => match output.code {
                     Some(0) => return Ok(Attempt::Delivered),
-                    // A cut payload gets the child's own outcome (§5 "Buffered
-                    // copies"): no other send of it, so never a stale retry.
+                    // A stopped input with a flag refusal keeps the child's failure outcome.
                     Some(FLEET_USAGE_ERROR | FLEET_NO_SEND_OPTIONS) if output.cut => {
                         return Ok(fleet_failure(channel_id, session, &output));
                     }

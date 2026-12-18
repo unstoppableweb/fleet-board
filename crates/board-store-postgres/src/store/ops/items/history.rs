@@ -1,0 +1,787 @@
+//! Item history, activity and mention reads, as in the SQLite store: one
+//! keyset-paged statement each, on the `events` and `mentions` indexes. A
+//! hosted read checks the item or board for its member and keeps only
+//! the events whose boards the member holds, before the limit.
+
+use board_core::{
+    ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, CommentId,
+    Cursor, Event, ItemCard, ItemId, ItemRef, MentionListItem, MentionSource, Page, PageRequest,
+    PageToken, StoreId, Timestamp,
+};
+use board_store::StoreError;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
+use super::{Query, member_item};
+use crate::store::{
+    Conn, Result,
+    db::{
+        EVENT_COLUMNS, check_cursor, col, decode, encode, event, head, integer, invalid, json_error,
+    },
+    ops::{page, token},
+};
+
+/// The page token of a newest-first list. It is an object, and a forward
+/// token is an array or a number, so a token of the other order does not
+/// decode. It names the read, the item and the `since` that made it: a
+/// read refuses a token that another one made.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct NewestToken<T> {
+    newest_first: T,
+    read: NewestRead,
+    item: String,
+    since: Option<NewestSince>,
+}
+
+/// The read that made a newest-first token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NewestRead {
+    Comments,
+    History,
+}
+
+/// The `since` bound of the history read that made a newest-first token.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum NewestSince {
+    Cursor(Cursor),
+    At(i64),
+}
+
+pub(super) fn newest<P>(
+    position: P,
+    read: NewestRead,
+    item: ItemId,
+    since: Option<NewestSince>,
+) -> NewestToken<P> {
+    NewestToken {
+        newest_first: position,
+        read,
+        item: item.to_string(),
+        since,
+    }
+}
+
+/// The newest-first token of a request. A token that another read, item
+/// or `since` made is `Invalid`; the text holds no token content.
+pub(super) fn newest_token<P: DeserializeOwned>(
+    request: &PageRequest,
+    read: NewestRead,
+    item: ItemId,
+    since: Option<NewestSince>,
+) -> Result<Option<P>> {
+    let Some(found) = token::<NewestToken<serde_json::Value>>(request)? else {
+        return Ok(None);
+    };
+    if found.read != read || found.item != item.to_string() || found.since != since {
+        return Err(StoreError::Invalid(
+            "the page token belongs to another read".into(),
+        ));
+    }
+    serde_json::from_value(found.newest_first)
+        .map(Some)
+        .map_err(invalid)
+}
+
+/// Keeps the events of the boards that `member` holds (see [`visible`]).
+fn granted(query: &mut Query, member: Option<AgentId>) {
+    if let Some(member) = member {
+        query.bind(
+            " AND board_id IN (SELECT board_id FROM @.board_members WHERE agent_id=?)",
+            member.to_string(),
+        );
+    }
+}
+
+/// An item's history leaves out the departure record of a cross-board move.
+const NO_DEPARTURE: &str = " AND CASE WHEN kind='item_board_changed' \
+    THEN data::jsonb->'departure' IS DISTINCT FROM 'true'::jsonb ELSE true END";
+
+/// The lower bound of a read: an event cursor (checked) or a time.
+fn since(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    since: Option<ActivitySince>,
+) -> Result<(u64, Option<i64>)> {
+    match since {
+        Some(ActivitySince::Cursor(cursor)) => {
+            check_cursor(c, store, &cursor)?;
+            Ok((cursor.seq.0, None))
+        }
+        Some(ActivitySince::Timestamp(at)) => Ok((0, Some(at.0))),
+        None => Ok((0, None)),
+    }
+}
+
+fn events(c: &mut Conn<'_, '_>, query: &Query) -> Result<Vec<Event>> {
+    query.rows(c)?.iter().map(event).collect()
+}
+
+/// A hosted event read: its member, the store's scan positions and the
+/// time at which a scan past hidden events returns what it has.
+pub(in crate::store) struct Scan {
+    pub(in crate::store) member: AgentId,
+    pub(in crate::store) scans: std::sync::Arc<Scans>,
+    pub(in crate::store) stop: Instant,
+    /// The progress of the scan, which it publishes before each next batch
+    /// and when it returns.
+    pub(in crate::store) done: Arc<Mutex<Progress>>,
+}
+
+/// The page of a scan from the events that it kept and the seq of the last
+/// event that it read, when it stopped.
+pub(in crate::store) type Finish =
+    Arc<dyn Fn(Vec<Event>, Option<u64>) -> Result<Page<Event>> + Send + Sync>;
+
+/// A scan's page builder and its latest kept events with the seq where it
+/// stopped. A scan token is made only for the page that a read returns.
+#[derive(Default)]
+pub(in crate::store) struct Progress {
+    pub(in crate::store) finish: Option<Finish>,
+    found: Option<(Vec<Event>, Option<u64>)>,
+    /// Set by the first path that builds the page of the read.
+    taken: bool,
+}
+
+impl Progress {
+    /// The page so far, when the scan read one batch and no path built the
+    /// page of the read.
+    pub(in crate::store) fn page(&mut self) -> Option<Result<Page<Event>>> {
+        if self.taken {
+            return None;
+        }
+        let (finish, (kept, at)) = (self.finish.take()?, self.found.take()?);
+        self.taken = true;
+        Some(finish(kept, at))
+    }
+
+    /// The page at the end of the scan, or `QueryBudget` when a path built
+    /// the page of the read.
+    fn end(&mut self, finish: &Finish, kept: Vec<Event>, at: Option<u64>) -> Result<Page<Event>> {
+        if std::mem::replace(&mut self.taken, true) {
+            return Err(StoreError::QueryBudget(String::new()));
+        }
+        finish(kept, at)
+    }
+}
+
+/// One member's scan tokens, each with its read and position, and when
+/// the member last used one.
+type Member = (u64, VecDeque<(PageToken, String, PageToken)>);
+
+/// The private positions of hosted scans that stop past hidden events:
+/// opaque tokens, each bound to its member and read. Each member keeps
+/// its 32 newest tokens, and the store the 128 members that used one
+/// last.
+#[derive(Default)]
+pub(in crate::store) struct Scans(Mutex<(u64, HashMap<Option<AgentId>, Member>)>);
+
+const SCAN_TOKEN: &str = "\"scan:";
+
+impl Scans {
+    /// The request that a scan token of this member and read stands for.
+    pub(in crate::store) fn resolve(
+        &self,
+        member: impl Into<Option<AgentId>>,
+        read: &str,
+        request: &PageRequest,
+    ) -> Result<PageRequest> {
+        let Some(token) = request
+            .after
+            .as_ref()
+            .filter(|t| t.0.starts_with(SCAN_TOKEN))
+        else {
+            return Ok(request.clone());
+        };
+        let mut scans = self.0.lock().map_err(invalid)?;
+        let (clock, members) = &mut *scans;
+        let entries = members
+            .get_mut(&member.into())
+            .ok_or(StoreError::SnapshotRequired)?;
+        let found = entries.1.iter().find(|s| s.0 == *token && s.1 == read);
+        let after = Some(found.ok_or(StoreError::SnapshotRequired)?.2.clone());
+        *clock += 1;
+        entries.0 = *clock;
+        Ok(PageRequest {
+            after,
+            ..request.clone()
+        })
+    }
+
+    /// The token of a member's read at `position`: the one that it holds,
+    /// or a new one.
+    pub(in crate::store) fn issue(
+        &self,
+        member: impl Into<Option<AgentId>>,
+        read: String,
+        position: PageToken,
+    ) -> Result<PageToken> {
+        let member = member.into();
+        let mut scans = self.0.lock().map_err(invalid)?;
+        let (clock, members) = &mut *scans;
+        let oldest = members.iter().min_by_key(|(_, m)| m.0).map(|(id, _)| *id);
+        if let Some(oldest) =
+            oldest.filter(|_| members.len() >= 128 && !members.contains_key(&member))
+        {
+            members.remove(&oldest);
+        }
+        *clock += 1;
+        let entries = members.entry(member).or_default();
+        entries.0 = *clock;
+        if let Some(found) = entries.1.iter().find(|s| s.1 == read && s.2 == position) {
+            return Ok(found.0.clone());
+        }
+        if entries.1.len() >= 32 {
+            entries.1.pop_front();
+        }
+        let token = PageToken(format!("{SCAN_TOKEN}{:032x}\"", rand::random::<u128>()));
+        entries.1.push_back((token.clone(), read, position));
+        Ok(token)
+    }
+}
+
+/// The member and the scan positions of a hosted read.
+type Issuer = Option<(AgentId, Arc<Scans>)>;
+
+/// The scan token of a page that stopped at `position`, when it did.
+fn resume(
+    page: &mut Page<Event>,
+    scan: &Issuer,
+    (read, position): (&str, Option<PageToken>),
+) -> Result<()> {
+    if let (Some((member, scans)), Some(position)) = (scan, position) {
+        page.next = Some(scans.issue(*member, read.to_owned(), position)?);
+    }
+    Ok(())
+}
+
+/// The issuer of a hosted read's tokens.
+fn issuer(scan: Option<&Scan>) -> Issuer {
+    scan.map(|scan| (scan.member, Arc::clone(&scan.scans)))
+}
+
+/// Reads with `visible` and builds the page; a hosted read keeps its page
+/// builder with its progress first.
+pub(in crate::store) fn scanned(
+    c: &mut Conn<'_, '_>,
+    (scan, limit): (Option<&Scan>, u32),
+    read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
+    finish: &Finish,
+) -> Result<Page<Event>> {
+    if let Some(scan) = scan {
+        scan.done.lock().map_err(invalid)?.finish = Some(Arc::clone(finish));
+    }
+    let (found, stopped) = visible(c, (scan, limit), read)?;
+    match scan {
+        Some(scan) => scan
+            .done
+            .lock()
+            .map_err(invalid)?
+            .end(finish, found, stopped),
+        None => finish(found, stopped),
+    }
+}
+
+/// Whether a statement ended at its time limit.
+fn ended(error: &StoreError) -> bool {
+    matches!(error, StoreError::QueryBudget(_))
+        || matches!(error, StoreError::Unavailable(text) if text == crate::store::CANCELED)
+}
+
+/// The events of `read` (at most `limit` + 1 per batch, past an optional
+/// seq bound) that a hosted member may see: the member holds every board
+/// that an event names, as for a cross-board move, relation or duplicate.
+/// A batch with hidden events reads the next one past it, with the grants
+/// of its boards in one statement. After the first event, the scan ends
+/// each statement by its stop time; at that time, or when a statement
+/// ends at its limit, it returns what it has and the seq of the last
+/// event that it read. Its progress, the result too, is in `scan.done`
+/// before the transaction ends.
+pub(in crate::store) fn visible(
+    c: &mut Conn<'_, '_>,
+    (scan, limit): (Option<&Scan>, u32),
+    mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
+) -> Result<(Vec<Event>, Option<u64>)> {
+    let Some(scan) = scan else {
+        return Ok((read(c, None)?, None));
+    };
+    let want = usize::try_from(limit).map_err(invalid)? + 1;
+    let mut grants = super::relations::Grants::new(scan.member);
+    let (mut kept, mut examined) = (Vec::new(), None);
+    let publish = |found: (Vec<Event>, Option<u64>)| -> Result<()> {
+        scan.done.lock().map_err(invalid)?.found = Some(found);
+        Ok(())
+    };
+    let stopped = loop {
+        let left = scan
+            .stop
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if examined.is_some() {
+            if left == 0 {
+                break examined;
+            }
+            publish((kept.clone(), examined))?;
+        }
+        let limit = format!("SET LOCAL statement_timeout = {left}");
+        let limited = examined.map_or(Ok(0), |_| c.exec(&limit, &[]));
+        let batch = limited.and_then(|_| read(c, examined)).and_then(|batch| {
+            let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
+            grants.load(c, &boards).map(|()| batch)
+        });
+        let batch = match batch {
+            Err(error) if examined.is_some() && ended(&error) => break examined,
+            batch => batch?,
+        };
+        let (more, mut done) = (batch.len() >= want, None);
+        for event in batch {
+            if examined.is_some() && Instant::now() >= scan.stop {
+                done = Some(examined);
+                break;
+            }
+            examined = Some(event.seq.0);
+            if grants.all(c, &event.board_scope())? {
+                kept.push(event);
+                if kept.len() >= want {
+                    done = Some(None);
+                    break;
+                }
+            }
+        }
+        match done {
+            Some(stopped) => break stopped,
+            None if !more => break None,
+            None => {}
+        }
+    };
+    publish((kept.clone(), stopped))?;
+    Ok((kept, stopped))
+}
+
+/// An item's events in sequence order, or newest first (`since` is then
+/// the lower bound and the token pages to older events). Owner
+/// activity is not history.
+pub(in crate::store) fn history(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (item, bound, newest_first, scan): (ItemId, Option<ActivitySince>, bool, Option<Scan>),
+    request: &PageRequest,
+) -> Result<Page<Event>> {
+    let member = scan.as_ref().map(|s| s.member);
+    if let Some(member) = member {
+        member_item(c, &ItemRef::Id(item), member)?;
+    }
+    let mark = bound.map(|since| match since {
+        ActivitySince::Cursor(cursor) => NewestSince::Cursor(cursor),
+        ActivitySince::Timestamp(at) => NewestSince::At(at.0),
+    });
+    let key = format!("history {item} {newest_first} {}", encode(&mark)?);
+    let request = &match &scan {
+        Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
+        None => request.clone(),
+    };
+    let token: Option<u64> = if newest_first {
+        newest_token(request, NewestRead::History, item, mark)?
+    } else {
+        token(request)?
+    };
+    let (since_seq, since_at) = since(c, store, bound)?;
+    let cursor = head(c, store)?;
+    let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
+        let (after, before) = if newest_first {
+            (since_seq, bound.or(token))
+        } else {
+            (bound.or(token).unwrap_or(0).max(since_seq), None)
+        };
+        let mut query = Query::new(&format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE "));
+        query.bind("item_id=?", item.to_string());
+        query.bind(" AND seq>?", integer(after)?);
+        query.push(" AND kind<>'owner_activity'");
+        query.push(NO_DEPARTURE);
+        if let Some(before) = before {
+            query.bind(" AND seq<?", integer(before)?);
+        }
+        if let Some(at) = since_at {
+            query.bind(" AND at>=?", at);
+        }
+        granted(&mut query, member);
+        query.push(if newest_first {
+            " ORDER BY seq DESC"
+        } else {
+            " ORDER BY seq"
+        });
+        query.bind(" LIMIT ?", i64::from(request.limit) + 1);
+        events(c, &query)
+    };
+    let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
+        let request = &owned;
+        if member.is_some() {
+            // A member sees no dependency count on an event card.
+            for event in &mut found {
+                event.body.clear_dependency_counts();
+            }
+        }
+        let mut found = if newest_first {
+            page(found, request, cursor, |e: &Event| {
+                newest(e.seq.0, NewestRead::History, item, mark)
+            })?
+        } else {
+            page(found, request, cursor, |e: &Event| e.seq.0)?
+        };
+        let position = |at| encode(&newest(at, NewestRead::History, item, mark));
+        let position = |at: u64| {
+            if newest_first {
+                position(at)
+            } else {
+                encode(&at)
+            }
+        };
+        let position = stopped.map(position).transpose()?.map(PageToken);
+        resume(&mut found, &issuer, (&key, position))?;
+        Ok(found)
+    });
+    scanned(c, (scan.as_ref(), request.limit), read, &finish)
+}
+
+/// The event kinds and change filters of an activity query.
+struct Filters {
+    after: Option<u64>,
+    since_seq: u64,
+    since_at: Option<i64>,
+    kinds: Vec<String>,
+    extra: Vec<&'static str>,
+    activity: board_core::ActivityFilters,
+}
+
+impl Filters {
+    fn apply(&self, query: &mut Query) -> Result<()> {
+        query.push(" AND kind<>'owner_activity'");
+        query.bind(" AND seq>?", integer(self.since_seq)?);
+        if let Some(after) = self.after {
+            query.bind(" AND seq<?", integer(after)?);
+        }
+        if let Some(at) = self.since_at {
+            query.bind(" AND at>=?", at);
+        }
+        if let Some(source) = self.activity.source {
+            query.bind(" AND actor=?", source.to_string());
+        }
+        if let Some(boards) = &self.activity.boards {
+            query.bind(
+                " AND board_id=ANY(?::text[])",
+                boards.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            );
+        }
+        if let Some(projects) = &self.activity.projects {
+            let projects = projects.iter().map(ToString::to_string).collect::<Vec<_>>();
+            query.bind(" AND (project_id=ANY(?::text[])", projects.clone());
+            query.bind(" OR from_project_id=ANY(?::text[]))", projects);
+        }
+        let extra = self.extra.join(" OR ");
+        match (self.kinds.is_empty(), self.extra.is_empty()) {
+            (false, false) => {
+                query.bind(" AND (kind=ANY(?::text[])", self.kinds.clone());
+                query.push(&format!(" OR {extra})"));
+            }
+            (true, false) => query.push(&format!(" AND ({extra})")),
+            (false, true) => query.bind(" AND kind=ANY(?::text[])", self.kinds.clone()),
+            (true, true) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Item events of one board, project or item, newest first, for the
+/// requested groups (all with none). A hosted reader must hold the board
+/// or see the item.
+pub(in crate::store) fn activity(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (mut query, scan, scans): (ActivityQuery, Option<Scan>, Arc<Scans>),
+    request: &PageRequest,
+) -> Result<Page<Event>> {
+    query.normalize(request).map_err(invalid)?;
+    let member = scan.as_ref().map(|s| s.member);
+    if let Some(member) = member {
+        match query.scope {
+            ActivityScope::AllBoards => {
+                return Err(StoreError::Unavailable(
+                    "activity filters are unavailable".into(),
+                ));
+            }
+            ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
+                .map_err(|error| match error {
+                    StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+                        StoreError::NotFound { what: "board" }
+                    }
+                    error => error,
+                })?,
+            ActivityScope::Item(item) => {
+                member_item(c, &ItemRef::Id(item), member)?;
+            }
+            ActivityScope::Project(project) => {
+                member_item(c, &ItemRef::Id(project.into()), member)?;
+            }
+        }
+    }
+    let viewer = member.or(query.filters.viewer);
+    let key = format!("activity {store:?} {member:?} {query:?}");
+    if member.is_none()
+        && request
+            .after
+            .as_ref()
+            .is_some_and(|page| !page.0.starts_with(SCAN_TOKEN))
+    {
+        return Err(StoreError::SnapshotRequired);
+    }
+    let request = &scans.resolve(viewer, &key, request)?;
+    let after: Option<u64> = token(request)?;
+    let (since_seq, since_at) = since(c, store, query.since)?;
+    let mut kinds = Vec::new();
+    let mut extra = Vec::new();
+    for kind in &query.kinds {
+        match kind {
+            ActivityKind::Handoff => {
+                kinds.extend(["owner_changed", "item_claimed", "item_released"]);
+            }
+            ActivityKind::Status => kinds.push("item_moved"),
+            ActivityKind::Edits => {
+                kinds.extend(["board_updated", "item_updated", "item_board_changed"]);
+            }
+            ActivityKind::Comments => kinds.extend([
+                "comment_added",
+                "comment_edited",
+                "comment_deleted",
+                "comment_revisions_purged",
+            ]),
+            ActivityKind::Subscribers => kinds.extend([
+                "member_joined",
+                "member_left",
+                "member_role_changed",
+                "subscribers_changed",
+            ]),
+            ActivityKind::Attachments => kinds.extend(["attachment_added", "attachment_removed"]),
+            ActivityKind::Relations
+            | ActivityKind::Deps
+            | ActivityKind::Waiting
+            | ActivityKind::Fields
+            | ActivityKind::Mentions => {}
+        }
+    }
+    kinds.sort_unstable();
+    kinds.dedup();
+    // Statements name tables as `@.table`, so a path filter reads `@` alone.
+    #[rustfmt::skip]
+    let filters = [
+        (ActivityKind::Deps, "(jsonb_path_exists(data::jsonb,'$.changes[*].field ? (@ == \"dependencies\" || @ == \"dependents\")') \
+            OR jsonb_path_exists(data::jsonb,'$.fields[*] ? (@ == \"open_deps\")'))"),
+        (ActivityKind::Subscribers, "jsonb_path_exists(data::jsonb,'$.changes[*].field ? (@ == \"subscription_level\")')"),
+        (ActivityKind::Mentions, "EXISTS(SELECT 1 FROM @.mention_events me WHERE me.seq=events.seq)"),
+        (ActivityKind::Waiting, "jsonb_path_exists(data::jsonb,'$.changes[*].field ? (@ == \"waiting_on\")')"),
+        (ActivityKind::Relations, "(kind='relations_changed' OR (kind IN ('item_moved','item_released') \
+            AND data::jsonb->>'reason'='marked_duplicate'))"),
+    ];
+    for (kind, filter) in filters {
+        if query.kinds.contains(&kind) {
+            extra.push(filter);
+        }
+    }
+    // Groups that match no event kind and no change filter read nothing.
+    if !query.kinds.is_empty() && kinds.is_empty() && extra.is_empty() {
+        let cursor = head(c, store)?;
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+            cursor,
+        });
+    }
+    let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
+    let cursor = head(c, store)?;
+    let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
+        let filters = Filters {
+            after: bound.or(after),
+            since_seq,
+            since_at,
+            kinds: kinds.clone(),
+            extra: extra.clone(),
+            activity: query.filters.clone(),
+        };
+        events(
+            c,
+            &activity_query(&query.scope, &filters, member, request.limit)?,
+        )
+    };
+    let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
+        if member.is_some() {
+            // A member sees no dependency count on an event card.
+            for event in &mut found {
+                event.body.clear_dependency_counts();
+            }
+        }
+        let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
+        let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
+        if member.is_some() {
+            resume(&mut found, &issuer, (&key, position))?;
+        } else if let Some(position) = found.next.take().or(position) {
+            found.next = Some(scans.issue(viewer, key.clone(), position)?);
+        }
+        Ok(found)
+    });
+    scanned(c, (scan.as_ref(), request.limit), read, &finish)
+}
+
+/// The statement of one activity batch.
+fn activity_query(
+    scope: &ActivityScope,
+    filters: &Filters,
+    member: Option<AgentId>,
+    limit: u32,
+) -> Result<Query> {
+    let limit = i64::from(limit) + 1;
+    let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
+    let mut sql = Query::new("");
+    let arm = |sql: &mut Query, filter: &str, value: String| -> Result<()> {
+        sql.push(&select);
+        sql.bind(filter, value);
+        filters.apply(sql)?;
+        granted(sql, member);
+        sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
+        Ok(())
+    };
+    match *scope {
+        ActivityScope::AllBoards => {
+            sql.push(&select);
+            sql.push(
+                "EXISTS(SELECT 1 FROM @.boards b WHERE b.id=events.board_id) AND (item_id IS NOT NULL OR kind IN \
+                ('board_updated','member_joined','member_left','member_role_changed'))",
+            );
+            filters.apply(&mut sql)?;
+            sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
+        }
+        ActivityScope::Board(board) => {
+            // Item events, and the board events that record who may do
+            // what (membership, roles) and the board's own settings.
+            let filter = "board_id=? AND (item_id IS NOT NULL OR kind IN \
+                ('board_updated','member_joined','member_left','member_role_changed'))";
+            arm(&mut sql, filter, board.to_string())?;
+        }
+        ActivityScope::Item(item) => {
+            let filter = format!("item_id=?{NO_DEPARTURE}");
+            arm(&mut sql, &filter, item.to_string())?;
+        }
+        ActivityScope::Project(project) => {
+            for (index, column) in ["project_id", "from_project_id"].into_iter().enumerate() {
+                sql.push(if index == 0 { "(" } else { ") UNION (" });
+                let filter = format!("{column}=? AND item_id IS NOT NULL");
+                arm(&mut sql, &filter, project.to_string())?;
+            }
+            sql.bind(") ORDER BY seq DESC LIMIT ?", limit);
+        }
+    }
+    Ok(sql)
+}
+
+/// The mentions of `agent` by save time, one row per source (its first
+/// occurrence), keyset-paged by `(created_at, item, start)`. The page is
+/// cut in the CTE, on the agent's own rows, before any join. A hosted
+/// reader sees the items of the boards that it holds.
+pub(in crate::store) fn mentions_of(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (agent, member): (AgentId, Option<AgentId>),
+    request: &PageRequest,
+) -> Result<Page<MentionListItem>> {
+    let after: Option<(i64, String, i64, String, String)> = token(request)?;
+    let mut query = Query::new(
+        "WITH page AS (SELECT item,source_kind,source_id,MIN(start) AS start,\
+         MAX(created_at) AS created_at FROM @.mentions mentions WHERE ",
+    );
+    query.bind("agent=?", agent.to_string());
+    if let Some(member) = member {
+        query.bind(
+            " AND EXISTS(SELECT 1 FROM @.items i JOIN @.board_members m ON m.board_id=i.board_id \
+             WHERE i.id=mentions.item AND m.agent_id=?)",
+            member.to_string(),
+        );
+    }
+    query.push(" GROUP BY item,source_kind,source_id");
+    if let Some((at, item, start, kind, source)) = after {
+        query.bind(" HAVING (MAX(created_at)<?::int8", at);
+        query.bind(" OR (MAX(created_at)=?::int8", at);
+        query.bind(
+            " AND (item,MIN(start),source_kind,source_id)>(?::text",
+            item,
+        );
+        query.bind(",?::int8", start);
+        query.bind(",?::text", kind);
+        query.bind(",?::text)))", source);
+    }
+    query.bind(
+        " ORDER BY created_at DESC,item,start,source_kind,source_id LIMIT ?) \
+         SELECT i.card,i.id,s.category,src.source_kind,src.source_id,src.start,src.created_at,a.data \
+         FROM page src JOIN @.items i ON i.id=src.item JOIN @.statuses s ON s.id=i.status_id \
+         LEFT JOIN @.comments c ON c.id=src.source_id AND src.source_kind='comment' \
+         LEFT JOIN @.mention_sources ms ON ms.item=src.item AND ms.source_kind=src.source_kind \
+         LEFT JOIN @.agents a ON a.id=COALESCE(c.author,ms.saved_by) \
+         ORDER BY src.created_at DESC,src.item,src.start,src.source_kind,src.source_id",
+        i64::from(request.limit) + 1,
+    );
+    let rows = query.rows(c)?;
+    let limit = usize::try_from(request.limit).map_err(invalid)?;
+    let (mut items, mut last) = (Vec::new(), None);
+    for row in rows.iter().take(limit) {
+        let (kind, source): (String, String) = (col(row, 3)?, col(row, 4)?);
+        let (start, at): (i64, i64) = (col(row, 5)?, col(row, 6)?);
+        last = Some((
+            at,
+            col::<String>(row, 1)?,
+            start,
+            kind.clone(),
+            source.clone(),
+        ));
+        // A source that no agent saved (the local administrator) has no
+        // `mentioned_by`: it is left out, and the page moves past it.
+        let Some(saver) = col::<Option<&str>>(row, 7)? else {
+            continue;
+        };
+        let mut item: ItemCard = decode(col(row, 0)?)?;
+        let category = serde_json::Value::String(col(row, 2)?);
+        item.status_category = Some(serde_json::from_value(category).map_err(json_error)?);
+        let source = match kind.as_str() {
+            "title" => MentionSource::Title,
+            "description" => MentionSource::Description,
+            "comment" => MentionSource::Comment {
+                comment_id: source.parse::<CommentId>().map_err(invalid)?,
+            },
+            _ => return Err(StoreError::Internal("invalid mention source".into())),
+        };
+        let saver: board_core::Agent = decode(saver)?;
+        items.push(MentionListItem {
+            item,
+            source,
+            mentioned_by: AgentRef::from(&saver),
+            at: Timestamp(at),
+        });
+    }
+    if let Some(member) = member {
+        let cards = items.iter_mut().map(|row| &mut row.item);
+        super::relations::redact(c, cards, member)?;
+    }
+    let next = match last.filter(|_| rows.len() > limit) {
+        Some(key) => Some(PageToken(encode(&key)?)),
+        None => None,
+    };
+    Ok(Page {
+        items,
+        next,
+        cursor: head(c, store)?,
+    })
+}

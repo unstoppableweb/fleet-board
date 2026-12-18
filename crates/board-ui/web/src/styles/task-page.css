@@ -4,7 +4,13 @@
    issue page). The view stays mounted under it, so Esc returns to it as it
    was. Loaded with the panel's lazy chunk. */
 
+.item-content {
+  display: contents;
+}
+
 .item-panel.item-page {
+  /* The page folds by its own width (below): the viewport's on a board, the pane's in a view. */
+  container-type: inline-size;
   left: 0;
   width: auto;
   border-left: 0;
@@ -14,6 +20,7 @@
 
 .page-head {
   flex-wrap: wrap;
+  border-bottom: 1px solid var(--line-primary);
 }
 
 .page-crumbs {
@@ -25,12 +32,16 @@
   line-height: var(--text-xs--line-height);
 }
 
-.page-crumbs a {
+.page-crumbs a,
+.page-crumb-middle {
   color: var(--fg-secondary);
-  text-decoration: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.page-crumbs a {
+  text-decoration: none;
 }
 
 .page-crumbs a:hover {
@@ -63,6 +74,11 @@
    same order: the sections are the body's own rows there. */
 .item-panel:not(.item-page) :is(.page-grid, .page-top, .page-gutter, .page-lane) {
   display: contents;
+}
+
+.item-panel[hidden],
+.item-panel .page-grid[hidden] {
+  display: none;
 }
 
 /* The body scrolls as one; the gutter sticks to its top and scrolls on its own. */
@@ -115,7 +131,6 @@
   flex-direction: column;
   gap: var(--space-group);
   padding-left: var(--space-group);
-  border-left: 1px solid var(--line-primary);
   min-width: 0;
 }
 
@@ -144,7 +159,7 @@
 }
 
 /* Narrow: the gutter folds under the title as a properties strip. */
-@media (max-width: 900px) {
+@container (max-width: 900px) {
   .item-page .page-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:
@@ -159,9 +174,6 @@
     max-height: none;
     overflow: visible;
     padding: var(--space-item) 0;
-    border-left: 0;
-    border-top: 1px solid var(--line-primary);
-    border-bottom: 1px solid var(--line-primary);
     margin-bottom: var(--space-group);
   }
 

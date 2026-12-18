@@ -66,6 +66,8 @@ impl Home {
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("BOARD_AGENT")
             .env_remove("BOARD_AGENT_TOKEN")
+            .env_remove("BOARD_REQUIRE_TOKEN_ENV")
+            .env_remove("FLEET_SESSION_ID")
             .env_remove("BOARD_SLUG")
             .env_remove("BOARD_IDEMPOTENCY_KEY")
             .env_remove("BOARD_NOTICE");
@@ -103,15 +105,16 @@ impl Home {
 
     /// `board mcp` as `agent`, or as the sole local credential for `None`.
     fn mcp(&self, agent: Option<&str>) -> Result<Mcp> {
-        self.mcp_env(agent, &[])
+        self.mcp_env(agent, &[], &[])
     }
 
-    /// [`Home::mcp`] with more environment variables.
-    fn mcp_env(&self, agent: Option<&str>, env: &[(&str, &str)]) -> Result<Mcp> {
+    /// [`Home::mcp`] with more environment variables and `board mcp` arguments.
+    fn mcp_env(&self, agent: Option<&str>, env: &[(&str, &str)], args: &[&str]) -> Result<Mcp> {
         let mut child = self
             .command(agent)
             .envs(env.iter().copied())
             .arg("mcp")
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -316,6 +319,31 @@ fn mcp_stdio_smoke() -> Result<()> {
         "a read shows presence: {read}"
     );
 
+    // A rejected argument gets a fixed text: no part of the input (built at
+    // run time) comes back, only the schema field.
+    let marker = format!("decode-marker-{}", std::process::id());
+    let rejected = mcp.request(
+        "tools/call",
+        json!({ "name": "board_item_create", "arguments": {
+            "board": "web", "kind": "task", "title": "t", "fields": marker,
+        }}),
+    )?;
+    assert!(!rejected.to_string().contains(&marker), "the reply text");
+    let error = &rejected["result"]["structuredContent"]["error"];
+    assert!(
+        rejected["result"]["isError"] == true,
+        "isError matches: false"
+    );
+    assert!(error["code"] == "invalid_request", "code matches: false");
+    assert!(
+        error["details"]["reason"] == "malformed_request",
+        "details.reason matches: false"
+    );
+    assert!(
+        error["details"]["field"] == "fields",
+        "details.field matches: false"
+    );
+
     let stale = mcp.call(
         "board_item_move",
         json!({ "item": item, "to": { "status": "done" }, "if_version": version - 1 }),
@@ -364,43 +392,112 @@ fn mcp_stdio_smoke() -> Result<()> {
     assert_eq!(timed_out, json!({ "matched": false, "reason": "timeout" }));
 
     // Arguments are checked against the schema: an unknown field is refused
-    // (the wire params would ignore it) and a bad value names its field.
-    let extra = mcp.call("board_whoami", json!({ "surprise": 1 }))?;
-    assert_eq!(
-        extra["structuredContent"]["error"]["code"], "invalid_request",
-        "{extra}"
-    );
-    assert!(
-        extra["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("surprise"))
-    );
-    let nested = mcp.call(
-        "board_item_move",
-        json!({ "item": item, "to": { "status": "done", "bogus": true } }),
-    )?;
-    assert!(
-        nested["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("to.bogus")),
-        "{nested}"
-    );
-    let bad = mcp.call(
-        "board_item_move",
-        json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
-    )?;
-    assert!(
-        bad["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.contains("if_version")),
-        "{bad}"
-    );
+    // (the wire params would ignore it) and a bad value names its field. The
+    // unknown name is caller text: the field is the object that holds it.
+    let fixed_message =
+        "the request does not match the method's schema; compare it with the schema";
+    for (label, arguments, tool, field) in [
+        (
+            "unknown field",
+            json!({ "surprise": 1 }),
+            "board_whoami",
+            None,
+        ),
+        (
+            "unknown nested field",
+            json!({ "item": item, "to": { "status": "done", "bogus": true } }),
+            "board_item_move",
+            Some("to"),
+        ),
+        (
+            "wrong field type",
+            json!({ "item": item, "to": { "status": "done" }, "if_version": "two" }),
+            "board_item_move",
+            Some("if_version"),
+        ),
+        (
+            "position variant type",
+            json!({ "item": item, "to": { "status": "done", "position": { "before": [marker] } } }),
+            "board_item_move",
+            Some("to.position.before"),
+        ),
+        (
+            "missing required argument",
+            json!({ "all_boards": true, marker.as_str(): 1 }),
+            "board_item_query",
+            Some("filter"),
+        ),
+        (
+            "missing title",
+            json!({ "board": "web", "kind": "task" }),
+            "board_item_create",
+            Some("title"),
+        ),
+        (
+            "missing link target",
+            json!({ "board": "web", "kind": "task", "title": "t", "links": [{"kind": "url"}] }),
+            "board_item_create",
+            Some("links[0].target"),
+        ),
+        (
+            "null required argument",
+            json!({ "all_boards": true, "filter": null, marker.as_str(): 1 }),
+            "board_item_query",
+            Some("filter"),
+        ),
+    ] {
+        let refused = mcp.request(
+            "tools/call",
+            json!({ "name": tool, "arguments": arguments }),
+        )?;
+        let result = &refused["result"];
+        let error = &result["structuredContent"]["error"];
+        assert!(result["isError"] == true, "{label}: isError matches: false");
+        assert!(
+            error["code"] == "invalid_request",
+            "{label}: code matches: false"
+        );
+        assert!(
+            error["message"] == fixed_message,
+            "{label}: message matches: false"
+        );
+        assert!(
+            error["details"]["reason"] == "malformed_request",
+            "{label}: details.reason matches: false"
+        );
+        assert!(
+            match field {
+                Some(name) => error["details"].get("field") == Some(&json!(name)),
+                None => error["details"].get("field").is_none(),
+            },
+            "{label}: details.field matches: false"
+        );
+        let text = refused.to_string();
+        assert!(
+            !["surprise", "bogus", "two", marker.as_str()]
+                .iter()
+                .any(|value| text.contains(*value)),
+            "{label}: the reply text"
+        );
+    }
 
     let unknown = mcp.request(
         "tools/call",
         json!({ "name": "board_shutdown", "arguments": {} }),
     )?;
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    assert!(
+        !unknown.to_string().contains("board_shutdown"),
+        "the unknown tool error repeats the name: {unknown}"
+    );
+    // A toolset that does not exist is refused (exit 64) without its name.
+    let toolsets = home.run(Some("alice"), &["mcp", "--toolsets", "toolset-marker-text"])?;
+    let shown = String::from_utf8_lossy(&toolsets.stderr);
+    assert_eq!(toolsets.status.code(), Some(64), "{shown}");
+    assert!(
+        shown.contains("unknown toolset") && !shown.contains("toolset-marker-text"),
+        "the toolsets error repeats the value: {shown}"
+    );
 
     // No token ever reaches stdout: not in a frame, not in a client
     // configuration (AGENTS.md: token handling).
@@ -453,12 +550,17 @@ fn mcp_refuses_a_credential_file_that_names_another_agent() -> Result<()> {
     Ok(())
 }
 
-/// `board_task_wait` reports a task deleted while it waits, and follows a
-/// task that moves to another board before its old board is deleted, never
-/// reporting it as deleted.
+/// `board_task_wait` reports a deleted task and follows a live task across boards.
 #[test]
 fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
     let home = setup()?;
+    let ops = home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
+    let destination = ops["board"]["id"].as_str().context("destination board")?;
+    let (arrived, rebound) = mpsc::channel();
+    relay_event_streams(
+        home.path(),
+        StreamAction::Observe(destination.to_owned(), arrived),
+    )?;
     let mut mcp = home.mcp(Some("alice"))?;
     let task_id = |created: &Value| -> Result<String> {
         Ok(created["item"]["id"]
@@ -466,17 +568,44 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
             .context("item id")?
             .to_owned())
     };
-    let wait = |mcp: &mut Mcp, item: &str| {
-        mcp.send(
+    let subscribers = |expected: u64| -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while home.ok(None, &["daemon", "status"])?["subscribers"] != expected {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "expected {expected} event streams"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    let wait = |mcp: &mut Mcp, item: &str| -> Result<u64> {
+        subscribers(0)?;
+        let pending = mcp.send(
             "tools/call",
             json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "done", "timeout_secs": 60 } }),
-        )
+        )?;
+        subscribers(1)?;
+        Ok(pending)
     };
 
     let doomed = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Doomed"])?)?;
+    // A status the board does not have is refused without repeating it.
+    let unknown_status = mcp.request(
+        "tools/call",
+        json!({ "name": "board_task_wait",
+            "arguments": { "item": doomed, "status": "status-marker-text" } }),
+    )?;
+    assert_eq!(
+        unknown_status["result"]["structuredContent"]["error"]["code"], "invalid_request",
+        "{unknown_status}"
+    );
+    assert!(
+        !unknown_status.to_string().contains("status-marker-text"),
+        "the unknown status error repeats the status: {unknown_status}"
+    );
     let pending = wait(&mut mcp, &doomed)?;
-    thread::sleep(Duration::from_millis(300));
     home.ok(Some("bob"), &["task", "delete", "--yes", &doomed])?;
     let deleted = mcp.reply(pending)?;
     assert_eq!(
@@ -485,20 +614,23 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
         "{deleted}"
     );
 
-    home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
     let mover = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Mover"])?)?;
     let pending = wait(&mut mcp, &mover)?;
-    thread::sleep(Duration::from_millis(300));
     home.ok(
         Some("alice"),
         &["task", "move-board", &mover, "--to", "ops"],
     )?;
+    rebound
+        .recv_timeout(Duration::from_secs(10))
+        .context("destination event stream")?;
     home.ok(Some("alice"), &["board", "delete", "--yes", "web"])?;
     home.ok(Some("alice"), &["task", "move", &mover, "done"])?;
     let matched = mcp.reply(pending)?;
     let result = &matched["result"]["structuredContent"];
     assert_eq!(result["matched"], true, "{matched}");
+    assert_ne!(result["reason"], "item_deleted", "{matched}");
     assert_eq!(result["item"]["item"]["id"], mover.as_str(), "{matched}");
+    assert_eq!(result["item"]["item"]["board_id"], destination);
     Ok(())
 }
 
@@ -596,21 +728,17 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .as_str()
         .context("item id")?
         .to_owned();
+    // Workaround: waits until the new token is saved before the wait reconnects.
+    let (release_stream, held) = mpsc::channel();
+    relay_event_streams(home.path(), StreamAction::HoldClose(held))?;
     let mut mcp = home.mcp(Some("alice"))?;
     let pending = mcp.send(
         "tools/call",
         json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "Done", "timeout_secs": 4 } }),
     )?;
-    // Rotate only once the wait follows the event stream (the daemon counts
-    // its subscriber): the rotation revokes the token that the stream uses,
-    // so the stream ends and the wait re-reads the credential file.
     let following = std::time::Instant::now() + Duration::from_secs(5);
-    while home.ok(None, &["daemon", "status"])?["subscribers"]
-        .as_u64()
-        .unwrap_or(0)
-        == 0
-    {
+    while home.ok(None, &["daemon", "status"])?["subscribers"].as_u64() != Some(1) {
         ensure!(
             std::time::Instant::now() < following,
             "the wait does not follow the event stream"
@@ -618,6 +746,7 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         thread::sleep(Duration::from_millis(20));
     }
     home.ok(Some("alice"), &["agent", "rotate-token"])?;
+    release_stream.send(())?;
     let result = mcp.reply(pending)?["result"].clone();
     assert_eq!(
         result["structuredContent"]["reason"], "timeout",
@@ -627,6 +756,63 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         result["structuredContent"]["may_have_missed"], true,
         "a timeout after a credential retry does not say so: {result}"
     );
+    Ok(())
+}
+
+enum StreamAction {
+    HoldClose(mpsc::Receiver<()>),
+    Observe(String, mpsc::Sender<()>),
+}
+
+fn relay_event_streams(home: &Path, action: StreamAction) -> Result<()> {
+    let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
+    let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
+    let upstream = socket.with_file_name("up.sock");
+    std::fs::rename(&socket, &upstream)?;
+    let listener = UnixListener::bind(&socket)?;
+    let action = Arc::new(Mutex::new(Some(action)));
+    thread::spawn(move || {
+        for client in listener.incoming().flatten() {
+            let (upstream, action) = (upstream.clone(), Arc::clone(&action));
+            thread::spawn(move || relay_until_close(client, &upstream, &action));
+        }
+    });
+    Ok(())
+}
+
+fn relay_until_close(
+    mut client: UnixStream,
+    upstream: &Path,
+    action: &Mutex<Option<StreamAction>>,
+) -> Result<()> {
+    let Some((mut head, body)) = read_http(&mut BufReader::new(&client))? else {
+        return Ok(());
+    };
+    let release = head
+        .lines()
+        .next()
+        .filter(|line| line.starts_with("GET ") && line.contains(board_protocol::PATH_EVENTS))
+        .and_then(|line| {
+            let mut action = action.lock().unwrap_or_else(PoisonError::into_inner);
+            action.take_if(|action| match action {
+                StreamAction::HoldClose(_) => true,
+                StreamAction::Observe(board, _) => line.contains(&format!("?board={board}&")),
+            })
+        });
+    if matches!(&release, Some(StreamAction::HoldClose(_))) {
+        head = head.replacen(" HTTP/1.1\r\n", " HTTP/1.0\r\n", 1);
+    }
+    head.insert_str(head.len() - 2, "connection: close\r\n");
+    let mut daemon = UnixStream::connect(upstream)?;
+    daemon.write_all(head.as_bytes())?;
+    daemon.write_all(&body)?;
+    if let Some(StreamAction::Observe(_, arrived)) = &release {
+        arrived.send(())?;
+    }
+    std::io::copy(&mut daemon, &mut client)?;
+    if let Some(StreamAction::HoldClose(release)) = release {
+        release.recv_timeout(REPLY_TIMEOUT)?;
+    }
     Ok(())
 }
 
@@ -1192,6 +1378,126 @@ fn relay_bytes(
     Ok(())
 }
 
+/// Whether `tools/list` offers `if_version` on `board_comment_add`.
+fn lists_if_version(mcp: &mut Mcp) -> Result<bool> {
+    let tools = mcp.request("tools/list", json!({}))?;
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .context("tools")?
+        .iter()
+        .find(|tool| tool["name"] == "board_comment_add")
+        .context("board_comment_add is listed")?;
+    Ok(tool["inputSchema"]["properties"]
+        .get("if_version")
+        .is_some())
+}
+
+/// Loses the reply of a read once: the server reconnects, so the connection
+/// it holds is the one of the daemon behind the proxy now.
+fn reconnect(mcp: &mut Mcp, older: &OlderDaemon) -> Result<()> {
+    older.cut_reply("get_item", Cut::Close);
+    mcp.ok("board_item_get", json!({ "item": "web#1" }))?;
+    Ok(())
+}
+
+/// `tools/list` follows the connection that a reconnect installed, and never
+/// offers more than the startup gates allow. After a downgrade the list drops
+/// `if_version` and a call that sends it is still refused; after an upgrade
+/// the list does not offer it, because the startup gate would refuse the
+/// call; between reconnects the list does not change, and a list request
+/// sends nothing to the daemon.
+#[test]
+fn mcp_tools_list_follows_the_connection_after_a_reconnect() -> Result<()> {
+    // Downgrade: started on the current daemon, then an older one replaces it.
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Listed"])?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    assert!(lists_if_version(&mut mcp)?, "the current daemon offers it");
+    let older = OlderDaemon::replace(home.path())?;
+    // No reconnect yet: the list is the one of the connection that is held.
+    assert!(lists_if_version(&mut mcp)?);
+    // A reconnect that fails installs nothing: the list stays as it was.
+    older.deny(false)?;
+    let refused = mcp.request(
+        "tools/call",
+        json!({ "name": "board_item_get", "arguments": { "item": "web#1" } }),
+    )?;
+    assert!(
+        refused["error"].is_object() || refused["result"]["isError"] == true,
+        "the read failed: {refused}"
+    );
+    assert!(
+        lists_if_version(&mut mcp)?,
+        "a failed reconnect leaves the list as it was"
+    );
+    older.allow()?;
+    // The server holds a failed connection and the daemon is reachable again:
+    // a list request still does not reconnect.
+    let requests = older.requests().len();
+    assert!(lists_if_version(&mut mcp)?);
+    assert_eq!(
+        older.requests().len(),
+        requests,
+        "a list request must not reconnect"
+    );
+    reconnect(&mut mcp, &older)?;
+    assert!(
+        !lists_if_version(&mut mcp)?,
+        "the older daemon's connection does not offer it"
+    );
+    // Between reconnects the list is the same, and asking sends nothing.
+    let requests = older.requests().len();
+    assert!(!lists_if_version(&mut mcp)?);
+    assert_eq!(
+        older.requests().len(),
+        requests,
+        "a list request reaches no daemon"
+    );
+    let guarded = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_comment_add",
+            "arguments": { "item": "web#1", "body": "Guarded reply", "if_version": 1 }
+        }),
+    )?;
+    assert_eq!(guarded["error"]["code"], -32602, "{guarded}");
+    assert!(
+        guarded["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("comment.if_version")),
+        "{guarded}"
+    );
+    assert!(
+        !older
+            .requests()
+            .iter()
+            .any(|request| request.contains("add_comment")),
+        "the older daemon got the guarded comment"
+    );
+
+    // Upgrade: started on the older daemon, then the current one comes back.
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Listed"])?;
+    let older = OlderDaemon::replace(home.path())?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    assert!(!lists_if_version(&mut mcp)?, "started on the older daemon");
+    older.pass_next(usize::MAX);
+    reconnect(&mut mcp, &older)?;
+    assert!(
+        !lists_if_version(&mut mcp)?,
+        "the startup gate would refuse the call, so the list does not offer it"
+    );
+    let guarded = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_comment_add",
+            "arguments": { "item": "web#1", "body": "Guarded reply", "if_version": 1 }
+        }),
+    )?;
+    assert_eq!(guarded["error"]["code"], -32602, "{guarded}");
+    Ok(())
+}
+
 /// An older daemon that replaces the
 /// running one while `board mcp` is idle gets no urgent send. The server
 /// checks `delivery.urgency` on the connection that carries the send, not
@@ -1205,7 +1511,11 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
         &["settings", "set", "delivery.urgent-senders", "alice"],
     )?;
     // A deadline under the proxy's stall, for the stalled reconnect below.
-    let mut mcp = home.mcp_env(Some("alice"), &[("BOARD_REQUEST_TIMEOUT", "2s")])?;
+    let mut mcp = home.mcp_env(
+        Some("alice"),
+        &[("BOARD_REQUEST_TIMEOUT", "2s")],
+        &["--toolsets", "core,agents"],
+    )?;
     let older = OlderDaemon::replace(home.path())?;
 
     // `unsupported` reaches the client as JSON-RPC `invalid_params`.
@@ -1229,6 +1539,29 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
             .iter()
             .any(|request| request.contains("send_message")),
         "the older daemon got the urgent send: {requests:?}"
+    );
+    // The same check for `delivery_prefs` (feature `delivery.lanes`) on
+    // board_agent_update: `unsupported`, and nothing changes.
+    let update = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_agent_update",
+            "arguments": { "display_name": "Older", "delivery_prefs": { "digest_secs": 60 } }
+        }),
+    )?;
+    assert_eq!(update["error"]["code"], -32602, "{update}");
+    assert!(
+        update["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("delivery.lanes")),
+        "{update}"
+    );
+    let requests = older.requests();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request.contains("update_agent")),
+        "the older daemon got the update: {requests:?}"
     );
 
     // A guarded comment (`if_version`) checks `comment.if_version` on the
@@ -1576,16 +1909,30 @@ fn sends(older: &OlderDaemon) -> usize {
 }
 
 /// The same check on the CLI (review R3-D01): `inbox send --urgent` and
-/// `settings set delivery.urgent-senders` read `delivery.urgency` in the
-/// welcome of the connection that sends them. The daemon is replaced by an
-/// older one after each command's connect: the command exits 1 with
-/// `unsupported`, and nothing changes. Plain commands read one welcome only.
+/// `settings set delivery.urgent-senders` read `delivery.urgency`, and
+/// `agent update` with delivery preferences reads `delivery.lanes`
+/// (self-service, local administrator and the profile update before a
+/// fleet repoint), in the welcome of the connection that sends
+/// them. The daemon is replaced by an older one after each command's
+/// connect: the command exits 1 with `unsupported`, and nothing changes.
+/// Plain commands read one welcome only.
 #[test]
 fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
     let home = setup()?;
     home.ok(
         None,
         &["settings", "set", "delivery.urgent-senders", "alice"],
+    )?;
+    home.ok(
+        None,
+        &[
+            "agent",
+            "register",
+            "carol",
+            "--deliver",
+            "fleet:ses_original",
+            "--yes",
+        ],
     )?;
     let older = OlderDaemon::replace(home.path())?;
     let refused = |agent: Option<&str>, args: &[&str], feature: &str| -> Result<()> {
@@ -1610,6 +1957,28 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
         None,
         &["settings", "set", "delivery.urgent-senders", "alice,bob"],
         "delivery.urgency",
+    )?;
+    refused(
+        Some("alice"),
+        &["agent", "update", "--digest", "1h"],
+        "delivery.lanes",
+    )?;
+    refused(
+        None,
+        &["agent", "update", "alice", "--digest", "1h"],
+        "delivery.lanes",
+    )?;
+    refused(
+        Some("carol"),
+        &[
+            "agent",
+            "update",
+            "--deliver",
+            "fleet:ses_repointed",
+            "--digest",
+            "1h",
+        ],
+        "delivery.lanes",
     )?;
     // A guarded comment (`comment add --if-version`) reads
     // `comment.if_version` in the welcome of the connection that sends it,
@@ -1661,12 +2030,14 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
     )?;
     let requests = older.requests();
     assert!(
-        !requests
-            .iter()
-            .any(|request| request.contains("send_message")
+        !requests.iter().any(|request| {
+            request.contains("send_message")
                 || request.contains("set_settings")
                 || request.contains("add_comment")
-                || request.contains("clear_waiting")),
+                || request.contains("clear_waiting")
+                || request.contains("update_agent")
+                || request.contains("repoint_fleet_channel")
+        }),
         "the older daemon got a request: {requests:?}"
     );
 
@@ -1677,6 +2048,10 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
         json!(["alice"]),
         "{settings}"
     );
+    for agent in ["alice", "carol"] {
+        let shown = home.ok(None, &["agent", "show", agent])?;
+        assert!(shown["agent"]["delivery_prefs"].is_null(), "{shown}");
+    }
     let hellos = older.hellos();
     home.ok(Some("alice"), &["inbox", "send", "bob", "fyi"])?;
     home.ok(None, &["settings", "set", "inbox.notify-self", "true"])?;
@@ -1762,10 +2137,11 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
     Ok(())
 }
 
-/// A daemon without `delivery.urgency` on the running daemon's socket path:
-/// a proxy to the real daemon, moved to another path, that drops the
-/// feature from each hello ([`OlderDaemon::pass_next`] lets hellos through
-/// unchanged). It logs the request line and body of each request it relays.
+/// A daemon without `delivery.urgency` and `delivery.lanes` on the running
+/// daemon's socket path: a proxy to the real daemon, moved to another path,
+/// that drops the features from each hello ([`OlderDaemon::pass_next`]
+/// lets hellos through unchanged). It logs the request line and body of
+/// each request it relays.
 struct OlderDaemon {
     shared: Arc<Relayed>,
 }
@@ -1957,8 +2333,13 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                 .as_array_mut()
                 .context("manifest features")?
                 .retain(|feature| {
-                    !["delivery.urgency", "comment.if_version", "wait.identity"]
-                        .contains(&feature.as_str().unwrap_or_default())
+                    ![
+                        "delivery.urgency",
+                        "comment.if_version",
+                        "wait.identity",
+                        "delivery.lanes",
+                    ]
+                    .contains(&feature.as_str().unwrap_or_default())
                 });
             reply = serde_json::to_vec(&welcome)?;
             reply_head = reply_head

@@ -27,6 +27,22 @@ pub const MAX_STATUSES: usize = 32;
 pub const MAX_TITLE_LEN: usize = 300;
 /// Largest item description (markdown), in bytes.
 pub const MAX_DESCRIPTION_BYTES: usize = 64 * 1024;
+/// Default Markdown byte cap for one wiki page.
+pub const DEFAULT_WIKI_PAGE_BYTES: u64 = 1024 * 1024;
+/// Largest configurable Markdown byte cap for one wiki page.
+pub const MAX_WIKI_PAGE_BYTES: u64 = 2 * 1024 * 1024;
+/// Default number of prior revisions retained per wiki page.
+pub const DEFAULT_WIKI_PRIOR_REVISIONS: u32 = 20;
+/// Largest configurable number of prior revisions retained per wiki page.
+pub const MAX_WIKI_PRIOR_REVISIONS: u32 = 100;
+/// Default byte cap for current and retained Markdown in one wiki vault.
+pub const DEFAULT_WIKI_VAULT_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest configurable byte cap for current and retained Markdown in one wiki vault.
+pub const MAX_WIKI_VAULT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Default page count cap for one wiki import.
+pub const DEFAULT_WIKI_IMPORT_PAGES: u32 = 1_000;
+/// Largest configurable page count cap for one wiki import.
+pub const MAX_WIKI_IMPORT_PAGES: u32 = 5_000;
 /// Longest item key, in bytes.
 pub const MAX_KEY_LEN: usize = 128;
 /// Most labels on one item.
@@ -70,6 +86,12 @@ pub const MAX_COMMENT_REVISIONS: usize = 20;
 pub const MAX_REACTION_AGENTS_SHOWN: usize = 100;
 /// Largest rendered legacy wait question or structured wait group, in bytes.
 pub const MAX_WAITING_QUESTION_BYTES: usize = 16 * 1024;
+/// Most active waits allowed on one item.
+pub const MAX_ACTIVE_WAITS_PER_ITEM: usize = 32;
+/// Longest wait question preview carried on an item card, in Unicode characters.
+pub const MAX_WAIT_PREVIEW_CHARS: usize = 500;
+/// Longest optional reason on a deliberate wait clear, in Unicode characters.
+pub const MAX_WAIT_CLEAR_REASON_CHARS: usize = 500;
 /// Number of structured questions in one wait group.
 pub const MAX_WAIT_QUESTIONS: usize = 10;
 /// Longest structured wait question id, in ASCII bytes.
@@ -88,6 +110,11 @@ pub const MAX_WAIT_OPTION_DESCRIPTION_CHARS: usize = 500;
 pub const MAX_WAIT_CONTEXT_BYTES: usize = 2_048;
 /// Longest freeform answer to one structured wait question, in bytes.
 pub const MAX_WAIT_ANSWER_FREEFORM_BYTES: usize = 2 * 1024;
+/// Most of the newest events of one item that the lookup of its latest
+/// cleared wait reads (`get_wait`, `reactivate_wait`, `answer_wait` on a
+/// cleared wait). A cleared wait that is older than this many events of its
+/// item is not found.
+pub const WAIT_LOOKUP_EVENTS: i64 = 500;
 /// Largest inbox message body (markdown), in bytes.
 pub const MAX_MESSAGE_BODY_BYTES: usize = 16 * 1024;
 /// Longest inbox message subject, in Unicode characters.
@@ -142,6 +169,8 @@ pub const MAX_UNIFIED_BOARDS: usize = 200;
 pub const MAX_PRESENCE_FILTER_STATES: usize = 16;
 /// Maximum number of agent ids accepted by `get_presence`.
 pub const MAX_GET_PRESENCE_AGENTS: usize = 200;
+/// Most item references in one `resolve_items` request.
+pub const MAX_RESOLVE_REFS: usize = 100;
 /// Maximum attachments associated with one comment.
 pub const ATTACHMENTS_PER_COMMENT: u64 = 20;
 /// Default maximum size of one attachment, in bytes.
@@ -166,6 +195,20 @@ pub const MAX_FILTER_TEXT_BYTES: usize = 2 * 1024;
 /// the store stops the page and the request fails as `unavailable`. The
 /// expected p95 at 10,000 tasks × 10 boards is less than 50 ms.
 pub const QUERY_PAGE_BUDGET_MS: u64 = 500;
+/// Most days in one `stats` range.
+pub const STATS_MAX_DAYS: i64 = 180;
+/// Most events one `stats` read walks. A range with more events gives a
+/// result with `truncated` (the same result each time).
+pub const STATS_MAX_EVENTS: u64 = 50_000;
+/// The time, in milliseconds, that one `stats` read can spend in the store.
+/// After it, the read fails as `unavailable`, as a `query_items` page does.
+pub const STATS_BUDGET_MS: u64 = 2_000;
+/// How far, in milliseconds, an event's `at` can be out of `seq` order and
+/// still count in the right day of a `stats` range. The daemon takes `at`
+/// when a request starts and the writer gives `seq` at the commit.
+pub const STATS_SLACK_MS: i64 = 10 * 60_000;
+/// Most projects, and most owners, that one `stats` read filters by.
+pub const STATS_MAX_FILTER_VALUES: usize = 50;
 /// Most groups one grouped `query_items` or one `facet_counts` returns.
 /// The groups after this many, in the group order, are left
 /// out and the result says it is truncated.

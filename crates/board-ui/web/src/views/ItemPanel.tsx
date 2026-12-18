@@ -11,13 +11,14 @@ import { Button, IconButton } from "../ui/Button";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
+import type { ConnectionState } from "../api/sse";
 import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
 import { FeedGroup } from "./FeedGroup";
 import { ActorTag } from "./ActorTag";
-import type { WaitQuestion } from "../api/types";
+import type { Attachment, WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { accessLink, redactText, safeHref, shownTarget, tokenTableSettled, UNLINKED_TITLE } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
@@ -25,9 +26,8 @@ import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, I
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
-import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv, type PreviewScope } from "./Attachments";
-import { attachmentInHash, boardHash, itemHash, movedRoute, withAttachment } from "../route";
-import type { Attachment } from "../api/types";
+import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
+import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
 import { ago } from "./Inbox";
@@ -43,6 +43,7 @@ import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
 import { addForm } from "./addForm";
+import { panelItemRefs } from "../relations";
 import { PageHeader, pageSiblings } from "./TaskPage";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
@@ -51,16 +52,23 @@ import type { PropertyTarget } from "./properties/target";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
 import { countEdits, registerDraft } from "../navGuard";
+import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance } from "../features";
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
-import { ConfirmDialog } from "../ui/ConfirmDialog";
+import { HiddenDialog } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
-import { Popover } from "../ui/Popover";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
-import { keptThreadUi, Meta, openComposer, releaseThreadUis, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
+import type { BoardController } from "../store/controller";
+
+export interface TaskRefScope {
+  props: Pick<ItemPanelProps, "boardId" | "addressBoard" | "rpc" | "self" | "features" | "member" | "membershipFailed" | "tap" | "onReload" | "onUnauthorized">;
+  controller: ItemController | BoardController;
+  blocked: Accessor<boolean>;
+}
 
 export interface ItemPanelProps {
   number: number;
@@ -68,6 +76,15 @@ export interface ItemPanelProps {
   mount?: number;
   /** The board's `brd_…` id. */
   boardId: string;
+  /** Keep the panel's drafts mounted while its board cannot be loaded. */
+  hidden?: boolean;
+  boardUnavailable?: boolean;
+  retryBoard?: () => Promise<void>;
+  membershipFailed?: boolean;
+  retryMembership?: () => void;
+  addressBoard?: string;
+  routeSlug?: string;
+  waitingSlug?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
@@ -143,16 +160,21 @@ export interface ItemPanelProps {
   tap: (fn: (event: EventEnvelope) => void) => () => void;
   /** Subscribes to the board view's reloads (after a reset); returns the unsubscribe. */
   onReload: (fn: () => void) => () => void;
+  streamState?: Accessor<ConnectionState>;
   close: () => void;
   /**
    * How the item shows: `page`, the full task page over the view (a
    * central lane and a sticky properties gutter), or `peek`, the side panel
-   * (`Space`). The two share every section; only the layout differs.
+   * (`Space`). The two share every section; only the layout differs. `pane`:
+   * the page's layout inside a view's main panel (the "Waiting on you" view),
+   * which places it and keeps the focus where it is on mount.
    */
-  layout?: "page" | "peek";
+  layout?: "page" | "peek" | "pane";
+  /** Gets the panel's count of writes and uploads in flight (a view that waits for them to end before it moves on). */
+  busy?: (count: () => number) => void;
   /** The view the page came from, walked by previous and next ("3 / 89"). */
   walk?: PageWalk;
-  /** Opens this item as the full page (the peek's "Open" button). */
+  /** Opens this item as the full page (the peek's expand button). */
   expand?: () => void;
   /** Told when the panel is up and gone, so the view goes inert under the page only then. */
   shown?: (up: boolean) => void;
@@ -164,6 +186,15 @@ export interface ItemPanelProps {
 }
 
 const KIND_NAME: Record<string, string> = { task: "Task", project: "Project" };
+
+const ProjectPage = lazyPanel(() => import("./ProjectPage").then((m) => m.ProjectPage), "the project page");
+
+/** The peek's "Open as full page" glyph (here, not in ui/icons.tsx, which is in the first load). */
+const ExpandIcon = (): JSX.Element => (
+  <svg class="ui-icon" width="16" height="16" viewBox="0 0 16 16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M9 3h4v4M7 13H3V9" />
+  </svg>
+);
 
 /** How many rows a relationship list shows in the page's gutter before "Show N more" (Linear's sidebar). */
 const GUTTER_LIST_CAP = 5;
@@ -266,10 +297,25 @@ function itemNotice(item: string, text: string): void {
 }
 
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
+  const [joinRefused, setJoinRefused] = createSignal(false);
+  const requiresGrant = !allowsBoardSelfJoin(props.features);
+  const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
-  const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
+  const boardBlocked = (): boolean => !!props.hidden || !!props.boardUnavailable;
+  const hidden = (): boolean => boardBlocked() || (track(), controller.revalidating);
+  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden });
+  createEffect(() => {
+    if (boardBlocked()) controller.suspendForRevalidation();
+  });
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
+  /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
+  const [writing, setWriting] = createSignal(0);
+  props.busy?.(() => writing() + controller.uploadCount);
+  const beginWrite = (): (() => void) => {
+    setWriting((n) => n + 1);
+    return () => void setWriting((n) => n - 1);
+  };
   const [now, setNow] = createSignal(Date.now());
   const [notice, setNotice] = createSignal<string | null>(null);
   const [retrying, setRetrying] = createSignal(false);
@@ -278,23 +324,24 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const offTap = props.tap((event) => controller.applyEvent(event));
   const offMoved = props.onMoved?.((written) => controller.applyMoved(written.item, written.cursor, written.cleared_relation));
   /**
-   * Runs a load (the first, a reload, or Retry). A first load's failure is
-   * the controller's `loadError` (the error view, cleared by any later
-   * success); a later one only leaves a notice, the item shown as it was.
+   * Runs a load (the first, a reload, or Retry). A failure recorded as
+   * `loadError` shows the error view until a later load succeeds.
    */
-  const runLoad = (): Promise<void> =>
-    controller.load().then(
-      () => void setTick(0),
-      (error: unknown) => {
-        if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
-        if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
-      },
-    );
+  const runLoad = async (): Promise<void> => {
+    if (boardBlocked()) return;
+    try {
+      await controller.load();
+    } catch (error: unknown) {
+      if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
+      if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
+    }
+  };
   const offReload = props.onReload(() => void runLoad());
   const retry = (): void => {
     if (retrying()) return;
     setRetrying(true);
-    void runLoad().then(() => setRetrying(false));
+    const read = props.boardUnavailable ? props.retryBoard ?? runLoad : runLoad;
+    void read().catch(() => undefined).finally(() => setRetrying(false));
   };
   // Another board's dependency or dependent rows (their changes never reach
   // this board's stream) re-read on this clock while the page is visible,
@@ -369,10 +416,19 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** The "Move to board…" dialog is open. */
   const [moving, setMoving] = createSignal(false);
 
-  /** The error view's text while the first load has failed (and no load has succeeded since). */
+  const unavailable = (): boolean => {
+    track();
+    const error = controller.loadError;
+    return props.boardUnavailable || (error !== null && (controller.revalidating || (requiresGrant && errorCode(error) === "not_found")));
+  };
+  const blocked = createMemo(() => hidden() || unavailable());
+  const refs = { props, controller, blocked };
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
+    if (unavailable()) return props.boardUnavailable || errorCode(error) === "not_found"
+      ? `This item is unavailable. ${boardMembershipGuidance("", false)}`
+      : "This item is unavailable.";
     if (error === null || error === undefined) return null;
     return errorCode(error) === "not_found" ? `There is no item #${props.number} on this board.` : "Could not load this item.";
   };
@@ -396,7 +452,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   createEffect(() => {
     if (hasSubTasks() || addingSubTask()) setSubTasksOn(true);
   });
-  const itemRef = (): string => `${props.slug()}#${props.number}`;
+  const addressBoard = (): string => props.addressBoard ?? props.slug();
+  const itemRef = createMemo(() => panelItemRefs(props.slug(), props.number).label);
   // This panel receives its item's picker notices (`itemNotice`), and hands on the one it shows when it follows the task.
   const itemId = createMemo(() => card()?.id);
   createEffect(() => {
@@ -420,8 +477,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (shown !== null && notice() === shown) itemNotice(id, shown);
     });
   });
-  /** The full task page rather than the side panel (the peek). */
-  const page = (): boolean => props.layout === "page";
+  /** The full task page rather than the side panel (the peek); `pane` is the page's layout inside a view. */
+  const page = (): boolean => props.layout === "page" || props.layout === "pane";
   /** Previous and next in the view the page came from (only while it is the page). */
   const siblings = props.walk === undefined ? undefined : pageSiblings({ ...props.walk, key: () => (page() ? (props.walk?.key() ?? null) : null) });
   /** The page's last copy, said for a moment ("Copied plat#12"). */
@@ -433,21 +490,27 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     copiedTimer = setTimeout(() => setCopied(null), 2500);
   });
   onCleanup(() => clearTimeout(copiedTimer));
-  /** The breadcrumb between the board and the ref: the task's project, else its parent. */
+  /** The breadcrumb between the board and the ref: the task's parent, else its project. */
   // Keyed by a string, so a store tick that leaves it as it was reads nothing again.
   const crumbKey = createMemo((): string | null => {
     const c = card();
     if (!page() || c === null) return null;
-    if (c.project_id) return `project ${c.project_id}`;
-    return c.parent_id ? `task ${c.parent_id}` : null;
+    if (c.parent_id) return `task ${c.parent_id}`;
+    return c.project_id ? `project ${c.project_id}` : null;
   });
   const [crumbItem] = createResource(crumbKey, (key) => {
     const [kind, id] = key.split(" ") as ["task" | "project", string];
-    return controller.relatedItem(id).then((found) => (found === null ? null : { ...found, kind }));
+    return controller.relatedItem(id).then((found) => ({ found, kind, key }));
   });
-  const crumb = (): { text: string; href: string } | undefined => {
-    const found = crumbKey() === null ? null : crumbItem();
-    return found ? { text: `#${found.number} ${found.title}`, href: itemHash(props.slug(), found.kind, found.number) } : undefined;
+  const crumb = (): { text: string; href?: string } | undefined => {
+    const key = crumbKey();
+    const resolved = key === null ? undefined : crumbItem();
+    const c = card();
+    if (resolved === undefined || resolved.key !== key || c === null) return undefined;
+    if (resolved.found !== null && resolved.found.board_id === c.board_id && resolved.found.board_id === props.boardId) {
+      return { text: `#${resolved.found.number} ${resolved.found.title}`, href: itemHash(addressBoard(), resolved.kind, resolved.found.number) };
+    }
+    return resolved.kind === "task" ? { text: "Parent task" } : undefined;
   };
   const timeline = (): number => {
     track();
@@ -491,7 +554,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
     if (isNotMember(error)) {
       props.refusedNotMember(mark);
-      setNotice(`Join this board to ${what}.`);
+      setJoinRefused(!allowsBoardSelfJoinAfterRefusal(selfJoinAllowed(), error));
+      setNotice(boardMembershipGuidance(`Join this board to ${what}.`, selfJoinAllowed()));
       return;
     }
     if (errorReason(error) === "admin_required" || errorReason(error) === "owner_only") props.refusedNotAdmin?.(mark);
@@ -500,93 +564,63 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
   /** Runs a write with the busy flag and error reporting. */
   const write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>): Promise<boolean> => {
+    if (blocked()) return Promise.resolve(false);
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
-    return run().then(
-      () => {
+    const done = beginWrite();
+    return run()
+      .then(
+        () => true,
+        (error: unknown) => {
+          fail(what, mark)(error);
+          return false;
+        },
+      )
+      .finally(() => {
         busy(false);
-        return true;
-      },
-      (error: unknown) => {
-        busy(false);
-        fail(what, mark)(error);
-        return false;
-      },
-    );
+        done();
+      });
   };
 
-  /**
-   * The open attachment preview: its id and the group ←
-   * and → step through, as ids so a removal closes or shrinks it. The
-   * address bar shows it (`…/i/<n>/a/<att_…>`), so a copied link reopens it.
-   */
-  const [previewing, setPreviewing] = createSignal<{ id: string; scope: PreviewScope } | null>(null);
-  /** The open file and its ← → group, read live: a page, a reload or an upload updates the group. */
-  const previewShown = createMemo((): { attachment: Attachment; group: readonly Attachment[] } | null => {
-    const open = previewing();
-    if (open === null) return null;
-    track();
-    const set = controller.store.attachments;
-    const attachment = set.all.find((a) => a.id === open.id);
-    if (attachment === undefined) return null;
-    const comment = attachment.comment_id;
-    return { attachment, group: open.scope === "comment" && comment !== undefined ? set.forComment(comment) : set.all };
-  });
-  // The address names the open file until the viewer closes it (a reload that
-  // empties the list for a moment leaves it, so the file comes back).
-  createEffect(() => {
-    const next = withAttachment(location.hash, previewing()?.id ?? null);
-    if (next !== location.hash) replaceAddress(history.state, `${location.search}${next}`);
-  });
-  // An address naming an attachment (on load, or a link followed while the
-  // panel is open) opens its preview once the attachment is known: from the
-  // loaded pages, or read on its own when it is beyond them.
-  const [wanted, setWanted] = createSignal(attachmentInHash(location.hash));
-  let fetching: string | null = null;
-  createEffect(() => {
-    const id = wanted();
-    if (id === null) return;
-    track();
-    if (controller.store.attachments.has(id)) {
-      setPreviewing((open) => ({ id, scope: open?.id === id ? open.scope : "all" }));
-      setWanted(null);
+  const clicks = new Map<string, Attachment>();
+  let opener: HTMLElement | undefined;
+  const addressedFile = (): string | null | undefined => {
+    const waiting = props.layout === "pane";
+    const route = !waiting && parseRoute(location.hash);
+    if (route) {
+      if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
-    if (controller.store.id === null || fetching === id) return;
-    fetching = id;
-    void controller.fetchAttachment(id).then((known) => {
-      // A failed lookup may be tried again (the same link followed later).
-      if (fetching === id) fetching = null;
-      if (known || wanted() !== id) return;
-      setWanted(null);
-      // A file that can't be read again (removed meanwhile) closes its preview.
-      if (previewing()?.id === id) setPreviewing(null);
-    });
-  });
-  // The open file missing from the list (a reload after a stream gap empties
-  // it): read it again, unless its removal was seen, which closes the preview.
-  createEffect(() => {
-    const open = previewing();
-    if (open === null) return;
-    track();
-    const set = controller.store.attachments;
-    if (set.has(open.id) || wanted() === open.id) return;
-    if (set.wasRemoved(open.id)) setPreviewing(null);
-    else setWanted(open.id);
-  });
+    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : "unified")?.item;
+    return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
+  };
+  let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
+  const [request, setRequest] = createSignal(linked ?? "", { equals: false });
+  const address = (id: string | null, explicit = false): void => {
+    if (!explicit && (linked === id || linked !== addressedFile())) return;
+    linked = id;
+    replaceAddress(history.state, location.search + withAttachment(location.hash, id));
+  };
+  const closePreview = (focus: boolean): void => {
+    address(null);
+    clicks.clear();
+    setRequest("");
+    if (focus && addressedFile() === null && !blocked()) (opener?.isConnected ? opener : panel)?.focus({ preventScroll: true });
+    opener = undefined;
+  };
   const onHash = (): void => {
-    const id = attachmentInHash(location.hash);
-    if (id === null) {
-      setWanted(null);
-      setPreviewing(null);
-    } else if (id === previewing()?.id) {
-      // Back to the file on screen: a lookup still pending for another must not take over.
-      setWanted(null);
-    } else setWanted(id);
+    const file = addressedFile();
+    if (!controller.attachmentsEnabled || file === undefined) return;
+    linked = file;
+    if (linked) setRequest(linked);
+    else closePreview(!!document.activeElement?.closest(".preview, .preview-divider"));
   };
   window.addEventListener("hashchange", onHash);
   onCleanup(() => window.removeEventListener("hashchange", onHash));
+  createEffect(() => {
+    if ((unavailable() || (!store.id && controller.loadError)) && request()) closePreview(false);
+  });
 
   /** The attachment views' needs: the notice, and the panel's own wording of refusals. */
   const attachEnv: AttachmentsEnv = {
@@ -603,16 +637,17 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       }
       if (isNotMember(error)) {
         props.refusedNotMember(props.membershipMark());
-        setNotice("Join this board to attach files.");
+        setJoinRefused(!allowsBoardSelfJoinAfterRefusal(selfJoinAllowed(), error));
+        setNotice(boardMembershipGuidance("Join this board to attach files.", selfJoinAllowed()));
         return true;
       }
       // The app shows its "Not allowed" toast for a 403.
       return errorCode(error) === "forbidden";
     },
-    preview: (attachment, scope) => {
-      // The viewer's own choice wins over a link still being looked up.
-      setWanted(null);
-      setPreviewing({ id: attachment.id, scope });
+    preview: (attachment, button) => {
+      opener = button ?? (document.activeElement instanceof HTMLElement ? document.activeElement : panel);
+      clicks.set(attachment.id, attachment);
+      setRequest(attachment.id);
     },
   };
   /** A file dropped outside the Attachments section is not opened in place of the board. */
@@ -626,7 +661,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   // Focus moves into the panel, so Escape and Tab work from there.
   onMount(() => {
     props.shown?.(true);
-    panel?.focus();
+    if (props.layout !== "pane") panel?.focus();
   });
   onCleanup(() => props.shown?.(false));
   // A change of layout (the peek's Open) replaces the header that held the focus: it goes back to
@@ -648,18 +683,19 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       props.expand();
       return;
     }
-    if (e.key !== "Escape" || e.defaultPrevented) return;
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
     const target = e.target;
     // A field keeps its Escape, the rich comment input (contenteditable) too, and so does an open
     // title or description editor's Save or Cancel (`data-draft`): closing would lose its draft.
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input, select, [contenteditable], [data-draft]") !== null)) return;
     e.preventDefault();
+    if (request()) return closePreview(true);
     props.close();
   };
 
   // The same button in either header (the page's or the peek's), a node of its own in each.
   const moveButton = (): JSX.Element => (
-    <Show when={props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
+    <Show when={!blocked() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
       <Button
         size="sm"
         testid="item-move-board"
@@ -678,8 +714,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     <aside
       class="panel item-panel"
       classList={{ "item-page": page() }}
+      hidden={props.hidden}
       id="item-panel"
-      data-layout={page() ? "page" : "peek"}
+      data-layout={props.layout ?? "peek"}
       ref={panel}
       tabindex="-1"
       data-testid="item-panel"
@@ -687,12 +724,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       data-mount={props.mount ?? 0}
       data-timeline={timeline()}
       data-reloading={reloading() ? "true" : "false"}
-      data-loaded={card() ? "true" : "false"}
-      aria-labelledby="item-title"
+      data-loaded={card() && !blocked() ? "true" : "false"}
+      aria-labelledby={unavailable() ? "item-unavailable" : hidden() ? "item-revalidation" : "item-title"}
       onKeyDown={onKeyDown}
       onDragOver={onPanelDrag}
       onDrop={onPanelDrag}
     >
+      <div class="item-content">
       <Show
         when={page()}
         fallback={
@@ -705,15 +743,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               Refreshing…
             </span>
           </Show>
-          <Show when={card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
+          <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
           {moveButton()}
           <Show when={props.expand}>
-            {(expand) => (
-              <Button size="sm" shortcut="Enter" testid="item-expand" onClick={() => expand()()}>
-                Open
-              </Button>
-            )}
+            {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
           </Show>
           <IconButton size="sm" label="Close item" shortcut="Escape" icon={CloseIcon} testid="item-close" onClick={() => props.close()} />
         </header>
@@ -721,13 +755,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       >
         <PageHeader
           slug={props.slug()}
-          boardHref={boardHash(props.slug(), props.kind)}
-          middle={crumb()}
-          itemRef={itemRef()}
-          title={card()?.title ?? ""}
-          hash={itemHash(props.slug(), props.kind, props.number)}
+          addressBoard={props.addressBoard}
+          boardHref={boardHash(addressBoard(), props.kind)}
+          blocked={blocked()}
+          middle={blocked() ? undefined : crumb()}
+          title={blocked() ? "" : card()?.title ?? ""}
+          kind={props.kind}
           number={props.number}
-          siblings={siblings?.() ?? null}
+          siblings={blocked() ? null : siblings?.() ?? null}
           close={() => props.close()}
           notify={(text, ok) => (ok ? setCopied(text) : setNotice(text))}
         >
@@ -736,7 +771,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               Refreshing…
             </span>
           </Show>
-          <Show when={copied()}>
+          <Show when={!blocked() && copied()}>
             {(text) => (
               <span class="muted page-copied" role="status" data-testid="page-copied">
                 {text()}
@@ -747,60 +782,77 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         </PageHeader>
       </Show>
       <div class="panel-body item-body">
-        <Show when={notice()}>
+        <Show when={!blocked() && notice()}>
           {(text) => (
             <p class="notice error item-notice" role="alert" data-testid="item-notice">
               {redactText(text())}
             </p>
           )}
         </Show>
-        <Show when={props.member() === false}>
+        <Show when={!unavailable() && props.member() === false}>
           <div class="notice join item-join" data-testid="item-join">
-            <span>Join this board to edit, comment on or subscribe to this item.</span>
-            <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
-              {props.joining() ? "Joining…" : "Join board"}
-            </Button>
+            <span>{boardMembershipGuidance("Join this board to edit, comment on or subscribe to this item.", selfJoinAllowed())}</span>
+            <Show when={selfJoinAllowed()}>
+              <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
+                {props.joining() ? "Joining…" : "Join board"}
+              </Button>
+            </Show>
           </div>
         </Show>
-        <Switch>
-          <Match when={loadFailed()}>
-            {(text) => (
-              <div class="item-missing" data-testid="item-missing">
-                <p class="muted">{redactText(text())}</p>
-                <Button variant="secondary" size="sm" testid="item-retry" disabled={retrying()} onClick={retry}>
-                  {retrying() ? "Loading…" : "Retry"}
-                </Button>
-              </div>
-            )}
-          </Match>
-          <Match when={!card()}>
+        <Show when={!boardBlocked() && props.membershipFailed}>
+          <p class="notice error" role="status" data-testid="membership-error">
+            Couldn't check your membership of this board.{" "}
+            <Button variant="link" size="sm" testid="membership-retry" onClick={() => props.retryMembership?.()}>
+              Retry
+            </Button>
+          </p>
+        </Show>
+        <Show when={hidden() && !boardBlocked() && !loadFailed()}>
+          <p class="muted" id="item-revalidation" role="status">Checking item access…</p>
+        </Show>
+        <Show when={loadFailed()}>
+          {(text) => (
+            <div class="item-missing" data-testid="item-missing" role={unavailable() ? "alert" : undefined}>
+              <p class="muted" id={unavailable() ? "item-unavailable" : undefined}>{redactText(text())}</p>
+              <Button variant="secondary" size="sm" testid="item-retry" busy={unavailable() && retrying()} disabled={!unavailable() && retrying()} onClick={retry}>
+                {!unavailable() && retrying() ? "Loading…" : "Retry"}
+              </Button>
+            </div>
+          )}
+        </Show>
+        <HiddenDialog.Provider value={blocked}>{<Switch>
+          <Match when={!card() && !hidden() && !loadFailed()}>
             <p class="muted">Loading…</p>
           </Match>
           <Match when={card()}>
             {(c) => {
               const title = <Title card={c()} controller={controller} track={track} write={write} directory={directory} namer={namer} />;
-              const fields = <Fields card={c()} props={props} controller={controller} track={track} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
+              /** A project's page: its own chunk adds tabs and gutter sections around this body. */
+              const projectPage = (): boolean => page() && c().kind === "project";
+              const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
                     controller={controller}
                     track={track}
                     write={write}
+                    beginWrite={beginWrite}
                     agents={props.agents}
                     self={props.self}
                     account={props.account ?? "signed-in"}
                     now={now}
                     directory={directory}
-                    attach={controller.attachmentsEnabled ? attachEnv : undefined}
+                    features={props.features}
                     openAttachment={(id) => {
                       const file = controller.store.attachments.all.find((a) => a.id === id);
                       if (file === undefined || !controller.attachmentsEnabled) return false;
-                      attachEnv.preview(file, "all");
+                      attachEnv.preview(file);
                       return true;
                     }}
                   />
                 </Show>
               );
+              const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
                   <PullRequestsSection controller={controller} track={track} write={write} />
@@ -813,6 +865,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     track={track}
                     write={write}
                     slug={props.slug}
+                    addressBoard={props.addressBoard}
                     boardId={props.boardId}
                     number={props.number}
                     crossBoard={props.crossBoardDependencies ?? false}
@@ -825,10 +878,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const relateAdder = addForm();
               const relations = (
                 <Show when={props.relations && c().kind === "task"}>
-                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
-              const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} />;
+              const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
               // The task's sub-tasks, under the description (a lazy chunk of its own).
               const subTasks = (
                 <Show when={c().kind === "task"}>
@@ -863,8 +916,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       agents={props.agents}
                       tap={props.tap}
                       onReload={props.onReload}
-                      href={(number) => itemHash(props.slug(), "task", number)}
-                      frozen={reloading}
+                      href={(number) => itemHash(addressBoard(), "task", number)}
+                      frozen={() => blocked() || reloading()}
+                      blocked={blocked}
                       notify={setNotice}
                     />
                   </Show>
@@ -881,16 +935,15 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <AttachmentsSection env={attachEnv} frozen={reloading} />
                 </Show>
               );
-              const activity = <Activity controller={controller} track={track} write={write} now={now} props={props} directory={directory} namer={namer} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
+              const activity = <Activity controller={controller} track={track} blocked={blocked} write={write} now={now} props={props} directory={directory} namer={namer} refs={refs} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
+              const body = <>{description}{subTasks}{attachments}</>;
               // One DOM for both layouts, in the page's reading order: the peek shows the same
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
-              return (
-                <div class="page-grid">
-                  <div class="page-top">
-                    {title}
-                    {waiting}
-                  </div>
+              // `extra` adds gutter sections; `lane` adds activity or tab panels; `overview` wraps the body for the project page.
+              const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element, overview?: (body: JSX.Element) => JSX.Element): JSX.Element => (
+                <div class="page-grid" hidden={blocked()}>
+                  {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
                     {prs}
@@ -899,24 +952,41 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     {relations}
                     {itemFields}
                     {links}
+                    {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
-                    {description}
-                    {subTasks}
-                    {attachments}
-                    {activity}
+                    {overview ? overview(body) : body}
+                    {lane}
                   </div>
                 </div>
               );
+              return (
+                <Show when={projectPage()} fallback={grid(undefined, activity, <div class="page-top">{top}</div>)}>
+                  <ProjectPage
+                    panel={props}
+                    project={c}
+                    statuses={() => {
+                      track();
+                      return controller.statuses();
+                    }}
+                    grid={grid}
+                    top={top}
+                    activity={activity}
+                    refreshComments={runLoad}
+                  />
+                </Show>
+              );
             }}
           </Match>
-        </Switch>
+        </Switch>}</HiddenDialog.Provider>
+      </div>
       </div>
       <Show when={moving() ? card() : null}>
         {(c) => (
           // On the body, above the panel (its own stacking context), like the other dialogs.
           <Portal>
             <LazyMoveBoardDialog
+              hidden={blocked()}
               rpc={props.rpc}
               features={props.features}
               card={c}
@@ -951,22 +1021,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Portal>
         )}
       </Show>
-      <Show when={previewShown()}>
-        {(shown) => (
-          <AttachmentPreview
-            env={attachEnv}
-            attachment={shown().attachment}
-            group={shown().group}
-            step={(to) => {
-              setWanted(null);
-              setPreviewing((open) => (open === null ? null : { id: to.id, scope: open.scope }));
-            }}
-            close={() => {
-              setWanted(null);
-              setPreviewing(null);
-            }}
-          />
-        )}
+      <Show when={controller.attachmentsEnabled && !!request()}>
+        <AttachmentPreview env={attachEnv} clicks={clicks} request={request} opener={() => opener} blocked={blocked} address={address} close={closePreview} />
       </Show>
     </aside>
   );
@@ -974,6 +1030,16 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
+type ConfirmDialogComponent = typeof import("../ui/ConfirmDialog")["ConfirmDialog"];
+let confirmDialogLoad: Promise<ConfirmDialogComponent> | undefined;
+const loadConfirmDialog = (): Promise<ConfirmDialogComponent> => {
+  confirmDialogLoad ??= import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog).catch((error: unknown) => {
+    confirmDialogLoad = undefined;
+    throw error;
+  });
+  return confirmDialogLoad;
+};
+const ConfirmDialog = lazyPanel(loadConfirmDialog, "the confirmation dialog");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -1004,9 +1070,11 @@ const AnsweredQuestions = lazyPanel(() => import("./QuestionSummary").then((m) =
 const AskedQuestions = lazyPanel(() => import("./QuestionSummary").then((m) => m.AskedQuestions), "the questions");
 const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.default), "the sub-tasks");
 
-/** The inline title editor, loaded the first time Rename is used. */
-const LazyDuePicker = lazyPanel(() => import("./DuePicker").then((m) => m.default), "the date picker");
+// With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
+// focusing the due button preloads it, so the picker opens at once.
+const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
 const DUE_KEY = "Shift+d";
+/** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
 
 function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
@@ -1089,13 +1157,13 @@ const PANEL_WHAT: Record<PropertyKind, string> = {
   parent: "set the parent",
 };
 
-function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
     p.track();
-    return p.controller.reloading;
+    return p.blocked() || p.controller.reloading;
   };
   const card = (): ItemCard => {
     p.track();
@@ -1131,7 +1199,14 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
     setSteal(null);
     open?.resolve(yes);
   };
-  onCleanup(() => answerSteal(false));
+  let disposed = false;
+  let releaseWait!: () => void;
+  const gone = new Promise<void>((resolve) => (releaseWait = resolve));
+  onCleanup(() => {
+    disposed = true;
+    releaseWait();
+    answerSteal(false);
+  });
   let picker: HTMLSelectElement | undefined;
   /**
    * Asks before taking the item to `to` (an agent id; null: no owner). The Owner field
@@ -1139,8 +1214,16 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
    */
   const confirmSteal =
     (to: string | null) =>
-    (ask: StealAsk): Promise<boolean> => {
+    async (ask: StealAsk): Promise<boolean> => {
+      if (disposed || p.blocked()) return false;
       if (picker) picker.value = card().owner?.id ?? "";
+      try {
+        await Promise.race([withStyles(loadConfirmDialog), gone]);
+      } catch (error) {
+        if (!disposed) p.report(PANEL_WHAT.owner, error);
+        return false;
+      }
+      if (disposed || p.blocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   // The selects, `I` and the menus all pick through the pickers' write queue (`queuePick`, below).
@@ -1189,7 +1272,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       key: DUE_KEY,
       scope: "panel",
       label: "Set due date",
-      when: () => !!props.due && !busy() && !frozen(),
+      when: () => !!props.due && !busy() && !frozen() && dueButton?.closest("[hidden]") === null,
       // From the row, so the picker gives the focus back to it (the popover returns it to its opener).
       run: () => {
         dueButton?.focus();
@@ -1197,6 +1280,49 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       },
     }),
   );
+  // Escape, an outside press or focus leaving the due row cancels a pending open.
+  // Focus returns to the due-date button unless it moved to another control.
+  createEffect(() => {
+    if (!dueOpen()) return;
+    const pending = (): boolean => document.querySelector('[data-testid="due-popover"]') === null;
+    const inRow = (target: EventTarget | null): boolean => target instanceof Node && dueButton?.closest("dd")?.contains(target) === true;
+    const restoreFocus = (): void => {
+      const at = document.activeElement;
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key !== "Escape" || !pending()) return;
+      e.preventDefault();
+      setDueOpen(false);
+      restoreFocus();
+    };
+    const onPress = (e: PointerEvent): void => {
+      if (!pending() || inRow(e.target)) return;
+      setDueOpen(false);
+      setTimeout(restoreFocus, 0);
+    };
+    let blurTimer = 0;
+    const onFocusOut = (e: FocusEvent): void => {
+      if (!pending()) return;
+      if (e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
+      if (e.relatedTarget !== null || !inRow(e.target)) return;
+      clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        if (!pending() || inRow(document.activeElement)) return;
+        setDueOpen(false);
+        restoreFocus();
+      }, 0);
+    };
+    document.addEventListener("keydown", onKey, true);
+    document.addEventListener("pointerdown", onPress, true);
+    document.addEventListener("focusout", onFocusOut, true);
+    onCleanup(() => {
+      clearTimeout(blurTimer);
+      document.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("pointerdown", onPress, true);
+      document.removeEventListener("focusout", onFocusOut, true);
+    });
+  });
   /** The priority select shows the item's priority again (the new one, or the old one after a failure). */
   const syncPriority = (): void => {
     if (priorityPicker) priorityPicker.value = card().priority;
@@ -1284,6 +1410,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
   });
   /** A queued write, with the busy flag (the selects wait while it is in flight). */
   const busyWhile = async <T,>(run: () => Promise<T>): Promise<T> => {
+    if (p.blocked()) throw new Error("This item is unavailable.");
     setBusy(true);
     try {
       return await run();
@@ -1297,9 +1424,11 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
     busyWhile(() => props.rpc("update_item", { item: card().id, ...params, if_version: version }, undefined, { idempotency_key: newIdempotencyKey() })).then((result) => result.item);
   /** A select's or `I`'s pick, through the pickers' queue (its chunk loads on first use). */
   const queuePick = (prop: "priority" | "owner", value: string | null): void => {
+    if (p.blocked()) return;
     const sync = prop === "priority" ? syncPriority : syncOwner;
     void loadPropertyMenu().then(
       (mod) => {
+        if (p.blocked()) return;
         if (value === mod.shown(target, prop)) return sync();
         const send = target.write[prop] as (value: string | null, version: number, fresh?: ItemCard) => Promise<ItemCard | void>;
         void mod.pick(target, prop, (version, fresh) => send(value, version, fresh), value);
@@ -1331,6 +1460,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
+    unavailable: p.blocked,
     // Through the item's notice (`itemNotice`): a "moved to another board" one shows in the panel that follows the task.
     notify: (text) => itemNotice(card().id, redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
@@ -1349,15 +1479,22 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  onCleanup(
-    setPanelSurface({
+  createEffect(on(p.blocked, (blocked) => {
+    if (blocked) {
+      opening += 1;
+      setMenu(null);
+      setDueOpen(false);
+      answerSteal(false);
+      return;
+    }
+    onCleanup(setPanelSurface({
       open: openMenu,
       assignMe: () => {
         if (props.self !== null && !frozen()) setOwner(props.self);
       },
       contains: (node) => fields?.closest("aside")?.contains(node) === true,
-    }),
-  );
+    }));
+  }));
   const statusInfo = (): { category: StatusCategory } | undefined => {
     p.track();
     return controller.status(card().status_id);
@@ -1450,6 +1587,8 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
               ref={dueButton}
               type="button"
               class="picker-select due-button"
+              onPointerEnter={LazyDuePopover.preload}
+              onFocus={LazyDuePopover.preload}
               data-testid="item-due"
               data-mark={dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done")}
               aria-haspopup="dialog"
@@ -1463,9 +1602,9 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
                 {keyLabel(DUE_KEY)}
               </span>
             </button>
-            <Popover open={dueOpen()} anchor={() => dueButton} onClose={() => setDueOpen(false)} role="dialog" label={dueNoun()} testid="due-popover">
-              <LazyDuePicker value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
-            </Popover>
+            <Show when={dueOpen()}>
+              <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
+            </Show>
           </dd>
         </Show>
         <dt>Labels</dt>
@@ -1496,7 +1635,7 @@ function Fields(p: { card: ItemCard; props: ItemPanelProps; controller: ItemCont
           </dd>
         </Show>
         <dt>
-          <label for="owner-picker">Owner</label>
+          <label for="owner-picker">{p.lead?.() ? "Lead" : "Owner"}</label>
         </dt>
         <dd>
           <Show when={card().owner}>{(owner) => <PresenceDot ui={props.presence ?? null} agent={owner()} />}</Show>
@@ -1648,7 +1787,7 @@ function RelatedLink(p: { id: string; controller: ItemController; props: ItemPan
   return (
     <Show when={found()} fallback={<span class="muted">…</span>}>
       {(item) => (
-        <a href={itemHash(p.props.slug(), p.props.kind, item().number)} data-testid={p.testid}>
+        <a href={itemHash(p.props.addressBoard ?? p.props.slug(), p.props.kind, item().number)} data-testid={p.testid}>
           {redactText(`#${item().number} ${item().title}`)}
         </a>
       )}
@@ -1659,7 +1798,7 @@ function RelatedLink(p: { id: string; controller: ItemController; props: ItemPan
 /** The description editor, loaded the first time Edit is used. */
 const LazyDescriptionEditor = lazyPanel(() => Promise.all([import("./DescriptionEditor"), tokenTableSettled()]).then(([m]) => m.default), "the description editor");
 
-function Description(p: { controller: ItemController; track: () => void; write: Write; setNotice: (text: string | null) => void; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
+function Description(p: { controller: ItemController; track: () => void; write: Write; setNotice: (text: string | null) => void; directory: MentionDirectory | undefined; namer: MentionNamer; refs?: TaskRefScope }): JSX.Element {
   const store = p.controller.store;
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
@@ -1716,7 +1855,7 @@ function Description(p: { controller: ItemController; track: () => void; write: 
         keyed
         fallback={
           <Show when={text().trim() !== ""} fallback={<p class="muted" data-testid="description-empty">No description.</p>}>
-            <Markdown text={text()} class="item-description" testid="item-description" mentions={mentions()} namer={p.namer} />
+            <Markdown text={text()} class="item-description" testid="item-description" mentions={mentions()} namer={p.namer} refs={p.refs} />
           </Show>
         }
       >
@@ -1860,15 +1999,15 @@ function Links(p: { controller: ItemController; track: () => void; write: Write 
  * The activity feed: the item's history with its comments interleaved by
  * time (`mergeFeed`), each entry with its values (status, label, agent and
  * PR chips, "renamed from X to Y", "description edited" with its diff on
- * demand), and the comment form. Both lists page forward; "Later activity"
- * pages the history (the canonical feed).
+ * demand), and the comment form at the bottom. Both lists read newest first
+ * and render oldest to newest; "Load older" sits above the feed.
  */
-function Activity(p: { controller: ItemController; track: () => void; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
+function Activity(p: { controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; refs?: TaskRefScope; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
   const store = p.controller.store;
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
     p.track();
-    return p.controller.reloading;
+    return p.blocked() || p.controller.reloading;
   };
   const [body, setBody] = createSignal("");
   let form: HTMLFormElement | undefined;
@@ -1921,8 +2060,13 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     const all = entries();
     if (!threaded()) return all;
     const rows: FeedEntry[] = [];
+    const roots = new Set<string>();
+    for (const entry of all) if (entry.type === "comment" && replyRoot(entry.comment, entry.event) === undefined) roots.add(entry.comment.id);
     for (const entry of all) {
       if (entry.type !== "comment") rows.push(entry);
+      // A reply whose root is not loaded yet (an older page) stays a row of its own, marked as a reply.
+      // Never cached in `rootRows`: a deleted reply must show its current (redacted) text.
+      else if (replyRoot(entry.comment, entry.event) !== undefined && !roots.has(replyRoot(entry.comment, entry.event) as string)) rows.push(entry);
       else if (replyRoot(entry.comment, entry.event) === undefined) {
         let held = rootRows.get(entry.comment.id);
         if (held === undefined) {
@@ -1938,7 +2082,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   const commentBody = (comment: Comment): JSX.Element => (
     <>
       {/* A structured answer reads compactly (each question → the chosen labels); its text on demand. */}
-      <Show when={comment.structured} fallback={<Markdown text={comment.body} class="comment-body" testid="comment-body" mentions={comment.mentions} namer={p.namer} />}>
+      <Show when={comment.structured} fallback={<Markdown text={comment.body} class="comment-body" testid="comment-body" mentions={comment.mentions} namer={p.namer} refs={p.refs} />}>
         {(structured) => <AnsweredQuestions structured={structured()} questions={askedFor(structured().wait_id)} body={comment.body} mentions={comment.mentions} namer={p.namer} />}
       </Show>
       <Show when={p.attach}>{(env) => <AttachmentChips env={env()} comment={comment.id} />}</Show>
@@ -1982,6 +2126,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
     namer: p.namer,
     agent: p.agent,
   };
+  createEffect(() => resumeReplies(threadEnv, threadUis.values()));
   let section: HTMLElement | undefined;
   /** The thread of the comment (or control) with focus in this feed, if any. */
   const focusedRoot = (): string | undefined => {
@@ -2020,6 +2165,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   // A row the viewer is using stays a row (`groupFeed`'s `pinned`): a row shown on its own with its
   // revision diff open keeps its place, and the diff its state, when a later event would fold it.
   let shownAlone = new Set<string>();
+  /** The row that was first when the last older page was asked for (`pageWithFocus`). */
+  let anchorKey: string | undefined;
   /** The entries whose revision diff is open (one revision at most). */
   const usingRevision = (): Set<string> => {
     const revision = openRevision();
@@ -2032,7 +2179,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const rows = stableRows(
     (): FeedRow[] => {
-      const pinned = new Set([...usingRevision()].filter((key) => shownAlone.has(key)));
+      // Also the row that was first before an older page came: a new edit above it must not fold it away.
+      const pinned = new Set([...usingRevision(), ...(anchorKey === undefined ? [] : [anchorKey])].filter((key) => shownAlone.has(key)));
       const list = groupFeed(shownEntries(), groups, pinned);
       shownAlone = new Set(list.flatMap((row) => (row.type === "group" ? [] : [row.key])));
       return list;
@@ -2049,7 +2197,8 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const more = (): boolean => {
     p.track();
-    return store.history.loaded && !store.history.complete;
+    // Either list has an older page: history and comments page on their own cursors and sizes.
+    return (store.history.loaded && !store.history.complete) || (store.comments.loaded && !store.comments.complete);
   };
   const paging = (): boolean => {
     p.track();
@@ -2075,6 +2224,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
   };
   const parts: PartContext = {
     slug: p.props.slug,
+    addressBoard: p.props.addressBoard,
     boardId: () => p.props.boardId,
     boardSlug: (board) => p.props.boardSlug?.(board),
     revision: (revision) => setOpenRevision(openRevision() === revision ? null : revision),
@@ -2120,7 +2270,7 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
         withStyles(() => import("../mentionNotes")).then(
           // The check after posting only where the daemon parses mentions (the `@` list is on).
           (m) => setNotes([...m.outcomeNotes(outcome), ...(p.directory !== undefined ? m.missedMentions(text, outcome) : [])]),
-          () => setNotes(["Some mentions did not go through."]),
+          () => setNotes(["The comment posted. The mention results could not be shown. If the board was updated, reload the page."]),
         );
       });
   };
@@ -2151,27 +2301,105 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
       return store.description;
     }} frozen={frozen} viewKind={p.props.kind} agent={p.agent} presence={p.props.presence ?? null} />
   );
-  return (
-    <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
-      <div class="section-head">
-        <h3 id="item-activity-head">
-          Activity{" "}
-          <span class="muted">
-            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
-          </span>
-        </h3>
-      </div>
+  const [loadingOlder, setLoadingOlder] = createSignal(false);
+  let headEl: HTMLHeadingElement | undefined;
+  let listEl: HTMLOListElement | undefined;
+  let moreBtn: HTMLButtonElement | undefined;
+  const pageWithFocus = async (run: () => Promise<void>, trigger: HTMLButtonElement | undefined, onError: () => string | undefined): Promise<void> => {
+    const beforeFirst = shownEntries()[0]?.key;
+    anchorKey = beforeFirst;
+    // The first rows, not only the first: an older page can fold the former first row into a
+    // collapsed edit group (its element goes), and the next row still anchors the view.
+    const anchors = Array.from(listEl?.children ?? []).slice(0, 8);
+    let tops = anchors.map((el) => el.getBoundingClientRect().top);
+    const scroller = listEl?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
+    const beforeHeight = scroller?.scrollHeight;
+    const timeline = p.controller.timeline;
+    let keepFocus = trigger !== undefined && document.activeElement === trigger;
+    const onFocusIn = (e: FocusEvent): void => {
+      if (e.target !== trigger) keepFocus = false;
+    };
+    // The viewer may scroll while the request runs: measure again, so that scroll is kept.
+    const scrollTarget: EventTarget | null = scroller === document.scrollingElement ? document : scroller;
+    const onScroll = (): void => {
+      tops = anchors.map((el) => el.getBoundingClientRect().top);
+    };
+    scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
+    if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
+    try {
+      await run();
+    } finally {
+      scrollTarget?.removeEventListener("scroll", onScroll);
+      document.removeEventListener("focusin", onFocusIn, true);
+    }
+    if (frozen() || p.controller.timeline !== timeline || !section?.isConnected) return;
+    if (scroller && anchors.length > 0) {
+      const at = anchors.findIndex((el) => el.isConnected);
+      const delta = at >= 0 ? (anchors[at] as Element).getBoundingClientRect().top - (tops[at] as number) : beforeHeight !== undefined ? scroller.scrollHeight - beforeHeight : 0;
+      if (delta !== 0) scroller.scrollTop += delta;
+    }
+    if (!keepFocus) return;
+    const retryId = onError();
+    if (retryId !== undefined) section.querySelector<HTMLElement>(`[data-testid="${retryId}"]`)?.focus({ preventScroll: true });
+    else if (more()) moreBtn?.focus({ preventScroll: true });
+    else if (shownEntries()[0]?.key !== beforeFirst && listEl?.isConnected && listEl.firstElementChild instanceof HTMLElement) {
+      const row = listEl.firstElementChild;
+      if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+      row.focus({ preventScroll: true });
+    } else headEl?.focus({ preventScroll: true });
+  };
+  const loadOlder = (): void => {
+    if (loadingOlder() || paging()) return;
+    setLoadingOlder(true);
+    void pageWithFocus(
+      () => p.controller.loadOlder().finally(() => setLoadingOlder(false)),
+      moreBtn,
+      () => (historyFailed() ? "history-error-retry" : commentsFailed() ? "comments-error-retry" : undefined),
+    );
+  };
+  const feed = (
+    <>
+      <Show
+        when={historyFailed()}
+        fallback={
+          <Show when={more()}>
+            <Button variant="secondary" size="sm" class="more" testid="feed-more" disabled={frozen()} busy={paging() || loadingOlder()} ref={(el) => (moreBtn = el)} onClick={loadOlder}>
+              {paging() || loadingOlder() ? "Loading…" : "Load older"}
+            </Button>
+          </Show>
+        }
+      >
+        <PageError
+          what="history"
+          testid="history-error"
+          retry={(el) => void pageWithFocus(() => p.controller.loadMoreHistory(), el, () => (historyFailed() ? "history-error-retry" : undefined))}
+          busy={paging()}
+          disabled={frozen()}
+        />
+      </Show>
+      <Show when={commentsFailed()}>
+        <PageError
+          what="comments"
+          testid="comments-error"
+          retry={(el) => void pageWithFocus(() => p.controller.loadMoreComments(), el, () => (commentsFailed() ? "comments-error-retry" : historyFailed() ? "history-error-retry" : undefined))}
+          busy={commentsPaging()}
+          disabled={frozen()}
+        />
+      </Show>
       <Show when={entries().length > 0} fallback={<Show when={!historyFailed()}><p class="muted">{loaded() ? "No activity yet." : "Loading…"}</p></Show>}>
-        <ol class="history feed" data-testid="feed">
+        <ol class="history feed" data-testid="feed" ref={listEl}>
           <For each={rows()}>
             {(entry) =>
               entry.type === "slot" ? (
                 <FeedGroup slot={entry} item={store.card?.id ?? ""} render={(member) => (member.type === "event" ? eventRow(member.event) : null)} />
               ) : entry.type === "comment" ? (
-                threaded() ? (
+                threaded() && replyRoot(entry.comment, entry.event) === undefined ? (
                   <ThreadEntry env={threadEnv} root={entry.comment} seq={() => commentSeqs().get(entry.comment.id)} />
                 ) : (
                   <li class="comment" data-testid="comment" data-id={entry.comment.id} data-seq={entry.event?.seq}>
+                    <Show when={replyRoot(entry.comment, entry.event) !== undefined}>
+                      <p class="muted" data-testid="orphan-reply">Reply to an earlier comment</p>
+                    </Show>
                     {/* The same meta row as a thread's root, with no actions. */}
                     <Meta env={threadEnv} author={entry.comment.author} at={entry.at} surface={entry.comment.surface} />
                     {commentBody(entry.comment)}
@@ -2184,56 +2412,58 @@ function Activity(p: { controller: ItemController; track: () => void; write: Wri
           </For>
         </ol>
       </Show>
-      <Show
-        when={historyFailed()}
-        fallback={
-          <Show when={more()}>
-            <Button variant="secondary" size="sm" class="more" testid="feed-more" disabled={paging() || frozen()} onClick={() => void p.controller.loadMoreHistory()}>
-              {paging() ? "Loading…" : "Later activity"}
-            </Button>
-          </Show>
-        }
-      >
-        <PageError what="history" testid="history-error" retry={() => void p.controller.loadMoreHistory()} busy={paging() || frozen()} />
-      </Show>
-      <Show when={commentsFailed()}>
-        <PageError what="comments" testid="comments-error" retry={() => void p.controller.loadMoreComments()} busy={commentsPaging() || frozen()} />
-      </Show>
-      <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
-        {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
-        <LazyRichInput
-          value={body()}
-          onInput={setBody}
-          directory={p.directory}
-          waitingOn={waitingOn}
-          label="Comment (markdown)"
-          placeholder="Write a comment"
-          testid="comment-text"
-          size="comment"
-          // Read-only while posting: text typed then would be cleared with the posted draft.
-          readOnly={busy()}
-          // A file pasted or dropped in the box (an image on the clipboard) joins the comment's attachments.
-          onFiles={p.attach ? (chosen) => !(busy() || frozen()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
-          onKeyDown={(e) => {
-            // Ctrl or Cmd+Enter posts, as in the quick reply.
-            if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-              e.preventDefault();
-              form?.requestSubmit();
-            }
-          }}
-        />
-        <div class="editor-actions">
-          <Show when={p.attach}>
-            <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
-          </Show>
-          <span class="spacer" />
-          <CommentSize text={body()} />
-          <Button variant="primary" size="sm" type="submit" testid="comment-post" disabled={busy() || frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
-            {busy() ? "Posting…" : "Post"}
-          </Button>
-        </div>
-        <MentionNotes notes={notes()} />
-      </form>
+    </>
+  );
+  const composer = (
+    <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
+      {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
+      <LazyRichInput
+        value={body()}
+        onInput={setBody}
+        directory={p.directory}
+        waitingOn={waitingOn}
+        label="Comment (markdown)"
+        placeholder="Write a comment"
+        testid="comment-text"
+        size="comment"
+        // Read-only while posting: text typed then would be cleared with the posted draft.
+        readOnly={busy()}
+        // A file pasted or dropped in the box (an image on the clipboard) joins the comment's attachments.
+        onFiles={p.attach ? (chosen) => !(busy() || frozen()) && addCommentFiles(files(), chosen, setFiles, (text) => p.attach?.setNotice(text)) : undefined}
+        onKeyDown={(e) => {
+          // Ctrl or Cmd+Enter posts, as in the quick reply.
+          if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+            e.preventDefault();
+            form?.requestSubmit();
+          }
+        }}
+      />
+      <div class="editor-actions">
+        <Show when={p.attach}>
+          <CommentFiles files={files} setFiles={setFiles} disabled={() => busy() || frozen()} setNotice={(text) => p.attach?.setNotice(text)} />
+        </Show>
+        <span class="spacer" />
+        <CommentSize text={body()} />
+        <Button variant="primary" size="sm" type="submit" testid="comment-post" disabled={busy() || frozen() || body().trim() === "" || commentBytes(body()) > MAX_COMMENT_BYTES}>
+          {busy() ? "Posting…" : "Post"}
+        </Button>
+      </div>
+      <MentionNotes notes={notes()} />
+    </form>
+  );
+  const projectPage = (): boolean => p.props.layout === "page" && p.props.kind === "project";
+  return (
+    <section class="item-section item-activity" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
+      <div class="section-head">
+        <h3 id="item-activity-head" tabindex="-1" ref={headEl}>
+          {projectPage() ? "Project activity" : "Activity"}{" "}
+          <span class="muted">
+            <span data-testid="comment-count">{count()}</span> {count() === 1 ? "comment" : "comments"}
+          </span>
+        </h3>
+      </div>
+      {feed}
+      {composer}
     </section>
   );
 }
@@ -2305,11 +2535,12 @@ function HistoryEntry(p: {
 }
 
 /** A failed page request, with a Retry. */
-function PageError(props: { what: string; testid: string; retry: () => void; busy: boolean }): JSX.Element {
+function PageError(props: { what: string; testid: string; retry: (button?: HTMLButtonElement) => void; busy: boolean; disabled?: boolean }): JSX.Element {
+  let button: HTMLButtonElement | undefined;
   return (
     <p class="notice error page-error" role="alert" data-testid={props.testid}>
       <span>Could not load the {props.what}.</span>
-      <Button variant="secondary" size="sm" testid={`${props.testid}-retry`} disabled={props.busy} onClick={() => props.retry()}>
+      <Button variant="secondary" size="sm" testid={`${props.testid}-retry`} ref={(el) => (button = el)} disabled={props.disabled} busy={props.busy} onClick={() => props.retry(button)}>
         {props.busy ? "Loading…" : "Retry"}
       </Button>
     </p>

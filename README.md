@@ -130,6 +130,18 @@ stop` stops it. The web UI listens on `127.0.0.1:4740` by default
 (`boardd --http-addr` or `$BOARD_HTTP_ADDR` to change it; loopback addresses
 only).
 
+To migrate a PostgreSQL workspace schema, or to start boardd on one
+(`--store postgres`), see [`docs/postgres.md`](docs/postgres.md).
+PostgreSQL mode is an internal milestone. A boardd detects the loss of
+its lock in about 14 seconds at most (an estimate; see
+`docs/postgres.md`). Then
+it sets the write fence and stops without a drain of queued writes. A
+COMMIT already sent can land, even after another boardd takes the lock.
+The writer is not fenced beyond this (see `docs/postgres.md`). Open gaps
+(for example: the fence is not checked after a reconnect or before a
+retry) are tracked in the lock-loss gaps task and the writer fence task.
+Use the PostgreSQL store for internal testing only.
+
 On macOS, use [the launchd operator guide](docs/macos-launchd.md) to run
 boardd as a user agent. Its marker prevents client auto-start outside launchd.
 This keeps fleet delivery under the trusted launchd process.

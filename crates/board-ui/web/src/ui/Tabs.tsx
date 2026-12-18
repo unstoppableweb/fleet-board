@@ -21,11 +21,11 @@ export function tabIds(base: string, tabId: string): { tab: string; panel: strin
  * `id` names the tabs, so the caller can wire each panel (`tabIds(id, tab)`); with it the
  * tabs point at their panels (`aria-controls`).
  */
-export function Tabs(props: { tabs: readonly Tab[]; value: string; onChange: (id: string) => void; label: string; id?: string; testid?: string }): JSX.Element {
+export function Tabs(props: { tabs: readonly Tab[]; value: string; onChange: (id: string, keyboard: boolean) => void; label: string; id?: string; testid?: string }): JSX.Element {
   const base = props.id ?? uid("tabs");
   const els = new Map<string, HTMLButtonElement>();
-  const select = (tabId: string): void => {
-    props.onChange(tabId);
+  const select = (tabId: string, keyboard: boolean): void => {
+    props.onChange(tabId, keyboard);
     els.get(tabId)?.focus();
   };
   const onKeyDown = (e: KeyboardEvent): void => {
@@ -35,7 +35,7 @@ export function Tabs(props: { tabs: readonly Tab[]; value: string; onChange: (id
     const to = e.key === "ArrowRight" ? (at + 1) % n : e.key === "ArrowLeft" ? (at - 1 + n) % n : e.key === "Home" ? 0 : e.key === "End" ? n - 1 : -1;
     if (to < 0) return;
     e.preventDefault();
-    select((props.tabs[to] as Tab).id);
+    select((props.tabs[to] as Tab).id, true);
   };
   return (
     <div class="ui-tabs" role="tablist" aria-label={props.label} data-testid={props.testid} onKeyDown={onKeyDown}>
@@ -50,7 +50,7 @@ export function Tabs(props: { tabs: readonly Tab[]; value: string; onChange: (id
             class="ui-tab"
             aria-selected={props.value === tab.id}
             tabindex={props.value === tab.id ? 0 : -1}
-            onClick={() => select(tab.id)}
+            onClick={() => select(tab.id, false)}
           >
             {tab.label}
             <Show when={tab.count !== undefined}>

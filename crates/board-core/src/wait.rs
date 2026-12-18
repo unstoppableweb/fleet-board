@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CoreError, WaitId,
+    AgentRef, CommentId, CoreError, Cursor, Timestamp, WaitId,
     item::WaitingQuestion,
     limits,
     text::{multi_line, single_line},
@@ -90,6 +90,197 @@ pub struct StructuredWaitAnswers {
     pub wait_id: WaitId,
     /// Resolved answers in the original question order.
     pub answers: Vec<ResolvedWaitAnswer>,
+}
+
+/// How a wait ended. This determines eligibility independently of `state`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitClearKind {
+    /// The recipient answered all structured questions via `answer_wait`.
+    Answered,
+    /// The recipient cleared the wait by commenting.
+    Commented,
+    /// The recipient cleared their own wait explicitly.
+    Cleared,
+    /// The asker withdrew their own wait.
+    Withdrawn,
+    /// A third party cleared the wait with `force: true`.
+    Forced,
+    /// The same asker replaced their own wait with a new wait.
+    Replaced,
+    /// Marking the item as a duplicate cleared the wait.
+    Duplicate,
+    /// A clear kind this build does not know.
+    #[serde(other)]
+    Unknown,
+}
+
+impl WaitClearKind {
+    pub const fn allows_late_answer(self) -> bool {
+        matches!(self, Self::Cleared | Self::Commented | Self::Duplicate)
+    }
+
+    pub fn allows_reactivation(
+        self,
+        actor: &crate::ActorRef,
+        asker: Option<crate::AgentId>,
+    ) -> bool {
+        self.allows_late_answer()
+            || (self == Self::Withdrawn
+                && (actor.is_local_admin() || asker.is_some_and(|id| actor.id() == Some(id))))
+    }
+
+    /// Stable wire spelling.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Answered => "answered",
+            Self::Commented => "commented",
+            Self::Cleared => "cleared",
+            Self::Withdrawn => "withdrawn",
+            Self::Forced => "forced",
+            Self::Replaced => "replaced",
+            Self::Duplicate => "duplicate",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Compact summary of one active wait carried on an [`crate::ItemCard`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitCardEntry {
+    /// Stable identity of this wait.
+    pub wait_id: WaitId,
+    /// Recipient expected to respond.
+    pub agent: AgentRef,
+    /// Asker who created this wait, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<AgentRef>,
+    /// When this wait became active.
+    pub since: Timestamp,
+    /// Plain-text preview of the question (at most 500 Unicode characters).
+    pub question_preview: String,
+    /// True when `question_preview` was truncated from the full question.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub question_truncated: bool,
+    /// Number of structured questions, omitted for plain waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_count: Option<u32>,
+    /// True when the recipient's credential expired while this wait stayed active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub target_expired: bool,
+}
+
+/// Truncates a wait question to [`limits::MAX_WAIT_PREVIEW_CHARS`] Unicode
+/// characters and reports whether truncation occurred.
+#[must_use]
+pub fn wait_question_preview(question: &str) -> (String, bool) {
+    let mut chars = question.chars();
+    let preview: String = chars
+        .by_ref()
+        .take(limits::MAX_WAIT_PREVIEW_CHARS)
+        .collect();
+    let truncated = chars.next().is_some();
+    (preview, truncated)
+}
+
+/// Validates and normalizes an optional deliberate wait-clear reason.
+pub fn normalize_wait_clear_reason(raw: Option<&str>) -> Result<Option<String>, CoreError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    if raw.trim().chars().count() > limits::MAX_WAIT_CLEAR_REASON_CHARS {
+        return Err(CoreError::invalid(
+            "reason",
+            format!(
+                "must be at most {} characters",
+                limits::MAX_WAIT_CLEAR_REASON_CHARS
+            ),
+        ));
+    }
+    let normalized = multi_line("reason", raw, usize::MAX)?;
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > limits::MAX_WAIT_CLEAR_REASON_CHARS {
+        return Err(CoreError::invalid(
+            "reason",
+            format!(
+                "must be at most {} characters",
+                limits::MAX_WAIT_CLEAR_REASON_CHARS
+            ),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// The state of a wait as exposed on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitState {
+    /// The item waits now.
+    Active,
+    /// The wait ended without an answer. Check [`WaitView::clear_kind`]
+    /// for late answers and reactivation.
+    Cleared,
+    /// The questions were answered. The wait is done.
+    Answered,
+}
+
+/// The latest wait of an item, as `get_wait` reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitView {
+    /// Where the wait is.
+    pub state: WaitState,
+    /// The identity of the wait. It does not change when the wait is
+    /// re-activated.
+    pub wait_id: WaitId,
+    /// The agent that the wait is on.
+    pub agent: AgentRef,
+    /// The agent that asked, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asker: Option<AgentRef>,
+    /// The question text.
+    pub question: String,
+    /// The structured questions, when there are some.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<WaitQuestion>>,
+    /// When an active wait began (its last activation).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<Timestamp>,
+    /// When a cleared or answered wait ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<Timestamp>,
+    /// The comment that ended the wait (a clearing comment or the answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<CommentId>,
+    /// A recipient clear, comment or duplicate end after reopening allows
+    /// a late answer and reactivation. Only the asker or local administrator
+    /// can reactivate a withdrawal. Other kinds allow neither action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_kind: Option<WaitClearKind>,
+    /// Optional reason recorded on a deliberate clear.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// True when the recipient's credential expired while this wait stayed active.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub target_expired: bool,
+}
+
+/// The result of `get_wait`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitRead {
+    /// The latest wait. Absent when the item never had a wait that can be
+    /// named, or the wait is older than the lookup bound
+    /// ([`limits::WAIT_LOOKUP_EVENTS`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitView>,
+    /// Active waits on the item (or matching the request's filter), ordered
+    /// oldest first (`(since, wait_id)`). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<WaitView>,
+    /// The cursor that the read is consistent with.
+    pub cursor: Cursor,
 }
 
 impl WaitQuestion {
