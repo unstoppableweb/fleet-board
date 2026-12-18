@@ -40,8 +40,12 @@ impl Workspace {
     /// owns the schema. The runtime role starts with schema usage and default
     /// sequence privileges only.
     pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
+        Self::new_on(server_config()?)
+    }
+
+    /// [`Workspace::new`] on the server that `config` names.
+    pub(crate) fn new_on(mut config: Config) -> Result<Self, Box<dyn Error>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut config = server_config()?;
         let mut admin = connect(&config, "connect as administrator")?;
         let database: String = admin
             .query_one("SELECT pg_catalog.current_database()::text", &[])
