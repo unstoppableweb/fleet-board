@@ -707,7 +707,7 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   await upload(state, { item: `${board}#1`, name: "notes.txt", type: "text/plain" }, Buffer.from(notes));
   const draft = "<html><p>Summary<table><tr><td>42</td></tr></table></p>";
   await upload(state, { item: `${board}#1`, name: "draft.txt", type: "text/plain" }, Buffer.from(draft));
-  await upload(state, { item: `${board}#1`, name: "links.html", type: "text/html" }, Buffer.from(`<!doctype html>${link("daily")}`));
+  await upload(state, { item: `${board}#1`, name: "links.html", type: "text/html" }, Buffer.from(`<!doctype html>${link("daily")}${link("daily%FF")}`));
   await shown.install(page);
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
@@ -749,7 +749,7 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   expect(guests).toBe(0);
   await page.getByTestId("attachment-open").filter({ hasText: "links.html" }).click();
   await page.getByRole("button", { name: "Check for HTML" }).click();
-  await expect(page.frameLocator("iframe").frameLocator("iframe").getByRole("link")).toHaveText("Summary");
+  await expect(page.frameLocator("iframe").frameLocator("iframe").getByRole("link")).toHaveText(["Summary", "Summary"]);
 });
 
 test("HTML report: plain text preview", async ({ page }) => {

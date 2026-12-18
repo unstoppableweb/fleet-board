@@ -33,11 +33,13 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   large.writeUInt32BE(20000, 16);
   const image = (bytes: Buffer) => `data:image/png;base64,${bytes.toString("base64")}`;
   const table = `<table><tr><td>42</td></tr></table><img src="${image(TINY_PNG)}">`;
-  for (const [name, body] of [["chart", `<img src="${image(large)}">`], ["plot", `<style>body{background:url('${image(large)}')}</style>`]] as const) {
-    await upload(state, { item, name: `${name}.html`, type: "text/html" }, Buffer.from(`<!doctype html>${body}`));
-  }
-  for (const [name, body] of [["summary.html", `<html>${table}`], ["draft.html", `<html><p>Summary${table}</p>`]] as const) {
-    await upload(state, { item, name, type: "text/html" }, Buffer.from(body));
+  for (const [name, body] of Object.entries({
+    chart: `<!doctype html><img src="${image(large)}">`,
+    plot: `<!doctype html><style>body{background:url('${image(large)}')}</style>`,
+    summary: `<html>${table}`, draft: `<html><p>Summary${table}</p>`,
+    labels: `<!doctype html><p><b title="${"x".repeat(200)}">One</p><p>Two</p>`,
+  })) {
+    await upload(state, { item, name: `${name}.html`, type: "text/html" }, Buffer.from(body));
   }
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
@@ -85,11 +87,21 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
     await expect(report).toHaveAttribute("data-state", "complex");
     await expect(report.locator("iframe, button")).toHaveCount(0);
   }
-  await section(page).getByTestId("attachment-open").filter({ hasText: "draft.html" }).click();
-  await check.click();
-  await expect(report.getByRole("status")).toContainText("too complex to show");
-  await expect(report.locator("iframe, button, pre")).toHaveCount(0);
-  await expect(page.getByTestId("preview-download")).toBeVisible();
+  const limits = await page.evaluateHandle(() => {
+    const results: boolean[] = [];
+    window.addEventListener("message", event => {
+      if (event.origin === "null") event.ports[0]?.addEventListener("message", reply => results.push(reply.data === "limit"), { once: true });
+    });
+    return results;
+  });
+  for (const name of ["draft.html", "labels.html"]) {
+    await section(page).getByTestId("attachment-open").filter({ hasText: name }).click();
+    await check.click();
+    await expect(report.getByRole("status")).toContainText("too complex to show");
+    await expect(report.locator("iframe, button, pre")).toHaveCount(0);
+    await expect(page.getByTestId("preview-download")).toBeVisible();
+  }
+  expect(await limits.jsonValue()).toEqual([true, true]);
 });
 
 test("uploads, previews, downloads and removes attachments, live across actors", async ({ page }) => {

@@ -27,16 +27,16 @@ export async function readReport(blob: Blob, size: number, type: string) {
   return { state: "report", source: redactShown(html, true) === html ? html : "" } as const;
 }
 
-function clean(groups: unknown): boolean {
+function projectionProblem(groups: unknown, size: number): ReportState | undefined {
   if (!Array.isArray(groups) || groups.length !== 5) throw Error();
-  for (const parts of groups) {
-    if (!Array.isArray(parts) || parts.length > 2 * TEXT_PREVIEW_MAX || parts.some(part => typeof part !== "string")) throw Error();
+  for (const [index, parts] of groups.entries()) {
+    let left = index === 4 ? 3 * TEXT_PREVIEW_MAX : size;
+    if (!Array.isArray(parts) || parts.length > 2 * TEXT_PREVIEW_MAX ||
+        parts.some(part => typeof part !== "string" || (left -= part.length) < 0)) return "limit";
     const joined = parts.join("");
-    if (joined.length > 3 * TEXT_PREVIEW_MAX) throw Error();
     if (parts.some(part => redactShown(part, true) !== part) || redactShown(joined, true) !== joined ||
-        redactParts(parts).join("") !== joined) return false;
+        redactParts(parts).join("") !== joined) return "blocked";
   }
-  return true;
 }
 
 export type ReportState = "loading" | "loaded" | "blocked" | "failed" | "source" | "limit" | "complex";
@@ -65,7 +65,8 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
       try {
         if (event.data === "blocked") return close("markup");
         const images = event.data.pop();
-        if (!clean(event.data)) return close("blocked");
+        const problem = projectionProblem(event.data, new Blob([html]).size);
+        if (problem) return close(problem);
         if (!Array.isArray(images) || images.some(bytes => !(bytes instanceof Uint8Array))) return close("limit");
         if (images.some(bytes => imageBudgetProblem(imageInfo(bytes)))) return close("complex");
       } catch {
