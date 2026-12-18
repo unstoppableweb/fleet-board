@@ -368,7 +368,9 @@ With a parent `--idempotency-key K`, `comment add --attach` uses `K/c` for the c
 
 Use `--name docs/notes.txt` for a folder. The daemon rewrites the name on upload: `/` and `\` separate segments, controls and Unicode default-ignorable characters drop out, empty segments and path steps (`.` and `..`) drop out, and `CON.txt` becomes `_CON.txt`. The stored name fits eight segments and 255 UTF-8 bytes. With `attachment.paths`, `path` includes the folders and the file name. Without the feature or for a flat file, use only `name`.
 
-The daemon refuses a raw name that contains an agent token pattern. If the rewrite creates a match, the daemon tries `-` for the last `_` in that segment. If this change is not possible or the segment has a match, the daemon uses `attachment` for that segment. If the final check fails, the daemon uses `attachment` with no folder.
+The daemon checks the raw name on every upload, including a retry with an idempotency key. It refuses a name that contains `bat_` followed by at least 52 characters from `[a-z2-7]`, in any ASCII case. The rule applies to folder and file names in every decoding.
+
+The daemon checks each rewritten segment. For a match, it tries `-` for the last `_` in that segment. If this change is not possible or the segment has a match, the daemon uses `attachment` for that segment. If any segment or the full path fails the final check, the daemon uses `attachment` with no folder.
 
 `attach get` with no `-o` on a terminal saves only the last segment in the current directory. For example, `docs/.notes.txt` becomes `./_notes.txt`. It replaces the leading dot and refuses to overwrite an existing file. A pipe or `-o -` sends bytes to stdout. Every download is checked against the attachment's SHA-256, and a mismatch removes the partial file and fails.
 
