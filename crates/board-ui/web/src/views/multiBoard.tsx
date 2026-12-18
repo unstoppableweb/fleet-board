@@ -226,6 +226,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.opts.client.onStreamConnected?.();
         },
         event: (envelope) => {
+          this.opts.client.onBoardsChanged?.(envelope.kind);
           const id = envelope.board;
           const entry = id === undefined ? undefined : this.opts.entries.get(id);
           const self = this.opts.client.agent?.id;

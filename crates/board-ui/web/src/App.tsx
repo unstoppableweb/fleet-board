@@ -4,6 +4,7 @@ import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
 import { parseRoute, parseRouteKey, parseUnifiedRoute, routeKey, type BoardRoute } from "./route";
+import { Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
 import { createPresence } from "./views/Presence";
@@ -16,8 +17,6 @@ import { pushAddress, replaceAddress } from "./egress";
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
 const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
-/** The left nav (`views/LeftNav.tsx`), its own chunk: it mounts once a view shows with no item open. */
-const LeftNav = lazyPanel(() => import("./views/LeftNav").then((m) => m.default), "the navigation");
 const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");
@@ -180,8 +179,6 @@ export function App(): JSX.Element {
   const unifiedItem = createMemo(() => current().unifiedItem, null, {
     equals: (a, b) => a === b || (a !== null && b !== null && a.slug === b.slug && a.number === b.number),
   });
-  // Once mounted the nav stays (hidden under the task page), so a task opened by its address never fetches it.
-  const navWanted = createMemo((was: boolean) => was || (!item() && !unifiedItem()), false);
   /** The 403 toast's text, null when hidden. */
   const [forbidden, setForbidden] = createSignal<string | null>(null);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
@@ -436,17 +433,18 @@ export function App(): JSX.Element {
    * snapshot. Dropped once another view is routed to, so a later visit
    * resolves the slug afresh.
    */
-  let renamed: { from: string; to: string } | null = null;
+  const [renamed, setRenamed] = createSignal<{ from: string; to: string }>();
   const follow = (next: ReturnType<typeof route>): ReturnType<typeof route> => {
-    if (renamed !== null && next.view === renamed.from) return { ...next, view: renamed.to };
-    if (next.view !== current().view) renamed = null;
+    const alias = renamed();
+    if (alias && next.view === alias.from) return { ...next, view: alias.to };
+    if (next.view !== current().view) setRenamed(undefined);
     return next;
   };
   /** The board view mounted under `key` now shows the board under `slug`. */
   const onRenamed = (key: string, kind: BoardRoute["kind"], slug: string): void => {
     if (current().view !== key) return;
     const from = routeKey({ kind, slug });
-    renamed = from === null || from === key ? null : { from, to: key };
+    setRenamed(from === null || from === key ? undefined : { from, to: key });
   };
 
   /**
@@ -685,14 +683,9 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
+          const navWanted = createMemo((was: boolean) => was || current().view === WAITING || (!item() && !unifiedItem()), false);
           return (
-            <>
-              <div class="shell">
-                <div class="nav-slot">
-                  <Show when={navWanted()}>
-                    <LeftNav client={c} view={() => current().view} onUnauthorized={unauthorized} />
-                  </Show>
-                </div>
+            <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()?.from} wanted={navWanted()} onUnauthorized={unauthorized}>
                 {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
                 <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />}>
                   <Match when={current().view === UNIFIED}>
@@ -711,9 +704,8 @@ export function App(): JSX.Element {
                     }}
                   </Match>
                 </Switch>
-              </div>
               <Show when={inbox}>{(i) => <Show when={i().open()}><InboxPanel inbox={i()} presence={presence} /></Show>}</Show>
-            </>
+            </Shell>
           );
         }}
       </Match>

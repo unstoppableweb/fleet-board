@@ -5,7 +5,7 @@ import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } f
 import { isApiError } from "../api/client";
 import type { ItemCard, PageToken, Rpc } from "../api/types";
 import { itemHash } from "../route";
-import type { FindMemory } from "./PullRequests";
+import type { FindMemory } from "./FindPr";
 import { redactText } from "../safeLinks";
 import "../styles/find-pr-menu.css";
 

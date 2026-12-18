@@ -1,24 +1,146 @@
-/* ---- Shell (App.tsx): the left nav, a lazy chunk (left-nav.css), and the view */
 .shell {
-  flex: 1;
-  min-height: 0;
+  --nav-width: 240px;
   display: grid;
   grid: 100% / auto minmax(0, 1fr);
+  flex: 1;
+  min-height: 0;
 }
 
-/* Nothing in the nav's place while its chunk loads. */
-.nav-slot > .lazy-loading {
+.nav-content {
+  grid-column: 2;
+  min-width: 0;
+  min-height: 0;
+}
+
+.nav-slot {
+  position: relative;
+  width: min(var(--nav-width), calc(100vw - 600px));
+}
+
+.shell:has(.item-panel[data-layout="page"]) :is(.nav-slot, [data-testid="nav-open"]) {
   display: none;
 }
 
-/* ---- Top bar (P2a): one row at every width -------- */
-/* Below 1280 px the slug hides; below 1100 px the view's actions collapse
-   into ⋯ (Topbar.tsx); below 768 px Find PR, Waiting on you and Inbox turn
-   into icons with counts, the identity into initials and the connection
-   into a dot (their names stay for assistive technology); below 480 px the
-   brand is its icon. The title takes what is left, down to 48 px. */
+.left-nav {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  overflow-y: auto;
+  padding: var(--space-inline);
+  background: var(--bg-primary);
+  color: var(--fg-primary);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.nav-skip:not(:focus) {
+  position: absolute;
+  clip-path: inset(100%);
+}
+
+.nav-head,
+.left-nav .waiting,
+.brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+}
+
+.nav-head {
+  justify-content: space-between;
+  padding: var(--space-inline);
+  min-height: 44px;
+}
+
+.brand {
+  color: var(--fg-primary);
+  font-weight: var(--font-weight-bold);
+  text-decoration: none;
+}
+
+.left-nav .topbar-icon {
+  display: inline-flex;
+}
+
+.left-nav :is(.nav-row, .tool) {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  width: 100%;
+  min-width: 0;
+  min-height: 28px;
+  padding: var(--space-tight) var(--space-inline);
+  border: 0;
+  border-radius: var(--radius-row);
+  color: inherit;
+  background: transparent;
+  text-decoration: none;
+  font: inherit;
+  text-align: start;
+}
+
+.left-nav .waiting-link + .waiting-toggle {
+  width: auto;
+}
+
+.left-nav :is(.nav-row, .tool):hover {
+  background: var(--overlay-hover);
+}
+
+.left-nav :is([aria-current="page"], [data-current], .inbox-toggle[aria-expanded="true"]) {
+  background: var(--overlay-selected);
+  color: var(--fg-accent);
+}
+
+.left-nav :focus-visible {
+  outline: 2px solid var(--line-focus);
+  outline-offset: -2px;
+}
+
+.left-nav .settings-menu {
+  position: fixed;
+  inset: 180px auto auto var(--space-inline);
+  max-height: calc(100dvh - 196px);
+  max-width: calc(100vw - 2 * var(--space-inline));
+  overflow-y: auto;
+}
+
+.left-nav .settings-menu:is(#settings-menu, .sign-in-menu) {
+  top: auto;
+  bottom: 100px;
+  max-height: calc(100dvh - 116px);
+}
+
+@media (height < 480px) {
+  .left-nav .settings-menu {
+    top: 48px;
+    max-height: calc(100dvh - 64px);
+  }
+}
+
+@media (width < 900px) {
+  .nav-slot {
+    position: fixed;
+    inset: 0;
+    width: auto;
+    background: var(--overlay-scrim);
+    z-index: var(--z-index-modal);
+  }
+
+  .left-nav {
+    width: min(280px, 85vw);
+    box-shadow: var(--shadow-surface-lg);
+  }
+
+  .left-nav :is(.nav-row, .tool),
+  .topbar [data-testid="nav-open"] {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
 
 .topbar {
+  container-type: inline-size;
   display: flex;
   align-items: center;
   gap: var(--space-inline);
@@ -39,12 +161,6 @@
   min-width: 48px;
 }
 
-/* A long display name gives way (its ellipsis) before the bar overflows. */
-.topbar > .signed-in {
-  flex: 0 1 auto;
-  min-width: 0;
-}
-
 .topbar > .spacer {
   flex: 1 1 0;
   min-width: 0;
@@ -63,28 +179,24 @@
   gap: var(--space-inline);
 }
 
-.topbar .topbar-more,
-.topbar-icon,
-.signed-in-initials {
+.topbar .topbar-more {
   display: none;
 }
 
-.topbar-icon {
-  align-items: center;
+@container (width < 700px) {
+  .topbar > .board-slug {
+    display: none;
+  }
 }
 
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-tight);
-  font-weight: var(--font-weight-bold);
-  color: var(--fg-primary);
-  text-decoration: none;
-  white-space: nowrap;
-}
+@container (width < 540px) {
+  .topbar-actions {
+    display: none;
+  }
 
-.crumb-sep {
-  color: var(--fg-quaternary);
+  .topbar .topbar-more {
+    display: inline-flex;
+  }
 }
 
 .board-name {
@@ -107,220 +219,6 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.conn {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-tight);
-  padding: 0 var(--space-inline);
-  border: 1px solid var(--line-primary);
-  border-radius: var(--radius-full);
-  color: var(--fg-secondary);
-  font-size: var(--text-xs);
-  line-height: var(--text-xs--line-height);
-  white-space: nowrap;
-}
-
-.conn-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-full);
-  background: var(--fg-warning);
-}
-
-.conn[data-state="live"] .conn-dot {
-  background: var(--fg-success);
-}
-
-.conn[data-state="offline"] .conn-dot {
-  background: var(--fg-destructive);
-}
-
-.signed-in {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-tight);
-  min-width: 0;
-  color: var(--fg-primary);
-  font-size: var(--text-xs);
-}
-
-.signed-in-name {
-  min-width: 0;
-  max-width: 160px;
-  font-weight: var(--font-weight-bold);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-button.signed-in {
-  background: transparent;
-  border: 0;
-  padding: 0;
-  cursor: pointer;
-}
-
-.signed-in-kind {
-  padding: 0 var(--space-tight);
-  border-radius: var(--radius-sm);
-  background: var(--chip-bg);
-  color: var(--chip-fg);
-}
-
-.signed-in-initials {
-  flex: none;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  border-radius: var(--radius-full);
-  background: var(--chip-bg);
-  color: var(--chip-fg);
-  font-size: var(--text-3xs);
-  font-weight: var(--font-weight-bold);
-}
-
-@media (max-width: 1279px) {
-  .topbar > .board-slug {
-    display: none;
-  }
-}
-
-@media (max-width: 1099px) {
-  .topbar-actions {
-    display: none;
-  }
-
-  .topbar .topbar-more {
-    display: inline-flex;
-  }
-
-  /* The bar's dropdowns (Find PR, Waiting on you) hang from the viewport's
-     right edge, not from their now-smaller buttons, and never pass its left. */
-  .topbar .settings-menu {
-    position: fixed;
-    top: 56px;
-    right: var(--space-item);
-    max-width: calc(100vw - 2 * var(--space-item));
-    /* A short screen (a phone in landscape): it scrolls inside, the page can't reach it. */
-    max-height: calc(100dvh - 56px - var(--space-item));
-    overflow-y: auto;
-  }
-
-  /* One scroller: the dropdown, not a list inside it as well. */
-  .topbar .settings-menu .waiting-list,
-  .topbar .settings-menu .find-pr-results {
-    max-height: none;
-    overflow: visible;
-  }
-}
-
-@media (max-width: 767px) {
-  .topbar {
-    gap: var(--space-tight);
-    padding: var(--space-inline) var(--space-item);
-  }
-
-  .topbar .tool .topbar-icon,
-  .signed-in-initials {
-    display: inline-flex;
-  }
-
-  /* Only the initials show: the identity keeps its 24 px circle, the title gives way. */
-  .topbar > .signed-in {
-    flex: none;
-  }
-
-  /* Hidden from sight only: the control keeps its name. */
-  .topbar .tool .topbar-label,
-  .signed-in-name,
-  .signed-in-kind,
-  .conn-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-
-  .conn {
-    padding: var(--space-tight);
-    border-color: transparent;
-  }
-}
-
-@media (max-width: 479px) {
-  .crumb-sep {
-    display: none;
-  }
-
-  .brand .brand-icon {
-    display: inline-flex;
-  }
-
-  .brand .brand-text {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-    white-space: nowrap;
-  }
-}
-
-/* Not signed in: "Reconnecting…" while hello is retried, else the chip that opens how to sign in. */
-.signed-out {
-  font: inherit;
-  font-size: var(--text-xs);
-  color: var(--chip-fg);
-  background: var(--chip-bg);
-  border: 1px solid var(--line-primary);
-  border-radius: var(--radius-full);
-  padding: 0 var(--space-inline);
-  white-space: nowrap;
-}
-
-button.signed-out {
-  cursor: pointer;
-  color: var(--fg-primary);
-  border-color: var(--fg-warning);
-}
-
-button.signed-out:focus-visible,
-button.signed-in:focus-visible {
-  outline: 2px solid var(--line-focus);
-  outline-offset: 1px;
-}
-
-.sign-in-menu {
-  width: 340px;
-  max-width: calc(100vw - 32px);
-  display: grid;
-  gap: var(--space-inline);
-}
-
-.sign-in-menu > p {
-  margin: 0;
-}
-
-.sign-in-command {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-}
-
-.sign-in-command code {
-  flex: 1;
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  padding: var(--space-tight) var(--space-tight);
-  background: var(--chip-bg);
-  border-radius: var(--radius-sm);
-  overflow-wrap: anywhere;
-  user-select: all;
 }
 
 .waiting-toggle[aria-disabled="true"] {

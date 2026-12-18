@@ -10,11 +10,9 @@ import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
-import { Tooltip } from "../ui/Tooltip";
-import { GearIcon } from "../ui/icons";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
-import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
+import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { bridge } from "./bridge";
@@ -23,7 +21,7 @@ import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
 import { waitingEntry, type Identity } from "../session";
 import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
-import { FindPr, hasPullRequests } from "./PullRequests";
+import { hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
 import { parsePrFilter } from "../pullRequests";
@@ -35,7 +33,6 @@ import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { rowHeight, type BoardCtx } from "./context";
-import { dismissOutside } from "../ui/dismiss";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
@@ -67,57 +64,6 @@ export function InstructionsText(props: { text: string; refs?: TaskRefScope }): 
     <Show when={props.text.trim() !== ""} fallback={<p class="muted">This board has no instructions yet.</p>}>
       <Markdown text={props.text} class="instructions-text" testid="instructions-text" refs={props.refs} />
     </Show>
-  );
-}
-
-/** The header's settings menu: per-viewer preferences (`settings.ts`). */
-function SettingsMenu(props: { settings: Accessor<Settings>; change: (next: Settings) => void }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
-  let root: HTMLDivElement | undefined;
-  let toggle: HTMLButtonElement | undefined;
-  createEffect(() => {
-    if (!open()) return;
-    dismissOutside(root, () => setOpen(false));
-  });
-  return (
-    <div
-      class="settings"
-      ref={root}
-      onKeyDown={(e) => {
-        // Esc closes the menu and focus goes back to its toggle.
-        if (e.key === "Escape" && open()) {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-          toggle?.focus();
-        }
-      }}
-    >
-      <button
-        ref={toggle}
-        type="button"
-        class="tool"
-        data-testid="settings-toggle"
-        aria-expanded={open()}
-        aria-controls="settings-menu"
-        onClick={() => setOpen(!open())}
-      >
-        Preferences
-      </button>
-      <Show when={open()}>
-        <div class="settings-menu" id="settings-menu" role="group" aria-label="Preferences" data-testid="settings-menu">
-          <label class="setting">
-            <input
-              type="checkbox"
-              data-testid="setting-drop-message"
-              checked={props.settings().dropMessage}
-              onChange={(e) => props.change({ ...props.settings(), dropMessage: e.currentTarget.checked })}
-            />
-            <span>Ask for a message when I move a card to another column</span>
-          </label>
-        </div>
-      </Show>
-    </div>
   );
 }
 
@@ -222,6 +168,7 @@ export function BoardView(props: {
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
     onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
+      props.client.onBoardsChanged?.();
       closeStream();
       setError(null);
       setUnavailable(true);
@@ -267,7 +214,6 @@ export function BoardView(props: {
       }
     : undefined;
   const [joining, setJoining] = createSignal(false);
-  const [settings, setSettings] = createSignal<Settings>(readSettings());
   const [pendingDrop, setPendingDrop] = createSignal<PendingDrop | null>(null);
   /** The open create form, and the column whose "+" opened it. */
   const [creating, setCreating] = createSignal<{ preset?: StatusId } | null>(null);
@@ -383,6 +329,7 @@ export function BoardView(props: {
           props.client.onStreamConnected?.();
         },
         event: (envelope) => {
+          props.client.onBoardsChanged?.(envelope.kind);
           controller.applyEvent(envelope);
           props.waiting?.applyBoardEvent(envelope);
           for (const tap of taps) {
@@ -589,13 +536,6 @@ export function BoardView(props: {
     props.inbox?.setOpen(false);
     setDrawer(null);
   });
-  const changeSettings = (next: Settings): void => {
-    setSettings(next);
-    // Unavailable storage keeps the choice for this view only.
-    // Only this view's key: the Sub-tasks block owns hideDoneSubtasks.
-    writeSettings({ dropMessage: next.dropMessage });
-  };
-
   // The pickers' agents: read once, when a detail panel first opens.
   const [agentsWanted, setAgentsWanted] = createSignal(false);
   createEffect(() => {
@@ -746,7 +686,7 @@ export function BoardView(props: {
       position = before ? { before } : after ? { after } : "top";
     }
     // A change of column may carry a message, when the viewer asked for the prompt.
-    if (settings().dropMessage && card !== undefined && card.status_id !== status) {
+    if (askForDropMessage() && card !== undefined && card.status_id !== status) {
       setPendingDrop({ task, status, position, label, to: store.status(status)?.name ?? "another column" });
       return;
     }
@@ -857,7 +797,6 @@ export function BoardView(props: {
       {label}
     </button>
   );
-  /** The ⋯ menu's rows (below 1100 px): the inline actions, then the viewer's setting. */
   const moreItems = (): MenuItem[] => {
     const b = board();
     const rows: MenuItem[] = [];
@@ -865,18 +804,11 @@ export function BoardView(props: {
       rows.push({ id: "instructions", label: `Instructions v${b.instructions_version}`, testid: "more-instructions" });
       if (activityFeature) rows.push({ id: "activity", label: "Activity", testid: "more-activity" });
       rows.push({ id: "members", label: "Members", testid: "more-members" });
-      rows.push({ id: "board-settings", label: "Board settings", testid: "more-board-settings" });
     }
-    rows.push({ id: "drop-message", label: "Ask for a message when I move a card", kind: "checkbox", checked: settings().dropMessage, group: "viewer", title: "Ask for a message when I move a card to another column", testid: "more-drop-message" });
     return rows;
   };
   const moreSelect = (item: MenuItem): void | "keep" => {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
-    else if (item.id === "board-settings") setHash(settingsHash(slug()));
-    else if (item.id === "drop-message") {
-      changeSettings({ ...settings(), dropMessage: !settings().dropMessage });
-      return "keep";
-    }
   };
 
   return (
@@ -905,24 +837,9 @@ export function BoardView(props: {
                 {drawerButton("instructions", <>Instructions <span class="version">v{board()?.instructions_version}</span></>)}
                 {activityFeature && drawerButton("activity", "Activity")}
                 {drawerButton("members", "Members")}
-                <Tooltip label="Board settings">
-                  <a
-                    class="tool gear"
-                    href={settingsHash(slug())}
-                    data-testid="board-settings-open"
-                    aria-label="Board settings"
-                    aria-current={settingsOpen() ? "page" : undefined}
-                  >
-                    <GearIcon />
-                  </a>
-                </Tooltip>
               </Show>
-              <SettingsMenu settings={settings} change={changeSettings} />
             </div>
             <TopbarMore items={moreItems} onSelect={moreSelect} />
-            <Show when={prFeature}>
-              <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-            </Show>
           </>
         }
         waiting={props.waiting}

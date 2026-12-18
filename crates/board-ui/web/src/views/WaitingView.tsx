@@ -51,8 +51,7 @@ import type { WaitingUi } from "./Waiting";
 import "../styles/waiting-view.css";
 
 /** One column below this width (docs/design/layout.md). */
-const NARROW = "(max-width: 767px)";
-const narrow = (): boolean => matchMedia(NARROW).matches;
+const narrow = (): boolean => (document.querySelector(".waiting-view")?.clientWidth ?? window.innerWidth) < 768;
 /** An item selected in the view: `#/waiting/b/<board>/i/<number>`. */
 const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${encodeURIComponent(board)}/i/${item}`;
 /**
@@ -641,6 +640,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       const controller = new BoardController(props.client.rpc, id, {
         kind: "task", self: props.client.agent?.id ?? null, roles,
         onUnavailable: selfJoinAllowed ? undefined : () => {
+          props.client.onBoardsChanged?.();
           stream.queueRestart();
           rereadAll();
         },

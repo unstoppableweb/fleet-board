@@ -49,7 +49,7 @@ import { allBoards } from "./allBoards";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { DropMessage, type PendingDrop } from "./BoardView";
-import { readPreference, readSettings, writePreference } from "../settings";
+import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
 import { Card } from "./Card";
@@ -265,6 +265,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const controller = new BoardController(props.client.rpc, summary.id, {
       kind: "task", self: props.client.agent?.id ?? null, roles,
       onUnavailable: selfJoinAllowed ? undefined : () => {
+        props.client.onBoardsChanged?.();
         stream.queueRestart();
         queueServerReset();
         queuePrune();
@@ -657,7 +658,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       return;
     }
     // The board view's "ask for a message" setting applies here too.
-    if (readSettings().dropMessage) {
+    if (askForDropMessage()) {
       setPendingDrop({ entry, drop: { task, status: target.id, position: "bottom", label, to: target.name } });
       return;
     }

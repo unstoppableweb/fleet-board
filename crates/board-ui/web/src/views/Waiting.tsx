@@ -1,4 +1,4 @@
-// "Waiting on you" (manifest feature `item.waiting`): the header entry with
+// "Waiting on me" (manifest feature `item.waiting`): the header entry with
 // a count and its panel listing, across every board, the items whose
 // question waits on the signed-in agent. One feed per session, shared by the
 // board picker and every board view; it reads again on a `waiting_on` notice
@@ -30,7 +30,7 @@ export interface WaitingUi {
   applyBoardEvent(event: EventEnvelope): void;
 }
 
-/** Starts the session's "Waiting on you" feed (null without the feature or a signed-in agent). */
+/** Starts the session's "Waiting on me" feed (null without the feature or a signed-in agent). */
 export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauthorized: () => void): WaitingUi | null {
   const self = client.agent?.id;
   if (!hasWaiting(client.manifest) || self === undefined) return null;
@@ -56,36 +56,36 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
 const WaitingList = lazyPanel(() => import("./WaitingList").then((m) => m.default), "what waits on you");
 
 /**
- * The header's "Waiting on you": the live entry when signed in, else a
+ * The header's "Waiting on me": the live entry when signed in, else a
  * disabled one saying why (`waitingEntry`); nothing without `item.waiting`.
  */
-export function WaitingEntry(props: { waiting: WaitingUi | null | undefined; identity: Identity; manifest: Manifest | null }): JSX.Element {
+export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | null | undefined; identity: Identity; manifest: Manifest | null }): JSX.Element {
   const why = (): string => (props.identity === "reconnecting" ? "Reconnecting: what waits on you shows once the daemon answers." : "Sign in to see what waits on you.");
   return (
     <Show
       when={props.waiting}
       fallback={
         <Show when={waitingEntry(props.identity, props.manifest?.features ?? null) === "disabled"}>
-          <button type="button" class="tool waiting-toggle" data-testid="waiting-toggle" aria-disabled="true" title={why()} aria-label={`Waiting on you. ${why()}`}>
+          <button type="button" class="tool waiting-toggle" data-testid="waiting-toggle" aria-disabled="true" title={why()} aria-label={`Waiting on me. ${why()}`}>
             <span class="topbar-icon" aria-hidden="true">
               <WaitingIcon />
             </span>
-            <span class="topbar-label">Waiting on you</span>
+            <span class="topbar-label">Waiting on me</span>
           </button>
         </Show>
       }
     >
-      {(waiting) => <WaitingButton waiting={waiting()} />}
+      {(waiting) => <WaitingButton waiting={waiting()} current={props.current} />}
     </Show>
   );
 }
 
 /**
- * The header entry, a split control: "Waiting on you N" opens the view
+ * The header entry, a split control: "Waiting on me N" opens the view
  * (`#/waiting`), and the chevron beside it (`waiting-toggle`) the quick view,
  * a dropdown with the list.
  */
-export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
+export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }): JSX.Element {
   const [open, setOpen] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
   let root: HTMLDivElement | undefined;
@@ -94,13 +94,13 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
     return props.waiting.feed;
   };
   const count = (): string => countText(feed());
-  const name = (): string => (count() === "" ? "Waiting on you" : `Waiting on you, ${count()}`);
+  const name = (): string => (count() === "" ? "Waiting on me" : `Waiting on me, ${count()}`);
   const label = () => (
     <>
         <span class="topbar-icon" aria-hidden="true">
           <WaitingIcon />
         </span>
-        <span class="topbar-label">Waiting on you</span>
+        <span class="topbar-label">Waiting on me</span>
         <Show when={feed().items.length > 0}>
           <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
         </Show>
@@ -112,9 +112,16 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
     dismissOutside(root, () => setOpen(false));
   });
   return (
-    <div class="settings waiting" ref={root}>
+    <div class="settings waiting" ref={root} onKeyDown={(event) => {
+        if (event.key === "Escape" && open()) {
+          event.preventDefault();
+          event.stopPropagation();
+          setOpen(false);
+          root?.querySelector("button")?.focus();
+        }
+      }}>
       <Show when={props.waiting.ordered}>
-        <a class="tool waiting-link" href="#/waiting" data-testid="waiting-link" aria-label={name()} title={name()}>
+        <a class="tool waiting-link" href="#/waiting" aria-current={props.current ? "page" : undefined} data-testid="waiting-link" aria-label={name()} title={name()}>
           {label()}
         </a>
       </Show>
@@ -142,13 +149,14 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
           class="settings-menu waiting-menu"
           id="waiting-panel"
           role="dialog"
-          aria-label="Waiting on you"
+          aria-label="Waiting on me"
           data-testid="waiting-panel"
           onKeyDown={(e) => {
             if (e.key === "Escape") {
               e.preventDefault();
               e.stopPropagation();
               setOpen(false);
+              root?.querySelector("button")?.focus();
             }
           }}
         >

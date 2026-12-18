@@ -7,7 +7,6 @@ import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
-import { FindPr, hasPullRequests } from "./PullRequests";
 import { Topbar } from "./Topbar";
 
 export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; waiting?: WaitingUi | null; onUnauthorized: () => void }): JSX.Element {
@@ -25,11 +24,6 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
         client={props.client}
         identity={props.identity}
         title="Boards"
-        actions={
-          <Show when={hasPullRequests(props.client.manifest)}>
-            <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-          </Show>
-        }
         waiting={props.waiting}
         inbox={props.inbox}
       />
