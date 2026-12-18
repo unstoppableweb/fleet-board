@@ -133,10 +133,16 @@ from an argument. An argument is shown by `ps`, shell history and usage errors.
 - **Owner:** the user that runs `boardd` must own the file. Another
   owner gets a permission error.
 - **Containers:** Docker secrets default to mode `0444` and Kubernetes secret
-  volumes to `0644`. Both are refused. Docker: set the secret `uid` to
-  the `boardd` user and `mode: 0400`. Kubernetes: a secret volume file
-  is owned by root: copy it in an init container into a file on an
-  `emptyDir` volume, owned by the `boardd` user, with mode `0400`.
+  volumes to `0644`. Both are refused.
+  - Docker Swarm secret: set `uid` to the `boardd` user and `mode: 0400`
+    in the secret entry of the service.
+  - Compose secret from a file: the secret is a bind mount. The owner
+    and mode come from the source file on the host. Set them there.
+  - Kubernetes: a secret volume file is owned by root. In an init
+    container, create the copy with mode `0400` at creation, in a file
+    on an `emptyDir` volume. For example
+    `install -m 0400 -o <boardd uid> SRC DEST`. Do not copy the file
+    and then run `chmod`.
 - **Named pipes:** a named pipe (or a link to one) is refused with no
   wait, as a URL file or a CA file.
 - **`ps` and `/proc`:** a URL in `BOARD_DATABASE_OWNER_URL` is in the process

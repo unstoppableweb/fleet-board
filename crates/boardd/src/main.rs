@@ -755,21 +755,29 @@ fn parse_byte_count(value: &str) -> Result<u64, String> {
 /// executable file) or `fleet` found on an absolute `PATH` entry, resolved
 /// once at start. Symlinks are kept as found, since a multi-call binary can
 /// dispatch on its own name.
+///
+/// A refused `--fleet-bin` value (also `BOARD_FLEET_BIN`) prints one
+/// fixed text per failure. The text has no part of the value and no
+/// path.
 fn resolve_fleet_bin(configured: Option<PathBuf>) -> Result<Option<PathBuf>> {
     let executable = |path: &std::path::Path| {
         std::fs::metadata(path)
             .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
     };
     if let Some(path) = configured {
-        if !executable(&path) {
-            bail!(
-                "--fleet-bin must name an existing executable file: {}",
-                path.display()
-            );
+        match std::fs::metadata(&path) {
+            Err(_) => bail!("--fleet-bin: the path names no readable file"),
+            Ok(metadata) if !metadata.is_file() => {
+                bail!("--fleet-bin: the path is not a regular file")
+            }
+            Ok(metadata) if metadata.permissions().mode() & 0o111 == 0 => {
+                bail!("--fleet-bin: the file is not executable")
+            }
+            Ok(_) => {}
         }
         return std::path::absolute(&path)
-            .with_context(|| format!("resolve --fleet-bin path: {}", path.display()))
-            .map(Some);
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("--fleet-bin: the path has no absolute form"));
     }
     let Some(search_path) = std::env::var_os("PATH") else {
         return Ok(None);
