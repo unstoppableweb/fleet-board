@@ -773,6 +773,74 @@ async fn backup_keeps_snapshot_blobs_while_attachments_are_deleted() -> TestResu
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn backup_finishes_after_disconnect_and_before_shutdown() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let blobs = Arc::new(ControlledBlobStore {
+        copy_gate: Some(Arc::clone(&gate)),
+        ..ControlledBlobStore::plain(local)
+    });
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let _release = ReleaseGate(&gate);
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let bytes = b"backup after disconnect";
+    let mut body = Cursor::new(bytes);
+    let uploaded = service
+        .upload(
+            upload_request(item, u64::try_from(bytes.len())?),
+            &actor,
+            None,
+            &mut body,
+        )
+        .await?;
+    let destination = temp.path().join("backup");
+    let partial = temp.path().join("backup.partial");
+    let params = json!({"method":"backup","params":{"dir":destination}});
+    let request = tokio::spawn({
+        let board = Arc::clone(&board);
+        let params = params.clone();
+        async move { dispatch(&board, &ActorRef::LocalAdmin, params).await }
+    });
+    timeout(Duration::from_secs(5), gate.entered.notified()).await?;
+    request.abort();
+    assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+
+    let retry = timeout(
+        Duration::from_secs(5),
+        dispatch(&board, &ActorRef::LocalAdmin, params),
+    )
+    .await;
+    assert!(
+        matches!(&retry, Ok(Err(error)) if error.code == ErrorCode::InvalidRequest
+            && error.message == "backup partial directory already exists"),
+        "backup retry must refuse the partial directory: {retry:?}"
+    );
+    assert!(
+        partial.is_dir(),
+        "disconnected backup lost the partial directory"
+    );
+    assert!(!destination.exists());
+
+    let mut drain = std::pin::pin!(service.drain());
+    assert!(
+        futures::poll!(&mut drain).is_pending(),
+        "shutdown drain must wait for the disconnected backup"
+    );
+    gate.release.notify_one();
+    timeout(Duration::from_secs(5), &mut drain).await?;
+    assert!(!partial.exists());
+    assert!(destination.join("board.db").is_file());
+    let backup_blobs = LocalBlobStore::open(destination.join("attachments")).await?;
+    let key = format!("sha256/{}", uploaded.attachment.sha256).parse()?;
+    assert_eq!(
+        backup_blobs.stat(&key).await?.size,
+        uploaded.attachment.size
+    );
+    Ok(())
+}
+
 /// The restore guard: a blob store recorded for another database is never
 /// collected, even when its orphan is past the grace period. The control at
 /// the end proves the grace alone would not have kept the orphan.
