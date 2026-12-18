@@ -3019,8 +3019,9 @@ generation right before they send:
   does not withhold its reply. A delete that commits after the request's
   commit and before the check does. A first-run attachment delete whose
   answer has the placeholder metadata holds no removable text: only the
-  credential check and a hosted watch decide its release. The global check
-  includes deletes
+  credential check and a hosted watch decide its release. The same applies
+  to first-run `favorite` and `unfavorite` replies, which carry only cursors
+  and a replay flag. The global check includes deletes
   of other text. For a hosted write or replay that watches the items in
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes

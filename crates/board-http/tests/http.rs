@@ -10888,6 +10888,33 @@ async fn hosted_writes_across_item_moves_and_deletes() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorite_replies_across_comment_deletion_follow_board_membership() -> TestResult {
+    let (harness, gate, token) = start_hosted_guard().await?;
+    event_test_write(&harness, "other").await?;
+    let send = |method: &str| {
+        let request = json!({"method":method,"params":{"item":"granted#1"}});
+        harness.rpc_as(true, Some(&token), request)
+    };
+    for method in ["favorite", "unfavorite"] {
+        let comment = add_comment(&harness, "other#1", "Note").await?;
+        let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+        let ((status, reply), changed) = at_guard(&harness, &gate, send(method), delete).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(reply["result"]["replayed"], false);
+        assert!(reply["result"]["cursor"].is_string());
+        assert!(reply["result"]["inbox_cursor"].is_string());
+    }
+    assert_eq!(gate.first_run_withheld_count(), 0);
+    let leave = reader_grant("remove_member");
+    let ((status, reply), changed) = at_guard(&harness, &gate, send("favorite"), leave).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     h.fixture_agent("peer").await?;
