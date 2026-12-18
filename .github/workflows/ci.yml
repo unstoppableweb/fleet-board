@@ -193,6 +193,10 @@ jobs:
             echo "BOARD_TEST_POSTGRES_WRONG_CA_FILE=$dir/other-ca.pem"
           } >> "$GITHUB_ENV"
       - run: cargo test --locked -p board-store-postgres --features pg-tests --test it
+      # `boardd migrate` against the service container. The test is ignored in
+      # the `rust` job, which has no server; this job runs it.
+      - run: cargo build --locked -p boardd
+      - run: cargo test --locked -p boardd --test lifecycle -- --ignored boardd_migrate_creates_then_finds_the_schema_current
       # The server log of the service: a runtime-role session logged a
       # marker (so runtime statements are logged) and the store sent
       # sentinel bind values (all with "7e7e7e7e7e7e"); only the marker may show.

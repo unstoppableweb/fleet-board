@@ -506,10 +506,10 @@ impl DeliveryChannelRegistration {
         )
     }
 }
-/// The `FLEET_*` and `CLAUDE_*` names in an exec channel's `env`: boardd
-/// never passes them to a delivery process, so a new registration or update
-/// that names one is refused. A channel registered before
-/// that keeps working without them (`validate` does not refuse them).
+/// The `FLEET_*`, `CLAUDE_*` and `BOARD_DATABASE_*` names in an exec
+/// channel's `env`: boardd never passes them to a delivery process, and a new
+/// registration or update that names one is refused. A channel registered
+/// before that keeps working without them (`validate` does not refuse them).
 #[must_use]
 pub fn scrubbed_env_names(registration: &DeliveryChannelRegistration) -> Vec<&str> {
     match registration {
@@ -523,11 +523,12 @@ pub fn scrubbed_env_names(registration: &DeliveryChannelRegistration) -> Vec<&st
 }
 
 /// Environment names that boardd never receives from the CLI and never
-/// passes to a delivery process: `FLEET_*` and `CLAUDE_*`
-/// can hold the session credential of whoever started it.
+/// passes to a delivery process: `FLEET_*` and `CLAUDE_*` may carry the
+/// session credential of whoever started it, and `BOARD_DATABASE_*` holds
+/// database URLs and their file paths.
 #[must_use]
 pub fn scrubbed_env_name(name: &str) -> bool {
-    name.starts_with("FLEET_") || name.starts_with("CLAUDE_")
+    name.starts_with("FLEET_") || name.starts_with("CLAUDE_") || name.starts_with("BOARD_DATABASE_")
 }
 
 /// Persisted channel plus its current health.

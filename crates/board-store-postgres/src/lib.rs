@@ -1,6 +1,7 @@
 //! The PostgreSQL store backend (ADR 0004, ARCHITECTURE §6 "Postgres
 //! later"). It has workspace migrations and runtime schema validation.
-//! `boardd` does not depend on it. The first part of the `Store` is
+//! `boardd` uses it for `boardd migrate`; the daemon does not start on it. The
+//! first part of the `Store` is
 //! [`PgStore`], which builds with the `store` feature. The other methods and
 //! the full conformance suite are not in place yet.
 
@@ -16,7 +17,7 @@ pub use connect::{
     Connect, Connector, ConnectorError, Endpoint, EndpointError, TlsFailure, TlsMode, TlsStream,
     UrlError,
 };
-pub use migrate::{CURRENT_VERSION, MigrateError, migrate};
+pub use migrate::{CURRENT_VERSION, MigrateError, MigrateOutcome, migrate};
 pub use open::{RuntimeOpenError, open_runtime};
 #[cfg(feature = "store")]
 pub use store::PgStore;

@@ -320,7 +320,7 @@ fn connect_with(raw: &str, ca: Option<&PathBuf>) -> Result<(), Failed> {
     let result = endpoint
         .migrate(&schema)
         .map_err(|_| Failed::Connect(endpoint.last_failure()))
-        .and_then(|()| {
+        .and_then(|_| {
             endpoint
                 .open_runtime(&schema, None)
                 .map(drop)

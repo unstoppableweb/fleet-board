@@ -108,6 +108,11 @@ superuser connection opened, even if the connection omits `dbname`.
 `BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p board-store-postgres --features pg-tests --test it`.
 The `postgres` CI job runs it against a service container.
 
+The live `boardd migrate` case of `boardd/tests/lifecycle.rs` is `#[ignore]`d,
+the `rust` job (no server) skips it. Run it with the same variable:
+`BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p boardd --test lifecycle -- --ignored boardd_migrate`
+(build `boardd` first). The `postgres` CI job runs it.
+
 No crate has a doc example, so every library sets `doctest = false`; a crate
 that gains one removes that line.
 

@@ -14713,6 +14713,16 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     // whole process, so a thread-local one misses events while other tests
     // run. No other test in this binary installs one.
     tracing::subscriber::set_global_default(subscriber)?;
+    // The driver and TLS targets pass only at `error`; the platform
+    // verifier's target never passes, at any level.
+    for target_marker in ["driver-trace-marker", "driver-debug-marker"] {
+        tracing::trace!(target: "tokio_postgres::connection", "{target_marker}");
+        tracing::debug!(target: "rustls::client::hs", "{target_marker}");
+    }
+    tracing::error!(target: "tokio_postgres::connection", "driver-error-marker");
+    tracing::error!(target: "rustls::client::hs", "tls-error-marker");
+    tracing::error!(target: "rustls_platform_verifier::verification", "verifier-error-marker");
+    tracing::trace!(target: "rustls_platform_verifier", "verifier-trace-marker");
     let h = Harness::start_with_mcp().await?;
     let secret = "message-text-that-must-never-be-logged";
     let sent = h
@@ -14902,6 +14912,18 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(
         !text.contains(stored_text),
         "the log carried stored text from a store error"
+    );
+    assert!(
+        text.contains("driver-error-marker") && text.contains("tls-error-marker"),
+        "the driver and TLS targets dropped their error events"
+    );
+    assert!(
+        !text.contains("driver-trace-marker") && !text.contains("driver-debug-marker"),
+        "a driver or TLS target logged below error"
+    );
+    assert!(
+        !text.contains("verifier-error-marker") && !text.contains("verifier-trace-marker"),
+        "the platform verifier's target logged"
     );
     let refusals: Vec<&str> = text
         .lines()

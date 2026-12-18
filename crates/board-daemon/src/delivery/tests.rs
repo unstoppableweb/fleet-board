@@ -4120,6 +4120,39 @@ async fn recorded_process_runs(
     Ok(!state.trim().is_empty() && !state.trim().starts_with('Z'))
 }
 
+/// The pin starts with an empty environment: a pin script that lists its
+/// environment sees neither `PATH` nor `HOME`, which the test process has.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_pin_starts_with_an_empty_environment() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let listing = dir.path().join("pin-env");
+    let pin = dir.path().join("pin.sh");
+    script(
+        &pin,
+        &format!(
+            "#!/bin/sh\n/usr/bin/env > '{path}.tmp'\n/bin/mv '{path}.tmp' '{path}'\nexec /bin/cat\n",
+            path = listing.display()
+        ),
+    )
+    .await?;
+    let group = process::ProcessGroup::start_with(
+        "test",
+        &pin.to_string_lossy(),
+        process::install_child_handler,
+    )?;
+    wait_for_file(&listing).await?;
+    let text = tokio::fs::read_to_string(&listing).await?;
+    for line in text.lines() {
+        let name = line.split('=').next().ok_or("env name")?;
+        assert!(
+            !matches!(name, "PATH" | "HOME" | "BOARD_HOME") && !name.starts_with("CARGO"),
+            "the pin inherited {name}"
+        );
+    }
+    drop(group);
+    Ok(())
+}
+
 /// A pin that cannot start leaves the group unpinned, and
 /// the guard then sends no group signal at all (the grandchild still runs).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

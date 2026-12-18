@@ -5587,11 +5587,35 @@ path or a certificate. A failed handshake sets a class (`Untrusted`,
 `NameMismatch`, `Expired` or `Other`), which `Endpoint::last_failure`
 returns.
 
+`boardd migrate --database-schema NAME [--database-sslmode MODE]
+[--database-ca-file PATH]` runs `Endpoint::migrate` on a blocking thread. It
+starts no daemon, uses no `--home` directory, takes no lock and installs no
+tracing subscriber, as `redact-tokens` does. It prints `schema:`, `store_id:`
+and `version: <from> -> <to> (created|upgraded|already current)` on stdout.
+Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server or
+commit failure; 2 a usage or configuration error; 4 a workspace that refuses
+migration (`SchemaMissing`, `SchemaNotEmpty`, `SchemaCorrupt`,
+`SchemaNotCurrent`, `Newer`, `VersionUnreadable`). The owner URL is read only
+from `BOARD_DATABASE_OWNER_URL` or `BOARD_DATABASE_OWNER_URL_FILE` (the runtime
+pair is `BOARD_DATABASE_URL` and `BOARD_DATABASE_URL_FILE`); never from an
+argument; `clap` never echoes it. Both of a pair set, or neither, is exit
+2. A URL file is opened, then checked on the opened handle: a regular file with
+no group or other permission bit, at most 4,097 bytes; a symbolic link is
+followed. Messages name the variable, never the path, the value or the text of
+an `io::Error`. A usage error of `migrate` prints one fixed usage line. The
+filter next to `--log` lets the targets `tokio_postgres`, `postgres`,
+`postgres_protocol`, `rustls` and `tokio_rustls` pass only at `error`, and
+turns the target `rustls_platform_verifier` off at any `--log`. TLS mode
+`disable` prints one fixed warning line. A delivery process never receives a
+`BOARD_DATABASE_*` variable, and the pin helper starts with an empty
+environment. The runbook is [`postgres.md`](postgres.md).
+
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
-`PgStore::close` ends its writer thread and readers. `boardd` does not depend
-on the crate and does not use them. It is not ready for production use: the
-store wiring follow-up is open. The
+`PgStore::close` ends its writer thread and readers. `boardd` depends on the
+crate (with the `store` feature) for `boardd migrate` only: the daemon does not
+open `PgStore` and does not start on PostgreSQL. It is not ready for
+production use: the store wiring follow-up is open. The
 crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so

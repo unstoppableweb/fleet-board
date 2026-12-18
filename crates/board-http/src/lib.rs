@@ -197,9 +197,32 @@ struct HttpState {
 /// tokens are never logged (AGENTS.md; ADR 0002). boardd adds this to its
 /// subscriber next to the `--log` filter, so no `--log` directive can turn
 /// those events on.
+///
+/// The PostgreSQL driver and TLS targets (`tokio_postgres`, `postgres`,
+/// `postgres_protocol`, `rustls`, `tokio_rustls`) pass only at `error`, and
+/// the target `rustls_platform_verifier` never passes, at any `--log`.
 pub fn log_allowed(metadata: &tracing::Metadata<'_>) -> bool {
-    let rmcp = metadata.target() == "rmcp" || metadata.target().starts_with("rmcp::");
-    !rmcp || *metadata.level() <= tracing::Level::ERROR
+    let target = metadata.target();
+    let under = |name: &str| {
+        target == name
+            || target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with("::"))
+    };
+    if under("rustls_platform_verifier") {
+        return false;
+    }
+    let error_only = [
+        "rmcp",
+        "tokio_postgres",
+        "postgres",
+        "postgres_protocol",
+        "rustls",
+        "tokio_rustls",
+    ]
+    .into_iter()
+    .any(under);
+    !error_only || *metadata.level() <= tracing::Level::ERROR
 }
 
 /// How long one reply waits, in all, for the agent's unread count. The

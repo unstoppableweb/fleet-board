@@ -16,6 +16,7 @@ board-blob = { path = "crates/board-blob" }
 board-protocol = { path = "crates/board-protocol" }
 board-store = { path = "crates/board-store" }
 board-store-sqlite = { path = "crates/board-store-sqlite" }
+board-store-postgres = { path = "crates/board-store-postgres" }
 board-daemon = { path = "crates/board-daemon" }
 board-http = { path = "crates/board-http" }
 board-ui = { path = "crates/board-ui" }
