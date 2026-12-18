@@ -2007,9 +2007,29 @@ mod tests {
             Some(serde_json::json!({"reason": "store_unsupported"}))
         );
 
+        assert_ne!(manifest.reactions, Vec::<String>::new());
+
+        let no_reactions = board_store::StoreGaps {
+            methods: &["react", "unreact", "list_reactions"],
+            features: &["comment.reactions"],
+        };
+        let manifest = crate::Board::new(
+            Arc::new(TestStore::new().with_gaps(no_reactions, false)),
+            gap_meta(),
+        )
+        .manifest();
+        assert_eq!(manifest.reactions, Vec::<String>::new());
+        assert!(!manifest.has_feature(feature::COMMENT_REACTIONS));
+        assert!(
+            !manifest.has_method("react")
+                && !manifest.has_method("unreact")
+                && !manifest.has_method("list_reactions")
+        );
+
         let open = crate::Board::new(Arc::new(TestStore::new()), gap_meta()).manifest();
         assert!(open.has_method("delete_board") && open.has_method("stats"));
         assert!(open.has_feature(feature::STATS));
+        assert!(open.has_feature(feature::COMMENT_REACTIONS) && !open.reactions.is_empty());
         let dir = tempfile::tempdir().expect("tempdir");
         let db = board_store_sqlite::SqliteStore::open(&dir.path().join("board.db")).expect("db");
         assert_eq!(db.gaps(), board_store::StoreGaps::default());

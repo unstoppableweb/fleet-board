@@ -999,6 +999,9 @@ impl Board {
             limits.attachment_board_quota_bytes = None;
             limits.attachment_total_bytes = None;
         }
+        if self.gaps.features.contains(&feature::COMMENT_REACTIONS) {
+            manifest.reactions.clear();
+        }
         manifest
     }
 
