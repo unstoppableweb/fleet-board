@@ -1621,6 +1621,16 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a committed [`migrate`] found and left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrateOutcome {
+    /// The `store_id` of the workspace (new for a fresh schema).
+    pub store_id: StoreId,
+    /// The schema version before the call: 0 for a fresh schema, and
+    /// [`CURRENT_VERSION`] when nothing changed.
+    pub from_version: i64,
+}
+
 /// Brings the workspace schema `schema` to [`CURRENT_VERSION`] in one
 /// transaction. A fresh schema also gets its `store_id`. A schema at the
 /// current version is left unchanged.
@@ -1638,7 +1648,7 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// accidental schema changes that would break the store at runtime. It does
 /// not defend against a hostile owner. Rules, policies, table access method,
 /// and inheritance are controlled by the owner.
-pub fn migrate<T>(config: &Config, tls: T, schema: &str) -> Result<(), MigrateError>
+pub fn migrate<T>(config: &Config, tls: T, schema: &str) -> Result<MigrateOutcome, MigrateError>
 where
     T: MakeTlsConnect<Socket> + 'static + Send,
     T::TlsConnect: Send,
@@ -1771,12 +1781,16 @@ where
             )?;
         }
     }
-    verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
+    let store_id = verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
     transaction
         .commit()
         .map_err(|error| MigrateError::CommitOutcomeUnknown {
             sqlstate: checked_sqlstate(&error),
-        })
+        })?;
+    Ok(MigrateOutcome {
+        store_id,
+        from_version: version,
+    })
 }
 
 fn supported_server_version(version: &str) -> bool {

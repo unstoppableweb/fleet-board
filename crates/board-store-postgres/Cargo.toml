@@ -1,6 +1,6 @@
 [package]
 name = "board-store-postgres"
-description = "fleet-board PostgreSQL store backend (not connected to boardd yet)"
+description = "fleet-board PostgreSQL store backend (boardd uses it for `boardd migrate`)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -21,6 +21,7 @@ store = [
     "dep:async-trait", "dep:board-store", "dep:log", "dep:rand",
     "dep:tokio", "dep:tokio-postgres",
     "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier", "dep:tokio-rustls",
+    "dep:nix",
 ]
 # Also builds the store's cases, which the integration binary runs.
 pg-tests = ["store", "board-store/conformance"]
@@ -42,6 +43,10 @@ rustls-platform-verifier = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
+
+# Opens the CA file without blocking (`store` feature, Unix only).
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, optional = true }
 
 # The live parity test opens a SQLite store with its own migrations and
 # reads its schema. Test-only: no SQLite code in the library.

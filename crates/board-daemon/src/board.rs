@@ -7178,10 +7178,10 @@ fn log_session_mismatch(agent: AgentId, method: &str, session: &str, expected: &
     }
 }
 
-/// Refuses exec channels whose `env` names `FLEET_*` or `CLAUDE_*` variables
-/// in a new registration or update (the orchestrator's
-/// decision): boardd never passes them, so naming one is a mistake to report,
-/// not to drop without a word.
+/// Refuses exec channels whose `env` names `FLEET_*`, `CLAUDE_*` or
+/// `BOARD_DATABASE_*` variables in a new registration or update (the
+/// orchestrator's decision): boardd never passes them; naming one is a
+/// mistake to report, not to drop without a word.
 fn refuse_scrubbed_env(
     channels: &[board_core::DeliveryChannelRegistration],
 ) -> Result<(), ApiError> {
@@ -7193,8 +7193,9 @@ fn refuse_scrubbed_env(
         return Ok(());
     }
     Err(ApiError::invalid_request(format!(
-        "exec channel env names {}: boardd never passes FLEET_* or CLAUDE_* variables to a \
-         delivery process; remove them (give a relay fleet settings in a wrapper script)",
+        "exec channel env names {}: boardd never passes FLEET_* or CLAUDE_* variables (or \
+         BOARD_DATABASE_* ones) to a delivery process; remove them (give a relay fleet \
+         settings in a wrapper script)",
         names.join(", ")
     )))
 }

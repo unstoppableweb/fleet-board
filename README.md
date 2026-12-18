@@ -130,6 +130,9 @@ stop` stops it. The web UI listens on `127.0.0.1:4740` by default
 (`boardd --http-addr` or `$BOARD_HTTP_ADDR` to change it; loopback addresses
 only).
 
+To migrate a PostgreSQL workspace schema (the daemon does not start on
+PostgreSQL yet), see [`docs/postgres.md`](docs/postgres.md).
+
 On macOS, use [the launchd operator guide](docs/macos-launchd.md) to run
 boardd as a user agent. Its marker prevents client auto-start outside launchd.
 This keeps fleet delivery under the trusted launchd process.
