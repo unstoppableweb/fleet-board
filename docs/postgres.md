@@ -5,7 +5,7 @@
 UTF8 database.
 
 **PostgreSQL mode is an internal milestone.** A boardd detects the loss
-of its workspace lock in about 17 seconds (an estimate: see "The
+of its workspace lock in about 14 seconds at most (an estimate: see "The
 workspace lock"). The fence is set after the detection, and boardd stops
 without a drain of the queued writes. A COMMIT already sent can land,
 even after another boardd takes the lock. The writer is not fenced
@@ -208,10 +208,13 @@ exits 3. The lock does not replace the offline upgrade.
   seconds on the client (a late answer counts too): boardd closes the
   socket, and the lock ends in that check. From the loss to the
   detection: 5 seconds when the server ends the session, 11 seconds
-  when it stops answering (the tick and the deadline), and about 17
-  seconds for two failed checks. That is an estimate: a tick of 5
-  seconds, a server timeout of 3 seconds, a second tick of 5 seconds, a
-  second timeout of 3 seconds and up to 1 second of scheduling. Then
+  when it stops answering (the tick and the deadline), and about 14
+  seconds for two failed checks. That is an estimate. The checks run on
+  a fixed clock, and a second check starts 5 seconds after the first
+  one started, not after it ended. The parts are: up to 5 seconds to
+  the first check, 5 seconds to the start of the second, a server
+  timeout of 3 seconds for the second, and up to 1 second of
+  scheduling. Then
   boardd logs `daemon.workspace_lock_lost`, fences the
   store, arms the exit watchdog and stops as for SIGTERM, but the
   fenced store runs no queued write. It prints `the workspace lock was

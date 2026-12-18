@@ -1669,14 +1669,18 @@ where
 
 /// Says whether the workspace lock ended, and the TLS value to cancel
 /// with.
-pub(crate) type Ended<T> = (Arc<dyn Fn() -> bool + Send + Sync>, T);
+pub(crate) type Ended<T> = (
+    Arc<dyn Fn() -> bool + Send + Sync>,
+    Arc<dyn Fn() -> T + Send + Sync>,
+);
 
 /// [`migrate`] with a watch of the workspace lock. The migration checks
-/// `ended` before it connects and right before its COMMIT. A thread
-/// checks it at once and then every 100 ms, and cancels the running
-/// statement when it is true. When the lock ended before the migration
-/// returned, the result is [`MigrateError::LockEnded`], also for a
-/// migration that succeeded or failed.
+/// `ended` before it connects, before it begins and right before its
+/// COMMIT. A thread checks it at once and then every 100 ms, and sends
+/// a cancel for the running statement at each check while it is true.
+/// When the lock ended before the migration returned, the result is
+/// [`MigrateError::LockEnded`], also for a migration that succeeded or
+/// failed.
 pub(crate) fn migrate_with<T>(
     config: &Config,
     tls: T,
@@ -1726,7 +1730,7 @@ struct Canceller {
 impl Canceller {
     fn start<T>(
         token: CancelToken,
-        tls: T,
+        tls: Arc<dyn Fn() -> T + Send + Sync>,
         ended: Arc<dyn Fn() -> bool + Send + Sync>,
     ) -> Result<Self, MigrateError>
     where
@@ -1742,8 +1746,7 @@ impl Canceller {
             .spawn(move || {
                 loop {
                     if check() {
-                        let _ = token.cancel_query(tls);
-                        return;
+                        let _ = token.cancel_query(tls());
                     }
                     if wait.recv_timeout(Duration::from_millis(100))
                         != Err(mpsc::RecvTimeoutError::Timeout)
@@ -1775,6 +1778,9 @@ fn migrate_on(
     schema: &str,
     ended: &dyn Fn() -> bool,
 ) -> Result<MigrateOutcome, MigrateError> {
+    if ended() {
+        return Err(MigrateError::LockEnded);
+    }
     let mut transaction = client
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)

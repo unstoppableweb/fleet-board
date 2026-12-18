@@ -5693,7 +5693,7 @@ sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
 a proxy. The lock is not a fence through COMMIT: a boardd whose
 session ends keeps its writer to the moment the monitor sees it (about
-17 seconds). Then `PgStore::fence` stops every queued or new write.
+14 seconds at most). Then `PgStore::fence` stops every queued or new write.
 Every writer job, the telemetry write included, checks the fence in one
 place (`db::commit`) before it sends COMMIT, and a transaction that did
 not send COMMIT rolls back. A write that passed the check, and a COMMIT

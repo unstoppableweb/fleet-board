@@ -133,7 +133,8 @@ only).
 To migrate a PostgreSQL workspace schema, or to start boardd on one
 (`--store postgres`), see [`docs/postgres.md`](docs/postgres.md).
 PostgreSQL mode is an internal milestone. A boardd detects the loss of
-its lock in about 17 seconds (an estimate; see `docs/postgres.md`). Then
+its lock in about 14 seconds at most (an estimate; see
+`docs/postgres.md`). Then
 it sets the write fence and stops without a drain of queued writes. A
 COMMIT already sent can land, even after another boardd takes the lock.
 The writer is not fenced beyond this (see `docs/postgres.md`). Open gaps

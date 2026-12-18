@@ -571,7 +571,13 @@ impl Endpoint {
             &self.url.config,
             self.connector.clone(),
             schema,
-            Some((ended, self.connector.clone())),
+            Some((
+                ended,
+                Arc::new({
+                    let connector = self.connector.clone();
+                    move || connector.clone()
+                }),
+            )),
         )
     }
 
