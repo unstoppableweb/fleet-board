@@ -766,7 +766,6 @@ export interface AnswerWaitWritten {
 // ---- Attachments (phase 13, manifest feature `attachments`) -------------------
 
 export const ATTACHMENTS_FEATURE = "attachments";
-export const ATTACHMENT_PATHS_FEATURE = "attachment.paths";
 /** The upload route (`PUT`, raw body) and the download route (`GET`, bearer header). */
 export const PATH_ATTACHMENTS = "/api/v1/attachments";
 export type AttachmentId = string; // att_…
