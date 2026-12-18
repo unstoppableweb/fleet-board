@@ -3179,19 +3179,27 @@ mod statements {
                         "status": status.id, "creator_level": "none"
                     }))?;
                     let item = store.create_item(&asker, new, None).await?.value.item.id;
-                    for target in [other, recipient] {
-                        if index == 1 && target == recipient {
-                            continue;
-                        }
-                        let ask = input(json!({"agent":target, "question":"Ready?"}))?;
-                        store
-                            .set_waiting_with_replace(&asker, item, ask, None, pre)
-                            .await?;
-                    }
+                    let ask = input(json!({"agent":other, "question":"Ready?"}))?;
+                    store
+                        .set_waiting_with_replace(&asker, item, ask, None, pre)
+                        .await?;
                     if index != 1 {
                         expected.push(item);
                     }
                 }
+            }
+            let lower = expected[1].min(expected[2]);
+            let higher = expected[1].max(expected[2]);
+            let waiting = [expected[3], lower, higher, expected[0]];
+            for (item, offset) in [(expected[3], 1), (higher, 2), (lower, 2), (expected[0], 3)] {
+                let timed = WriteCtx {
+                    now: Timestamp(asker.now.0 + offset),
+                    ..asker.clone()
+                };
+                let ask = input(json!({"agent":recipient, "question":"Ready?"}))?;
+                store
+                    .set_waiting_with_replace(&timed, item, ask, None, pre)
+                    .await?;
             }
             let mut query = FindItemsQuery::from_search(ItemSearch {
                 waiting_on: Some(recipient),
@@ -3241,40 +3249,27 @@ mod statements {
                     );
                 }
             }
-            expected = all;
             query.sort = board_core::ItemSort::Waiting;
             query.prefer_board = None;
             query.search = ItemSearch {
                 waiting_on: Some(recipient),
                 ..ItemSearch::default()
             };
-            let first = store
-                .find_items(
-                    query.clone(),
-                    PageRequest {
-                        limit: 2,
-                        after: None,
-                    },
-                )
-                .await?;
-            let last = store
-                .find_items(
-                    query,
-                    PageRequest {
-                        limit: 2,
-                        after: first.next,
-                    },
-                )
-                .await?;
-            let mut ids: Vec<_> = first
-                .items
-                .iter()
-                .chain(&last.items)
-                .map(|card| card.id)
-                .collect();
-            ids.sort_by_key(ToString::to_string);
-            expected.sort_by_key(ToString::to_string);
-            assert_eq!(ids, expected);
+            for limit in [1, 2] {
+                let mut after = None;
+                for want in waiting.chunks(usize::try_from(limit)?) {
+                    let page = store
+                        .find_items(query.clone(), PageRequest { limit, after })
+                        .await?;
+                    let ids: Vec<_> = page.items.iter().map(|card| card.id).collect();
+                    assert_eq!(
+                        ids, want,
+                        "waiting pages must follow recipient start time and item ID (limit {limit})"
+                    );
+                    after = page.next;
+                    assert_eq!(after.is_some(), want.last() != waiting.last());
+                }
+            }
             Ok((recipient, recording.take()?))
         }))?;
         let seek = statements
