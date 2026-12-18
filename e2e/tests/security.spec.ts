@@ -492,6 +492,9 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
   const other = await upload(state, { item, name: "other.txt" }, Buffer.from("Private"));
   const counts = { browser: 0, api: 0, remote: 0, tcp: 0, udp: 0, popup: 0, dialog: 0, download: 0, navigation: 0 };
   const allowed = { content: 0, shell: 0 };
+  const observed = { content: 0, shell: 0 };
+  let unexpected = 0;
+  const shellPath = "/attachment-viewer/v1";
   const udp = createSocket("udp4");
   udp.on("message", () => counts.udp++);
   await new Promise<void>(resolve => udp.bind(0, "127.0.0.1", resolve));
@@ -504,10 +507,13 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
   const ingress = createServer((req, res) => {
     const path = req.url!;
     if (armed) {
-      if (path === "/attachment-viewer/v1" && !req.headers.authorization) allowed.shell++;
-      else if (path === content && req.headers.authorization) allowed.content++;
-      else if (path.startsWith("/api/") && (!req.headers.authorization || path.includes("/content") || path.includes("probe"))) counts.api++;
+      if (req.method === "GET" && path === shellPath && !req.headers.authorization) allowed.shell++;
+      else if (req.method === "GET" && path === content && req.headers.authorization) allowed.content++;
+      else if (path.startsWith("/api/")) {
+        if (!req.headers["x-test-board"] || !req.headers.authorization || path.includes("/content") || path.includes("probe")) counts.api++;
+      } else if (!req.headers["x-test-board"]) unexpected++;
     }
+    delete req.headers["x-test-board"];
     const headers = { ...req.headers, host: daemon.host };
     if (headers.origin === origin) headers.origin = daemon.origin;
     const upstream = forward({ hostname: daemon.hostname, port: daemon.port, method: req.method, path, headers }, reply => {
@@ -521,7 +527,14 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
   ingress.on("upgrade", (_req, socket) => { counts.api++; socket.destroy(); });
   const origin = await listen(ingress);
   try {
+    const boardTraffic = /^\/(assets\/|api\/v1\/(rpc|hello|(inbox\/)?events)$)/;
+    await page.route(url => url.origin === origin && boardTraffic.test(url.pathname), route => {
+      const request = route.request();
+      if (request.isNavigationRequest() || request.frame() !== page.mainFrame()) return route.continue();
+      return route.continue({ headers: { ...request.headers(), "x-test-board": "1" } });
+    });
     const api = `${origin}/api/v1/hello?probe`;
+    const image = `${origin}/report-image.png`;
     const file = `${origin}/api/v1/attachments/${other.attachment.id}/content`;
     const html = `<!doctype html><base href="${remote}/"><style>@import '${remote}/style';
       body{background:url(${api})} @font-face{font-family:probe;src:url(${remote}/font)}p{font-family:probe}</style>
@@ -529,7 +542,7 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       <form method="post" action="${api}"><button>Submit</button></form>
       <a target="_blank" href="${remote}/popup">Popup</a><a download href="data:text/plain,probe">Save</a>
       <a href="${remote}/self" ping="${api}">Navigate</a><a href="javascript:void(0)">Local</a>
-      <img src="${file}"><svg><image href="${remote}/svg"/></svg><math><mtext><img src="${api}"></mtext></math>
+      <img src="${image}"><img src="${file}"><svg><image href="${remote}/svg"/></svg><math><mtext><img src="${api}"></mtext></math>
       <iframe src="${api}"></iframe><object data="${remote}/object"></object><script src="${remote}/script"></script>
       <script>
       const output = document.querySelector('output');
@@ -577,7 +590,12 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
     const blocked: string[] = [];
     page.on("request", request => {
       const url = request.url();
-      if (url.startsWith(remote) || url.includes("probe") || (url.startsWith(origin + "/api/") && request.frame() !== page.mainFrame())) pending.add(request);
+      if (!/^https?:/.test(url)) return;
+      if (request.isNavigationRequest()) {
+        if (request.method() === "GET" && url === origin + shellPath) observed.shell++;
+        else pending.add(request);
+      } else if (request.frame() !== page.mainFrame() || url.startsWith(remote) || url.includes("probe")) pending.add(request);
+      else if (request.method() === "GET" && url === origin + content) observed.content++;
     });
     page.on("response", response => {
       if (pending.delete(response.request())) counts.browser++;
@@ -586,7 +604,7 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       if (!pending.has(request) || !/^(?:csp|net::ERR_BLOCKED_BY_CSP)$/i.test(request.failure()?.errorText ?? "")) return;
       pending.delete(request);
       const url = request.url();
-      const target = url === api ? "probe" : url === file ? "attachment" : url.startsWith(remote + "/") ? url.slice(remote.length) : "unexpected";
+      const target = url === api ? "probe" : url === file ? "attachment" : url === image ? "local" : url.startsWith(remote + "/") ? url.slice(remote.length) : "unexpected";
       blocked.push(`${request.resourceType()} ${target}`);
     });
     armed = true;
@@ -618,6 +636,7 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
     await page.getByTestId("preview-close").click();
     await page.waitForTimeout(250);
     expect(allowed).toEqual({ content: 1, shell: 1 });
+    expect(observed).toEqual(allowed);
     for (const sample of [hints, replace]) {
       content = `/api/v1/attachments/${sample.attachment.id}/content`;
       await page.getByTestId("attachment-open").filter({ hasText: sample.attachment.name }).click();
@@ -635,14 +654,19 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       expect(page.url() === address).toBe(true);
       address = "";
       await page.getByTestId("preview-close").click();
+      const renders = sample === hints ? 2 : 3;
+      expect(allowed).toEqual({ content: renders, shell: renders });
+      expect(observed).toEqual(allowed);
     }
     await page.waitForTimeout(250);
     expect(allowed).toEqual({ content: 3, shell: 3 });
+    expect(observed).toEqual(allowed);
+    expect(unexpected).toBe(0);
     counts.browser += pending.size;
     console.log(`Report network static: ${JSON.stringify(counts)}`);
     console.log(`Report CSP blocks: ${JSON.stringify(blocked.sort())}`);
     expect(blocked).toEqual([
-      "font /font", "image /svg", "image attachment", "image probe", "image probe", "ping probe", "stylesheet /style",
+      "font /font", "image /svg", "image attachment", "image local", "image probe", "image probe", "ping probe", "stylesheet /style",
     ]);
     expect(counts).toEqual({ browser: 0, api: 0, remote: 0, tcp: 0, udp: 0, popup: 0, dialog: 0, download: 0, navigation: 0 });
   } finally {
