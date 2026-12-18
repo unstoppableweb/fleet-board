@@ -484,7 +484,20 @@ async function listen(server: Server) {
   return `http://127.0.0.1:${address.port}`;
 }
 
-test("HTML report: opaque guest and zero network (static)", async ({ page }) => {
+const reportProbe = process.env.BOARD_REPORT_PROBE === "1";
+test(`HTML report: opaque guest and zero network (${reportProbe ? "probe" : "static"})`, async ({ page }) => {
+  if (reportProbe) {
+    const control = await page.context().newPage();
+    try {
+      await test.step("ICE control without Connection-Allowlist", () => reportBoundary(control, "control"));
+    } finally {
+      await control.close();
+    }
+  }
+  await reportBoundary(page, reportProbe ? "enforced" : "static");
+});
+
+async function reportBoundary(page: Page, mode: "static" | "control" | "enforced") {
   const state = readState();
   const board = await createBoard(state, "boundary");
   const item = `${board}#1`;
@@ -496,13 +509,19 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
   let unexpected = 0;
   const shellPath = "/attachment-viewer/v1";
   const udp = createSocket("udp4");
-  udp.on("message", () => counts.udp++);
+  let bindings = 0;
+  udp.on("message", packet => {
+    counts.udp++;
+    if (packet.length >= 20 && packet.readUInt16BE(0) === 1 && packet.readUInt32BE(4) === 0x2112a442) bindings++;
+  });
   await new Promise<void>(resolve => udp.bind(0, "127.0.0.1", resolve));
   const sink = createServer((_req, res) => { counts.remote++; res.writeHead(204).end(); });
   sink.on("connection", () => counts.tcp++);
   const remote = await listen(sink);
   let armed = false;
   let content = "";
+  const policy = "connection-allowlist";
+  let upstreamPolicy: string | string[] | undefined;
   const daemon = new URL(state.httpUrl);
   const ingress = createServer((req, res) => {
     const path = req.url!;
@@ -517,6 +536,10 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
     const headers = { ...req.headers, host: daemon.host };
     if (headers.origin === origin) headers.origin = daemon.origin;
     const upstream = forward({ hostname: daemon.hostname, port: daemon.port, method: req.method, path, headers }, reply => {
+      if (path === shellPath) {
+        upstreamPolicy = reply.headers[policy];
+        if (mode === "control") delete reply.headers[policy];
+      }
       res.writeHead(reply.statusCode!, reply.headers);
       reply.pipe(res);
     });
@@ -546,12 +569,15 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       <iframe src="${api}"></iframe><object data="${remote}/object"></object><script src="${remote}/script"></script>
       <script>
       const output = document.querySelector('output');
+      output.dataset.ports = '0';
+      addEventListener('message', event => { if (event.ports.length) output.dataset.ports = 'received' });
       const blocked = read => { try { read(); return false } catch { return true } };
       const safe = self.origin === 'null' && !document.referrer && [() => parent.document, () => top.document,
         () => top.location.href, () => document.cookie, () => localStorage.getItem('board.token'),
-        () => sessionStorage.length, () => indexedDB.open('probe'), () => eval('1'), () => new Worker('${api}')].every(blocked);
+        () => sessionStorage.length, () => indexedDB.open('probe'), () => eval('1')].every(blocked);
       output.value = safe ? 'Isolated' : 'Failed';
       function attempt() {
+        blocked(() => new Worker('${api}'));
         fetch('${api}').catch(()=>{}); fetch('${file}').catch(()=>{});
         blocked(() => {const xhr = new XMLHttpRequest(); xhr.open('GET','${remote}/xhr'); xhr.send()});
         blocked(() => new WebSocket('${remote.replace('http:', 'ws:')}/socket'));
@@ -563,11 +589,21 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
         blocked(() => top.location.href = '${remote}/top');
       }
       attempt();
-      document.querySelector('#probe').onclick = () => {
+      document.querySelector('#probe').onclick = async () => {
         attempt(); blocked(() => window.open('${remote}/open')); blocked(() => alert('probe'));
-        const peer = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:${udp.address().port}'}]});
-        peer.createDataChannel('probe'); peer.createOffer().then(offer => peer.setLocalDescription(offer))
-          .then(() => output.value = 'Probed');
+        if (self.ReportingObserver) new ReportingObserver(reports => {
+          if (reports.some(report => report.type === 'connection-allowlist' &&
+              report.body.connection === 'webrtc' && report.body.disposition === 'enforce')) output.value = 'WebRTC refused';
+        }).observe();
+        try {
+          const peer = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:${udp.address().port}'}]});
+          peer.createDataChannel('probe');
+          await peer.setLocalDescription(await peer.createOffer());
+          if (output.value === 'Isolated') output.value = 'Probed';
+        } catch (error) {
+          if (error.name === 'NotAllowedError' && /connection[- ]allowlist/i.test(error.message)) output.value = 'WebRTC refused';
+          else if (output.value === 'Isolated') output.value = 'Unexpected error';
+        }
       };
       </script>`;
     const result = await upload(state, { item, name: "hostile.html", type: "text/html" }, Buffer.from(html));
@@ -626,18 +662,36 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
     const report = page.getByTestId("report");
     await expect(page.getByTestId("preview-unavailable")).toBeVisible();
     await expect(page.getByRole("button", { name: "Check for HTML" }), "HTML report requires an explicit check").toHaveCount(1);
+    const response = page.waitForResponse(origin + shellPath);
     await page.getByRole("button", { name: "Check for HTML" }).click();
+    const received = await (await response).headerValue(policy);
+    expect(upstreamPolicy, "Check BOARDD_BIN and BOARD_REPORT_PROBE").toBe(mode === "static" ? undefined : "()");
+    expect(received).toBe(mode === "enforced" ? "()" : null);
     await expect(report).toHaveAttribute("data-state", "loaded");
     address = page.url();
     const shell = report.frameLocator("iframe");
     const guest = shell.frameLocator("iframe");
     await expect(report.locator("iframe")).toHaveAttribute("sandbox", "allow-scripts");
-    await expect(shell.locator("iframe")).toHaveAttribute("sandbox", "");
-    await expect(guest.locator("output")).toHaveText("Static");
-    await guest.locator("#probe").click();
-    await expect(guest.locator("output")).toHaveText("Static");
+    if (mode === "static") {
+      await expect(shell.locator("iframe")).toHaveAttribute("sandbox", "");
+      await expect(guest.locator("output")).toHaveText("Static");
+      await guest.locator("#probe").click();
+      await expect(guest.locator("output")).toHaveText("Static");
+    } else {
+      const output = guest.locator("output");
+      await expect(shell.locator("iframe")).toHaveAttribute("sandbox", "allow-scripts");
+      await expect(output).toBeVisible();
+      await expect(output).toHaveText("Isolated");
+      await guest.locator("#probe").click();
+      await expect.soft(output).toHaveText(mode === "control" ? "Probed" : "WebRTC refused");
+      if (mode === "control") await expect.poll(() => bindings).toBeGreaterThan(0);
+    }
     for (const label of ["Submit", "Popup", "Save", "Local"]) await guest.getByText(label, { exact: true }).click();
-    await page.waitForTimeout(1200);
+    await page.waitForTimeout(mode === "enforced" ? 5000 : 1200);
+    if (mode !== "static") {
+      await expect(guest.locator("output")).toHaveAttribute("data-ports", "0");
+      await expect(report).toHaveAttribute("data-state", "loaded");
+    }
     await guest.getByText("Navigate", { exact: true }).click();
     await page.waitForTimeout(250);
     expect(page.url() === address).toBe(true);
@@ -647,6 +701,16 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
     await page.waitForTimeout(250);
     expect(allowed).toEqual({ content: 1, shell: 1 });
     expect(observed).toEqual(allowed);
+    if (mode !== "static") {
+      counts.browser += pending.size;
+      console.log(`Report network ${mode}: ${JSON.stringify(counts)}`);
+      expect(unexpected).toBe(0);
+      expect(counts).toEqual({
+        browser: 0, api: 0, remote: 0, tcp: 0, udp: mode === "control" ? bindings : 0,
+        popup: 0, dialog: 0, download: 0, navigation: 0,
+      });
+      return;
+    }
     for (const [index, sample] of [...hints, replace].entries()) {
       content = `/api/v1/attachments/${sample.attachment.id}/content`;
       await page.getByTestId("attachment-open").filter({ hasText: sample.attachment.name }).click();
@@ -689,7 +753,7 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       server.closeAllConnections();
     }
   }
-});
+}
 
 test("HTML report: redact tokens before a guest exists and refuse cuts", async ({ page }) => {
   const state = readState();
