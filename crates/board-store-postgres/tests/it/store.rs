@@ -129,6 +129,7 @@ mod items {
         related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
+        waiting_on_search_contract,
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
@@ -3140,8 +3141,30 @@ mod statements {
             let mut expected = Vec::new();
             let pre = Precondition::default();
             for board_id in boards {
+                let statuses = store
+                    .list_statuses(board_id, board_core::ItemKind::Task)
+                    .await?
+                    .value;
                 for index in 0..3 {
-                    let item = task(&store, &asker, board_id, &format!("item {index}")).await?;
+                    let title = if board_id == boards[0] && index == 0 {
+                        "Other"
+                    } else {
+                        "Item"
+                    };
+                    let category = if board_id == boards[1] && index == 2 {
+                        board_core::StatusCategory::Active
+                    } else {
+                        board_core::StatusCategory::Queued
+                    };
+                    let status = statuses
+                        .iter()
+                        .find(|status| status.category == category)
+                        .ok_or("task status")?;
+                    let new = input(json!({
+                        "board": board_id, "kind": "task", "title": title,
+                        "status": status.id, "creator_level": "none"
+                    }))?;
+                    let item = store.create_item(&asker, new, None).await?.value.item.id;
                     for target in [other, recipient] {
                         if index == 1 && target == recipient {
                             continue;
@@ -3161,11 +3184,13 @@ mod statements {
                 ..ItemSearch::default()
             });
             let recording = capture.start(".item_waits");
+            let all = expected.clone();
             for pass in 0..3 {
                 if pass == 1 {
                     query.prefer_board = Some(boards[1]);
                     query.search.title = Some(board_core::TitleQuery::parse("ITEM")?);
                     expected.rotate_left(2);
+                    expected.retain(|item| *item != all[0]);
                 } else if pass == 2 {
                     query.search.category = store
                         .get_item(expected[0])
@@ -3174,11 +3199,12 @@ mod statements {
                         .card
                         .status_category;
                     assert!(query.search.category.is_some());
+                    expected.retain(|item| *item != all[3]);
                 }
                 for limit in [1, 2] {
                     let mut after = None;
                     let mut found = Vec::new();
-                    for _ in 0..=expected.len() {
+                    for _ in 0..=all.len() {
                         let page = store
                             .find_items(
                                 query.clone(),
@@ -3195,9 +3221,13 @@ mod statements {
                         }
                     }
                     assert!(after.is_none());
-                    assert_eq!(found, expected);
+                    assert_eq!(
+                        found, expected,
+                        "title and category must each exclude a separate waited item: {pass}/{limit}"
+                    );
                 }
             }
+            expected = all;
             query.sort = board_core::ItemSort::Waiting;
             query.prefer_board = None;
             query.search = ItemSearch {
