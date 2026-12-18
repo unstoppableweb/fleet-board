@@ -81,7 +81,7 @@ export function ProjectActivityFilter(props: {
     if (/^[\w-]+(?:#\d+|\/[\w.:/-]{1,128})$/.test(title)) {
       const result = await props.rpc("get_item", { item: title }, signal).catch((error) => {
         const code = errorCode(error);
-        if (code !== "not_found") throw error;
+        if (code !== "not_found" && !(titleSearch && code === "invalid_request")) throw error;
       });
       signal.throwIfAborted();
       if (result?.item.kind === "project") add(result.item);
