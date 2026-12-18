@@ -60,6 +60,14 @@ one without (an item link in a panel) keeps the current search. If the
 matcher's chunk fails to load, the field says `Search didn't load.` with
 **Retry**, and the query hides nothing.
 
+## Attachment search
+
+The Attachments section shows search for a folder or multiple files.
+Filter the tree in place by the full redacted path. Keep the query local.
+If the split preview is open, Escape closes it first, even from this field.
+Then Escape clears the query. Escape in the empty field returns focus to
+the tree. Do not close the item panel on the same key press.
+
 ## Quick open
 
 Linear opens things by keyboard: a command menu and a search. **Quick
