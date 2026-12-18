@@ -5,6 +5,7 @@ import type { Identity } from "../session";
 import { readPreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
+import { wrapTab } from "../ui/layers";
 import { registerShortcut } from "../ui/shortcuts";
 import { InboxButton, type InboxUi } from "./Inbox";
 import { SignedIn } from "./SignedIn";
@@ -108,12 +109,7 @@ export function Shell(props: {
       event.stopPropagation();
       close();
     } else if (event.key === "Tab") {
-      const stops = Array.from(nav.querySelectorAll<HTMLElement>("a[href], button:enabled, input:enabled, select:enabled, textarea:enabled, [tabindex=\"0\"]"))
-        .filter((node) => node.tabIndex >= 0 && node.getClientRects().length);
-      if (event.target === (event.shiftKey ? stops[0] : stops.at(-1))) {
-        event.preventDefault();
-        (event.shiftKey ? stops.at(-1) : stops[0])?.focus();
-      }
+      wrapTab(event, nav);
     }
   };
   return (
