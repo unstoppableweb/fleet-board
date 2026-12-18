@@ -607,7 +607,7 @@ enum GetTarget {
     File { path: PathBuf, automatic: bool },
 }
 
-fn get_target(output: Option<PathBuf>, attachment_name: &str) -> GetTarget {
+fn get_target(output: Option<PathBuf>, attachment_name: &AttachmentName) -> GetTarget {
     match output {
         Some(path) if is_stdin(&path) => GetTarget::Stdout,
         Some(path) => GetTarget::File {
@@ -615,12 +615,14 @@ fn get_target(output: Option<PathBuf>, attachment_name: &str) -> GetTarget {
             automatic: false,
         },
         None if std::io::stdout().is_terminal() => {
-            let name = AttachmentName::sanitize(attachment_name);
+            let name = AttachmentName::sanitize(attachment_name.file_name());
             let name = if let Some(rest) = name.as_str().strip_prefix('.') {
                 format!("_{rest}")
             } else {
                 name.into_string()
             };
+            #[cfg(windows)]
+            let name = name.replace(':', "_");
             GetTarget::File {
                 path: PathBuf::from(".").join(name),
                 automatic: true,
@@ -647,7 +649,7 @@ async fn get(
         None
     };
     let mut download = client.download_attachment(attachment).await?;
-    let target = get_target(output, download.attachment.name.as_str());
+    let target = get_target(output, &download.attachment.name);
     if let GetTarget::File { path, .. } = &target
         && tokio::fs::try_exists(path).await?
     {

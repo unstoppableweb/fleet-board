@@ -988,7 +988,7 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let cases: &[(&str, &str, &[u8])] = &[
         ("page.html", "text/html", b"<html><script>x</script></html>"),
         (
-            "report%22%0A%C3%A9.svg",
+            "docs%2Freport%22%3B%0A%C3%A9.svg",
             "image/svg+xml",
             b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
         ),
@@ -1045,6 +1045,14 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
         assert!(!disposition.contains('"'));
         assert!(!disposition.contains('\n'));
         if name.contains("report") {
+            assert_eq!(
+                disposition, "attachment; filename*=UTF-8''report%22%3B%C3%A9.svg",
+                "download header must encode only the final segment"
+            );
+            assert_eq!(
+                result["result"]["attachment"]["name"],
+                "docs/report\";é.svg"
+            );
             assert!(disposition.contains("%22"));
             assert!(disposition.contains("%C3%A9.svg"));
             assert!(!disposition.contains("é"));

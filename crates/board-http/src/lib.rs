@@ -2261,7 +2261,7 @@ async fn download_attachment(
 
     let disposition = format!(
         "attachment; filename*=UTF-8''{}",
-        encode_rfc5987_filename(attachment.name.as_str())
+        encode_rfc5987_filename(attachment.name.file_name())
     );
     let membership = opening.map(|(_, opening)| {
         Arc::new(DownloadGrant {
