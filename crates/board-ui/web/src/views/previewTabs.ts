@@ -1,8 +1,7 @@
 import { batch, createEffect, createMemo, createSignal, on, onCleanup, type Accessor, type Signal } from "solid-js";
 import { uid } from "../ui/ids";
-import type { Attachment } from "../api/types";
+import { attachmentPath, type Attachment } from "../api/types";
 import type { AttachmentsEnv } from "./Attachments";
-import { attachmentPath } from "./attachmentName";
 
 export interface PreviewProps {
   env: AttachmentsEnv;

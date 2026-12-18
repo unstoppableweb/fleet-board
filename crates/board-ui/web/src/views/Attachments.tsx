@@ -9,12 +9,11 @@
 // URLs are revoked right after the download starts and when a preview
 // unmounts. Names are agent-written: text only.
 import { createSignal, For, Show, type Accessor, type JSX } from "solid-js";
-import type { Attachment } from "../api/types";
+import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, formatBytes, uploadSummary } from "../store/attachments";
 import type { ItemController, UploadFile, UploadOutcome } from "../store/itemController";
 import { PaperclipIcon } from "./Card";
 import { lazyPanel } from "./lazy";
-import { attachmentName, attachmentPath } from "./attachmentName";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
@@ -22,25 +21,6 @@ import { Button } from "../ui/Button";
 
 /** Files a comment can carry (`ATTACHMENTS_PER_COMMENT`). */
 export const MAX_COMMENT_FILES = 20;
-
-/** Hands a Blob to the browser as a download named `name`; the object URL is revoked right after. */
-export function saveBlob(blob: Blob, name: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  // The suggested name is agent-written: no token in the DOM (PR #106 gate).
-  link.download = attachmentName(name);
-  link.rel = "noopener";
-  link.hidden = true;
-  document.body.append(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    // The click has started the download; the next task may drop the URL.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
-  }
-}
 
 /** Whether a drag carries files (not text or a card). */
 export function dragHasFiles(e: DragEvent): boolean {
@@ -85,10 +65,10 @@ export function reportUpload(env: AttachmentsEnv, outcome: UploadOutcome, prefix
 /** Downloads an attachment to a file, reporting a failure on the panel. */
 export function download(env: AttachmentsEnv, attachment: Attachment, busy: (value: boolean) => void): void {
   busy(true);
-  env.controller.downloadAttachment(attachment.id).then(
-    (blob) => {
+  Promise.all([env.controller.downloadAttachment(attachment.id), import("./attachmentName")]).then(
+    ([blob, { saveBlob }]) => {
       busy(false);
-      saveBlob(blob, attachment.name);
+      if (!env.controller.isDisposed) saveBlob(blob, attachment.name);
     },
     (error: unknown) => {
       busy(false);

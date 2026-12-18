@@ -7,7 +7,7 @@
 // attach control are the panel's. Every byte goes through an authenticated `fetch` and an object URL
 // (see `Attachments.tsx`); names are agent-written: text only.
 import { createSignal, For, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
-import type { Attachment } from "../api/types";
+import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, canRemoveAttachment, formatBytes } from "../store/attachments";
 import type { UploadFile } from "../store/itemController";
 import { download, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
@@ -16,7 +16,6 @@ import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
-import { attachmentPath } from "./attachmentName";
 import { lazyPanel } from "./lazy";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");

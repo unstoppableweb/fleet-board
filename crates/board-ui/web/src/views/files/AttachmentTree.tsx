@@ -1,11 +1,11 @@
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
-import type { Attachment } from "../../api/types";
+import { attachmentPath, type Attachment } from "../../api/types";
 import { redactText } from "../../safeLinks";
 import { ChevronRightIcon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import type { AttachmentsEnv } from "../Attachments";
 import { attachmentGroups, attachmentIndex } from "../attachmentTree";
-import { attachmentName, attachmentPath } from "../attachmentName";
+import { attachmentName } from "../attachmentName";
 import "../../styles/attachment-tree.css";
 
 interface TreeProps {

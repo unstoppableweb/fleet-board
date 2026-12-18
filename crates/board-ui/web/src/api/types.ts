@@ -789,6 +789,10 @@ export interface Attachment {
   created_at: Timestamp;
 }
 
+export function attachmentPath(file: Attachment, paths?: boolean): string | undefined {
+  if (paths && typeof file.path === "string" && file.path.includes("/")) return file.path;
+}
+
 /** `PUT /api/v1/attachments`'s result (inside the usual `{ ok, result }` envelope). */
 export interface AttachmentWritten {
   attachment: Attachment;

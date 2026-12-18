@@ -1,6 +1,5 @@
-import type { Attachment } from "../api/types";
+import { attachmentPath, type Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
-import { attachmentPath } from "./attachmentName";
 
 export function attachmentIndex(files: readonly Attachment[], paths?: boolean) {
   return files.map(file => {
