@@ -16,6 +16,9 @@ interface TreeProps {
 export default function AttachmentTree(props: TreeProps): JSX.Element {
   const { env } = props;
   const { controller, track } = env;
+  const { attachments } = controller.store;
+  let focused: { id: string; button: number } | undefined;
+  const [pending, setPending] = createSignal<typeof focused>();
   const [query, setQuery] = createSignal("");
   const files = createMemo(() => props.files);
   const index = createMemo(() => attachmentIndex(files(), env.paths));
@@ -29,6 +32,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   let active: HTMLElement | undefined;
 
   function search(value: string): void {
+    setPending(undefined);
     setCollapsed(new Set<string>());
     setQuery(value);
   }
@@ -42,6 +46,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
 
   function bind(input: HTMLInputElement): void {
     field = input;
+    input.addEventListener("blur", () => setPending(undefined));
     input.addEventListener("keydown", event => {
       if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
       event.stopPropagation();
@@ -51,19 +56,20 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   }
 
   const limit = () => attachmentSearchLimit(files().length);
+  const complete = createMemo(() => {
+    track();
+    return attachments.complete;
+  });
   const searching = createMemo(() => {
     track();
-    return query() && !controller.store.attachments.complete && controller.attachmentsFailed === null && !controller.reloading;
+    return (query() || pending()) && !complete() && controller.attachmentsFailed === null && !controller.reloading;
   });
   createEffect(() => {
     track();
     const remaining = limit();
-    if (searching() && remaining && controller.store.attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments(remaining);
+    if (searching() && remaining && attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments(remaining);
   });
-  const empty = () => {
-    track();
-    return query() && !groups().size && controller.store.attachments.complete;
-  };
+  const empty = () => query() && !groups().size && complete();
 
   function tabStops(node: HTMLElement, value: number): void {
     node.tabIndex = value;
@@ -80,6 +86,16 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     if (active) tabStops(active, 0);
   }
 
+  const fileId = (node: HTMLElement) => node.firstElementChild?.getAttribute("data-id");
+  function focusIn(event: FocusEvent): void {
+    if (!(event.target instanceof Element)) return;
+    const row = event.target.closest<HTMLElement>("[role=treeitem]");
+    if (!row) return;
+    activate(row);
+    const id = fileId(row);
+    focused = id ? { id, button: [...row.querySelectorAll("button")].findIndex(control => control === event.target) } : undefined;
+  }
+
   const managesFiles = createMemo(() => {
     track();
     return env.admin() || controller.store.card?.owner?.id === env.self;
@@ -94,7 +110,18 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     const lost = active && !tree.contains(active);
     if (!active || lost) activate(nodes[position] ?? nodes.at(-1));
     else tabStops(active, 0);
-    if (lost && document.activeElement === document.body) (active ?? field).focus();
+    if (lost && document.activeElement === document.body) {
+      if (!attachments.loaded) setPending(focused);
+      (active ?? field).focus();
+    }
+    const target = pending();
+    if (target) {
+      const row = nodes.find(node => fileId(node) === target.id);
+      if (row || complete()) {
+        setPending(undefined);
+        (row?.querySelectorAll("button")[target.button] ?? row ?? active)?.focus();
+      }
+    }
   });
 
   function keys(event: KeyboardEvent): void {
@@ -164,9 +191,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
       <SearchField label="Search attachments" placeholder="Search attachments" ref={bind} value={query()} onInput={search} onEnter={() => nodes[0]?.focus()} />
       <div role="status" class="muted">{searching() ? limit() ? "Searching…" : `Showing the first ${files().length} files; refine the search` : empty() ? "No matching attachments" : ""}</div>
       <ul ref={tree} class="attachments attachment-tree" data-testid="attachments" role="tree" aria-label="Attachments"
-        onKeyDown={keys} onFocusIn={event => {
-          if (event.target instanceof Element) activate(event.target.closest<HTMLElement>("[role=treeitem]") ?? undefined);
-        }}>
+        onKeyDown={keys} onFocusIn={focusIn}>
         {branch("")}
       </ul>
     </>
