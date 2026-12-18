@@ -1886,6 +1886,41 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
     Ok(())
 }
 
+/// A fenced store refuses a new write at its submission, also when the
+/// writer is stalled behind a lock and the job waits in the queue:
+/// the answer is the fixed text, and no row lands. The telemetry write
+/// too.
+pub fn a_fence_refuses_a_write_at_submission(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let ctx = runtime.block_on(agent(&store, "known"))?;
+    let ActorRef::Agent { agent: who, .. } = &ctx.actor else {
+        return Err("no agent".into());
+    };
+    let id = who.id;
+    let lock = stall_read(&workspace, &store, &runtime, true)?;
+    store.fence();
+    let (write, touch) = runtime.block_on(async {
+        let wait = Duration::from_millis(300);
+        tokio::join!(
+            tokio::time::timeout(wait, agent(&store, "submitted")),
+            tokio::time::timeout(wait, store.touch_agent(id, Timestamp(4_000_000_000_000))),
+        )
+    });
+    let write = write.map_err(|_| "the write queued behind the stalled writer")?;
+    let touch = touch.map_err(|_| "the touch queued behind the stalled writer")?;
+    let refused = write.err().ok_or("a write ran after the fence")?;
+    assert!(refused.to_string().contains(FENCED), "{refused}");
+    let refused = touch.err().ok_or("a touch ran after the fence")?;
+    assert!(refused.to_string().contains(FENCED), "{refused}");
+    drop(lock);
+    // The stalled write is the one that was queued before the fence.
+    assert_eq!(agent_count(&workspace)?, 1, "a refused write left a row");
+    Ok(())
+}
+
 /// A reconnect thread that panics leaves the count: `close` returns and
 /// the count is zero.
 pub fn close_ends_after_a_panicking_reconnect(new: NewFixture<'_>) -> TestResult {

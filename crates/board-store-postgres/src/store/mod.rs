@@ -439,7 +439,7 @@ impl PgStore {
         let clock = Arc::clone(&self.test_clock);
         let capture = self.capture.clone();
         let work: Work = Box::new(move |client| {
-            retried(|| {
+            retried(&fence, || {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
                 let context = (&ctx, grants, scope.as_ref());
                 db::write_once(
@@ -453,6 +453,7 @@ impl PgStore {
             })
         });
         let (reply, receive) = oneshot::channel();
+        db::unfenced(&self.fence)?;
         self.sender
             .as_ref()
             .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?
@@ -476,9 +477,12 @@ impl PgStore {
 
 /// Runs one transaction again after a serialization failure or a
 /// deadlock (SQLSTATE 40001 or 40P01), at most [`WRITE_ATTEMPTS`] times.
-fn retried<T>(mut once: impl FnMut() -> Result<T>) -> Result<T> {
+/// A fenced store starts no attempt: the first one (the job start, also
+/// after a reconnect) and each retry check the fence.
+fn retried<T>(fence: &AtomicBool, mut once: impl FnMut() -> Result<T>) -> Result<T> {
     let mut attempt = 1;
     loop {
+        db::unfenced(fence)?;
         match once() {
             Err(StoreError::Unavailable(text)) if text == RETRY && attempt < WRITE_ATTEMPTS => {
                 attempt += 1;

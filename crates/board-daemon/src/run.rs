@@ -79,6 +79,26 @@ impl RunDir {
         fs::rename(path, self.home.join("run/daemon.json"))?;
         Ok(())
     }
+
+    /// [`RunDir::publish`] for a daemon that can lose its right to
+    /// run. `stop` is read right before the write and right after it.
+    /// Returns false, with no discovery file left, when it says true
+    /// at either read.
+    pub fn publish_unless(
+        &self,
+        info: &DaemonInfo,
+        stop: impl Fn() -> bool,
+    ) -> Result<bool, RunError> {
+        if stop() {
+            return Ok(false);
+        }
+        self.publish(info)?;
+        if stop() {
+            remove_if_present(&self.home.join("run/daemon.json"))?;
+            return Ok(false);
+        }
+        Ok(true)
+    }
 }
 
 impl Drop for RunDir {
@@ -155,5 +175,50 @@ mod tests {
         assert_eq!(fs::read_to_string(&lock_path).unwrap(), "");
         let _next = RunDir::acquire(temp.path()).unwrap();
         assert!(!temp.path().join("run/token").exists());
+    }
+
+    fn info(home: &Path) -> DaemonInfo {
+        DaemonInfo {
+            pid: std::process::id(),
+            started_at: board_core::Timestamp::now(),
+            version: "0".into(),
+            build: "0".into(),
+            protocol: board_protocol::ProtocolRange { min: 1, max: 1 },
+            store_id: board_core::StoreId::new(),
+            socket: home.join("run/boardd.sock"),
+            http_url: None,
+        }
+    }
+
+    #[test]
+    fn a_stop_signal_leaves_no_discovery_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = RunDir::acquire(temp.path()).unwrap();
+        let file = run.home().join("run/daemon.json");
+        let tmp = run.home().join("run/daemon.json.tmp");
+        let reads = std::cell::Cell::new(0);
+        // No stop: the file is there.
+        assert!(run.publish_unless(&info(run.home()), || false).unwrap());
+        assert!(file.exists());
+        fs::remove_file(&file).unwrap();
+        // A stop before the write: no write.
+        let published = run
+            .publish_unless(&info(run.home()), || {
+                reads.set(reads.get() + 1);
+                true
+            })
+            .unwrap();
+        assert!(!published && !file.exists() && !tmp.exists());
+        assert_eq!(reads.get(), 1);
+        // A stop that comes after the write removes the file.
+        reads.set(0);
+        let published = run
+            .publish_unless(&info(run.home()), || {
+                reads.set(reads.get() + 1);
+                reads.get() > 1
+            })
+            .unwrap();
+        assert!(!published && !file.exists() && !tmp.exists());
+        assert_eq!(reads.get(), 2);
     }
 }

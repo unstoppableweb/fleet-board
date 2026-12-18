@@ -608,7 +608,35 @@ impl Endpoint {
     ///
     /// A fixed-text [`LockError`].
     pub fn lock_workspace(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
-        WorkspaceLock::take(&self.url.config, &self.connector, schema, TICK, None)
+        WorkspaceLock::take(
+            &self.url.config,
+            &self.connector,
+            schema,
+            TICK,
+            (None, None),
+        )
+    }
+
+    /// [`Endpoint::lock_workspace`] with a call for the end of the
+    /// lock. `on_end` runs on the session thread when a check ends the
+    /// lock, before the session closes. It must be short and must not
+    /// wait for a runtime.
+    ///
+    /// # Errors
+    ///
+    /// A fixed-text [`LockError`].
+    pub fn lock_workspace_notify(
+        &self,
+        schema: &str,
+        on_end: impl Fn() + Send + Sync + 'static,
+    ) -> Result<WorkspaceLock, LockError> {
+        WorkspaceLock::take(
+            &self.url.config,
+            &self.connector,
+            schema,
+            TICK,
+            (None, Some(Arc::new(on_end))),
+        )
     }
 
     /// [`Endpoint::lock_workspace`] with a shorter tick, for tests.
@@ -619,7 +647,13 @@ impl Endpoint {
         schema: &str,
         tick: std::time::Duration,
     ) -> Result<WorkspaceLock, LockError> {
-        WorkspaceLock::take(&self.url.config, &self.connector, schema, tick, None)
+        WorkspaceLock::take(
+            &self.url.config,
+            &self.connector,
+            schema,
+            tick,
+            (None, None),
+        )
     }
 
     /// [`Endpoint::lock_workspace_with_tick`] with the SQL of check `n`
@@ -633,7 +667,13 @@ impl Endpoint {
         probe: impl Fn(u32) -> String + Send + Sync + 'static,
     ) -> Result<WorkspaceLock, LockError> {
         let probe: crate::lock::Probe = Arc::new(probe);
-        WorkspaceLock::take(&self.url.config, &self.connector, schema, tick, Some(probe))
+        WorkspaceLock::take(
+            &self.url.config,
+            &self.connector,
+            schema,
+            tick,
+            (Some(probe), None),
+        )
     }
 
     /// Opens the store of `schema` ([`PgStore::open`]). Blocks: call it off

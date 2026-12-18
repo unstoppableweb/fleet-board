@@ -1504,10 +1504,13 @@ the daemon and the client can be built in parallel.
   loss to the detection for a server that stops answering, and about
   17 for two failed checks (an estimate: two ticks, two server timeouts
   and up to 1 second of scheduling). The monitor starts with the lock.
-  On a loss it logs `daemon.workspace_lock_lost`, fences the store
-  (through the flag of `PgStore::fence_handle`, which also works while
-  the store closes), arms the exit watchdog and stops boardd as for a
-  signal, and boardd exits with code 1. A supervisor starts it again.
+  On a loss the session thread of the lock calls a hook that boardd
+  gives it, and the hook arms the exit watchdog: this step needs no
+  runtime. The monitor logs `daemon.workspace_lock_lost`, fences the
+  store (through the flag of `PgStore::fence_handle`, which also works
+  while the store closes), arms the watchdog again and stops boardd as
+  for a signal, and boardd exits with code 1. A supervisor starts it
+  again.
   The watchdog thread exists before the lock is taken. Its deadline is
   a hard `_exit` 10 seconds after the arm, with no exit handler: it is
   the one `unsafe` call, in `boardd`. A PostgreSQL start that fails
@@ -5715,9 +5718,11 @@ a proxy. The lock is not a fence through COMMIT: a boardd whose
 session ends keeps its writer to the moment the monitor sees it (about
 14 seconds at most). Then `PgStore::fence` stops every queued or new write.
 Every writer job, the telemetry write included, checks the fence in one
-place (`db::commit`) before it sends COMMIT, and a transaction that did
-not send COMMIT rolls back. A write that passed the check, and a COMMIT
-already sent, can apply. Enforcement through COMMIT is follow-up work.
+place (`db::unfenced`) when it is submitted, when it starts (also after
+a reconnect), before each retry and before it sends COMMIT, and a
+transaction that did not send COMMIT rolls back. A write that passed
+the check, and a COMMIT already sent, can apply. Enforcement through
+COMMIT is follow-up work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and

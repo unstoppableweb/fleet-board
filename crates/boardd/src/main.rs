@@ -825,14 +825,23 @@ async fn run_owned(
     } else {
         let _ = startup_signals.await;
     }
-    // A lock that ended during the start stops the start: no discovery.
-    if lock.as_ref().is_some_and(KeptLock::gone) {
-        return Err(lock_gone_error());
-    }
     // Serialize discovery off the runtime, retaining the run-dir owner here.
+    // A lock that ends during the start stops the start. The closure
+    // reads the flag right before and right after the write: no
+    // discovery file stays for a daemon whose lock ended.
     let publish_owner = Arc::clone(owner);
     let info_for_publish = info.clone();
-    tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
+    let gone = lock.as_ref().map(|lock| Arc::clone(&lock.gone));
+    let published = tokio::task::spawn_blocking(move || {
+        publish_owner.publish_unless(&info_for_publish, || {
+            gone.as_ref()
+                .is_some_and(|gone| gone.load(std::sync::atomic::Ordering::SeqCst))
+        })
+    })
+    .await??;
+    if !published {
+        return Err(lock_gone_error());
+    }
     startup.ready();
     tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
     let collector = board.start_attachment_collector();

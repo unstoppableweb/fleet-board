@@ -457,8 +457,13 @@ impl PgStart {
     /// root.)
     pub(crate) async fn lock(&self) -> Result<WorkspaceLock, Refused> {
         let (endpoint, schema) = (Arc::clone(&self.endpoint), self.schema.clone());
+        // The session thread arms the exit watchdog at the end of the
+        // lock, with no help from the runtime.
         let (result, failure) = tokio::task::spawn_blocking(move || {
-            (endpoint.lock_workspace(&schema), endpoint.last_failure())
+            (
+                endpoint.lock_workspace_notify(&schema, crate::arm_exit_failsafe),
+                endpoint.last_failure(),
+            )
         })
         .await
         .map_err(|_| Refused::new(1, "the lock task failed"))?;

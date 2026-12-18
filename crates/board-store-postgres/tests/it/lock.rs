@@ -150,6 +150,32 @@ fn an_ended_lock_session_is_seen_within_two_ticks() -> TestResult {
     Ok(())
 }
 
+/// The call for the end of the lock runs on the session thread, with
+/// no runtime anywhere in the test, and not before the session ends.
+#[test]
+fn the_end_of_the_lock_calls_the_hook_with_no_runtime() -> TestResult {
+    let workspace = Workspace::new()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let (sender, receiver) = mpsc::channel();
+    let lock = runtime.lock_workspace_notify(&workspace.schema, move || {
+        let _ = sender.send(thread::current().name().map(str::to_owned));
+    })?;
+    // A live session never calls the hook (one tick is 5 s).
+    assert!(receiver.recv_timeout(Duration::from_millis(1500)).is_err());
+    let mut admin = workspace.admin()?;
+    let pid = lock_pid(&mut admin, &workspace.schema)?;
+    let ended: bool = admin
+        .query_one("SELECT pg_terminate_backend($1)", &[&pid])?
+        .try_get(0)?;
+    assert!(ended);
+    let name = receiver
+        .recv_timeout(Duration::from_secs(12))
+        .map_err(|_| "the hook did not run")?;
+    assert_eq!(name.as_deref(), Some("board-postgres-lock"));
+    drop(lock);
+    Ok(())
+}
+
 /// The probe counts the row of its own session only. The session that
 /// has the key counts 1. Another session counts 0, also while a third
 /// session waits for the key with no grant.

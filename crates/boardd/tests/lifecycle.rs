@@ -2136,15 +2136,38 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
     assert_eq!(runtime.block_on(finished(migrate))?.0, Some(0));
     workspace.grant_runtime()?;
     let log = home.path().join("daemon.log");
-    let mut child = runtime.block_on(async {
+    let (mut child, info) = runtime.block_on(async {
         let mut command = postgres_command(home.path(), &workspace.schema, &runtime_file);
         command
             .args(["--log", "trace"])
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log)?);
         let mut child = command.spawn()?;
-        ready(home.path(), &mut child).await?;
-        TestResult::Ok(child)
+        let info = ready(home.path(), &mut child).await?;
+        TestResult::Ok((child, info))
+    })?;
+    let register =
+        |name: &str| json!({"method":"register_agent","params":{"name":name,"kind":"human"}});
+    let agents = format!("SELECT count(*) FROM {}.agents", workspace.schema);
+    // A write lands. Then a lock on `meta` stalls the writes of the
+    // daemon: two more are in flight when the server ends the lock
+    // session.
+    let first = runtime.block_on(rpc(&info.socket, register("first")))?;
+    assert_eq!(first["ok"], json!(true), "{first}");
+    let mut blocker = postgres::Client::connect(&server, postgres::NoTls)
+        .map_err(|_| "could not connect to the test server")?;
+    blocker.batch_execute(&format!(
+        "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+        workspace.schema
+    ))?;
+    let late = runtime.block_on(async {
+        let sends = ["late-1", "late-2"].map(|name| {
+            let (socket, body) = (info.socket.clone(), register(name));
+            tokio::spawn(async move { rpc(&socket, body).await.map_err(|error| error.to_string()) })
+        });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(sends.iter().all(|send| !send.is_finished()), "a write ran");
+        TestResult::Ok(sends)
     })?;
     // The synchronous client runs outside the runtime.
     let ended: bool = workspace
@@ -2157,6 +2180,36 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
         )?
         .try_get(0)?;
     assert!(ended);
+    // After the daemon sees the loss and fences the store, the lock on
+    // `meta` goes: each write in flight gets the fixed text, and no row
+    // lands.
+    let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !std::fs::read_to_string(&log)?
+        .lines()
+        .any(|line| line.ends_with(fixed))
+    {
+        assert!(std::time::Instant::now() < deadline, "no loss line");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    blocker.batch_execute("ROLLBACK")?;
+    let answers = runtime.block_on(async {
+        let mut answers = Vec::new();
+        for send in late {
+            let answer = tokio::time::timeout(Duration::from_secs(8), send)
+                .await
+                .map_err(|_| "a write in flight got no answer")??;
+            answers.push(answer?);
+        }
+        TestResult::Ok(answers)
+    })?;
+    for answer in &answers {
+        assert_ne!(answer["ok"], json!(true), "{answer}");
+        let text = "the workspace lock ended; the store runs no more writes";
+        assert!(answer.to_string().contains(text), "{answer}");
+    }
+    let rows: i64 = workspace.admin.query_one(&agents, &[])?.get(0);
+    assert_eq!(rows, 1, "a write landed after the fence");
     let output = runtime.block_on(async {
         let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
@@ -2164,7 +2217,6 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
         assert_eq!(status.code(), Some(1));
         TestResult::Ok(tokio::fs::read_to_string(&log).await?)
     })?;
-    let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
     assert!(output.lines().any(|line| line.ends_with(fixed)), "{output}");
     assert!(output.contains("daemon.shutdown_requested"));
     // The watchdog was armed, and the normal stop came first: only the
