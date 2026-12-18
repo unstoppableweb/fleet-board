@@ -1013,7 +1013,8 @@ Every board UI response except the fixed report shell carries
   before it. The attachment preview reads in both readings, complete and
   capped, because the daemon does not scan attachment contents. The only extra hiding is the pending table: its load fails
   after 10 seconds or on an error (`TABLE_LOAD_TIMEOUT_MS`), and a failed
-  load keeps that text hidden until a page reload. The spec
+  load keeps that text hidden until a report retry or page reload loads
+  the table. The spec
   also covers these cases: a mark run counts the gaps next to it, the
   Markdown reading finds an underscore before a hard break, a Markdown
   field's editor projects in the Markdown reading, a try reads the first

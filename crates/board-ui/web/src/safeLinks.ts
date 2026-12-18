@@ -284,10 +284,9 @@ const [tableVersion, setTableVersion] = createSignal(0);
 export const TABLE_LOAD_TIMEOUT_MS = 10_000;
 
 /**
- * Loads the named references, once. The tests and the editors' projection
+ * Loads the named references. The tests and the editors' projection
  * wait on it. An error, or no table after `TABLE_LOAD_TIMEOUT_MS`, fails the
- * load: the text it would read stays hidden until a page reload loads it (a
- * table that arrives late is not used).
+ * load: the text it would read stays hidden until a successful load.
  */
 export function loadTokenTable(): Promise<void> {
   if (table === null) {
@@ -314,6 +313,7 @@ export function loadTokenTable(): Promise<void> {
       },
       (error: unknown) => {
         tableState = "failed";
+        table = null;
         throw error;
       },
     );
@@ -379,7 +379,7 @@ function referenceAt(s: string, at: number): [string, number, boolean] | null {
     if (/^[0-9]/.test(name)) return null;
     if ((name === "amp" || name === "AMP") && semicolon) return ["&", len + 1, true];
     if (!semicolon && (name.startsWith("amp") || name.startsWith("AMP"))) return ["&", 3, true];
-    loadTokenTable().catch(() => undefined);
+    if (tableState === "idle") loadTokenTable().catch(() => undefined);
     return [PENDING, len + (semicolon ? 1 : 0), false];
   }
   const value = semicolon ? named.get(name) : undefined;
