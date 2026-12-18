@@ -12933,6 +12933,57 @@ async fn v37_upgrade_adds_comment_edits_preserving_data_and_store_id() -> TestRe
     Ok(())
 }
 
+fn seed_attachment_copies(path: &std::path::Path, file: &str) -> TestResult {
+    let db = Connection::open(path)?;
+    let full = format!("private-folder/{file}");
+    assert_eq!(
+        db.execute(
+            "UPDATE events SET data=json_set(data,'$.attachment.name',?1,'$.attachment.path',?2) \
+         WHERE kind='attachment_added' AND json_extract(data,'$.attachment.id')=\
+         (SELECT json_extract(result,'$.id') FROM idempotency WHERE key='secret-upload')",
+            [file, &full],
+        )?,
+        1
+    );
+    assert_eq!(
+        db.execute(
+            "UPDATE idempotency SET result=json_set(result,'$.name',?1,'$.path',?2) \
+         WHERE key='secret-upload'",
+            [file, &full],
+        )?,
+        1
+    );
+    Ok(())
+}
+
+fn assert_attachment_copies_redacted(path: &std::path::Path) -> TestResult {
+    let db = Connection::open(path)?;
+    let (event, ledger): (String, String) = db.query_row(
+        "SELECT json_extract(data,'$.attachment'),result FROM events JOIN idempotency \
+         ON json_extract(data,'$.attachment.id')=json_extract(result,'$.id') \
+         WHERE kind='attachment_added' AND key='secret-upload'",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let copies = [
+        serde_json::from_str::<serde_json::Value>(&event)?,
+        serde_json::from_str(&ledger)?,
+    ];
+    assert_eq!(
+        copies.each_ref().map(|value| value.get("path").is_some()),
+        [false, false],
+        "delete must remove path from both event and upload ledger"
+    );
+    for copy in copies {
+        assert_eq!(copy["name"], "deleted-attachment");
+        let decoded: board_core::Attachment = serde_json::from_value(copy)?;
+        let mut placeholder = decoded.clone();
+        placeholder.redact_file_metadata();
+        assert_eq!(decoded, placeholder);
+    }
+    Ok(())
+}
+
 /// Security boundary: after a delete, a token-shaped secret that
 /// was edited, mentioned, reacted to, notified and written with a key is in
 /// no table of the database file, and in no byte of the file.
@@ -13080,7 +13131,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
             item: item.id,
             comment: Some(comment.id),
             blob: fixture_blob_digest("lvp08-secret-blob", 4)?,
-            name: board_core::AttachmentName::sanitize(FILE_NAME),
+            name: board_core::AttachmentName::sanitize(&format!("private-folder/{FILE_NAME}")),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
             total_quota_bytes: u64::MAX,
@@ -13088,6 +13139,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         })
     };
     store.add_attachment(&upload_ctx, upload()?).await?;
+    seed_attachment_copies(&path, FILE_NAME)?;
     let keyed_edit = WriteCtx {
         idempotency: Some(Idempotency {
             key: board_core::IdempotencyKey::parse("secret-edit")?,
@@ -13244,7 +13296,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         )
         .await?;
     let later = 3 * 3_600_000;
-    store
+    let removed = store
         .delete_comment(
             &WriteCtx {
                 now: Timestamp(later),
@@ -13253,6 +13305,10 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
             comment.id,
         )
         .await?;
+    assert_attachment_copies_redacted(&path)?;
+    let placeholder = serde_json::json!(&removed.value.removed_attachments[0]);
+    assert_eq!(placeholder["name"], "deleted-attachment");
+    assert!(placeholder.get("path").is_none());
     store
         .delete_comment(
             &WriteCtx {
@@ -13752,7 +13808,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             item,
             comment,
             blob: fixture_blob_digest(label, 4)?,
-            name: board_core::AttachmentName::sanitize(FILE_NAME),
+            name: board_core::AttachmentName::sanitize(&format!("private-folder/{FILE_NAME}")),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
             total_quota_bytes: u64::MAX,
@@ -13765,6 +13821,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             attachment(item.id, Some(comment.id), "item112-exclusive-blob")?,
         )
         .await?;
+    seed_attachment_copies(&path, FILE_NAME)?;
     store
         .add_attachment(&author, attachment(item.id, None, "item112-shared-blob")?)
         .await?;
@@ -13897,6 +13954,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         )
         .await?;
     assert_eq!(deleted.value, 1);
+    assert_attachment_copies_redacted(&path)?;
     // D5: the exclusive file waits for erasure, owned by this delete; the
     // shared file stays.
     assert_eq!(
