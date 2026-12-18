@@ -45,6 +45,7 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
     font: `<html><style>@font-face{font-family:sample;src:url(data:font/woff2;base64,d09GMg==)}</style>`,
     audio: `<html><audio src="data:audio/wav;base64,UklGRg=="></audio>`,
     video: `<html><video><source src="data:video/mp4;base64,YWJj"></video>`,
+    refresh: `<!doctype html><meta http-equiv="refresh" content="0;url=/notes'">`,
   };
   for (const [name, body] of Object.entries({
     ...sourceOnly,

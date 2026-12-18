@@ -59,8 +59,10 @@ function project(html) {
       if (/^(ping|archive|attributionsrc)$/i.test(name)) value.split(/[\t\n\f\r ]+/).forEach(part => destination(part));
       if (/^(srcset|imagesrcset)$/i.test(name)) sourceOnly = true;
       if (name === "content" && tag === "meta" && /^refresh$/i.test(node.getAttribute("http-equiv"))) {
-        const target = /^\s*\d+\s*[;,]\s*url\s*=\s*(["']?)([^"']+)\1\s*$/i.exec(value);
-        if (target) destination(target[2]);
+        const at = value.search(/[;,]/);
+        let url = value.slice(at + 1).trim().replace(/^url\s*=/i, "").trim();
+        if (/^["']/.test(url) && url.endsWith(url[0])) url = url.slice(1, -1);
+        if (at > 0 && /^\d+$/.test(value.slice(0, at).trim()) && url && !/["']/.test(url)) destination(url);
         else sourceOnly = true;
       }
     }
