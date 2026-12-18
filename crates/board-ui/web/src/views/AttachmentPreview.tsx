@@ -37,6 +37,26 @@ type Loaded =
   | { state: "image"; url: string }
   | { state: "text"; text: string; whole: boolean };
 
+async function readHead(response: Response): Promise<Blob> {
+  if (response.body === null) return response.blob();
+  const maxBytes = TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let read = 0;
+  try {
+    while (read < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const part = value.byteLength > maxBytes - read ? value.subarray(0, maxBytes - read) : value;
+      parts.push(part);
+      read += part.byteLength;
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+  return new Blob(parts as BlobPart[], { type: response.headers.get("Content-Type") ?? "" });
+}
+
 /** One attachment's bytes, read for its kind; a new attachment (or "Show all") reads again. */
 function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, whole: boolean, done: (loaded: Loaded) => void): () => void {
   const abort = new AbortController();
@@ -44,8 +64,8 @@ function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, wh
   let alive = true;
   if (kind === "none") done({ state: "failed", why: "none" });
   else {
-    const cap = kind === "image" || whole ? undefined : TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
-    env.controller.downloadAttachment(attachment.id, abort.signal, cap).then(
+    const read = kind === "image" || whole ? undefined : readHead;
+    env.controller.downloadAttachment(attachment.id, abort.signal, read).then(
       async (blob) => {
         if (!alive) return;
         // The stored type chose the kind; the response must agree (never SVG or HTML).

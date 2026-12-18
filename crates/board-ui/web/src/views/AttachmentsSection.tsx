@@ -19,7 +19,7 @@ import { CloseIcon } from "../ui/icons";
 import { attachmentName } from "./attachmentName";
 import { lazyPanel } from "./lazy";
 
-const AttachmentTree = lazyPanel(() => import("./AttachmentTree.jsx").then(module => module.default), "the attachment list");
+const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
 
 /** One attachment in the section: name (download), size, type, uploader, time; preview and remove. */
 function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen: () => boolean; removing: Accessor<string | null>; remove: (a: Attachment) => void }): JSX.Element {

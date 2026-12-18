@@ -3,7 +3,7 @@
 // offers. Events come from the board view's stream (`applyEvent`).
 // Framework-agnostic and unit-tested.
 import { type AgentRef, type Attachment, type AttachmentWritten, type BoardId, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
-import { errorCode, errorReason } from "../api/client";
+import { errorCode, errorReason, type AttachmentReader } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
 import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
@@ -29,8 +29,7 @@ const RECOVERY_MAX_MS = 30_000;
 /** The upload and download routes (`ApiClient`); only given when the daemon has the `attachments` feature. */
 export interface AttachmentTransport {
   upload(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten>;
-  /** The bytes, or at most the first `maxBytes` of them (the rest is never read). */
-  download(id: string, signal?: AbortSignal, maxBytes?: number): Promise<Blob>;
+  download(id: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob>;
 }
 
 /** A file to upload: a `File` (its name) or a Blob with one. */
@@ -922,11 +921,11 @@ export class ItemController {
   }
 
   /** An attachment's bytes (bearer header; the caller makes and revokes the object URL). */
-  downloadAttachment(attachment: string, signal?: AbortSignal, maxBytes?: number): Promise<Blob> {
+  downloadAttachment(attachment: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob> {
     if (this.transport === undefined || this.disposed) return Promise.reject(new Error("the item panel is closed"));
     // Closing the panel aborts it too.
     const both = signal === undefined ? this.abort.signal : typeof AbortSignal.any === "function" ? AbortSignal.any([signal, this.abort.signal]) : signal;
-    return this.transport.download(attachment, both, maxBytes);
+    return this.transport.download(attachment, both, read);
   }
 
   /**
