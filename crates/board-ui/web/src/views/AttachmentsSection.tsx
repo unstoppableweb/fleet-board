@@ -26,9 +26,9 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
     return canRemoveAttachment(a, p.env.self, p.env.controller.store.card?.owner?.id, p.env.admin());
   };
   return (
-    <li class="attachment" data-testid="attachment" data-id={a.id} data-name={redactText(a.name)} data-type={a.content_type} data-comment={a.comment_id}>
+    <li class="attachment" data-testid="attachment" data-id={a.id} data-name={redactText(a.name)} data-type={redactText(a.content_type)} data-comment={a.comment_id}>
       <div class="attachment-line">
-        <button type="button" class="link-button attachment-name" data-testid="attachment-open" title={redactText(`Open ${a.name}`)} onClick={() => p.env.preview(a, "all")}>
+        <button type="button" class="link-button attachment-name" data-testid="attachment-open" title={redactText(`Open ${a.name}`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
           {redactText(a.name)}
         </button>
         <span class="attachment-size" data-testid="attachment-size">
@@ -52,7 +52,7 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
         </Show>
       </div>
       <div class="attachment-meta muted">
-        <span class="attachment-type">{a.content_type}</span>
+        <span class="attachment-type">{redactText(a.content_type)}</span>
         <span>{redactText(`@${a.uploader.name}`)}</span>
         <Show when={a.comment_id !== undefined}>
           <span>on a comment</span>

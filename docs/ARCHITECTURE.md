@@ -1578,6 +1578,10 @@ The manifest is how clients gate optional behaviour, as in fleet-rs:
   `task.keys`, `task.parent`, `events.sse`, `presence`) marks a change in what an
   existing method or event *does*, where a missing field cannot be told
   apart from an older daemon;
+- a daemon lists only the methods and features its store serves: it leaves
+  out `Store::gaps()` (section 6) from `methods` and `features`, and a gated method
+  answers `unsupported` with `details.reason` `store_unsupported`. For a
+  store without attachments it also leaves out the three attachment limits;
 - `events` lists the event kinds this daemon may send;
 - `conflict_reasons` and `topics` (optional, added in orchestrator-gaps
   phase 04) list the `conflict` reasons and inbox notification topics this
@@ -1632,7 +1636,9 @@ unauthenticated local-administrator Unix socket.
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
   `conflict` 409, `snapshot_required` 410, `rate_limited` 429 (retryable;
-  `send_message` beyond its per-sender limits), `unsupported` 501,
+  `send_message` beyond its per-sender limits), `unsupported` 501 (also an
+  operation the store never serves: `details.reason` is `store_unsupported`
+  and `retryable` is false),
   `unavailable` 503, `timeout` 504 (the client gave up waiting; the request
   outcome is unknown), `internal` 500. The one exception to the mapping is
   413 for an upload over the file cap, which keeps the code
@@ -2324,7 +2330,8 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   data)` for the kinds the client knows. An unknown kind is skipped and its
   cursor still advances.
 - Snapshot (golden) tests pin the JSON of every request, response and event;
-  a change to a golden file is a protocol change and is reviewed as one.
+  a change to a golden file is a protocol change and is reviewed as one. The
+  error entries include `unsupported_store_unsupported`.
 
 ## 5. Events
 
@@ -3841,6 +3848,24 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. The cascade must remove hidden favorites without
 notifying their owners.
+
+`StoreError::Unsupported(&'static str)` is the answer of a store that never
+serves an operation: the daemon maps it to `unsupported` with
+`details.reason` `store_unsupported`. A permanent gap is `Unsupported`; a
+transient failure (writer closed, database locked, blob I/O, a dropped
+connection) is `Unavailable`. The trait defaults of the operations a backend
+may leave out return `Unsupported`. An `Unsupported` answer means the store
+changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
+runs inside the write transaction before the commit and rolls back.
+
+`Store::gaps()` returns a `StoreGaps { methods, features }` of wire names the
+store never serves (the default is none, and SQLite has none). The daemon reads
+it at start and leaves those names out of the manifest. `dispatch` answers a gated
+method with `unsupported` before any authorization, write scope or store call.
+The daemon does not start the delivery worker for a store whose gaps list
+`inbox.delivery`. The PostgreSQL store builds its lists from one table in
+`store/gaps.rs`, and a unit test ties the table to its stubs and to the
+protocol names.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per
@@ -6102,7 +6127,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 323,131 B (about 315.6 KB)
+  and the total JS and CSS stays at or below 326,356 B (about 318.7 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

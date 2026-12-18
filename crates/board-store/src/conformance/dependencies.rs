@@ -2481,7 +2481,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
             events.iter().any(|event| has_counts(&event.body)),
         )
     };
-    // A backend without member event scans reports the read as unavailable.
+    // A backend without member event scans reports the read as unsupported.
     scan.member = Some(member);
     let scanned = tokio::time::timeout(
         std::time::Duration::from_secs(12),
@@ -2490,7 +2490,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
     .await
     .map_err(|_| StoreError::Internal("member event scan timed out".into()))?;
     match scanned {
-        Err(StoreError::Unavailable(_)) => return Ok(()),
+        Err(StoreError::Unsupported(_)) => return Ok(()),
         scanned => {
             let (recount, _, counted) = counted_cards(&scanned?.events);
             assert!(

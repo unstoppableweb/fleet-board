@@ -1,71 +1,169 @@
-/* ---- The attachment preview (AttachmentPreview.tsx) ----
-   A lightbox over the item panel, on the roles and scales (DESIGN.md). */
-.preview-scrim {
-  position: fixed;
-  inset: 0;
-  background: var(--overlay-scrim);
-  z-index: var(--z-index-modal);
+.item-panel[data-split] {
+  --preview-size: 0px;
+}
+
+.item-panel[data-split="wide"] {
+  flex-direction: row;
+}
+
+.item-panel[data-split] > .item-content,
+.preview {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  container-type: inline-size;
+  overflow: auto;
+}
+
+.item-panel[data-split] > .item-content {
+  flex: 1;
 }
 
 .preview {
-  position: fixed;
-  top: 50%;
-  left: 50%;
-  transform: translate(-50%, -50%);
-  width: min(960px, calc(100vw - 2 * var(--space-page)));
-  max-height: calc(100vh - 2 * var(--space-page));
-  display: flex;
-  flex-direction: column;
+  flex: 0 0 var(--preview-size);
   background: var(--bg-secondary);
   color: var(--fg-primary);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-surface-xl);
-  z-index: var(--z-index-modal);
+}
+
+.preview-divider {
+  display: grid;
+  place-items: center;
+  flex: 0 0 12px;
+  cursor: col-resize;
+  touch-action: none;
+  user-select: none;
+  background: linear-gradient(to right, transparent calc(50% - 1px), var(--line-primary) 50%, transparent calc(50% + 1px));
+}
+
+.preview-divider::before {
+  content: "";
+  width: 4px;
+  height: 36px;
+  border-radius: var(--radius-full);
+  background: var(--fg-quaternary);
+}
+
+.preview-divider:is(:hover, :focus-visible, :active)::before {
+  background: var(--line-focus);
+}
+
+[data-split="stack"] > .preview-divider {
+  background: linear-gradient(transparent calc(50% - 1px), var(--line-primary) 50%, transparent calc(50% + 1px));
+  cursor: row-resize;
+}
+
+[data-split="stack"] > .preview-divider::before {
+  width: 36px;
+  height: 4px;
 }
 
 .preview-head {
+  position: relative;
   display: flex;
-  align-items: flex-start;
-  gap: var(--space-item);
-  padding: var(--space-item) var(--space-group);
+  flex: none;
+  align-items: center;
+  min-height: 48px;
+  gap: var(--space-inline);
+  padding: 0 var(--space-inline);
+  border-bottom: 1px solid var(--line-primary);
 }
 
-.preview-heading {
+[data-split="stack"] .preview-head {
+  min-height: 40px;
+}
+
+.preview-tabs {
+  position: relative;
   flex: 1;
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  overflow-x: auto;
+  scrollbar-width: none;
+  overscroll-behavior-x: contain;
+  padding: var(--space-tight) 0;
+  --start: var(--fg-primary);
+  --end: var(--fg-primary);
+  mask-image: linear-gradient(to right, var(--start), var(--fg-primary) 14px, var(--fg-primary) calc(100% - 14px), var(--end));
+}
+
+.preview-tabs.before { --start: transparent; }
+.preview-tabs.after { --end: transparent; }
+
+.preview-tab {
+  display: flex;
+  align-items: center;
+  flex: none;
+  max-width: min(168px, calc(100% - 32px));
+  height: 32px;
+  border-radius: var(--radius-md);
+  color: var(--fg-secondary);
+}
+
+.preview-tab:hover {
+  background: var(--overlay-hover);
+}
+
+.preview-tab:has([aria-selected="true"]) {
+  background: var(--bg-selected);
+  color: var(--fg-primary);
+}
+
+.preview-tab [role="tab"] {
+  height: 100%;
   min-width: 0;
-}
-
-.preview-title {
-  margin: 0;
-  font-size: var(--text-s);
-  line-height: var(--text-s--line-height);
-  font-weight: var(--font-weight-medium);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.preview-meta {
-  margin: 0;
+  padding: 0 var(--space-tight) 0 var(--space-inline);
+  border: 0;
+  background: none;
+  color: inherit;
+  font-family: var(--font-sans);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
-  color: var(--fg-tertiary);
-  overflow-wrap: anywhere;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
 }
 
 .preview-actions {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
   align-items: center;
+  justify-content: flex-end;
   gap: var(--space-tight);
 }
 
+.preview-info,
+body:has(.preview) .ui-tooltip {
+  overflow-wrap: anywhere;
+}
+
 .preview-status {
-  margin: 0;
-  padding: var(--space-tight) var(--space-group) 0;
+  position: absolute;
+  top: 100%;
+  right: var(--space-inline);
+  z-index: var(--z-index-raised);
+  background: var(--bg-popover);
+  box-shadow: var(--shadow-surface-md);
+  border-radius: var(--radius-md);
+  padding: var(--space-tight) var(--space-inline);
   font-size: var(--text-xs);
   color: var(--fg-secondary);
+  pointer-events: none;
+}
+
+@container (width < 490px) {
+  .preview-head {
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: 0;
+    padding-bottom: var(--space-tight);
+  }
+
+  .preview-tabs {
+    flex-basis: 100%;
+  }
 }
 
 .preview-body {
@@ -75,6 +173,8 @@
   padding: var(--space-group);
 }
 
+.preview-divider:focus-visible,
+.preview-tab [role="tab"]:focus-visible,
 .preview-body:focus-visible {
   outline: 2px solid var(--line-focus);
   outline-offset: -2px;
@@ -114,12 +214,6 @@
   cursor: zoom-out;
 }
 
-/* An image preview takes the full height, so Fit can size the image to
-   the body whatever the header's height; full size scrolls. */
-.preview[data-kind="image"] {
-  height: calc(100vh - 2 * var(--space-page));
-}
-
 .preview-image[data-zoom="fit"] {
   height: 100%;
   display: flex;
@@ -150,31 +244,8 @@
   right: var(--space-tight);
 }
 
-@media (max-width: 600px) {
-  .preview[data-kind="image"] {
-    height: 100vh;
-  }
-
-  /* Narrow: the title and its line get the full width; the actions wrap below. */
-  .preview-head {
-    flex-wrap: wrap;
-  }
-
-  .preview-heading {
-    flex-basis: 100%;
-  }
-
-  .preview-actions {
-    justify-content: flex-start;
-  }
-
-  .preview {
-    top: 0;
-    left: 0;
-    transform: none;
-    width: 100vw;
-    max-height: 100vh;
-    height: 100vh;
-    border-radius: 0;
+@media (max-height: 520px) {
+  [data-split="stack"] :is(.item-body, .preview-body) {
+    min-height: 120px;
   }
 }

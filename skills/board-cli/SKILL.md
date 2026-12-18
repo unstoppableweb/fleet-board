@@ -627,6 +627,7 @@ board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" -
 - `tsk_…` and `prj_…` identify items; `brd_…` identifies a board. Other item refs are `web#42`, `web/phase-6/client` and `'#42'` against `-b web`.
 - Owner, subscriber, project and label filters run on the daemon. `--mine` means the authenticated agent is the owner; `--subscribed` means that agent subscribes to the item.
 - Leaving a local board or losing a hosted grant retains ownership. Local reads require registration but not membership. Hosted read scoping limits the board list and requires membership to read boards, items and comments by reference. A missing target and an ungranted target can both return `not_found` on hosted reads and item writes.
+- `unsupported` with `details.reason: "store_unsupported"` (exit 1, `retryable: false`) means the daemon's store never serves that operation (the PostgreSQL store does not serve some). Do not retry it. `unavailable` with `retryable: true` is a transient store failure.
 - The daemon is local. `board web --as <human>` prints a credential-bearing link for a registered human; handle it privately and let the human open it.
 
 See [commands](references/commands.md) for the complete command surface, [harness setup](references/harnesses.md) for push delivery and per-harness hook recipes, and [JSON](references/json.md) for result shapes and exit codes, and the [filter language](references/filters.md) for filters (check one with `board filter parse`).

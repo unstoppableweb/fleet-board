@@ -677,6 +677,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "code": "unsupported",
       "message": "unsupported",
       "retryable": false
+    },
+    "unsupported_store_unsupported": {
+      "code": "unsupported",
+      "details": {
+        "reason": "store_unsupported"
+      },
+      "message": "wiki pages is not supported by this store",
+      "retryable": false
     }
   },
   "events": {

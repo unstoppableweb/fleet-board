@@ -4012,6 +4012,10 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         round_trip(&ApiError::malformed_request(Some("name"))),
     );
     error_values.insert(
+        "unsupported_store_unsupported".to_owned(),
+        round_trip(&ApiError::store_unsupported("wiki pages")),
+    );
+    error_values.insert(
         "unavailable_query_budget".to_owned(),
         round_trip(&ApiError::query_budget(
             "the query used all of its time budget (500 ms); narrow the filter or the scope",

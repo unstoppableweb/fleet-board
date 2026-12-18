@@ -74,9 +74,8 @@ board list (matched by name and slug) followed by the Unified view once
 the other providers settle. An exact board slug pins first if the highlight
 is still on the first row, and Enter opens the highlighted row now. Enter opens the item: in the unified
 view, an item from a board the view didn't load (one created since) opens
-on its own board. It doesn't open
-over a modal dialog (an attachment preview, a confirmation), so Esc stays
-that dialog's. a later command-palette change
+on its own board. Quick open works beside an attachment preview. It doesn't
+open over a modal dialog, so Esc stays that dialog's. A later command-palette change
 adds providers of commands with their shortcuts, which run the same actions
 as the buttons and menus; every command stays reachable from a visible
 control. **Find PR** stays in the top bar.
