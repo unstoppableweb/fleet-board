@@ -7,6 +7,7 @@ import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
 import { ChevronDownIcon } from "../ui/icons";
 import { allBoards } from "./allBoards";
+import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
 import { SettingsMenu } from "./NavAccount";
 import { navWidth, WIDTH_KEY } from "./navWidth";
@@ -18,73 +19,27 @@ const SECTIONS = "board.nav.sections.v1";
 type ResizeProps = { width: number; resize: (width: number) => void };
 
 function ResizeHandle(props: ResizeProps): JSX.Element {
-  let handle!: HTMLDivElement;
-  let drag: { id: number; start: number; offset: number } | undefined;
-  let frame = 0;
   const [viewport, setViewport] = createSignal(window.innerWidth);
   const clamp = (value: number) => navWidth(value, viewport());
-  const size = () => clamp(props.width);
-  const release = (): void => {
-    cancelAnimationFrame(frame);
-    if (!drag) return;
-    const { id, start } = drag;
-    drag = undefined;
-    props.resize(start);
-    if (handle.hasPointerCapture(id)) handle.releasePointerCapture(id);
+  let preferred = props.width;
+  const restore = () => props.resize(preferred);
+  const setup = (_host: HTMLElement, cancel: () => void): void => {
+    const measure = () => {
+      cancel();
+      setViewport(window.innerWidth);
+    };
+    window.addEventListener("resize", measure);
+    onCleanup(() => window.removeEventListener("resize", measure));
   };
-  const measure = (): void => {
-    release();
-    setViewport(window.innerWidth);
-  };
-  window.addEventListener("resize", measure);
-  onCleanup(() => {
-    release();
-    window.removeEventListener("resize", measure);
-  });
-  const save = (next: number): void => {
-    release();
-    const widthPx = clamp(next);
-    props.resize(widthPx);
-    writePreference(WIDTH_KEY, { widthPx });
-  };
+  onCleanup(restore);
   return (
-    <div ref={handle} class="nav-resize" tabIndex={0} role="separator" aria-label="Navigation width"
-      aria-description="Drag or use arrow keys. Home and End set the limits. Enter or double-click resets."
-      aria-controls="left-nav" aria-orientation="vertical" aria-valuenow={size()}
-      aria-valuemin={200} aria-valuemax={clamp(360)} aria-valuetext={`${size()} pixels`}
-      onDblClick={() => save(240)}
-      onKeyDown={(event) => {
-        if (event.altKey || event.metaKey || event.ctrlKey || event.isComposing) return;
-        const step = event.shiftKey ? 32 : 8;
-        if (event.key === "Escape" && drag) release();
-        else if (drag) return;
-        else if (event.key === "ArrowLeft") save(size() - step);
-        else if (event.key === "ArrowRight") save(size() + step);
-        else if (event.key === "Home") save(200);
-        else if (event.key === "End") save(360);
-        else if (event.key === "Enter") save(240);
-        else return;
-        event.preventDefault();
-        event.stopPropagation();
-      }}
-      onPointerDown={(event) => {
-        if (!event.isPrimary || event.button !== 0 || drag) return;
-        handle.focus();
-        handle.setPointerCapture(event.pointerId);
-        drag = { id: event.pointerId, start: props.width, offset: size() - event.clientX };
-      }}
-      onPointerMove={(event) => {
-        if (drag?.id !== event.pointerId) return;
-        const next = clamp(event.clientX + drag.offset);
-        cancelAnimationFrame(frame);
-        frame = requestAnimationFrame(() => props.resize(next));
-      }}
-      onPointerUp={(event) => {
-        if (drag?.id === event.pointerId) save(event.clientX + drag.offset);
-      }}
-      onPointerCancel={(event) => { if (drag?.id === event.pointerId) release(); }}
-      onLostPointerCapture={(event) => { if (drag?.id === event.pointerId) release(); }}
-    />
+    <Divider class="nav-resize" label="Navigation width" controls="left-nav" leading vertical
+      min={200} max={clamp(360)} size={clamp(props.width)} setup={setup} restore={restore}
+      resize={(value) => props.resize(clamp(value))} commit={(value = 240) => {
+        preferred = clamp(value);
+        restore();
+        writePreference(WIDTH_KEY, { widthPx: preferred });
+      }} />
   );
 }
 
