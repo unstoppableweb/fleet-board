@@ -1055,6 +1055,11 @@ impl Board {
         manifest
             .features
             .retain(|name| !self.gaps.features.contains(&name.as_str()));
+        if !manifest.has_feature(feature::ATTACHMENTS) {
+            manifest
+                .features
+                .retain(|name| name != feature::ATTACHMENT_PATHS);
+        }
         if self.gaps.features.contains(&feature::ATTACHMENTS)
             && let Some(limits) = &mut manifest.limits
         {

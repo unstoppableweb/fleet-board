@@ -33,14 +33,6 @@ export function isPreviewable(attachment: Pick<Attachment, "content_type">): boo
   return previewKind(attachment.content_type) === "image";
 }
 
-/** The previous or next attachment in a group (a comment's, or the item's own), wrapping around; null alone. */
-export function stepAttachment<T extends { id: string }>(group: readonly T[], id: string, delta: 1 | -1): T | null {
-  if (group.length < 2) return null;
-  const at = group.findIndex((a) => a.id === id);
-  if (at < 0) return null;
-  return group[(at + delta + group.length) % group.length] ?? null;
-}
-
 /** The largest pretty-printed JSON the preview builds; past it, the file shows as it is. */
 export const PRETTY_JSON_MAX = 1024 * 1024;
 /** The deepest nesting the preview pretty-prints. */
@@ -155,4 +147,12 @@ export function prettyJson(text: string, whole: boolean): string {
     return text;
   }
   return prettyBounded(value) ?? text;
+}
+
+/** The previous or next attachment in a group (a comment's, or the item's own), wrapping around; null alone. */
+export function stepAttachment<T extends { id: string }>(group: readonly T[], id: string, delta: 1 | -1): T | null {
+  if (group.length < 2) return null;
+  const at = group.findIndex((a) => a.id === id);
+  if (at < 0) return null;
+  return group[(at + delta + group.length) % group.length] ?? null;
 }

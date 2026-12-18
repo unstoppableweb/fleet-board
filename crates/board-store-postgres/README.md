@@ -2,9 +2,10 @@
 
 This crate migrates and validates the PostgreSQL workspace schema for the
 store, and stages the first part of the PostgreSQL `Store`. `boardd` uses it
-for `boardd migrate` only (see [`docs/postgres.md`](../../docs/postgres.md));
-the daemon does not start on it, and it is not ready for production use: the
-store wiring follow-up is open. It requires
+for `boardd migrate` and for `boardd --store postgres` (see
+[`docs/postgres.md`](../../docs/postgres.md)). It is for internal use
+only, and not ready for production use: lock-loss shutdown is not built
+yet. It requires
 PostgreSQL 17 and a UTF8 database. Version 9 matches the ported tables of
 SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
@@ -88,9 +89,10 @@ logging settings and sets `log_parameter_max_length_on_error` to zero in
 the transaction. On success, start only clients for the new schema version.
 The upgrade from schema 8 to 9 has no enforced writer fence: no released
 `boardd` serves PostgreSQL before this step. `boardd migrate` takes the
-per-schema advisory lock and exits 3 if another session holds it. The
-daemon does not take this lock. An open schema 8 writer can resume writes
-at commit. Do not use a rolling upgrade.
+per-schema advisory lock and exits 3 if another session has taken it.
+A daemon from schema 9 on takes this lock; a schema 8 writer never did.
+An open schema 8 writer can resume writes at commit. Do not use a
+rolling upgrade.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a

@@ -15,6 +15,52 @@ const NO_STORE: &str = "no-store";
 const NOT_FOUND_BODY: &[u8] = b"Not Found\n";
 const METHOD_NOT_ALLOWED_BODY: &[u8] = b"Method Not Allowed\n";
 
+pub(crate) fn attachment_viewer(method: &Method) -> Response {
+    const SHELL: &[u8] = include_bytes!("attachment-viewer.html");
+    const POLICY: &str = concat!(
+        "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; ",
+        "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ",
+        "connect-src 'none'; form-action 'none'; ",
+        "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'"
+    );
+    const PERMISSIONS: &str = concat!(
+        "camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), ",
+        "payment=(), usb=(), serial=(), hid=(), bluetooth=(), display-capture=(), ",
+        "fullscreen=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), ",
+        "midi=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), ",
+        "web-share=(), xr-spatial-tracking=()"
+    );
+    let (status, bytes) = if method == Method::GET || method == Method::HEAD {
+        (StatusCode::OK, SHELL)
+    } else {
+        (StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_ALLOWED_BODY)
+    };
+    let mut response = Response::new(if method == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(bytes)
+    });
+    *response.status_mut() = status;
+    let headers = response.headers_mut();
+    if status == StatusCode::METHOD_NOT_ALLOWED {
+        headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    }
+    for (name, value) in [
+        ("content-type", "text/html; charset=utf-8"),
+        ("cache-control", NO_STORE),
+        ("x-content-type-options", "nosniff"),
+        ("x-frame-options", "SAMEORIGIN"),
+        ("referrer-policy", "no-referrer"),
+        ("x-dns-prefetch-control", "off"),
+        ("content-security-policy", POLICY),
+        ("permissions-policy", PERMISSIONS),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    insert_content_length(headers, bytes.len());
+    response
+}
+
 pub(crate) fn response(method: &Method, path: &str, headers: &HeaderMap) -> Response {
     let is_head = method == Method::HEAD;
     if method != Method::GET && !is_head {

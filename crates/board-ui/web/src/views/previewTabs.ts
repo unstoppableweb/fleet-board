@@ -83,7 +83,8 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     const clicked = props.clicks.get(id);
     for (const queued of props.clicks.values()) if (!files.wasRemoved(queued.id)) add(queued);
     props.clicks.clear();
-    const move = clicked ? document.activeElement === props.opener() : !!document.activeElement?.closest(".preview");
+    const move = clicked ? document.activeElement === props.opener()
+      : active()?.id !== id && !!document.activeElement?.closest(".preview");
     const file = clicked ?? files.all.find(entry => entry.id === id);
     if (clicked && files.wasRemoved(id)) {
       const previous = tabs().at(-1);

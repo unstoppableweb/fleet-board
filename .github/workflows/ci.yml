@@ -193,10 +193,20 @@ jobs:
             echo "BOARD_TEST_POSTGRES_WRONG_CA_FILE=$dir/other-ca.pem"
           } >> "$GITHUB_ENV"
       - run: cargo test --locked -p board-store-postgres --features pg-tests --test it
-      # `boardd migrate` against the service container. The test is ignored in
-      # the `rust` job, which has no server; this job runs it.
+      # `boardd migrate` and `boardd --store postgres` against the
+      # service container. The tests are ignored in the `rust` job,
+      # which has no server; this job runs each ignored case by exact
+      # name and fails when a case did not run (a renamed case).
       - run: cargo build --locked -p boardd
-      - run: cargo test --locked -p boardd --test lifecycle -- --ignored boardd_migrate_creates_then_finds_the_schema_current
+      - name: Live boardd cases
+        run: |
+          for name in boardd_migrate_creates_then_finds_the_schema_current \
+              boardd_starts_on_postgres_and_one_boardd_serves_a_schema; do
+            cargo test --locked -p boardd --test lifecycle \
+              -- --ignored --exact "$name" | tee "$RUNNER_TEMP/case.log"
+            grep -q "^test $name ... ok" "$RUNNER_TEMP/case.log" \
+              || { echo "case $name did not run"; exit 1; }
+          done
       # The server log of the service: a runtime-role session logged a
       # marker (so runtime statements are logged) and the store sent
       # sentinel bind values (all with "7e7e7e7e7e7e"); only the marker may show.

@@ -597,6 +597,27 @@ fn attachment() -> Attachment {
     }
 }
 
+#[test]
+fn attachment_path_extends_a_flat_name_without_replacing_it() {
+    let mut file = attachment();
+    let mut wire = serde_json::to_value(&file).unwrap();
+    assert!(wire.get("path").is_none());
+    file.name = AttachmentName::sanitize("docs/protocol.pdf");
+    wire["path"] = serde_json::json!("docs/protocol.pdf");
+    assert_eq!(serde_json::to_value(&file).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<Attachment>(wire.clone()).unwrap(),
+        file
+    );
+    for path in ["docs/other.pdf", "protocol.pdf", "../protocol.pdf"] {
+        wire["path"] = serde_json::json!(path);
+        assert!(serde_json::from_value::<Attachment>(wire.clone()).is_err());
+    }
+    wire["path"] = serde_json::Value::Null;
+    wire["name"] = serde_json::json!("docs/protocol.pdf");
+    assert!(serde_json::from_value::<Attachment>(wire).is_err());
+}
+
 fn inbox_message() -> board_core::Message {
     board_core::Message {
         id: message_id(),
@@ -4189,6 +4210,10 @@ fn wire_contract_golden_snapshots_and_round_trips() {
 #[test]
 fn manifest_lists_exact_methods_events_and_features() {
     let manifest = Manifest::current();
+    assert!(
+        manifest.has_feature("attachment.paths"),
+        "manifest must advertise attachment.paths"
+    );
     assert_eq!(manifest.methods, METHOD_NAMES.map(str::to_owned));
     let mut expected_events: Vec<_> = EventKind::ALL
         .iter()
@@ -4245,6 +4270,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ACTIVITY_FILTERS,
         feature::ITEM_OWNER_GUARD,
         feature::ATTACHMENTS,
+        feature::ATTACHMENT_PATHS,
         feature::WIKI_WRITE,
         feature::WIKI_READ,
         feature::BOARD_ROLES,

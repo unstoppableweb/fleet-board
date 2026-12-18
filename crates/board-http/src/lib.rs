@@ -551,6 +551,8 @@ async fn guard(
         ))
     } else if let Some(moved) = ui_on_alias(&state.policy, &request, api || mcp) {
         moved
+    } else if request.uri().path() == "/attachment-viewer/v1" {
+        assets::attachment_viewer(request.method())
     } else {
         let attachment_download = request.method() == http::Method::GET
             && request
@@ -2261,7 +2263,7 @@ async fn download_attachment(
 
     let disposition = format!(
         "attachment; filename*=UTF-8''{}",
-        encode_rfc5987_filename(attachment.name.as_str())
+        encode_rfc5987_filename(attachment.name.download_name().as_str())
     );
     let membership = opening.map(|(_, opening)| {
         Arc::new(DownloadGrant {

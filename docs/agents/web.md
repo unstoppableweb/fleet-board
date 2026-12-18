@@ -159,7 +159,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 330,453 B** (about 322.7 KB) covers all JS and CSS in
+- **Total at most 333,066 B** (about 325.3 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -645,7 +645,7 @@ No component library, no CSS framework, no runtime dependency besides
 
 ## CSP and security constraints
 
-Every UI response carries
+Every board UI response except the fixed report shell carries
 `Content-Security-Policy: default-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'`,
 `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. Consequences:
 
@@ -1859,8 +1859,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   pretty-printed when the whole file parses and the result stays within
   1 MB and 64 levels (the printer counts its output as it builds it and
   stops at the cap, so a file built to expand shows as it is); `text/plain`, `text/csv`,
-  `text/x-log` as a text node in monospace; anything else (SVG and HTML
-  included) offers its download. Text keeps the first 256 KB, and reads
+  `text/x-log` as a text node in monospace. See the isolated report exception
+  below. Other types offer Download. Text keeps the first 256 KB, and reads
   1 KB more so a token across the cut is read whole: the text read is
   redacted in both readings, then its last 768 characters are withheld
   (the longest form the scanner accepts, percent-encoded with a break, is
@@ -1889,7 +1889,7 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   between, and a CRLF (in a link title, say) is never one (PR #127 re-check
   2). With no blank line before that point, nothing is shown; "Show all"
   renders it whole
-  (`readHead` in the lazy preview cancels the stream at the byte limit;
+  (`readHead` in the lazy preview cancels the stream once it has them;
   the browser may already hold one more network chunk, about 1 MB at most,
   but no more is read) and says so, with "Show all" up to 2 MB. Actions: View raw (markdown and JSON),
   Copy link, Download, Close all tabs. Hover, focus or press File information
@@ -1970,6 +1970,75 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   (`attachments` kind) is offered only with the feature.
 - **Card**: a paperclip count (`data-attachments`) when `attachment_count`
   is above 0.
+
+### Isolated HTML reports
+
+`views/report.ts` and `store/attachmentPreview.ts` load only with
+`AttachmentPreview.tsx`. Keep them out of the task and board entry. The
+preview passes its capped reader to `downloadAttachment`. The client
+authenticates the request and handles errors before it calls the reader.
+**Check for HTML** reads a generic binary
+attachment through the authenticated client, up to the declared size plus
+one byte. A plain text candidate uses its existing Blob. Check the MIME
+essence and exact length. Require UTF-8 without NUL, at most 262,144 bytes,
+and a leading HTML doctype or `html` tag. Never infer HTML from a name.
+If a plain text file fails the format or markup checks or the reference
+table is unavailable, use its normal redacted text preview, including
+the size limit and **Show all**. For a binary file, ask for a page
+reload if the table is unavailable.
+
+Wait for the entity table. Scan source with `redactShown`. The fixed shell
+in `crates/board-http/src/attachment-viewer.html` uses `DOMParser` to read
+a complete document with scripts off, as in the guest. For a quirks-mode
+document, require the same tree in standards mode. Check the original tree.
+Resolve destinations against the shell URL. Check the URL and its first
+percent decoding. Permit HTTP, HTTPS and fragments for navigation.
+In the board, check bounded text, attribute and URL groups separately
+and joined. Never insert the results into the board DOM.
+For images, accept literal base64 PNG, JPEG, GIF and WebP data URLs in
+markup and CSS. Apply `imageInfo` and `imageBudgetProblem` before display.
+Use checked Source and Download for embedded fonts, audio, video,
+unsupported image formats and unsupported CSS URL syntax.
+Show Source only after both checks pass. Otherwise use a fixed notice.
+The shell checks up to 262,144 nodes and 262,144 attributes. This allows
+large tables within the file limit. For unsupported markup or a depth
+greater than 128, show checked source instead of rendering. If a limit
+stops the checks, withhold Source. Offer Retry only for temporary failures.
+Keep Download original with a redacted name. Copy link uses the redacted
+board URL. Neither action reads the guest. Keep the Markdown renderer unchanged.
+
+The credential scan reads text in document order. Author CSS can reorder
+or join text in the rendered view, so the scan does not cover text that
+only appears after layout.
+The credential scan reads the text of the report and two default views of
+it (as loaded, and with disclosure content shown). Author CSS, combined
+disclosure states and the browser's own widgets can place text next to
+other text in ways the scan does not follow, so the scan does not cover
+text that only appears after such layout or state changes. The report
+shows only text its author wrote; the frame holds no token.
+The board cannot scan generated pixels or
+control native guest copies.
+
+Each render uses a fresh shell, random challenge and private channel. Send
+only the challenge with `*`. Bind the port to that shell and close it on
+failure, replacement or disposal. Author CSS works without scripts.
+Never change a live sandbox. The guest has no
+message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
+
+Report scripts do not run. The guest always has an empty sandbox attribute.
+Only the fixed shell has a script grant for the private channel. Chromium
+sent WebRTC UDP packets from the interactive test guest. Script support
+requires stronger isolation and a probe with zero UDP arrivals.
+Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
+`token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
+ICE traffic. Check the exact list of static CSP failures separately. Count
+responses, unknown failures and pending requests as possible egress.
+Reject all guest traffic. The local scratch probe serves a separate test
+page to measure interactive UDP.
+Also check DNS and speculative loads in a controlled
+network. A passing HTTP test alone does not prove zero packets.
+Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
+part of the UI budget. Do not change the first-load or task-open limits.
 
 ## Task relations
 

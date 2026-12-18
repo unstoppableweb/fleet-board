@@ -8434,6 +8434,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "activity.filters",
         "item.owner_guard",
         "attachments",
+        "attachment.paths",
         "wiki.write",
         "wiki.read",
         "delivery.recovery",
