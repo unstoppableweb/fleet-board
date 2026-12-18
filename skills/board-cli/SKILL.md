@@ -478,7 +478,7 @@ The manifest reports the active file cap, board quota and daemon-wide cap. Defau
 
 For a compound retry, pass one `--idempotency-key K`: the comment uses `K/c` and file uploads use `K/a1`, `K/a2`, and so on (including one-file `attach add`). A derived key longer than 128 characters becomes `h-` plus the SHA-256 hex digest of that child key. Rerun the same command with the same key; completed calls replay and remaining files continue. Without a key, no keys are sent.
 
-`attach add` uses the file's base name by default (`attachment` for stdin). Use `--name docs/notes.txt` to put one file in a folder. The daemon rewrites the name on upload. Read `attachment.name` for the full stored name, including folders.
+`attach add` uses the file's base name by default (`attachment` for stdin). Use `--name docs/notes.txt` to put one file in a folder. The daemon rewrites the name on upload. `attachment.name` is `notes.txt`. With `attachment.paths`, `attachment.path` gives the full name, `docs/notes.txt`. Without the feature or for a flat file, use `attachment.name` only.
 
 `attach list --json` returns a page. A one-file successful `attach add --json` returns `{attachment,cursor,replayed}`; a batch returns `{attachments,failed}`. Comment attachment output adds those two arrays to the comment result.
 

@@ -1445,7 +1445,8 @@ pub(crate) enum Attach {
         #[arg(long)]
         comment: Option<CommentId>,
         /// Override the base name for one file, e.g. docs/report.pdf.
-        /// The daemon sanitises each folder and the file name on upload.
+        /// The daemon rewrites the name on upload. With attachment.paths,
+        /// the result includes the folder path alongside the flat name.
         #[arg(long)]
         name: Option<String>,
         /// Declare the Content-Type (only valid with one file).
@@ -1464,7 +1465,7 @@ pub(crate) enum Attach {
     },
     /// Download one attachment.
     ///
-    /// Without -o, a terminal saves only the last name segment in the
+    /// Without -o, a terminal saves only the safe file name in the
     /// current directory. A leading dot becomes an underscore. Existing
     /// files are not overwritten. A pipe receives the bytes on stdout.
     Get {
