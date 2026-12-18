@@ -1211,7 +1211,13 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   segments with `/`, folding segments past the eighth into it with `_`.
   It cuts the last segment first at a UTF-8 boundary to fit 255 bytes,
   keeping the final extension when possible. An empty name becomes
-  `attachment`. SQLite stores the full result in the existing `name` column;
+  `attachment`. A cut or fold can form an agent token pattern (§9).
+  For each segment with a match, the daemon tries to replace the last
+  literal `_` with `-`. If there is no `_` or the result matches a token
+  pattern, the daemon replaces the entire segment with `attachment`.
+  It checks all segments, including the file name, and the full path.
+  If any match remains or the path exceeds 255 bytes, the daemon uses
+  `attachment` with no folder. SQLite stores the result in the `name` column;
   no migration is needed. Older flat names decode unchanged. The download
   header and the CLI's default terminal file name use only the sanitised
   last segment (`attachment` if nothing visible remains). The CLI replaces
@@ -5424,10 +5430,6 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
   digest with the old flat rewrite under the same actor, key and method.
   A live match returns the saved flat result and cursor without adding a
   path or writing a new row. A mismatch remains a conflict.
-- **Retry limit.** A keyed retry across the upgrade returns `token_in_text`
-  if the path ends in an agent token pattern at the 255-byte limit.
-  Run `board attach list <item>` to check the item's attachments.
-  The list includes the file from the original upload.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
@@ -7441,11 +7443,11 @@ default is a later step.
     meta is
     checked first, before any lookup: its idempotency key is stored with
     the result (field `meta.idempotency_key`; `on_behalf_of` is an agent
-    id). The HTTP upload checks the attachment name (as sent and as
-    sanitised), its `X-Board-Idempotency-Key` header (field
-    `idempotency_key`) and its declared `Content-Type` (field
-    `content_type`, stored when the bytes are text), before any store call
-    or byte written.
+    id). The HTTP upload refuses a token in the raw attachment name,
+    `X-Board-Idempotency-Key` (field `idempotency_key`) or the declared
+    `Content-Type` (field `content_type`, stored when the bytes are text).
+    The name rewrite checks and removes token patterns it creates (§4,
+    Attachments). Both checks precede any store call or byte written.
   - **The shape** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written
