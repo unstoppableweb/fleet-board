@@ -1,40 +1,22 @@
-import { createEffect, createSignal, Show, type JSX } from "solid-js";
+import { Show, type JSX } from "solid-js";
 import { askForDropMessage, setDropMessage } from "../settings";
-import { dismissOutside } from "../ui/dismiss";
+import { navigationMenu } from "../ui/dismiss";
 
 export function SettingsMenu(): JSX.Element {
-  const [open, setOpen] = createSignal(false);
-  let root: HTMLDivElement | undefined;
-  let toggle: HTMLButtonElement | undefined;
-  createEffect(() => {
-    if (!open()) return;
-    dismissOutside(root, () => setOpen(false));
-  });
+  const menu = navigationMenu();
   return (
-    <div
-      class="settings"
-      ref={root}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && open()) {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-          toggle?.focus();
-        }
-      }}
-    >
+    <div class="settings" ref={menu.ref} onKeyDown={menu.keydown}>
       <button
-        ref={toggle}
         type="button"
         class="tool"
         data-testid="settings-toggle"
-        aria-expanded={open()}
+        aria-expanded={menu.open()}
         aria-controls="settings-menu"
-        onClick={() => setOpen(!open())}
+        onClick={menu.toggle}
       >
         Preferences
       </button>
-      <Show when={open()}>
+      <Show when={menu.open()}>
         <div class="settings-menu" id="settings-menu" role="group" aria-label="Preferences" data-testid="settings-menu">
           <label class="setting">
             <input

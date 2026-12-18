@@ -842,7 +842,6 @@ export function BoardView(props: {
             <TopbarMore items={moreItems} onSelect={moreSelect} />
           </>
         }
-        waiting={props.waiting}
         inbox={props.inbox}
         connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
       />

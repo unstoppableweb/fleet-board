@@ -5,14 +5,14 @@
 // from the private inbox stream and on an open board's events that change a
 // wait (`store/waiting.ts`). Questions are agent-written: text, never HTML.
 // The item panel's "Waiting on" section is `WaitingSection.tsx`.
-import { createEffect, createSignal, onCleanup, Show, type JSX } from "solid-js";
+import { createSignal, onCleanup, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import { WAITING_FEATURE, type EventEnvelope, type Manifest } from "../api/types";
 import { waitingEntry, type Identity } from "../session";
 import { connectInbox, countText, WaitingFeed } from "../store/waiting";
 import { ago, type InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
-import { dismissOutside } from "../ui/dismiss";
+import { navigationMenu } from "../ui/dismiss";
 import { ChevronDownIcon, WaitingIcon } from "../ui/icons";
 import { Count } from "../ui/Marker";
 
@@ -86,9 +86,11 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
  * a dropdown with the list.
  */
 export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
   const [now, setNow] = createSignal(Date.now());
-  let root: HTMLDivElement | undefined;
+  const menu = navigationMenu(() => {
+    setNow(Date.now());
+    props.waiting.feed.panelOpened();
+  });
   const feed = (): WaitingFeed => {
     props.waiting.tick();
     return props.waiting.feed;
@@ -106,20 +108,8 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
       </Show>
     </>
   );
-  createEffect(() => {
-    if (!open()) return;
-    setNow(Date.now());
-    dismissOutside(root, () => setOpen(false));
-  });
   return (
-    <div class="settings waiting" ref={root} onKeyDown={(event) => {
-        if (event.key === "Escape" && open()) {
-          event.preventDefault();
-          event.stopPropagation();
-          setOpen(false);
-          root?.querySelector("button")?.focus();
-        }
-      }}>
+    <div class="settings waiting" ref={menu.ref} onKeyDown={menu.keydown}>
       <Show when={props.waiting.ordered}>
         <a class="tool waiting-link" href="#/waiting" aria-current={props.current ? "page" : undefined} data-testid="waiting-link" aria-label={name()} title={name()}>
           {label()}
@@ -130,37 +120,24 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
         class="tool waiting-toggle"
         data-testid="waiting-toggle"
         data-count={count()}
-        aria-expanded={open()}
+        aria-expanded={menu.open()}
         aria-controls="waiting-panel"
         aria-label={`Quick view: ${name()}`}
         title={`Quick view: ${name()}`}
-        onClick={() => {
-          const next = !open();
-          // Opening reads the list again, in case a notice never arrived.
-          if (next) props.waiting.feed.panelOpened();
-          setOpen(next);
-        }}
+        onClick={menu.toggle}
       >
         <Show when={!props.waiting.ordered}>{label()}</Show>
         <ChevronDownIcon />
       </button>
-      <Show when={open()}>
+      <Show when={menu.open()}>
         <div
           class="settings-menu waiting-menu"
           id="waiting-panel"
           role="dialog"
           aria-label="Waiting on me"
           data-testid="waiting-panel"
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.preventDefault();
-              e.stopPropagation();
-              setOpen(false);
-              root?.querySelector("button")?.focus();
-            }
-          }}
         >
-          <WaitingList waiting={props.waiting} now={now} close={() => setOpen(false)} />
+          <WaitingList waiting={props.waiting} now={now} close={menu.close} />
         </div>
       </Show>
     </div>

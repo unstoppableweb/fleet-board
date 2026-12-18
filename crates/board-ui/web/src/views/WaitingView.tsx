@@ -704,7 +704,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
 
   return (
     <div class="app waiting-app">
-      <Topbar client={props.client} identity={props.identity} title="Waiting on you" waiting={props.waiting} inbox={props.inbox} connection={connection()} />
+      <Topbar client={props.client} identity={props.identity} title="Waiting on you" inbox={props.inbox} connection={connection()} />
       <div class="waiting-view" data-testid="waiting-view" data-open={props.item() !== null ? "true" : undefined}>
         <section class="waiting-gutter" aria-label="Waiting on you">
           <div class="waiting-gutter-head">

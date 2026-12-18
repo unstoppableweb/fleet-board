@@ -1018,7 +1018,6 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         itemExit={itemExit}
         title={props.mine ? "My tasks" : "Unified"}
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
-        waiting={props.waiting}
         inbox={props.inbox}
         connection={conn()}
       />

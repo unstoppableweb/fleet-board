@@ -1,6 +1,6 @@
-import { createEffect, createSignal, Show, type JSX } from "solid-js";
+import { Show, type JSX } from "solid-js";
 import type { Rpc } from "../api/types";
-import { dismissOutside } from "../ui/dismiss";
+import { navigationMenu } from "../ui/dismiss";
 import { SearchIcon } from "../ui/icons";
 import { lazyPanel } from "./lazy";
 import type { FindState } from "./FindPrMenu";
@@ -13,40 +13,25 @@ export interface FindMemory {
 const FindPrMenu = lazyPanel(() => import("./FindPrMenu").then((m) => m.FindPrMenu), "Find PR");
 
 export function FindPr(props: { rpc: Rpc; onUnauthorized: () => void }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
   const memory: FindMemory = { query: "", state: { phase: "idle" } };
-  let root: HTMLDivElement | undefined;
-  createEffect(() => {
-    if (open()) dismissOutside(root, () => setOpen(false));
-  });
+  const menu = navigationMenu();
   return (
-    <div
-      class="settings find-pr"
-      ref={root}
-      onKeyDown={(e) => {
-        if (e.key === "Escape" && open()) {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-          root?.querySelector("button")?.focus();
-        }
-      }}
-    >
+    <div class="settings find-pr" ref={menu.ref} onKeyDown={menu.keydown}>
       <button
         type="button"
         class="tool"
         data-testid="find-pr-toggle"
         title="Find PR"
-        aria-expanded={open()}
+        aria-expanded={menu.open()}
         aria-controls="find-pr"
-        onClick={() => setOpen(!open())}
+        onClick={menu.toggle}
       >
         <span class="topbar-icon" aria-hidden="true">
           <SearchIcon />
         </span>
         <span class="topbar-label">Find PR</span>
       </button>
-      <Show when={open()}>
+      <Show when={menu.open()}>
         <div
           class="settings-menu find-pr-menu"
           id="find-pr"
@@ -54,7 +39,7 @@ export function FindPr(props: { rpc: Rpc; onUnauthorized: () => void }): JSX.Ele
           aria-label="Find tasks by pull request"
           data-testid="find-pr"
         >
-          <FindPrMenu rpc={props.rpc} onUnauthorized={props.onUnauthorized} close={() => setOpen(false)} memory={memory} />
+          <FindPrMenu rpc={props.rpc} onUnauthorized={props.onUnauthorized} close={menu.close} memory={memory} />
         </div>
       </Show>
     </div>

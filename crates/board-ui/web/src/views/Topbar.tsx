@@ -9,7 +9,6 @@ import type { Identity } from "../session";
 import { MoreIcon } from "../ui/icons";
 import type { MenuItem } from "../ui/Menu";
 import type { InboxUi } from "./Inbox";
-import type { WaitingUi } from "./Waiting";
 import { lazyPanel } from "./lazy";
 
 export const BoardActivityPanel = lazyPanel(() => import("./BoardActivity").then((m) => m.default), "activity");
@@ -23,7 +22,6 @@ export function Topbar(props: {
   titleTooltip?: string;
   afterTitle?: JSX.Element;
   actions?: JSX.Element;
-  waiting?: WaitingUi | null;
   inbox: InboxUi | null;
   connection?: ConnectionState;
   drawer?: [Accessor<Drawer>, Setter<Drawer>];
@@ -124,7 +122,7 @@ const loadMenu = (): Promise<MenuComponent> => {
 };
 
 /**
- * The ⋯ menu button (shown below 1100 px). P1b's `Menu` (a synchronous
+ * The ⋯ menu button. P1b's `Menu` (a synchronous
  * source) loads on the first open: Enter, Space or Down opens on the first
  * row, Up on the last, a click with the list focused; Esc or a pick gives
  * focus back here.

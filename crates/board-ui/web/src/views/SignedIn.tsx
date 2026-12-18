@@ -1,9 +1,9 @@
-import { createEffect, createSignal, Show, type JSX } from "solid-js";
+import { Show, type JSX } from "solid-js";
 import type { Agent } from "../api/types";
 import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
 import { lazyPanel } from "./lazy";
-import { dismissOutside } from "../ui/dismiss";
+import { navigationMenu } from "../ui/dismiss";
 
 /** How to sign in (`SignInHelp.tsx`), loaded the first time the chip opens. */
 const SignInHelp = lazyPanel(() => import("./SignInHelp").then((m) => m.default), "how to sign in");
@@ -61,40 +61,21 @@ export function SignedIn(props: { agent: Agent | null; identity: Identity; activ
 
 /** The "Not signed in" chip and its dropdown. */
 function NotSignedIn(): JSX.Element {
-  const [open, setOpen] = createSignal(false);
-  let root: HTMLDivElement | undefined;
-  let chip: HTMLButtonElement | undefined;
-  createEffect(() => {
-    if (!open()) return;
-    dismissOutside(root, () => setOpen(false));
-  });
+  const menu = navigationMenu();
   return (
-    <div
-      class="settings"
-      ref={root}
-      onKeyDown={(e) => {
-        // From the chip or inside the help: Esc closes it and focus goes back to the chip.
-        if (e.key === "Escape" && open()) {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-          chip?.focus();
-        }
-      }}
-    >
+    <div class="settings" ref={menu.ref} onKeyDown={menu.keydown}>
       <button
-        ref={chip}
         type="button"
         class="signed-out"
         data-testid="signed-out"
         data-state="signed-out"
-        aria-expanded={open()}
+        aria-expanded={menu.open()}
         aria-controls="sign-in-panel"
-        onClick={() => setOpen(!open())}
+        onClick={menu.toggle}
       >
         Not signed in
       </button>
-      <Show when={open()}>
+      <Show when={menu.open()}>
         <div
           class="settings-menu sign-in-menu"
           id="sign-in-panel"

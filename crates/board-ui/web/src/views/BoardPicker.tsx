@@ -5,11 +5,10 @@ import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
-import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { Topbar } from "./Topbar";
 
-export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; waiting?: WaitingUi | null; onUnauthorized: () => void }): JSX.Element {
+export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; onUnauthorized: () => void }): JSX.Element {
   const [boards] = createResource(async () => {
     try {
       return await allBoards(props.client);
@@ -24,7 +23,6 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
         client={props.client}
         identity={props.identity}
         title="Boards"
-        waiting={props.waiting}
         inbox={props.inbox}
       />
       <main class="picker">

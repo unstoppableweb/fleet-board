@@ -688,7 +688,7 @@ export function App(): JSX.Element {
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()?.from} wanted={navWanted()} onUnauthorized={unauthorized}>
                 {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
-                <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />}>
+                <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} onUnauthorized={unauthorized} />}>
                   <Match when={current().view === UNIFIED ? UNIFIED : current().view === MINE && c.agent && MINE} keyed>
                     {(scope) => <UnifiedView mine={scope === MINE} client={c} identity={identity} item={unifiedItem} replaceItem={(hash) => {
                       replaceAddress(history.state, location.search + hash);
