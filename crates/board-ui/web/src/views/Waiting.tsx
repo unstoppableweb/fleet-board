@@ -66,11 +66,8 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
       when={props.waiting}
       fallback={
         <Show when={waitingEntry(props.identity, props.manifest?.features ?? null) === "disabled"}>
-          <button type="button" class="tool waiting-toggle" data-testid="waiting-toggle" aria-disabled="true" title={why()} aria-label={`Waiting on me. ${why()}`}>
-            <span class="topbar-icon" aria-hidden="true">
-              <WaitingIcon />
-            </span>
-            <span class="topbar-label">Waiting on me</span>
+          <button type="button" class="nav-row waiting-toggle" data-testid="waiting-toggle" aria-disabled="true" title={why()} aria-label={`Waiting on me. ${why()}`}>
+            <WaitingIcon />Waiting on me
           </button>
         </Show>
       }
@@ -99,25 +96,22 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
   const name = (): string => (count() === "" ? "Waiting on me" : `Waiting on me, ${count()}`);
   const label = () => (
     <>
-      <span class="topbar-icon" aria-hidden="true">
-        <WaitingIcon />
-      </span>
-      <span class="topbar-label">Waiting on me</span>
+      <WaitingIcon />Waiting on me
       <Show when={feed().items.length > 0}>
         <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
       </Show>
     </>
   );
   return (
-    <div class="settings waiting" ref={menu.ref} onKeyDown={menu.keydown}>
+    <div class="waiting" ref={menu.ref} onKeyDown={menu.keydown}>
       <Show when={props.waiting.ordered}>
-        <a class="tool waiting-link" href="#/waiting" aria-current={props.current ? "page" : undefined} data-testid="waiting-link" aria-label={name()} title={name()}>
+        <a class="nav-row waiting-link" href="#/waiting" aria-current={props.current ? "page" : undefined} data-testid="waiting-link" aria-label={name()} title={name()}>
           {label()}
         </a>
       </Show>
       <button
         type="button"
-        class="tool waiting-toggle"
+        class="nav-row waiting-toggle"
         data-testid="waiting-toggle"
         data-count={count()}
         aria-expanded={menu.open()}

@@ -4,14 +4,11 @@
   margin: 0 0 var(--space-inline);
 }
 
-.settings {
-  position: relative;
-}
-
 .settings-menu {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 6px);
+  position: fixed;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--space-inline);
   width: 280px;
   padding: var(--space-inline) var(--space-item);
   background: var(--bg-secondary);
@@ -19,6 +16,10 @@
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-surface-lg);
   z-index: var(--z-index-dropdown);
+}
+
+.settings-menu > p {
+  margin: 0;
 }
 
 .setting {

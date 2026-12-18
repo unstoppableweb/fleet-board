@@ -125,13 +125,6 @@
 
 .waiting-menu {
   width: 440px;
-  max-width: calc(100vw - 32px);
-  display: grid;
-  gap: var(--space-inline);
-}
-
-.waiting-menu > p {
-  margin: 0;
 }
 
 .waiting-list {

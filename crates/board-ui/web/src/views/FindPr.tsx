@@ -16,20 +16,17 @@ export function FindPr(props: { rpc: Rpc; onUnauthorized: () => void }): JSX.Ele
   const memory: FindMemory = { query: "", state: { phase: "idle" } };
   const menu = navigationMenu();
   return (
-    <div class="settings find-pr" ref={menu.ref} onKeyDown={menu.keydown}>
+    <div ref={menu.ref} onKeyDown={menu.keydown}>
       <button
         type="button"
-        class="tool"
+        class="nav-row"
         data-testid="find-pr-toggle"
         title="Find PR"
         aria-expanded={menu.open()}
         aria-controls="find-pr"
         onClick={menu.toggle}
       >
-        <span class="topbar-icon" aria-hidden="true">
-          <SearchIcon />
-        </span>
-        <span class="topbar-label">Find PR</span>
+        <SearchIcon />Find PR
       </button>
       <Show when={menu.open()}>
         <div

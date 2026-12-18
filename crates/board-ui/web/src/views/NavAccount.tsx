@@ -8,10 +8,10 @@ const SignInHelp = lazyPanel(() => import("./SignInHelp").then((module) => modul
 export function SettingsMenu(): JSX.Element {
   const menu = navigationMenu();
   return (
-    <div class="settings" ref={menu.ref} onKeyDown={menu.keydown}>
+    <div ref={menu.ref} onKeyDown={menu.keydown}>
       <button
         type="button"
-        class="tool"
+        class="nav-row"
         data-testid="settings-toggle"
         aria-expanded={menu.open()}
         aria-controls="settings-menu"
@@ -39,7 +39,7 @@ export function SettingsMenu(): JSX.Element {
 export function SignedOut(props: { reconnecting: boolean }): JSX.Element {
   return (
     <Show when={props.reconnecting} fallback={<NotSignedIn />}>
-      <span class="signed-out" data-testid="signed-out" data-state="reconnecting" role="status" title="Waiting for the daemon to say who this tab is signed in as">
+      <span class="nav-row signed-out" data-testid="signed-out" data-state="reconnecting" role="status" title="Waiting for the daemon to say who this tab is signed in as">
         Reconnecting…
       </span>
     </Show>
@@ -49,10 +49,10 @@ export function SignedOut(props: { reconnecting: boolean }): JSX.Element {
 function NotSignedIn(): JSX.Element {
   const menu = navigationMenu();
   return (
-    <div class="settings" ref={menu.ref} onKeyDown={menu.keydown}>
+    <div ref={menu.ref} onKeyDown={menu.keydown}>
       <button
         type="button"
-        class="signed-out"
+        class="nav-row signed-out"
         data-testid="signed-out"
         data-state="signed-out"
         aria-expanded={menu.open()}

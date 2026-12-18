@@ -34,9 +34,9 @@ const STATE_LABEL: Record<ConnectionState, string> = {
 
 function Connection(props: { state: ConnectionState }): JSX.Element {
   return (
-    <span class="conn" data-testid="connection" data-state={props.state} role="status" title={STATE_LABEL[props.state]}>
-      <span class="conn-dot" aria-hidden="true" />
-      <span class="conn-label">{STATE_LABEL[props.state]}</span>
+    <span class="nav-row conn" data-testid="connection" data-state={props.state} role="status" title={STATE_LABEL[props.state]}>
+      <span class="ui-dot" aria-hidden="true" />
+      {STATE_LABEL[props.state]}
     </span>
   );
 }

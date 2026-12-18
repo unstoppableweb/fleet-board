@@ -10,7 +10,6 @@ import { allBoards } from "./allBoards";
 import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
 import { SettingsMenu, SignedOut } from "./NavAccount";
-import { navWidth, WIDTH_KEY } from "./navWidth";
 import { hasPullRequests } from "./PullRequests";
 import "../styles/left-nav.css";
 

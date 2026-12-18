@@ -1,7 +1,7 @@
 .shell {
-  --nav-width: 240px;
   display: grid;
   grid: 100% / auto minmax(0, 1fr);
+  --rail: min(var(--nav-width), calc(100vw - 600px));
   flex: 1;
   min-height: 0;
 }
@@ -14,7 +14,7 @@
 
 .nav-slot {
   position: relative;
-  width: min(var(--nav-width), calc(100vw - 600px));
+  width: var(--rail);
 }
 
 .shell:has(.item-panel[data-layout="page"]) :is(.nav-slot, [data-testid="nav-open"]) {
@@ -41,6 +41,7 @@
 
 .nav-head,
 .left-nav .waiting,
+.topbar .tool,
 .brand {
   display: flex;
   align-items: center;
@@ -59,11 +60,12 @@
   text-decoration: none;
 }
 
-.left-nav .topbar-icon {
-  display: inline-flex;
+.nav-row svg {
+  flex: none;
+  color: var(--fg-secondary);
 }
 
-.left-nav :is(.nav-row, .tool) {
+.nav-row {
   display: flex;
   align-items: center;
   gap: var(--space-inline);
@@ -78,14 +80,17 @@
   text-decoration: none;
   font: inherit;
   text-align: start;
+}
+
+button.nav-row {
   cursor: pointer;
 }
 
-.left-nav .waiting-link + .waiting-toggle {
+.waiting-link + .waiting-toggle {
   width: auto;
 }
 
-.left-nav :is(.nav-row, .tool):hover {
+.nav-row:not(span):hover {
   background: var(--overlay-hover);
 }
 
@@ -100,8 +105,7 @@
 }
 
 .left-nav .settings-menu {
-  position: fixed;
-  inset: 96px auto auto min(var(--nav-width), calc(100vw - 600px));
+  inset: 96px auto auto var(--rail);
   max-height: calc(100dvh - 112px);
   max-width: calc(100vw - 2 * var(--space-inline));
   overflow-y: auto;
@@ -139,7 +143,7 @@
     box-shadow: var(--shadow-surface-lg);
   }
 
-  .left-nav :is(.nav-row, .tool),
+  .nav-row,
   .topbar [data-testid="nav-open"] {
     min-height: 44px;
     min-width: 44px;
@@ -182,17 +186,14 @@
   min-width: 0;
 }
 
-.topbar .tool {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-tight);
-  white-space: nowrap;
-}
-
 .topbar-actions {
   display: flex;
   align-items: center;
   gap: var(--space-inline);
+}
+
+.topbar .tool {
+  white-space: nowrap;
 }
 
 .topbar .topbar-more {
