@@ -6296,8 +6296,9 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     it displays report bytes only as text nodes.
     The network test counts browser requests and arrivals at the local
     listeners, but an IP literal cannot show a DNS lookup.
-    Reports are static. Guest scripts do not run. Chromium sent UDP from
-    the interactive test guest. Script support requires stronger isolation.
+    Production reports stay static. Chromium sent UDP from a scripted guest.
+    The test-only exception (§9) requires `BOARD_REPORT_PROBE=1` at debug
+    build time. It is off by default and absent from release builds.
     Source, tab changes and close destroy the current
     guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
@@ -7469,7 +7470,7 @@ default is a later step.
   `SAMEORIGIN`, `no-store` and no referrer. Both frames have opaque origins.
   The fixed shell keeps `allow-scripts` because it owns the private channel
   and creates the guest. A fresh nested `srcdoc` inherits the shell policy.
-  The guest always has an empty sandbox attribute. It cannot run scripts.
+  The production guest has an empty sandbox attribute. It cannot run scripts.
   No forms, top navigation, popups, downloads, modal dialogs or same origin.
   Deny network resources, connections, workers, base URLs and string evaluation.
   Permit the shell script, inline styles and checked raster data images.
@@ -7481,8 +7482,10 @@ default is a later step.
     window. Send only attachment text and approval to the shell on that
     channel. The guest gets the document alone. Ignore guest messages.
   - Require zero guest traffic, including API requests and remote HTTP.
-    Do not enable interactive mode until stronger
-    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    The debug probe grants guest `allow-scripts`, adds `Connection-Allowlist: ()`
+    to the shell and makes no network call of its own. Require explicit WebRTC
+    refusal and zero egress. Production scripts require separate owner review
+    and reliable refusal on unsupported browsers.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.

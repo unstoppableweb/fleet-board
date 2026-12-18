@@ -1998,7 +1998,7 @@ failure, replacement or disposal. Author CSS works without scripts.
 Never change a live sandbox. The guest has no
 message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
 
-Report scripts do not run. The guest always has an empty sandbox attribute.
+Production reports stay static. The guest has an empty sandbox attribute.
 Only the fixed shell has a script grant for the private channel. Chromium
 sent WebRTC UDP packets from the interactive test guest. Script support
 requires stronger isolation and a probe with zero UDP arrivals.
@@ -2006,8 +2006,14 @@ Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
 `token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
 ICE traffic. Check the exact list of static CSP failures separately. Count
 responses, unknown failures and pending requests as possible egress.
-Reject all guest traffic. The local scratch probe serves a separate test
-page to measure interactive UDP.
+Reject all guest traffic. The test-only probe is off by default, absent
+from release builds and makes no network call of its own. Build with
+`BOARD_REPORT_PROBE=1 cargo build -p boardd`. From `e2e`, run
+`BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
+For the static case, omit the flag at both build and test time.
+The test proxy removes only `Connection-Allowlist: ()` for a loopback ICE
+control. With the header intact, require WebRTC refusal and zero traffic at fresh
+listeners. Require separate owner review and reliable refusal on unsupported browsers.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.
 Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
