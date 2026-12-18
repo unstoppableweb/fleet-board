@@ -23,7 +23,6 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::{FilterExt as _, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 mod database;
 mod liveness;
@@ -56,6 +55,7 @@ struct Cli {
     #[arg(
         long,
         env = "BOARD_STORE",
+        hide_env_values = true,
         value_enum,
         default_value = "sqlite",
         value_name = "BACKEND"
@@ -68,9 +68,11 @@ struct Cli {
     #[arg(
         long = "database-store-id",
         env = "BOARD_DATABASE_STORE_ID",
-        value_name = "ID"
+        hide_env_values = true,
+        value_name = "ID",
+        value_parser = clap::value_parser!(std::ffi::OsString)
     )]
-    database_store_id: Option<board_core::StoreId>,
+    database_store_id: Option<std::ffi::OsString>,
     /// Loopback HTTP address; port zero selects an available port.
     #[arg(long, env = "BOARD_HTTP_ADDR", default_value = "127.0.0.1:4740")]
     http_addr: SocketAddr,
@@ -335,6 +337,15 @@ fn warn_fleet_session_env() {
     }
 }
 
+/// Whether `target` is a PostgreSQL driver or TLS log target: its name
+/// starts with `rustls`, `tokio_rustls`, `tokio_postgres` or
+/// `postgres`.
+fn database_target(target: &str) -> bool {
+    ["rustls", "tokio_rustls", "tokio_postgres", "postgres"]
+        .iter()
+        .any(|prefix| target.starts_with(prefix))
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // Logging comes first, so even startup and its signals leave a line.
     // Colour only on a terminal: an autostarted daemon's stderr is its log
@@ -343,17 +354,20 @@ async fn run(cli: Cli) -> Result<()> {
     // and a closed stderr never stops the daemon.
     // `log_allowed` runs next to the `--log` filter, so no directive can
     // turn on rmcp's request and result payloads (message text).
+    // The driver and TLS targets log nothing: their lines can name the
+    // database host. boardd installs no `log` bridge: a library that
+    // logs through the `log` crate reaches no line.
     let filter = EnvFilter::try_new(&cli.log)
         .context("invalid --log filter")?
-        .and(filter_fn(board_http::log_allowed));
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-                .with_writer(|| log_queue::QuietStderr)
-                .with_filter(filter),
-        )
-        .try_init()
+        .and(filter_fn(board_http::log_allowed))
+        .and(filter_fn(|metadata| !database_target(metadata.target())));
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .with_writer(|| log_queue::QuietStderr)
+            .with_filter(filter),
+    );
+    tracing::subscriber::set_global_default(subscriber)
         .map_err(|error| anyhow::anyhow!("initialize tracing: {error}"))?;
     log_queue::start().context("start the log writer")?;
     warn_fleet_session_env();
@@ -401,6 +415,11 @@ async fn run(cli: Cli) -> Result<()> {
     // All paths below, including error cleanup, keep the lock alive until the
     // store is drained and discovery has been removed on a blocking thread.
     let result = run_owned(&owner, settings, startup_signals, &startup).await;
+    if result.is_err() {
+        // A refused start leaves no `run/starting` record. The record
+        // names this process, which holds the run lock.
+        startup.failed();
+    }
     tokio::task::spawn_blocking(move || drop(owner)).await?;
     result
 }
@@ -464,15 +483,39 @@ impl Opened {
     }
 }
 
+/// The workspace lock of a PostgreSQL start. Only [`KeptLock::release`]
+/// frees it. A drop (an error or a panic) keeps the session open to the
+/// end of the process: the system closes it then. No other boardd takes
+/// the schema while this process can touch the store.
+struct KeptLock(Option<board_store_postgres::WorkspaceLock>);
+
+impl KeptLock {
+    /// Frees the lock and waits for its session to close.
+    async fn release(mut self) {
+        if let Some(lock) = self.0.take() {
+            lock.release().await;
+        }
+    }
+}
+
+impl Drop for KeptLock {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0.take() {
+            // A drop of `lock` ends its session.
+            std::mem::forget(lock);
+        }
+    }
+}
+
 /// Opens the store of `backend`. A PostgreSQL start takes the
 /// workspace lock first. The caller frees the lock after it closes
 /// the store: no new boardd takes the schema while this one drains
-/// its writes.
+/// its writes. The lock is kept on every error path.
 async fn open_backend(
     backend: database::Backend,
     home: &std::path::Path,
     startup: &startup::Startup,
-) -> Result<(Opened, Option<board_store_postgres::WorkspaceLock>)> {
+) -> Result<(Opened, Option<KeptLock>)> {
     match backend {
         database::Backend::Sqlite => {
             let path = home.join("board.db");
@@ -482,7 +525,7 @@ async fn open_backend(
         }
         database::Backend::Postgres(start) => {
             startup.phase("workspace_lock");
-            let lock = start.lock().await?;
+            let lock = KeptLock(Some(start.lock().await?));
             startup.phase("store_open");
             let store = start.open().await?;
             tracing::info!(
@@ -665,8 +708,8 @@ async fn run_owned(
     }
     opened.close().await?;
     // After the store is closed: no new boardd takes the schema
-    // while this one drains its writes. An error above drops the
-    // lock instead.
+    // while this one drains its writes. An error above keeps the
+    // lock to the end of the process.
     if let Some(lock) = lock {
         lock.release().await;
     }

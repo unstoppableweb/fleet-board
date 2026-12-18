@@ -24,6 +24,22 @@ const DATABASE_FAULT: &str = "could not open the database: connection, authentic
 pub(crate) const SCHEMA_UNSET: &str =
     "the workspace schema is not set; pass --database-schema NAME or set BOARD_DATABASE_SCHEMA";
 
+/// The text of a schema name that is not UTF-8.
+const SCHEMA_NOT_UTF8: &str = "the workspace schema name is not valid";
+
+/// The text of a TLS mode that is neither of the two. It names the
+/// variable and never the value.
+const SSLMODE_BAD: &str =
+    "--database-sslmode (BOARD_DATABASE_SSLMODE) must be verify-full or disable";
+
+/// The text of a store id that does not parse. It names the variable
+/// and never the value.
+const STORE_ID_BAD: &str = "--database-store-id (BOARD_DATABASE_STORE_ID) is not a valid store id";
+
+/// The text of a URL with more than one host.
+const MULTI_HOST: &str =
+    "the database URL names more than one host; name one server (docs/postgres.md)";
+
 /// The URL text is at most this many bytes.
 const MAX_URL_BYTES: u64 = 4096;
 
@@ -65,7 +81,9 @@ pub(crate) enum StoreArg {
     Postgres,
 }
 
-/// The options of a PostgreSQL command that are not secret.
+/// The options of a PostgreSQL command that are not secret. They are
+/// raw text. Only a PostgreSQL command reads and checks them: a bad
+/// value does not stop a start on SQLite.
 #[derive(Debug, clap::Args)]
 pub(crate) struct DatabaseArgs {
     /// The workspace schema: a plain lowercase identifier.
@@ -73,21 +91,21 @@ pub(crate) struct DatabaseArgs {
         long = "database-schema",
         env = "BOARD_DATABASE_SCHEMA",
         hide_env_values = true,
-        value_name = "NAME"
+        value_name = "NAME",
+        value_parser = clap::value_parser!(OsString)
     )]
-    schema: Option<String>,
-    /// TLS mode: `verify-full` checks the certificate chain and the server
-    /// name; `disable` is plain text and needs a loopback IP address or a
-    /// Unix socket.
+    schema: Option<OsString>,
+    /// TLS mode: `verify-full` (the default) checks the certificate
+    /// chain and the server name; `disable` is plain text and needs a
+    /// loopback IP address or a Unix socket.
     #[arg(
         long = "database-sslmode",
         env = "BOARD_DATABASE_SSLMODE",
         hide_env_values = true,
-        value_enum,
-        default_value = "verify-full",
-        value_name = "MODE"
+        value_name = "MODE",
+        value_parser = clap::value_parser!(OsString)
     )]
-    sslmode: SslModeArg,
+    sslmode: Option<OsString>,
     /// PEM file of the certificates to trust, in place of the system roots
     /// (`verify-full` only).
     #[arg(
@@ -104,7 +122,19 @@ impl DatabaseArgs {
     fn schema(&self) -> Result<&str, Refused> {
         self.schema
             .as_deref()
-            .ok_or_else(|| Refused::new(2, SCHEMA_UNSET))
+            .ok_or_else(|| Refused::new(2, SCHEMA_UNSET))?
+            .to_str()
+            .ok_or_else(|| Refused::new(2, SCHEMA_NOT_UTF8))
+    }
+
+    /// The TLS mode (`verify-full` when none is set), or the exit 2
+    /// refusal of a value that names neither mode.
+    fn tls_mode(&self) -> Result<TlsMode, Refused> {
+        match self.sslmode.as_deref().map(std::ffi::OsStr::to_str) {
+            None | Some(Some("verify-full")) => Ok(TlsMode::VerifyFull),
+            Some(Some("disable")) => Ok(TlsMode::Disable),
+            Some(_) => Err(Refused::new(2, SSLMODE_BAD)),
+        }
     }
 }
 
@@ -132,22 +162,6 @@ impl fmt::Display for Refused {
 }
 
 impl std::error::Error for Refused {}
-
-/// The values of `--database-sslmode`.
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
-enum SslModeArg {
-    VerifyFull,
-    Disable,
-}
-
-impl SslModeArg {
-    fn tls_mode(self) -> TlsMode {
-        match self {
-            Self::VerifyFull => TlsMode::VerifyFull,
-            Self::Disable => TlsMode::Disable,
-        }
-    }
-}
 
 /// The database URL text. `Debug` prints `<redacted>`.
 pub(crate) struct Secret(String);
@@ -361,11 +375,12 @@ pub(crate) struct PgStart {
 
 /// The backend of this start. A PostgreSQL start reads and checks
 /// its settings here, before the run directory is locked: a refusal
-/// leaves no file and no lock.
+/// leaves no file and no lock. The PostgreSQL options are raw text
+/// before this call: a SQLite start never reads them.
 pub(crate) fn backend(
     store: StoreArg,
     args: &DatabaseArgs,
-    expected: Option<StoreId>,
+    expected: Option<OsString>,
 ) -> Result<Backend, Refused> {
     match store {
         StoreArg::Sqlite => {
@@ -380,16 +395,28 @@ pub(crate) fn backend(
         }
         StoreArg::Postgres => {
             let schema = args.schema()?.to_owned();
+            let mode = args.tls_mode()?;
+            let expected = expected
+                .map(|raw| {
+                    raw.to_str()
+                        .and_then(|text| text.parse::<StoreId>().ok())
+                        .ok_or_else(|| Refused::new(2, STORE_ID_BAD))
+                })
+                .transpose()?;
             // Before the URL is read: the secret is
             // never in the memory of a process that a
             // same-user process can read.
             set_not_dumpable()?;
             let refuse = |text: &dyn fmt::Display| Refused::new(2, text.to_string());
             let url = read_url(&RUNTIME_URL).map_err(|error| refuse(&error))?;
-            let mode = args.sslmode.tls_mode();
             let endpoint = Endpoint::new(url.expose(), mode, args.ca_file.as_deref());
             drop(url);
             let endpoint = Arc::new(endpoint.map_err(|error| refuse(&error))?);
+            // The lock and the store each choose a host: more than one
+            // host can send them to different servers.
+            if endpoint.host_count() > 1 {
+                return Err(Refused::new(2, MULTI_HOST));
+            }
             if let Some(warning) = tls_off_warning(mode) {
                 tracing::warn!("daemon.database_tls_off: {warning}");
             }
@@ -422,8 +449,10 @@ impl PgStart {
         &self.schema
     }
 
-    /// Takes the workspace lock, or refuses with exit 3 when another
-    /// boardd has it.
+    /// Takes the workspace lock, or refuses with exit 5 when another
+    /// boardd has it. (`boardd migrate` uses exit 3 for the same case.
+    /// For the daemon, exit 3 means that another boardd owns the data
+    /// root.)
     pub(crate) async fn lock(&self) -> Result<WorkspaceLock, Refused> {
         let (endpoint, schema) = (Arc::clone(&self.endpoint), self.schema.clone());
         let (result, failure) = tokio::task::spawn_blocking(move || {
@@ -433,7 +462,7 @@ impl PgStart {
         .map_err(|_| Refused::new(1, "the lock task failed"))?;
         result.map_err(|error| match error {
             LockError::Held => Refused::new(
-                3,
+                5,
                 format!(
                     "another boardd is serving workspace schema \"{}\" in this database \
                      (advisory lock held); stop it first; if it stopped without a clean \
@@ -557,21 +586,32 @@ fn refuse(text: &dyn fmt::Display, code: u8) -> ExitCode {
 /// daemon. A running boardd has the lock: exit 3.
 pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     use std::io::Write as _;
+    // Before the owner URL is read: the secret is never in the memory
+    // of a process that a same-user process can read.
+    if let Err(error) = set_not_dumpable() {
+        return refuse(&error, error.code);
+    }
     let schema = match args.schema() {
         Ok(schema) => schema.to_owned(),
+        Err(error) => return refuse(&error, error.code),
+    };
+    let mode = match args.tls_mode() {
+        Ok(mode) => mode,
         Err(error) => return refuse(&error, error.code),
     };
     let url = match read_url(&OWNER_URL) {
         Ok(url) => url,
         Err(error) => return refuse(&error, 2),
     };
-    let mode = args.sslmode.tls_mode();
     let endpoint = Endpoint::new(url.expose(), mode, args.ca_file.as_deref());
     drop(url);
     let endpoint = match endpoint {
         Ok(endpoint) => endpoint,
         Err(error) => return refuse(&error, 2),
     };
+    if endpoint.host_count() > 1 {
+        return refuse(&MULTI_HOST, 2);
+    }
     if let Some(warning) = tls_off_warning(mode) {
         report(&format!("boardd: warning: {warning}"));
     }

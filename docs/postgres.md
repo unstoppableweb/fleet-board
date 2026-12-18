@@ -131,9 +131,11 @@ trusted, not valid for the host, or expired.
 
 One boardd serves a schema. A session-level advisory lock on a key made
 from the schema name enforces this. The daemon takes the lock before it
-opens the store and frees it after it closes the store. `boardd migrate`
-takes it too. The lock is per database, not per role. It never waits: a
-second holder exits 3 immediately.
+opens the store and frees it after it closes the store. After an error
+or a panic, the daemon keeps the lock to the end of the process. The
+lock is per database, not per role. It never waits: a second daemon
+exits 5 immediately. `boardd migrate` takes the lock too and
+exits 3.
 
 - **The key:** one 64-bit number for `pg_try_advisory_lock(bigint)`. It
   is the first 8 bytes of SHA-256 over the text `fleet-board workspace
@@ -148,8 +150,8 @@ second holder exits 3 immediately.
 - **A stopped boardd:** a clean stop and a crash free the lock when the
   server ends the session. After a crash of the host, or a network
   partition, the server ends the session when its server-side keepalive
-  probes fail. Exit 3 after such a stop is normal: try again after a
-  minute.
+  probes fail. Exit 5 (exit 3 for `boardd migrate`) after such a stop
+  is normal: try again after a minute.
 - **Server-side keepalives:** the `ALTER ROLE` lines above for both the
   `OWNER` and the `RUNTIME` role make the server probe an idle client
   every 10 seconds after 30 seconds, and end the session after 3 missed
@@ -171,8 +173,9 @@ second holder exits 3 immediately.
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that
   spreads sessions over several servers, and a read-only standby. boardd
-  refuses a lock on a read-only server. It does not check that two
-  sessions reach the same server.
+  refuses a lock on a read-only server. The daemon and `boardd migrate`
+  refuse a URL with more than one host (exit 2). It does not check
+  that two sessions reach the same server.
 - **Pooling:** do not connect through a proxy in transaction pooling
   mode (for example PgBouncer): it breaks session locks. Connect to the
   server, or use session pooling.
@@ -201,8 +204,11 @@ boardd --store postgres --database-schema SCHEMA \
 "The database URL") apply. The data root (`--home`) keeps the run
 directory, the socket and the logs. boardd opens no `board.db` and no
 attachment directory. With `--store sqlite`, a runtime URL variable has
-no effect: boardd logs one warning line. `boardd migrate` ignores
-`--store` and the pin.
+no effect: boardd logs one warning line, and a bad `BOARD_DATABASE_*`
+value does not stop a start. `boardd migrate` has no `--store` and no
+pin. It takes `--database-schema`, `--database-sslmode` and
+`--database-ca-file` after `migrate`, and ignores the same options
+before it.
 
 `--database-store-id ID` (`BOARD_DATABASE_STORE_ID`) is the `store_id`
 that the schema must have (the `store_id:` line of `boardd migrate`).
@@ -221,8 +227,9 @@ SQLite, over the socket with no token, and without delivery channels.
 | 0 | A clean stop. |
 | 1 | A failure: connection, TLS, authentication, server version or encoding, or a lock wait that timed out (start again). |
 | 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
-| 3 | Another boardd has the data root (`already running`), or serves the schema (the lock). |
+| 3 | Another boardd has the data root (`already running`). |
 | 4 | The workspace refuses the start: the schema is missing, not migrated, at another version than this boardd, changed, or has another `store_id` than the pin; the runtime role lacks a privilege; or the server can log bind values. |
+| 5 | Another boardd serves the schema (the workspace lock). |
 
 A refusal prints one fixed line that says what to do, with no part of
 the URL. To upgrade: stop boardd, run `boardd migrate` with the owner
@@ -269,5 +276,5 @@ from an argument. An argument is shown by `ps`, shell history and usage errors.
   `/proc/<pid>/environ` on Linux. Use the `_FILE` variable.
 - `boardd` does not pass `BOARD_DATABASE_*` variables to a delivery process.
   An exec channel that names one is refused.
-- `boardd` logs no part of the URL. The driver and TLS log targets pass only at
-  `error`, and the platform verifier's log target is off at any `--log`.
+- `boardd` logs no part of the URL. The driver and TLS log targets are
+  off at any `--log`, and boardd installs no `log` bridge.

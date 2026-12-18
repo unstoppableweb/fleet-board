@@ -525,6 +525,14 @@ impl Endpoint {
         Ok(Self { url, connector })
     }
 
+    /// The number of hosts in the URL. The lock and the store choose a
+    /// host on their own: with more than one, they can reach different
+    /// servers.
+    #[must_use]
+    pub fn host_count(&self) -> usize {
+        self.url.config.get_hosts().len()
+    }
+
     /// The class of the last handshake that failed on this endpoint;
     /// `None` when the last handshake succeeded or none has run.
     #[must_use]

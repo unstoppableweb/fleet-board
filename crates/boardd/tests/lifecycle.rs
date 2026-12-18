@@ -292,7 +292,7 @@ async fn an_unclean_end_is_reported_by_the_next_start() -> TestResult {
     let first_info = ready(temp.path(), &mut first).await?;
     assert!(alive.exists(), "a running daemon keeps a heartbeat record");
     first.kill().await?;
-    first.wait().await?;
+    exited(&mut first).await?;
     assert!(alive.exists(), "SIGKILL can't remove the record");
 
     // The next start reports it, naming the previous pid.
@@ -365,7 +365,7 @@ async fn exits_cleanly_once_the_exit_with_pid_process_is_gone() -> TestResult {
         .kill_on_drop(true)
         .spawn()?;
     let info = ready(temp.path(), &mut child).await?;
-    parent.wait().await?;
+    exited(&mut parent).await?;
     // Polled every two seconds; the deadline leaves room for a loaded host.
     assert!(
         tokio::time::timeout(Duration::from_secs(20), child.wait())
@@ -1057,9 +1057,21 @@ fn migrate_command(home: &Path) -> Command {
     command
 }
 
+/// Waits 30 s at most for `child` to exit; kills it and fails then.
+async fn exited(child: &mut Child) -> TestResult<std::process::ExitStatus> {
+    if let Ok(status) = tokio::time::timeout(Duration::from_secs(30), child.wait()).await {
+        return Ok(status?);
+    }
+    let _ = child.kill().await;
+    Err("the child did not exit in 30 s".into())
+}
+
 /// The exit code, stdout and stderr of a finished command.
 async fn finished(mut command: Command) -> TestResult<(Option<i32>, String, String)> {
-    let output = command.output().await?;
+    // The child is killed when the timeout drops its future.
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+        .await
+        .map_err(|_| "the command did not finish in 60 s")??;
     Ok((
         output.status.code(),
         String::from_utf8(output.stdout)?,
@@ -1170,7 +1182,6 @@ async fn a_migrate_usage_error_prints_no_argument() -> TestResult {
         (vec![], Some("BOARD_HTTP_ADDR"), general_usage),
         // The options of a PostgreSQL start take the same guard.
         (vec!["--store", &url], None, general_usage),
-        (vec!["--database-store-id", &url], None, general_usage),
         (vec![], Some("BOARD_STORE"), general_usage),
     ];
     for (args, variable, expected) in cases {
@@ -1228,6 +1239,197 @@ async fn the_migrate_help_shows_no_environment_value() -> TestResult {
             assert!(!stdout.contains(value), "{args:?}: help shows a value");
         }
     }
+    Ok(())
+}
+
+/// Security boundary: the root help shows no value of `BOARD_STORE` or
+/// `BOARD_DATABASE_STORE_ID`, which an operator can set to a URL by
+/// mistake, also through `help`.
+#[tokio::test]
+async fn the_root_help_shows_no_environment_value() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-root-help-")
+        .tempdir_in("/tmp")?;
+    let url = sentinel_url(closed_port()?);
+    for args in [["--help"], ["help"]] {
+        let mut command = migrate_command(home.path());
+        command
+            .args(args)
+            .env("BOARD_STORE", &url)
+            .env("BOARD_DATABASE_STORE_ID", &url);
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        for name in ["--store", "BOARD_STORE", "BOARD_DATABASE_STORE_ID"] {
+            assert!(stdout.contains(name), "{args:?}: help lacks {name}");
+        }
+        for value in [
+            SENTINEL_USER,
+            SENTINEL_PASSWORD,
+            SENTINEL_HOST,
+            "BOARD_STORE=",
+        ] {
+            assert!(!stdout.contains(value), "{args:?}: help shows a value");
+        }
+    }
+    Ok(())
+}
+
+/// A SQLite start reads no PostgreSQL option: a bad TLS mode and a bad
+/// store id in the environment do not stop it, and a URL in the store
+/// id variable shows in no output.
+#[tokio::test]
+async fn a_sqlite_start_ignores_the_postgres_variables() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-sqlite-vars-")
+        .tempdir_in("/tmp")?;
+    let log = home.path().join("daemon.log");
+    let mut command = migrate_command(home.path());
+    command
+        .args(["--http-addr", "127.0.0.1:0", "--log", "trace"])
+        .env("BOARD_DATABASE_SSLMODE", "bogus")
+        .env("BOARD_DATABASE_STORE_ID", sentinel_url(closed_port()?))
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log)?);
+    let mut child = command.spawn()?;
+    ready(home.path(), &mut child).await?;
+    child.kill().await?;
+    let output = std::fs::read_to_string(&log)?;
+    for part in [
+        SENTINEL_USER,
+        SENTINEL_PASSWORD,
+        SENTINEL_HOST,
+        SENTINEL_DATABASE,
+    ] {
+        assert!(!output.contains(part), "the log has a URL part");
+    }
+    Ok(())
+}
+
+/// Security boundary: a PostgreSQL start that its checks refuse exits 2
+/// with a fixed text that names a variable and never a value, reads no
+/// part of the data root and leaves no run directory file.
+#[tokio::test]
+async fn a_refused_postgres_preflight_prints_a_fixed_text() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-preflight-")
+        .tempdir_in("/tmp")?;
+    let url = sentinel_url(closed_port()?);
+    let two_hosts = format!(
+        "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@{SENTINEL_HOST},b-{SENTINEL_HOST}/{SENTINEL_DATABASE}"
+    );
+    let schema = ["--database-schema", "workspace"];
+    let (no_schema, mode, id, multi) = (
+        "boardd: the workspace schema is not set; pass --database-schema NAME or set BOARD_DATABASE_SCHEMA",
+        "boardd: --database-sslmode (BOARD_DATABASE_SSLMODE) must be verify-full or disable",
+        "boardd: --database-store-id (BOARD_DATABASE_STORE_ID) is not a valid store id",
+        "boardd: the database URL names more than one host; name one server (docs/postgres.md)",
+    );
+    // (arguments, variable, expected stderr line)
+    let cases: Vec<(Vec<&str>, (&str, &str), &str)> = vec![
+        (vec![], ("X", "x"), no_schema),
+        (
+            schema.to_vec(),
+            ("BOARD_DATABASE_SSLMODE", "sentinel-mode-4f2a"),
+            mode,
+        ),
+        (schema.to_vec(), ("BOARD_DATABASE_STORE_ID", &url), id),
+        (
+            [&schema[..], &["--database-store-id", &url]].concat(),
+            ("X", "x"),
+            id,
+        ),
+        (schema.to_vec(), ("BOARD_DATABASE_URL", &two_hosts), multi),
+    ];
+    for (args, (name, value), expected) in cases {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["--store", "postgres"])
+            .args(args)
+            .env(name, value);
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{expected}");
+        // A fleet session adds a `daemon.fleet_env_removed` log line.
+        assert_eq!(stderr.lines().last(), Some(expected), "{stderr}");
+        for part in [
+            SENTINEL_USER,
+            SENTINEL_PASSWORD,
+            SENTINEL_HOST,
+            "sentinel-mode-4f2a",
+        ] {
+            assert!(!stderr.contains(part), "{expected}: the text has a value");
+        }
+        assert!(!home.path().join("run").exists(), "{expected}: run dir");
+    }
+    // `migrate` takes the same refusal.
+    let mut command = migrate_command(home.path());
+    command
+        .args(["migrate", "--database-schema", "workspace"])
+        .env("BOARD_DATABASE_OWNER_URL", &two_hosts);
+    let (code, stdout, stderr) = finished(command).await?;
+    assert_eq!((code, stdout.as_str()), (Some(2), ""));
+    assert_eq!(stderr, format!("{multi}\n"));
+    Ok(())
+}
+
+/// Security boundary: a failed PostgreSQL start at `--log trace` prints
+/// no part of the URL (user, password, host name, database, port) in
+/// either stream, with and without TLS. A local server answers the TLS
+/// request and closes: the TLS library starts its handshake.
+#[tokio::test]
+async fn a_failed_postgres_start_logs_no_part_of_the_url() -> TestResult {
+    use std::io::{Read as _, Write as _};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let home = tempfile::Builder::new()
+        .prefix("fb-pg-log-")
+        .tempdir_in("/tmp")?;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
+    let server = std::thread::spawn(move || {
+        while !stopped.load(Ordering::SeqCst) {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let _ = stream.read(&mut [0_u8; 8]);
+                let _ = stream.write_all(b"S");
+            } else {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    });
+    let plain = format!(
+        "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@127.0.0.1:{port}/{SENTINEL_DATABASE}"
+    );
+    let fault = "boardd: could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
+    for (url, mode) in [(sentinel_url(port), "verify-full"), (plain, "disable")] {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["--log", "trace", "--store", "postgres"])
+            .args(["--database-schema", "workspace", "--database-sslmode", mode])
+            .env("BOARD_DATABASE_URL", &url);
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{mode}");
+        assert!(stderr.lines().any(|line| line == fault), "{mode}: {stderr}");
+        for part in [
+            SENTINEL_USER,
+            SENTINEL_PASSWORD,
+            SENTINEL_HOST,
+            SENTINEL_DATABASE,
+        ]
+        .into_iter()
+        .chain([port.to_string().as_str()])
+        {
+            assert!(!stderr.contains(part), "{mode}: the log has a URL part");
+        }
+    }
+    stop.store(true, Ordering::SeqCst);
+    server.join().map_err(|_| "the fake server panicked")?;
     Ok(())
 }
 
@@ -1722,9 +1924,10 @@ fn postgres_command(home: &Path, schema: &str, url_file: &Path) -> Command {
 /// runtime and owner roles and their grants come from the SQL of
 /// `docs/postgres.md`. It proves the start, the first agent, the
 /// gap manifest, a gap method that writes no row, no SQLite file,
-/// one boardd for each schema (a second boardd and `migrate` exit
-/// 3), a refused schema that is not migrated (exit 4), no URL part
-/// in the output and a clean stop on SIGTERM.
+/// one boardd for each schema (a second boardd exits 5, also with a
+/// wrong pin, and `migrate` exits 3), a refused schema that is not
+/// migrated (exit 4), no URL part in the output and a clean stop on
+/// SIGTERM.
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
@@ -1817,8 +2020,17 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         // 4. A second boardd, with another home, finds the lock taken.
         let command = postgres_command(other.path(), &schema, &runtime_file);
         let (code, _, stderr) = finished(command).await?;
-        assert_eq!(code, Some(3));
+        assert_eq!(code, Some(5));
         assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        assert!(!other.path().join("run/starting").exists());
+        // A wrong pin gets the same refusal: the open refuses a pin
+        // with exit 4, and the lock comes before the open.
+        let mut command = postgres_command(other.path(), &schema, &runtime_file);
+        command.args(["--database-store-id", &board_core::StoreId::new().to_string()]);
+        let (code, _, stderr) = finished(command).await?;
+        assert_eq!(code, Some(5));
+        assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        assert!(!other.path().join("run/starting").exists());
         // 5. `migrate` finds the lock taken too.
         let mut command = migrate_command(other.path());
         command

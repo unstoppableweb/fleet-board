@@ -773,16 +773,33 @@ impl PgStore {
 
 impl PgStore {
     /// Ends the writer after it runs the queued writes, and closes the
-    /// readers. Returns when the writer thread has ended, without blocking a
-    /// Tokio worker. Dropping the store does the same on a helper thread.
+    /// readers. Returns after the writer thread has ended, after each
+    /// read that a caller dropped has returned its session and after
+    /// each reconnect has ended. No session of the store is open then.
+    /// It does not block a Tokio worker. Dropping the store closes the
+    /// sessions on a helper thread and does not wait for the reads.
     ///
     /// # Errors
     ///
     /// [`StoreError::Internal`] when the writer thread panicked.
     pub async fn close(mut self) -> Result<()> {
         let (writer, readers) = self.detach();
+        // A read keeps its permits to the return of its session, also
+        // after its caller stops waiting. This call owns the store: no
+        // new read starts, and all permits mean that no read is open.
+        let all = u32::try_from(READERS).map_err(|e| StoreError::Internal(e.to_string()))?;
+        let idle = Arc::clone(&self.permits)
+            .acquire_many_owned(all)
+            .await
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let reconnect = Arc::clone(&self.reconnect);
         tokio::task::spawn_blocking(move || {
             drop(readers);
+            // A reconnect ends by its own deadline.
+            while reconnect.running.load(Ordering::SeqCst) > 0 {
+                thread::sleep(Duration::from_millis(5));
+            }
+            drop(idle);
             writer.map_or(Ok(()), thread::JoinHandle::join)
         })
         .await

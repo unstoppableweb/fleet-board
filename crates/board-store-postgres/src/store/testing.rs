@@ -1632,6 +1632,64 @@ pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
     }
 }
 
+/// `close` returns after a read that its caller dropped has ended: no
+/// session of the store is open when it returns.
+pub fn close_waits_for_dropped_reads(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let schema = &workspace.schema;
+    // One runtime for the whole case: the dropped read runs on it. The
+    // sync clients run outside it.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    admin
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE ONLY {schema}.meta IN ACCESS EXCLUSIVE MODE"
+        ))
+        .map_err(MigrateError::from)?;
+    let blocker: i32 = admin
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    // The read waits on `meta`. Its caller gives up; the worker stays.
+    let read = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_millis(300), store.head()).await });
+    assert!(read.is_err(), "the read must wait on meta");
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename = $1 \
+                   AND $2 = ANY(pg_blocking_pids(pid)))";
+    let blocked: bool = observer
+        .query_one(waiting, &[&role, &blocker])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    assert!(blocked, "the dropped read must wait on meta");
+    let mut closing = Box::pin(store.close());
+    let early = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_millis(500), &mut closing).await });
+    // Free the lock before an assert: after a failed assert, the
+    // runtime waits for the read.
+    admin
+        .batch_execute("ROLLBACK")
+        .map_err(MigrateError::from)?;
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), closing).await })??;
+    assert!(early.is_err(), "close returned while a read ran");
+    let count = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let open: i64 = observer
+            .query_one(count, &[&role])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if open == 0 {
+            return Ok(());
+        }
+        assert!(Instant::now() < until, "{open} sessions open after close");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// A refused write ends its transaction before it returns: another handle
 /// on the workspace writes at once, with no wait for the write lock.
 pub fn refused_writes_release_the_write_lock(new: NewFixture<'_>) -> TestResult {

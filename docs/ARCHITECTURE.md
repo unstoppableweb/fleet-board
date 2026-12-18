@@ -1472,9 +1472,13 @@ the daemon and the client can be built in parallel.
   On PostgreSQL a second lock follows: a session-level advisory lock
   on the workspace schema, taken before the store opens and freed after
   the store closes. A boardd of another host, or of another data root,
-  that finds it taken exits with code 3 and a text that names the
-  schema. `boardd migrate` takes the same lock. The lock does not fence
-  the store's writer (see section 6).
+  that finds it taken exits with code 5 and a text that names the
+  schema: code 3 keeps its one meaning for a spawner, that another
+  boardd owns this data root. `boardd migrate` takes the same lock and
+  exits 3. The lock does not fence the store's writer (see section 6).
+  Order on a PostgreSQL start: the options, the URL and the CA file are
+  read and checked first (a refusal there leaves no run directory
+  file), then the run lock, then the workspace lock, then the store.
 - **Readiness**: the daemon is ready when `run/daemon.json` exists, its `pid`
   is alive, and `GET /api/v1/hello` over its `socket` answers. `daemon.json`
   is written (atomically: temp file + rename) only after the store is open
@@ -1496,6 +1500,7 @@ the daemon and the client can be built in parallel.
   then none for 10 s, or after 60 s in all; a live child with no phase yet
   (process start, the lock) gets the 60 s. The error names the reason, the
   last phase, the elapsed time and the log tail. A start takes about 0.1 s.
+  A start that ends with an error removes `run/starting` too.
   Two clients starting at once is safe: the loser's `boardd` exits 3 and
   both clients wait for the winner's readiness (and its phases).
   A `$BOARD_HOME/launchd.json` marker disables client starts for a launchd
@@ -1517,13 +1522,14 @@ the daemon and the client can be built in parallel.
   ends SSE streams, drains the writer, removes `daemon.json` and the socket,
   releases the lock and exits 0. SIGTERM/SIGINT do the same.
 - **Exit codes**: 0 a clean stop; 1 any other failure; 2 a usage or
-  configuration error (also a schema name that is not valid); 3 a lock
-  is taken by another boardd (the data root, or on PostgreSQL the
-  workspace schema); 4 the PostgreSQL workspace refuses the start (the
+  configuration error (also a schema name that is not valid, and a
+  PostgreSQL URL with more than one host); 3 another boardd owns the
+  data root; 4 the PostgreSQL workspace refuses the start (the
   schema is missing, not migrated, newer than this boardd, changed, or
   has another `store_id` than the pin; the runtime role lacks a
-  privilege; the server logs bind values). A usage error prints one
-  fixed line with no argument and no variable value.
+  privilege; the server logs bind values); 5 another boardd serves the
+  PostgreSQL workspace schema (the workspace lock). A usage error prints
+  one fixed line with no argument and no variable value.
 - **Exit with a parent** (tests and tools): `--exit-with-pid PID` or
   `BOARD_EXIT_WITH_PID` makes the daemon stop the same way once that process
   no longer exists (checked every two seconds). An autostarted daemon
@@ -5629,9 +5635,9 @@ argument; `clap` never echoes it. Both of a pair set, or neither, is exit
 no group or other permission bit, at most 4,097 bytes; a symbolic link is
 followed. Messages name the variable, never the path, the value or the text of
 an `io::Error`. A usage error of `migrate` prints one fixed usage line. The
-filter next to `--log` lets the targets `tokio_postgres`, `postgres`,
-`postgres_protocol`, `rustls` and `tokio_rustls` pass only at `error`, and
-turns the target `rustls_platform_verifier` off at any `--log`. TLS mode
+daemon turns the targets that start with `rustls`, `tokio_rustls`,
+`tokio_postgres` and `postgres` off at any `--log`, and installs no
+`log` bridge. TLS mode
 `disable` prints one fixed warning line. A delivery process never receives a
 `BOARD_DATABASE_*` variable, and the pin helper starts with an empty
 environment. The runbook is [`postgres.md`](postgres.md).
@@ -5644,9 +5650,14 @@ values of the one-number key form are reserved in the database
 dedicated session without waiting, and refuses a read-only server.
 `WorkspaceLock::release` returns after the session is closed and the
 lock is free. The daemon takes it before it opens the store and frees
-it after it closes the store. `boardd migrate` takes it too. The URL
-must send the lock, migrate and daemon sessions to the same writable
-server: no code checks this. The lock is not a fence: a boardd whose
+it after `PgStore::close` returns. `close` returns after the writer
+has ended, every read that a caller dropped has returned its session
+and every reconnect has ended. An error or a panic after the lock keeps
+it to the end of the process (the daemon's `KeptLock`). `boardd
+migrate` takes it too. The URL must send the lock, migrate and daemon
+sessions to the same writable server: the daemon and `boardd migrate`
+refuse a URL with more than one host, and no code checks a DNS name or
+a proxy. The lock is not a fence: a boardd whose
 session ends keeps its writer to its end, and no code detects that yet
 (fencing and detection are follow-up work).
 

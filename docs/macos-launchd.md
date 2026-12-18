@@ -120,7 +120,7 @@ stop. It waits `ThrottleInterval` (10 s) between starts. boardd's exits:
 | A crash, an error at startup, or a kill (SIGKILL) | 1, or a signal | restarts after 10 s |
 | SIGINT or SIGTERM before ready | 130 or 143 | restarts after 10 s |
 | Another boardd holds this data root's lock (`already running`) | 3 | retries every 10 s |
-| PostgreSQL: another boardd serves the schema (advisory lock) | 3 | retries every 10 s |
+| PostgreSQL: another boardd serves the schema (advisory lock) | 5 | retries every 10 s |
 | PostgreSQL: the workspace refuses the start (schema, version, grants) | 4 | retries every 10 s |
 
 SIGHUP does not stop boardd, before or after ready: boardd logs it and ignores it.
