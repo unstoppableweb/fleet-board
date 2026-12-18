@@ -57,7 +57,8 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   });
   createEffect(() => {
     track();
-    if (searching() && !limit() && controller.store.attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments();
+    const remaining = limit();
+    if (searching() && remaining && controller.store.attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments(remaining);
   });
   const empty = () => {
     track();
@@ -156,7 +157,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   return (
     <>
       <SearchField label="Search attachments" placeholder="Search attachments" ref={bind} value={query()} onInput={search} onEnter={() => nodes[0]?.focus()} />
-      <div role="status" class="muted">{searching() ? limit() || "Searching…" : empty() ? "No matching attachments" : ""}</div>
+      <div role="status" class="muted">{searching() ? limit() ? "Searching…" : `Showing the first ${files().length} files; refine the search` : empty() ? "No matching attachments" : ""}</div>
       <ul ref={tree} class="attachments attachment-tree" data-testid="attachments" role="tree" aria-label="Attachments"
         onKeyDown={keys} onFocusIn={event => {
           if (event.target instanceof Element) activate(event.target.closest<HTMLElement>("[role=treeitem]") ?? undefined);

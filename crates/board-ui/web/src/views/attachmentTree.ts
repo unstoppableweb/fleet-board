@@ -1,8 +1,8 @@
 import { attachmentPath, type Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
 
-export function attachmentSearchLimit(count: number): string {
-  return count >= 1000 ? `Showing the first ${count} files; refine the search` : "";
+export function attachmentSearchLimit(count: number): number {
+  return Math.max(0, 1000 - count);
 }
 
 function fold(text: string): string {
