@@ -17,7 +17,7 @@ use postgres::{
 };
 use serde::Serialize;
 
-use crate::open::Sql;
+use crate::open::{Hidden, LOG_SETTINGS, Sql, logging_is_safe};
 
 const V1_SQL: &str = include_str!("../migrations/0001_replica_inputs.sql");
 const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
@@ -1528,6 +1528,8 @@ pub enum MigrateError {
     UnsupportedServerVersion,
     /// The database server encoding is not UTF8.
     UnsupportedEncoding,
+    /// The server can log bind values from the workspace.
+    ParameterLogging,
     /// The workspace schema does not exist.
     SchemaMissing,
     /// A fresh workspace schema contains objects other than its lock table.
@@ -1563,6 +1565,7 @@ impl fmt::Display for MigrateError {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
             Self::UnsupportedServerVersion => f.write_str("PostgreSQL 17 is required"),
             Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
+            Self::ParameterLogging => f.write_str("the server can log bind values"),
             Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
             Self::SchemaNotEmpty => f.write_str("the workspace schema is not empty"),
             Self::SchemaCorrupt => f.write_str("the workspace schema is incomplete or corrupt"),
@@ -1746,7 +1749,13 @@ where
         }
         transaction.batch_execute(&workspace_sql(ITEM_WAITS_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
-        backfill_item_waits(&mut transaction, schema)?;
+        if version >= 5 {
+            transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
+            if !logging_is_safe(&transaction.query(LOG_SETTINGS, &[])?)? {
+                return Err(MigrateError::ParameterLogging);
+            }
+            backfill_item_waits(&mut transaction, schema)?;
+        }
         if version == 0 {
             transaction.execute(
                 &format!("INSERT INTO {meta} (key, value) VALUES ($1, $2), ('store_id', $3)"),
@@ -1796,7 +1805,7 @@ fn agent_ref_for_backfill(
 ) -> Result<Option<AgentRef>, MigrateError> {
     let row = transaction.query_opt(
         &format!("SELECT data FROM \"{schema}\".agents WHERE id OPERATOR(pg_catalog.=) $1"),
-        &[&id],
+        &[&Hidden(&id)],
     )?;
     let Some(row) = row else {
         return Ok(None);
@@ -1822,7 +1831,7 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
              ORDER BY id LIMIT 1"
     );
     let mut cursor = String::new();
-    while let Some(row) = transaction.query_opt(&select, &[&cursor])? {
+    while let Some(row) = transaction.query_opt(&select, &[&Hidden(&cursor)])? {
         let id_s: &str = row.try_get(0)?;
         let board_s: &str = row.try_get(1)?;
         let on_s: &str = row.try_get(2)?;
@@ -1898,16 +1907,16 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
                  RETURNING wait_id"
             ),
             &[
-                &wait_id_s,
-                &id_s,
-                &board_s,
-                &agent_id_s,
-                &asker_id_s,
-                &question,
-                &since.0,
-                &i64::from(target_expired),
-                &wait_data,
-                &row.try_get::<_, i64>(9)?,
+                &Hidden(&wait_id_s),
+                &Hidden(&id_s),
+                &Hidden(&board_s),
+                &Hidden(&agent_id_s),
+                &Hidden(&asker_id_s),
+                &Hidden(&question),
+                &Hidden(&since.0),
+                &Hidden(&i64::from(target_expired)),
+                &Hidden(&wait_data),
+                &Hidden(&row.try_get::<_, i64>(9)?),
             ],
         )?;
         let (question_preview, question_truncated) = wait_question_preview(&question);
@@ -1941,7 +1950,11 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
                 "UPDATE \"{schema}\".items SET card = $1, data = $2 \
                  WHERE id OPERATOR(pg_catalog.=) $3 RETURNING id"
             ),
-            &[&encoded_card, &encoded_detail, &id_s],
+            &[
+                &Hidden(&encoded_card),
+                &Hidden(&encoded_detail),
+                &Hidden(&id_s),
+            ],
         )?;
         id_s.clone_into(&mut cursor);
     }

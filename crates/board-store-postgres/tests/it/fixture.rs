@@ -76,6 +76,8 @@ impl Workspace {
                      PERFORM pg_catalog.set_config('board_test.migrator_password', migrator_password, true); \
                      PERFORM pg_catalog.set_config('board_test.runtime_password', runtime_password, true); \
                  END $$; \
+                 ALTER ROLE {migrator} SET log_parameter_max_length = 0; \
+                 ALTER ROLE {migrator} SET debug_print_plan = off; \
                  ALTER ROLE {runtime} SET log_parameter_max_length = 0; \
                  ALTER ROLE {runtime} SET log_parameter_max_length_on_error = 0; \
                  ALTER ROLE {runtime} SET debug_print_plan = off; \

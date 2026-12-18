@@ -1128,6 +1128,15 @@ fn predecessor_workspace() -> Result<Workspace, Box<dyn Error>> {
 
 #[test]
 fn wait_upgrade_keeps_active_identity_and_recipient_key() -> TestResult {
+    check_wait_upgrade(false)
+}
+
+#[test]
+fn wait_upgrade_refuses_parameter_logging() -> TestResult {
+    check_wait_upgrade(true)
+}
+
+fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
     let workspace = predecessor_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -1137,13 +1146,15 @@ fn wait_upgrade_keeps_active_identity_and_recipient_key() -> TestResult {
     let status = board_core::StatusId::new();
     let item = ItemId::Task(board_core::TaskId::new());
     let wait = board_core::WaitId::new();
+    let title = format!("item-title-{wait}");
+    let question = format!("wait-question-{wait}");
     let card = serde_json::json!({
         "id": item, "kind": "task", "board_id": board, "number": 1, "status_id": status,
-        "title": "Ready", "rank": "a0", "version": 2, "created_at": 1, "updated_at": 2,
+        "title": title, "rank": "a0", "version": 2, "created_at": 1, "updated_at": 2,
         "status_changed_at": 1, "created_by": {"id": asker, "name": "asker"},
         "waiting_by": {"id": asker, "name": "asker"}, "wait_id": wait,
         "waiting_on": {"id": recipient, "name": "recipient"},
-        "waiting_question": "Ready?", "waiting_since": 2
+        "waiting_question": question, "waiting_since": 2
     });
     let detail: board_core::ItemDetail = serde_json::from_value(card)?;
     let owner = insert_agent(schema, &asker.to_string(), "asker", 1);
@@ -1164,16 +1175,42 @@ fn wait_upgrade_keeps_active_identity_and_recipient_key() -> TestResult {
                 "INSERT INTO {schema}.items (id,board_id,kind,status_id,number,title,description,
                  priority,rank,version,comment_count,created_by,created_by_name,created_at,updated_at,
                  status_changed_at,waiting_on,waiting_by,waiting_question,waiting_since,card,data)
-                 VALUES ('{item}','{board}','task','{status}',1,'Ready','',0,'a0',2,0,'{asker}',
-                 'asker',1,2,1,'{recipient}','{asker}','Ready?',2,$1,$2)"
+                 VALUES ('{item}','{board}','task','{status}',1,$3,'',0,'a0',2,0,'{asker}',
+                 'asker',1,2,1,'{recipient}','{asker}',$4,2,$1,$2)"
             ),
             &[
                 &serde_json::to_string(&detail.card)?,
                 &serde_json::to_string(&detail)?,
+                &title,
+                &question,
             ],
         )
         .map_err(safe("seed active wait"))?;
     let mut expected = meta(&mut migrator, schema)?;
+    if unsafe_logging {
+        let config = workspace.migrator_config();
+        let role = config.get_user().ok_or("no migrator role")?;
+        workspace
+            .admin()?
+            .batch_execute(&format!(
+                "ALTER ROLE {role} SET log_parameter_max_length = -1"
+            ))
+            .map_err(safe("configure the migrator role"))?;
+        assert_eq!(
+            migrate(&config, NoTls, schema),
+            Err(MigrateError::ParameterLogging),
+            "wait upgrade must refuse parameter logging"
+        );
+        assert_eq!(meta(&mut migrator, schema)?, expected);
+        assert!(
+            !tables(&mut migrator, schema)?
+                .iter()
+                .any(|table| table == "item_waits")
+        );
+        return Ok(());
+    }
+    let capture = board_store_postgres::store_tests::capture_logs()?;
+    let start = capture.text().len();
     expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
     for _ in 0..2 {
@@ -1196,6 +1233,13 @@ fn wait_upgrade_keeps_active_identity_and_recipient_key() -> TestResult {
             .map_err(safe("read migrated recipient"))?;
         assert_eq!(row.get::<_, String>(0), wait.to_string());
     }
+    let log = capture.text();
+    let upgrade = &log[start..];
+    assert!(upgrade.contains("executing statement"));
+    assert!(
+        !upgrade.contains(&title) && !upgrade.contains(&question),
+        "wait upgrade must hide private bind values"
+    );
     let duplicate = migrator.execute(
         &format!(
             "INSERT INTO {schema}.item_waits (wait_id,item_id,board_id,item_number,agent_id,

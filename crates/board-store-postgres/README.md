@@ -66,12 +66,21 @@ locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
 `idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
 `board_watches`, `labels` and `statuses`.
 
-Pin `log_parameter_max_length = 0` and `debug_print_plan = off`
+For the runtime role and the migrator role, pin
+`log_parameter_max_length = 0` and `debug_print_plan = off`
 (and `auto_explain.log_min_duration = -1` when that module is loaded) with
 `ALTER ROLE` or `ALTER DATABASE`; a session refuses a configuration-file
 value, because a reload can change it. Store errors
 hold the SQLSTATE only, server notices are dropped, and the driver's debug
 log shows each bind value as `<hidden>`.
+
+Run the `0009` wait upgrade offline. Stop workspace traffic and automatic
+restarts. Drain and close all reader and writer pools for the workspace.
+Run the migration with the migrator role. The wait backfill checks the
+logging settings and sets `log_parameter_max_length_on_error` to zero in
+the transaction. On success, start only clients for the new schema version.
+The migration does not block an old session from resuming writes upon
+commit. Do not use a rolling upgrade.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a

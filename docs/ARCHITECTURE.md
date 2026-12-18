@@ -5684,6 +5684,14 @@ a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.
 
+The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
+traffic and automatic restarts, drain and close all workspace pools, and
+run the migration. Start matching clients only on success. The migration
+holds the `settings.postgres_write_lock` row lock for its transaction.
+Sessions check the schema version on open and reconnect. A write checks
+the `store_id`, which the migration keeps. An open version 8 writer can
+resume writes at commit. The operator enforces the offline interval.
+
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer
 takes this row lock before it checks workspace identity.
