@@ -410,11 +410,15 @@ dependencies = [
  "postgres",
  "rand",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-postgres",
+ "tokio-rustls",
 ]
 
 [[package]]

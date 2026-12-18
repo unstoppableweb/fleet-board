@@ -5514,6 +5514,25 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
+The `store` feature also has the connection input (`connect.rs`).
+`DatabaseUrl::parse` takes a `postgres://` or `postgresql://` URL of at most
+4,096 bytes with no control character and keeps only the driver `Config`.
+Its `Debug` prints `<redacted>`; it has no `Display`, `Clone`, `Serialize` or
+`PartialEq`. A URL that sets `sslmode`, `sslnegotiation`, `sslrootcert`,
+`sslcert`, `sslkey`, `channel_binding` or `target_session_attrs` is refused
+with a fixed message. The TLS mode is a parameter of the parse. `verify-full`
+(the default) sets the driver's `Require` mode and refuses a Unix socket
+host. `disable` needs every host to be `localhost`, a loopback address or a
+Unix socket. There is no `require`, `prefer` or `verify-ca` mode. `Connector`
+makes the TLS side with rustls (the aws-lc-rs provider is passed to the
+builder). It checks the certificate chain and the server name (the URL host)
+against the platform roots, or, with a CA file, against exactly the
+certificates of that file. It reports no channel binding: SCRAM runs
+without `-PLUS`. Every error type of this layer is a fixed-text enum with no
+`source` and no text from the driver, the URL, a path or a certificate. A
+failed handshake sets a class (`Untrusted`, `NameMismatch`, `Expired` or
+`Other`), which `Connector::last_failure` returns.
+
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
 `PgStore::close` ends its writer thread and readers. `boardd` does not depend

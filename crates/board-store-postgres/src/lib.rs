@@ -4,11 +4,17 @@
 //! [`PgStore`], which builds with the `store` feature. The other methods and
 //! the full conformance suite are not in place yet.
 
+#[cfg(feature = "store")]
+mod connect;
 mod migrate;
 mod open;
 #[cfg(feature = "store")]
 mod store;
 
+#[cfg(feature = "store")]
+pub use connect::{
+    Connect, Connector, ConnectorError, DatabaseUrl, TlsFailure, TlsMode, TlsStream, UrlError,
+};
 pub use migrate::{CURRENT_VERSION, MigrateError, migrate};
 pub use open::{RuntimeOpenError, open_runtime};
 #[cfg(feature = "store")]
