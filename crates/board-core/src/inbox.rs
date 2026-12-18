@@ -1426,7 +1426,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                 Roles::All(RecipientRole::WaitedOn),
                             ),
                             Topic::WaitingOn,
-                            &item_subject(&change.board.slug, item, "Waiting on you"),
+                            &wait_answerer_subject(&change.board.slug, item, &target.agent.name),
                             &target.question,
                             &reference,
                         );
@@ -2261,6 +2261,23 @@ fn has_multiple_wait_changes(changes: &[ItemChange]) -> bool {
 
 fn item_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
     format!("{board}#{} {}: {suffix}", item.number, item.title)
+}
+
+fn wait_answerer_subject(board: &BoardSlug, item: &ItemCard, target: &AgentName) -> String {
+    if crate::holds_token(target.as_str()) {
+        return item_subject(board, item, "Waiting on you");
+    }
+    let prefix = format!("{board}#{} ", item.number);
+    let suffix = format!(": Waiting on you (@{target})");
+    let title_chars = limits::MAX_MESSAGE_SUBJECT_CHARS - prefix.len() - suffix.len();
+    let title_bytes = crate::delivery::SUMMARY_SUBJECT_MAX_BYTES - prefix.len() - suffix.len();
+    let title = item.title.as_str();
+    let end = title
+        .char_indices()
+        .nth(title_chars)
+        .map_or(title.len(), |(end, _)| end);
+    let title = title[..title.floor_char_boundary(end.min(title_bytes))].trim_end();
+    format!("{prefix}{title}{suffix}")
 }
 
 fn item_reference(

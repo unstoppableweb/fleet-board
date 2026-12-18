@@ -243,7 +243,7 @@ pub(crate) fn report(
     })
 }
 
-fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
+fn event_body(conn: &Connection, seq: Seq) -> Result<Option<EventBody>> {
     let row: Option<(String, String)> = conn
         .query_row(
             "SELECT kind,data FROM events WHERE seq=?",
@@ -255,7 +255,11 @@ fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, Strin
     let Some((kind, data)) = row else {
         return Ok(None);
     };
-    let Some(body) = EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)? else {
+    EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)
+}
+
+fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
+    let Some(body) = event_body(conn, seq)? else {
         return Ok(None);
     };
     let (changes, status_ids) = match &body {
@@ -309,6 +313,46 @@ fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, Strin
         .optional()
         .map_err(db::error)?;
     Ok(from_name.zip(to_name))
+}
+
+fn wait_target(
+    conn: &Connection,
+    reference: &MessageRef,
+    recipient: AgentId,
+) -> Result<Option<AgentName>> {
+    let (Some(seq), Some(item_id)) = (reference.seq, reference.item) else {
+        return Ok(None);
+    };
+    let Some(EventBody::ItemUpdated {
+        item,
+        changes: Some(changes),
+        ..
+    }) = event_body(conn, seq)?
+    else {
+        return Ok(None);
+    };
+    if item.id != item_id {
+        return Ok(None);
+    }
+    // A legacy replacement can have no wait IDs. Its previous answerer gets a clear notice.
+    let mut targets = changes.into_iter().filter_map(|change| match change {
+        ItemChange::WaitingOn {
+            from,
+            to: Some(target),
+            target_expired: false,
+            ..
+        } if target.wait_id == reference.wait
+            && from.as_ref().is_none_or(|previous| {
+                previous.agent.id != recipient || previous.agent.id == target.agent.id
+            }) =>
+        {
+            Some(target.agent.name)
+        }
+        _ => None,
+    });
+    Ok(targets
+        .next()
+        .filter(|name| targets.next().is_none() && !board_core::holds_token(name.as_str())))
 }
 
 fn seq_of(message: &board_core::DeliveryMessage) -> Option<board_core::Seq> {
@@ -398,7 +442,8 @@ fn read_message_record(
 /// on each pass and with no use of the names that the payload holds. Each
 /// message with an item gets the item's current reference and title when
 /// `member` holds a grant on the item's current board (an expired wait
-/// target's notice gets no title), and no names otherwise. In summary mode,
+/// target's notice gets no title), and no names otherwise. The wait answerer
+/// also requires a grant on the source board. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
 /// the message names, and is left out otherwise. A notice whose text names
@@ -425,15 +470,25 @@ fn scope_item_names_checked(
     summary_mode: bool,
 ) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
-        let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
+        let wait_target = message.wait_target.take();
+        let Some(reference) = &message.reference else {
+            continue;
+        };
+        let Some(item) = reference.item else {
             continue;
         };
         message.item_ref = None;
         message.item_title = None;
-        if let Some((slug, number, title, _)) = granted_item(conn, item, member)? {
+        if let Some((slug, number, title, board)) = granted_item(conn, item, member)? {
             message.item_ref = Some(format!("{slug}#{number}"));
             if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
+            }
+            if wait_target.is_some()
+                && let Some(source) = reference.board
+                && (source == board || db::is_board_member(conn, source, member)?)
+            {
+                message.wait_target = wait_target;
             }
         }
     }
@@ -634,6 +689,12 @@ fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()
                     message.item_title = Some(title);
                 }
             }
+        }
+        if message.topic == Some(Topic::WaitingOn)
+            && message.item_title.is_some()
+            && let Some(reference) = &message.reference
+        {
+            message.wait_target = wait_target(conn, reference, payload.agent.id)?;
         }
         if message.topic == Some(Topic::Status)
             && let Some(seq) = message

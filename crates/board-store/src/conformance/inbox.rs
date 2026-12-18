@@ -2505,7 +2505,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             .subject
             .as_ref()
             .map(MessageSubject::as_str),
-        Some("waiting-on#1 Waiting task: Waiting on you")
+        Some("waiting-on#1 Waiting task: Waiting on you (@wait-human)")
     );
     assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
     assert!(first.value.wait_id.is_some());
