@@ -18,7 +18,7 @@ import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../s
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
 import { FeedGroup } from "./FeedGroup";
 import { ActorTag } from "./ActorTag";
-import type { WaitQuestion } from "../api/types";
+import type { Attachment, WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { accessLink, redactText, safeHref, shownTarget, tokenTableSettled, UNLINKED_TITLE } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
@@ -26,9 +26,8 @@ import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, I
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
-import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv, type PreviewScope } from "./Attachments";
-import { attachmentInHash, boardHash, itemHash, movedRoute, withAttachment } from "../route";
-import type { Attachment } from "../api/types";
+import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
+import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
 import { ago } from "./Inbox";
@@ -84,6 +83,8 @@ export interface ItemPanelProps {
   membershipFailed?: boolean;
   retryMembership?: () => void;
   addressBoard?: string;
+  routeSlug?: string;
+  waitingSlug?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
@@ -582,77 +583,44 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       });
   };
 
-  /**
-   * The open attachment preview: its id and the group ←
-   * and → step through, as ids so a removal closes or shrinks it. The
-   * address bar shows it (`…/i/<n>/a/<att_…>`), so a copied link reopens it.
-   */
-  const [previewing, setPreviewing] = createSignal<{ id: string; scope: PreviewScope } | null>(null);
-  /** The open file and its ← → group, read live: a page, a reload or an upload updates the group. */
-  const previewShown = createMemo((): { attachment: Attachment; group: readonly Attachment[] } | null => {
-    const open = previewing();
-    if (open === null) return null;
-    track();
-    const set = controller.store.attachments;
-    const attachment = set.all.find((a) => a.id === open.id);
-    if (attachment === undefined) return null;
-    const comment = attachment.comment_id;
-    return { attachment, group: open.scope === "comment" && comment !== undefined ? set.forComment(comment) : set.all };
-  });
-  // The address names the open file until the viewer closes it (a reload that
-  // empties the list for a moment leaves it, so the file comes back).
-  createEffect(() => {
-    const next = withAttachment(location.hash, previewing()?.id ?? null);
-    if (next !== location.hash) replaceAddress(history.state, `${location.search}${next}`);
-  });
-  // An address naming an attachment (on load, or a link followed while the
-  // panel is open) opens its preview once the attachment is known: from the
-  // loaded pages, or read on its own when it is beyond them.
-  const [wanted, setWanted] = createSignal(attachmentInHash(location.hash));
-  let fetching: string | null = null;
-  createEffect(() => {
-    const id = wanted();
-    if (id === null) return;
-    track();
-    if (controller.store.attachments.has(id)) {
-      setPreviewing((open) => ({ id, scope: open?.id === id ? open.scope : "all" }));
-      setWanted(null);
+  const clicks = new Map<string, Attachment>();
+  let opener: HTMLElement | undefined;
+  const addressedFile = (): string | null | undefined => {
+    const waiting = props.layout === "pane";
+    const route = !waiting && parseRoute(location.hash);
+    if (route) {
+      if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
-    if (controller.store.id === null || fetching === id) return;
-    fetching = id;
-    void controller.fetchAttachment(id).then((known) => {
-      // A failed lookup may be tried again (the same link followed later).
-      if (fetching === id) fetching = null;
-      if (known || wanted() !== id) return;
-      setWanted(null);
-      // A file that can't be read again (removed meanwhile) closes its preview.
-      if (previewing()?.id === id) setPreviewing(null);
-    });
-  });
-  // The open file missing from the list (a reload after a stream gap empties
-  // it): read it again, unless its removal was seen, which closes the preview.
-  createEffect(() => {
-    const open = previewing();
-    if (open === null) return;
-    track();
-    const set = controller.store.attachments;
-    if (set.has(open.id) || wanted() === open.id) return;
-    if (set.wasRemoved(open.id)) setPreviewing(null);
-    else setWanted(open.id);
-  });
+    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : "unified")?.item;
+    return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
+  };
+  let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
+  const [request, setRequest] = createSignal(linked ?? "", { equals: false });
+  const address = (id: string | null, explicit = false): void => {
+    if (!explicit && (linked === id || linked !== addressedFile())) return;
+    linked = id;
+    replaceAddress(history.state, location.search + withAttachment(location.hash, id));
+  };
+  const closePreview = (focus: boolean): void => {
+    address(null);
+    clicks.clear();
+    setRequest("");
+    if (focus && addressedFile() === null && !blocked()) (opener?.isConnected ? opener : panel)?.focus({ preventScroll: true });
+    opener = undefined;
+  };
   const onHash = (): void => {
-    const id = attachmentInHash(location.hash);
-    if (id === null) {
-      setWanted(null);
-      setPreviewing(null);
-    } else if (id === previewing()?.id) {
-      // Back to the file on screen: a lookup still pending for another must not take over.
-      setWanted(null);
-    } else setWanted(id);
+    const file = addressedFile();
+    if (!controller.attachmentsEnabled || file === undefined) return;
+    linked = file;
+    if (linked) setRequest(linked);
+    else closePreview(!!document.activeElement?.closest(".preview, .preview-divider"));
   };
   window.addEventListener("hashchange", onHash);
   onCleanup(() => window.removeEventListener("hashchange", onHash));
+  createEffect(() => {
+    if ((unavailable() || (!store.id && controller.loadError)) && request()) closePreview(false);
+  });
 
   /** The attachment views' needs: the notice, and the panel's own wording of refusals. */
   const attachEnv: AttachmentsEnv = {
@@ -676,10 +644,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       // The app shows its "Not allowed" toast for a 403.
       return errorCode(error) === "forbidden";
     },
-    preview: (attachment, scope) => {
-      // The viewer's own choice wins over a link still being looked up.
-      setWanted(null);
-      setPreviewing({ id: attachment.id, scope });
+    preview: (attachment, button) => {
+      opener = button ?? (document.activeElement instanceof HTMLElement ? document.activeElement : panel);
+      clicks.set(attachment.id, attachment);
+      setRequest(attachment.id);
     },
   };
   /** A file dropped outside the Attachments section is not opened in place of the board. */
@@ -715,12 +683,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       props.expand();
       return;
     }
-    if (e.key !== "Escape" || e.defaultPrevented) return;
+    if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || e.repeat) return;
     const target = e.target;
     // A field keeps its Escape, the rich comment input (contenteditable) too, and so does an open
     // title or description editor's Save or Cancel (`data-draft`): closing would lose its draft.
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input, select, [contenteditable], [data-draft]") !== null)) return;
     e.preventDefault();
+    if (request()) return closePreview(true);
     props.close();
   };
 
@@ -761,6 +730,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       onDragOver={onPanelDrag}
       onDrop={onPanelDrag}
     >
+      <div class="item-content">
       <Show
         when={page()}
         fallback={
@@ -876,7 +846,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     openAttachment={(id) => {
                       const file = controller.store.attachments.all.find((a) => a.id === id);
                       if (file === undefined || !controller.attachmentsEnabled) return false;
-                      attachEnv.preview(file, "all");
+                      attachEnv.preview(file);
                       return true;
                     }}
                   />
@@ -1010,6 +980,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Match>
         </Switch>}</HiddenDialog.Provider>
       </div>
+      </div>
       <Show when={moving() ? card() : null}>
         {(c) => (
           // On the body, above the panel (its own stacking context), like the other dialogs.
@@ -1050,22 +1021,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Portal>
         )}
       </Show>
-      <Show when={!blocked() && previewShown()}>
-        {(shown) => (
-          <AttachmentPreview
-            env={attachEnv}
-            attachment={shown().attachment}
-            group={shown().group}
-            step={(to) => {
-              setWanted(null);
-              setPreviewing((open) => (open === null ? null : { id: to.id, scope: open.scope }));
-            }}
-            close={() => {
-              setWanted(null);
-              setPreviewing(null);
-            }}
-          />
-        )}
+      <Show when={controller.attachmentsEnabled && !!request()}>
+        <AttachmentPreview env={attachEnv} clicks={clicks} request={request} opener={() => opener} blocked={blocked} address={address} close={closePreview} />
       </Show>
     </aside>
   );

@@ -1,4 +1,4 @@
-// The attachment preview: a lightbox over the item panel,
+// The attachment preview beside the item,
 // loaded lazily the first time an attachment opens (`Attachments.tsx`), so
 // the first load never pays for it. Markdown renders through the same
 // sanitising renderer as descriptions and comments (DOM nodes, never HTML);
@@ -8,19 +8,19 @@
 // cancelled there) with "Show all" up to SHOW_ALL_MAX. Every byte comes
 // through the authenticated fetch; the kind is judged by the stored type
 // and the response's, never the name.
-//
-// Keyboard (DESIGN.md, "Keyboard"): Esc closes the preview only, and focus
-// returns to what opened it; ← and → step through the group (a comment's
-// files, or the section's list); Tab stays inside.
-import { createEffect, createSignal, For, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
-import { Portal } from "solid-js/web";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX, type Signal } from "solid-js";
 import type { Attachment } from "../api/types";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
+import { modalOpen } from "../search/viewSearch";
 import { formatBytes, prettyJson, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
 import { Button, IconButton } from "../ui/Button";
-import { ChevronLeftIcon, ChevronRightIcon, CloseIcon } from "../ui/icons";
+import { CloseIcon, InfoIcon, LinkIcon } from "../ui/icons";
+import { Tooltip } from "../ui/Tooltip";
+import { Popover } from "../ui/Popover";
 import { uid } from "../ui/ids";
-import { isTypingTarget } from "../ui/shortcuts";
+import { PreviewDivider } from "./PreviewDivider";
+import { previewTabs, type PreviewProps, type PreviewTab } from "./previewTabs";
+import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewIcons";
 import { download, type AttachmentsEnv } from "./Attachments";
 import { Markdown } from "./Markdown";
 import { PREVIEW_OVERREAD, redactShown, withheldTail } from "./previewCut";
@@ -96,10 +96,14 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
-function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<boolean>; zoom: Accessor<boolean>; setZoom: (value: boolean) => void }): JSX.Element {
+function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab; id: string }): JSX.Element {
   const kind = previewKind(p.attachment.content_type);
+  const tab = p.tab;
+  const [mode, setMode] = tab.mode;
+  let body!: HTMLDivElement;
+  const resume = (): void => body.scrollTo(tab.left, tab.top);
   const [loaded, setLoaded] = createSignal<Loaded>({ state: "loading" });
-  const [whole, setWhole] = createSignal(false);
+  const [whole, setWhole] = createSignal(tab.whole);
   createEffect(
     on(whole, (all) => {
       setLoaded({ state: "loading" });
@@ -109,8 +113,16 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<bo
   let markdown: HTMLDivElement | undefined;
   createEffect(() => {
     const value = loaded();
-    if (value.state === "text" && kind === "markdown" && !p.raw() && markdown) queueMicrotask(() => markdown && addCopyButtons(markdown));
+    mode();
+    if (value.state === "text") queueMicrotask(() => {
+      if (markdown?.isConnected) addCopyButtons(markdown);
+      resume();
+    });
   });
+  createEffect(on(mode, () => {
+    tab.top = tab.left = 0;
+    resume();
+  }, { defer: true }));
   const text = (): string => {
     const value = loaded();
     if (value.state !== "text") return "";
@@ -118,17 +130,20 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<bo
     // daemon shows no token here either. Both readings, as the daemon reads
     // all text: a body that inline marks split is hidden here too.
     const read = value.whole ? value.text : withheldTail(value.text, kind);
-    return redactShown(kind === "json" && !p.raw() ? prettyJson(read, value.whole) : read, value.whole);
+    return redactShown(kind === "json" && !mode() ? prettyJson(read, value.whole) : read, value.whole);
   };
   const cut = (): boolean => {
     const value = loaded();
     return value.state === "text" && !value.whole;
   };
   const failure = ({ why, detail }: { why: string; detail?: string }): string =>
-    why === "image" ? `The image isn't previewed here. ${detail ?? ""}` : why === "none" ? `There is no preview for ${p.attachment.content_type}.` : why === "type" ? "The file's type changed; it can't be previewed." : "Could not load the preview.";
+    why === "image" ? `The image isn't previewed here. ${detail ?? ""}` : why === "none" ? redactText(`There is no preview for ${p.attachment.content_type}.`) : why === "type" ? "The file's type changed; it can't be previewed." : "Could not load the preview.";
   return (
-    // Focusable and named so a keyboard user can scroll it (PageDown, arrows, Space) and a screen reader announces it.
-    <div class="preview-body" data-testid="preview-body" data-kind={kind} tabIndex={0} role="region" aria-label={redactText(`Contents of ${p.attachment.name}`)}>
+    <div ref={body} id={p.id} class="preview-body" data-testid="preview-body" data-kind={kind} tabIndex={0} role="tabpanel" aria-labelledby={tab.label}
+      onScroll={() => {
+        tab.top = body.scrollTop;
+        tab.left = body.scrollLeft;
+      }}>
       <Show when={loaded().state === "loading"}>
         <p class="muted" role="status">
           Loading preview…
@@ -147,8 +162,8 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<bo
       <Show when={(() => { const v = loaded(); return v.state === "image" ? v.url : null; })()}>
         {(url) => (
           // The header's Fit / Full size button is the keyboard control; a click on the image toggles it too.
-          <div class="preview-image" data-zoom={p.zoom() ? "actual" : "fit"}>
-            <img src={url()} alt={redactText(p.attachment.name)} data-testid="preview-image" onClick={() => p.setZoom(!p.zoom())} />
+          <div class="preview-image" data-zoom={mode() ? "actual" : "fit"}>
+            <img src={url()} alt={redactText(p.attachment.name)} data-testid="preview-image" onLoad={resume} onClick={() => setMode(!mode())} />
           </div>
         )}
       </Show>
@@ -157,13 +172,13 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<bo
           <p class="preview-cut" data-testid="preview-cut">
             Showing the first {formatBytes(TEXT_PREVIEW_MAX)} of {formatBytes(p.attachment.size)}.{" "}
             <Show when={p.attachment.size <= SHOW_ALL_MAX} fallback={<>Download it for the rest.</>}>
-              <Button variant="link" onClick={() => setWhole(true)} testid="preview-show-all">
+              <Button variant="link" onClick={() => { tab.whole = true; body.focus(); setWhole(true); }} testid="preview-show-all">
                 Show all
               </Button>
             </Show>
           </p>
         </Show>
-        <Show when={kind === "markdown" && !p.raw()} fallback={<pre class="preview-text" data-testid="preview-text">{text()}</pre>}>
+        <Show when={kind === "markdown" && !mode()} fallback={<pre class="preview-text" data-testid="preview-text">{text()}</pre>}>
           <div ref={markdown}>
             <Markdown text={text()} class="preview-markdown" testid="preview-markdown" />
           </div>
@@ -173,141 +188,180 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; raw: Accessor<bo
   );
 }
 
-export interface AttachmentPreviewProps {
-  env: AttachmentsEnv;
-  /** The attachment shown; a step replaces it. */
-  attachment: Attachment;
-  /** What ← and → step through. */
-  group: readonly Attachment[];
-  step: (to: Attachment) => void;
-  close: () => void;
+function Information(props: { text: string; state: Signal<boolean> }): JSX.Element {
+  const [open, setOpen] = props.state;
+  let button!: HTMLButtonElement;
+  onCleanup(() => setOpen(false));
+  return (
+    <>
+      <Tooltip label={props.text}>
+        <button type="button" class="ui-button ui-icon-button" data-size="sm" data-variant="ghost"
+          ref={button} aria-label="File information" aria-haspopup="dialog" aria-expanded={open()}
+          onClick={() => setOpen(!open())}>
+          <InfoIcon />
+        </button>
+      </Tooltip>
+      <Popover open={open()} anchor={() => button} role="dialog" label="File information" onClose={() => setOpen(false)}>
+        <div class="preview-info">{props.text}</div>
+      </Popover>
+    </>
+  );
 }
 
-export default function AttachmentPreview(p: AttachmentPreviewProps): JSX.Element {
-  const titleId = uid("preview-title");
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-  const [raw, setRaw] = createSignal(false);
-  const [zoom, setZoom] = createSignal(false);
-  const [busy, setBusy] = createSignal(false);
-  const [copied, setCopied] = createSignal<string | null>(null);
-  let box: HTMLDivElement | undefined;
-  let closeButton: HTMLButtonElement | undefined;
-  queueMicrotask(() => closeButton?.focus());
-  // Keys go to the preview wherever focus is (a control that a step removes
-  // drops focus to the page): a capture listener, before the panel's own.
-  const keys = (e: KeyboardEvent): void => onKeyDown(e);
-  document.addEventListener("keydown", keys, true);
-  onCleanup(() => {
-    document.removeEventListener("keydown", keys, true);
-    opener?.focus();
+export default function AttachmentPreview(props: PreviewProps): JSX.Element {
+  const panel = uid("preview");
+  const body = uid("contents");
+  const information = createSignal(false);
+  const [infoOpen, setInfoOpen] = information;
+  let strip!: HTMLDivElement;
+  const focus = (): void => {
+    if (!strip.isConnected || props.blocked() || modalOpen()) return;
+    strip.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    reveal();
+  };
+  const { tabs, selected, active, retry, select, remove, link } = previewTabs(props, focus);
+
+  function edges(): void {
+    strip.classList.toggle("before", strip.scrollLeft > 0);
+    strip.classList.toggle("after", strip.scrollLeft + strip.clientWidth < strip.scrollWidth - 1);
+  }
+
+  function reveal(): void {
+    const tab = strip.querySelector('[aria-selected="true"]')?.parentElement;
+    if (!tab) return;
+    const left = tab.offsetLeft - strip.scrollLeft;
+    strip.scrollLeft += Math.min(0, left - 14) || Math.max(0, left + tab.offsetWidth + 14 - strip.clientWidth);
+    edges();
+  }
+
+  onMount(() => {
+    const onBodyKeyDown = (event: KeyboardEvent): void => {
+      if (event.target !== document.body || event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (modalOpen() || (!infoOpen() && document.querySelector("[data-ui-layer]"))) return;
+      event.preventDefault();
+      if (infoOpen()) setInfoOpen(false);
+      else props.close(true);
+    };
+    document.body.addEventListener("keydown", onBodyKeyDown);
+    onCleanup(() => document.body.removeEventListener("keydown", onBodyKeyDown));
+    const observer = new ResizeObserver(reveal);
+    observer.observe(strip);
+    onCleanup(() => observer.disconnect());
   });
-  // A step shows the next file afresh: its own raw state and status.
-  createEffect(
-    on(
-      () => p.attachment.id,
-      () => {
-        setRaw(false);
-        setZoom(false);
-        setCopied(null);
-      },
-      { defer: true },
-    ),
-  );
-  const kind = (): PreviewKind => previewKind(p.attachment.content_type);
-  const position = (): string => {
-    const at = p.group.findIndex((a) => a.id === p.attachment.id);
-    return at < 0 || p.group.length < 2 ? "" : `${at + 1} of ${p.group.length}`;
+  createEffect(() => {
+    tabs();
+    active();
+    queueMicrotask(reveal);
+  });
+
+  const wheel = (event: WheelEvent): void => {
+    if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.deltaX) return;
+    const start = strip.scrollLeft;
+    strip.scrollLeft += event.deltaY * (event.deltaMode ? 16 : 1);
+    if (strip.scrollLeft !== start) event.preventDefault();
   };
-  const go = (delta: 1 | -1): void => {
-    const next = stepAttachment(p.group, p.attachment.id, delta);
-    if (next) p.step(next);
+  const keys = (event: KeyboardEvent, tab: PreviewTab): void => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey || event.isComposing) return;
+    const key = event.key;
+    let next: PreviewTab | null | undefined;
+    if (key === "ArrowLeft" || key === "ArrowRight") next = stepAttachment(tabs(), tab.id, key === "ArrowRight" ? 1 : -1);
+    else if (key === "Home" || key === "End") next = tabs().at(key === "Home" ? 0 : -1);
+    else if (key === "Delete") {
+      if (!event.repeat) remove(tab);
+    } else return;
+    event.preventDefault();
+    if (next) select(next);
   };
-  const copyLink = (): void => {
-    // Redacted (gate G3): a crafted address's search or route never reaches the clipboard.
-    writeClipboard(redactText(location.href)).then(
-      () => setCopied("Link copied."),
-      () => setCopied("Copy the address from the address bar."),
+
+  function actions(attachment: Attachment): JSX.Element {
+    const tab = selected()!;
+    const [mode, setMode] = tab.mode;
+    const toggle = (): void => { setMode(!mode()); };
+    const kind = previewKind(attachment.content_type);
+    const [busy, setBusy] = createSignal(false);
+    const [copied, setCopied] = createSignal("");
+    const description = createMemo(() => {
+      const list = tabs();
+      const position = list.length > 1 ? ` · ${list.indexOf(tab) + 1} of ${list.length}` : "";
+      return redactText(`${attachment.name} · ${attachment.content_type} · ${formatBytes(attachment.size)} · @${attachment.uploader.name} · ${new Date(attachment.created_at).toLocaleDateString()}${position}`);
+    });
+    let timer: number | undefined;
+    let disposed = false;
+    onCleanup(() => {
+      disposed = true;
+      clearTimeout(timer);
+      if (props.env.controller.reloading && document.activeElement?.closest(".preview-body, .preview-actions")) {
+        queueMicrotask(() => { if (document.activeElement === document.body) focus(); });
+      }
+    });
+    const feedback = (text: string): void => {
+      if (disposed) return;
+      setCopied(text);
+      clearTimeout(timer);
+      timer = window.setTimeout(() => setCopied(""), 3000);
+    };
+    const copy = (): void => {
+      writeClipboard(redactText(location.href)).then(
+        () => feedback("Link copied."),
+        () => feedback("Copy the address from the address bar."),
+      );
+    };
+    return (
+      <>
+        <Information text={description()} state={information} />
+        <Show when={kind === "image"}>
+          <IconButton size="sm" label={mode() ? "Fit" : "Full size"} icon={mode() ? FitIcon : FullIcon} onClick={toggle} testid="preview-zoom" />
+        </Show>
+        <Show when={kind === "markdown" || kind === "json"}>
+          <IconButton size="sm" label={mode() ? "Rendered" : "View raw"} icon={mode() ? RenderIcon : RawIcon} onClick={toggle} testid="preview-raw" />
+        </Show>
+        <IconButton size="sm" label="Copy link" icon={LinkIcon} disabled={!!link()} onClick={copy} testid="preview-copy-link" />
+        <IconButton size="sm" label={busy() ? "Downloading…" : "Download"} icon={DownloadIcon} busy={busy()} onClick={() => download(props.env, attachment, setBusy)} testid="preview-download" />
+        <Show when={busy() || copied()}>
+          <span class="preview-status" role="status" data-testid="preview-status">{busy() ? "Downloading…" : copied()}</span>
+        </Show>
+      </>
     );
-  };
-  const onKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === "Escape") {
-      // The preview only: never the panel under it.
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      p.close();
-      return;
-    }
-    if ((e.key === "ArrowLeft" || e.key === "ArrowRight") && !e.altKey && !e.ctrlKey && !e.metaKey && !isTypingTarget(e.target)) {
-      e.preventDefault();
-      e.stopImmediatePropagation();
-      go(e.key === "ArrowRight" ? 1 : -1);
-      return;
-    }
-    // The preview is modal: no single-key shortcut reaches the board under it
-    // (focus can drop to the page). Enter and Space still press the focused control.
-    if (e.key.length === 1 && !e.altKey && !e.ctrlKey && !e.metaKey) e.stopImmediatePropagation();
-    if (e.key !== "Tab" || box === undefined) return;
-    const focusable = [...box.querySelectorAll<HTMLElement>('button:not([disabled]), a[href], [tabindex="0"]')];
-    const first = focusable[0];
-    const last = focusable[focusable.length - 1];
-    if (first === undefined || last === undefined) return;
-    // Focus outside the preview (dropped to the page) comes back in.
-    if (!box.contains(document.activeElement)) {
-      e.preventDefault();
-      (e.shiftKey ? last : first).focus();
-    } else if (e.shiftKey && document.activeElement === first) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && document.activeElement === last) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
+  }
+
   return (
-    <Portal>
-      <div class="preview-scrim" data-testid="preview-scrim" onClick={() => p.close()} />
-      <div ref={box} class="preview" role="dialog" aria-modal="true" aria-labelledby={titleId} data-testid="attachment-preview-dialog" data-id={p.attachment.id} data-kind={kind()} tabIndex={-1}>
+    <>
+      <PreviewDivider controls={panel} />
+      <section id={panel} class="preview" aria-label="Attachment preview" data-testid="attachment-preview" data-id={active()?.id}>
         <header class="preview-head">
-          <div class="preview-heading">
-            <h2 class="preview-title" id={titleId} data-testid="preview-title" title={redactText(p.attachment.name)}>
-              {redactText(p.attachment.name)}
-            </h2>
-            <p class="preview-meta">
-              {formatBytes(p.attachment.size)} · {p.attachment.content_type} · {redactText(`@${p.attachment.uploader.name}`)}
-              <Show when={position()}>{(at) => <> · {at()}</>}</Show>
-            </p>
+          <div class="preview-tabs" ref={strip} role="tablist" aria-label="Open attachments" onScroll={edges} on:wheel={wheel}>
+            <For each={tabs()}>{tab => {
+              const current = () => selected() === tab;
+              const name = createMemo(() => props.blocked() ? "Attachment" : redactText(tab.name));
+              const close = () => `Close ${name()}`;
+              return (
+                <div class="preview-tab" role="presentation">
+                  <button type="button" role="tab" id={tab.label} aria-controls={body} aria-selected={current()} tabIndex={current() ? 0 : -1}
+                    onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{name()}</button>
+                  <Tooltip label={close()}>
+                    <button type="button" class="ui-button ui-icon-button" data-variant="ghost" data-size="sm" aria-label={close()}
+                      tabIndex={current() ? 0 : -1} onClick={() => remove(tab)}><CloseIcon /></button>
+                  </Tooltip>
+                </div>
+              );
+            }}</For>
           </div>
-          <div class="preview-actions">
-            <Show when={p.group.length > 1}>
-              <IconButton label="Previous file" icon={ChevronLeftIcon} shortcut="ArrowLeft" variant="ghost" size="sm" onClick={() => go(-1)} testid="preview-prev" />
-              <IconButton label="Next file" icon={ChevronRightIcon} shortcut="ArrowRight" variant="ghost" size="sm" onClick={() => go(1)} testid="preview-next" />
-            </Show>
-            <Show when={kind() === "image"}>
-              <Button variant="ghost" size="sm" onClick={() => setZoom(!zoom())} testid="preview-zoom">
-                {zoom() ? "Fit" : "Full size"}
-              </Button>
-            </Show>
-            <Show when={kind() === "markdown" || kind() === "json"}>
-              <Button variant="ghost" size="sm" onClick={() => setRaw(!raw())} testid="preview-raw">
-                {raw() ? "Rendered" : "View raw"}
-              </Button>
-            </Show>
-            <Button variant="ghost" size="sm" onClick={copyLink} testid="preview-copy-link">
-              Copy link
-            </Button>
-            <Button variant="secondary" size="sm" busy={busy()} onClick={() => download(p.env, p.attachment, setBusy)} testid="preview-download">
-              {busy() ? "Downloading…" : "Download"}
-            </Button>
-            <IconButton label="Close" icon={CloseIcon} shortcut="Escape" variant="ghost" size="sm" ref={(el) => (closeButton = el)} onClick={() => p.close()} testid="preview-close" />
+          <div class="preview-actions" role="group" aria-label="Attachment actions">
+            <Show when={active()} keyed>{actions}</Show>
+            <IconButton size="sm" label="Close all tabs" icon={CloseIcon} shortcut="Escape" testid="preview-close" onClick={() => props.close(true)} />
           </div>
         </header>
-        <Show when={copied()}>
-          <p class="preview-status muted" role="status" data-testid="preview-status">
-            {copied()}
-          </p>
+        <Show when={active()} keyed fallback={
+          <div id={body} class="preview-body preview-empty" role="status">
+            <Show when={retry()} fallback="Loading preview…">
+              <p>Could not load the preview.</p>
+              <Button variant="primary" onClick={() => { retry()?.(); focus(); }}>Retry</Button>
+            </Show>
+          </div>
+        }>
+          {attachment => <Body env={props.env} attachment={attachment} tab={selected()!} id={body} />}
         </Show>
-        <For each={[p.attachment]}>{(attachment) => <Body env={p.env} attachment={attachment} raw={raw} zoom={zoom} setZoom={setZoom} />}</For>
-      </div>
-    </Portal>
+      </section>
+    </>
   );
 }
