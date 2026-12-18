@@ -1,5 +1,5 @@
 import { loadTokenTable, redactParts } from "../safeLinks";
-import { TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
+import { TEXT_PREVIEW_MAX } from "../store/attachments";
 import { redactShown } from "./previewCut";
 
 export const reportLimit = "HTML preview needs the complete file. The limit is 256 KB.";

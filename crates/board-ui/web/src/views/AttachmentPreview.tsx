@@ -12,8 +12,8 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import type { Attachment } from "../api/types";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { modalOpen } from "../search/viewSearch";
-import { formatBytes } from "../store/attachments";
-import { prettyJson, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachmentPreview";
+import { formatBytes, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
+import { prettyJson } from "../store/attachmentPreview";
 import { Button, IconButton } from "../ui/Button";
 import { CloseIcon, InfoIcon, LinkIcon } from "../ui/icons";
 import { Tooltip } from "../ui/Tooltip";

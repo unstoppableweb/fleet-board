@@ -1,38 +1,3 @@
-import type { Attachment } from "../api/types";
-
-/** Content types previewed as an `<img>` from a `blob:` URL: rasters only, never SVG or HTML. */
-export const PREVIEW_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
-/** Text types the preview shows as text (`text/markdown` renders; the others are monospace). */
-export const TEXT_PREVIEW_TYPES: ReadonlySet<string> = new Set(["text/markdown", "text/plain", "text/csv", "text/x-log", "application/json"]);
-
-/** How much of a text attachment the preview reads first; the stream is cancelled there. */
-export const TEXT_PREVIEW_MAX = 256 * 1024;
-
-/** The largest text file "Show all" reads whole; past it, the preview offers the download. */
-export const SHOW_ALL_MAX = 2 * 1024 * 1024;
-
-export type PreviewKind = "image" | "markdown" | "json" | "text" | "none";
-
-/**
- * How an attachment previews, from a content type (its essence, parameters
- * ignored): a raster `image`, rendered `markdown`, pretty-printed `json`,
- * monospace `text`, or `none` (a download). Judged by the stored type and
- * the response's, never the name; never SVG or HTML.
- */
-export function previewKind(contentType: string): PreviewKind {
-  const essence = (contentType.split(";")[0] ?? "").trim().toLowerCase();
-  if (PREVIEW_TYPES.has(essence)) return "image";
-  if (essence === "text/markdown") return "markdown";
-  if (essence === "application/json") return "json";
-  return TEXT_PREVIEW_TYPES.has(essence) ? "text" : "none";
-}
-
-/** Whether an attachment shows inline as a raster image: judged by its stored `content_type`, never its name. */
-export function isPreviewable(attachment: Pick<Attachment, "content_type">): boolean {
-  return previewKind(attachment.content_type) === "image";
-}
-
 /** The largest pretty-printed JSON the preview builds; past it, the file shows as it is. */
 export const PRETTY_JSON_MAX = 1024 * 1024;
 /** The deepest nesting the preview pretty-prints. */
@@ -147,12 +112,4 @@ export function prettyJson(text: string, whole: boolean): string {
     return text;
   }
   return prettyBounded(value) ?? text;
-}
-
-/** The previous or next attachment in a group (a comment's, or the item's own), wrapping around; null alone. */
-export function stepAttachment<T extends { id: string }>(group: readonly T[], id: string, delta: 1 | -1): T | null {
-  if (group.length < 2) return null;
-  const at = group.findIndex((a) => a.id === id);
-  if (at < 0) return null;
-  return group[(at + delta + group.length) % group.length] ?? null;
 }

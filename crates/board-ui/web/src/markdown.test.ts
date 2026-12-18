@@ -48,7 +48,7 @@ import { hiddenNote, projectTokens, tokenMarker } from "./tokenProjection";
 import { contextHref } from "./questions";
 import { resolvedExcerpt } from "./views/threadExcerpt";
 import { redactShown, withheldTail, PREVIEW_OVERREAD } from "./views/previewCut";
-import { TEXT_PREVIEW_MAX } from "./store/attachmentPreview";
+import { TEXT_PREVIEW_MAX } from "./store/attachments";
 import { titleParts } from "./mentions";
 import { buildVector, GAP, gate2Form, gate2Preview, gateForm, gatePreview, gateTitle, PREFIX, seededBody, type VectorStep } from "./testForms";
 import { hashQuery, parseRoute, parseUnifiedRoute } from "./route";
