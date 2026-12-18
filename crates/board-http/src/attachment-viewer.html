@@ -5,9 +5,9 @@
 <body>
 <script>
 "use strict";
+const blocked = new Error();
 function project(html) {
-  const template = document.createElement("template");
-  template.innerHTML = html;
+  const parsed = new DOMParser().parseFromString(html, "text/html");
   const text = [], attributes = [], body = [], lines = [];
   let nodes = 0;
   function visit(node, depth, visible) {
@@ -21,6 +21,7 @@ function project(html) {
       return;
     }
     if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.localName === "template" && (node.hasAttribute("shadowrootmode") || node.hasAttribute("shadowroot"))) throw blocked;
     if (node.hasAttribute("srcdoc") || (node.localName === "link" &&
         /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) throw Error();
     for (const attr of node.attributes) {
@@ -35,7 +36,7 @@ function project(html) {
     }
     if (block) lines.push("\n");
   }
-  for (const node of template.content.childNodes) visit(node, 0, true);
+  visit(parsed.documentElement, 0, true);
   return [text, attributes, body, lines];
 }
 
@@ -59,7 +60,7 @@ function start(event) {
       if (typeof data !== "string" || !data || new TextEncoder().encode(data).length > 262144) return stop("failed");
       report = data;
       try { port.postMessage(project(report)); }
-      catch { stop("failed"); }
+      catch (error) { stop(error === blocked ? "blocked" : "failed"); }
       return;
     }
     if (data !== "approved") return stop("failed");

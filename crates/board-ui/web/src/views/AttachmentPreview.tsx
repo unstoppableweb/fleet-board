@@ -145,7 +145,7 @@ function Report(props: { tab: PreviewTab; source: string; blocked: boolean }): J
   }));
   return (
     <div class="report" data-testid="report" data-state={state()}>
-      <Show when={state() !== "blocked"} fallback={<p role="status">Source only. The file contains a possible sign-in token.</p>}>
+      <Show when={state() !== "blocked"} fallback={<p role="status">Only redacted source is available here.</p>}>
         <div class="report-controls" role="group" aria-label="HTML preview">
           <strong>Isolated report</strong>
           <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>

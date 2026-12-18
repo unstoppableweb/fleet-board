@@ -1955,10 +1955,12 @@ one byte. A plain text candidate uses its existing Blob. Check the MIME
 essence and exact length. Require UTF-8 without NUL, at most 262,144 bytes,
 and a leading HTML doctype or `html` tag. Never infer HTML from a name.
 
-Wait for the entity table. Scan source with `redactShown`. The only markup
-parser is a detached template in `crates/board-http/src/attachment-viewer.html`.
-Check its bounded text and attribute groups separately and joined in the
-board. Never insert the results into the board DOM. Withhold Source if a
+Wait for the entity table. Scan source with `redactShown`. The fixed shell
+in `crates/board-http/src/attachment-viewer.html` uses `DOMParser` to read
+a complete document with scripts off, as in the guest. Use that one tree
+for all markup checks. In the board, check bounded text and attribute
+groups separately and joined. Never insert the results into the board DOM.
+Withhold Source if a
 token spans markup that cannot be mapped safely. Keep Download original
 with a redacted name. Copy link uses the redacted board URL. Neither action
 reads the guest. Keep the Markdown renderer unchanged.

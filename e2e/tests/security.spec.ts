@@ -660,9 +660,12 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   await createTask(state, board, "Inspect");
   const shown = new Shown();
   const token = `bat_${BOARD_TAIL}`;
+  const split = `<b>${token.slice(0, 30)}</b><i>${token.slice(30)}</i>`;
   const files = [token, `<input value="${token}">`, `<script>const value='${token}'</script>`,
-    `<a href="/#token=${SECRET}">Link</a>`, `bat&#95;${BOARD_TAIL}`, `<b>${token.slice(0, 30)}</b><i>${token.slice(30)}</i>`,
+    `<a href="/#token=${SECRET}">Link</a>`, `bat&#95;${BOARD_TAIL}`, split,
     `<template><svg><text>${token.slice(0, 30)}<tspan>${token.slice(30)}</tspan></text></svg></template>`,
+    '<div><template shadowrootmode="open">Summary</template></div>',
+    `<body><noscript>${split}</noscript>`,
     "a".repeat(262144) + token];
   for (const [index, body] of files.entries()) {
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;

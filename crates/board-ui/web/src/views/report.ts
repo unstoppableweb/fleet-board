@@ -58,7 +58,7 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
     if (event.ports.length) return close("failed");
     if (stage === "check") {
       try {
-        if (!clean(event.data)) return close("blocked");
+        if (event.data === "blocked" || !clean(event.data)) return close("blocked");
       } catch {
         return close("failed");
       }
