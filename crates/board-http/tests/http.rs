@@ -1188,6 +1188,80 @@ async fn attachment_authentication_and_size_limits_cover_both_transports() -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_report_shell() -> TestResult {
+    const PATH: &str = "/attachment-viewer/v1";
+    const SHELL: &[u8] = include_bytes!("../src/attachment-viewer.html");
+    let harness = Harness::start().await?;
+    let direct = harness.tcp(PATH, &[]).await?;
+    assert_eq!(direct.status(), StatusCode::OK);
+    let headers = direct.headers();
+    assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["x-dns-prefetch-control"], "off");
+    assert_eq!(
+        headers["content-security-policy"],
+        concat!(
+            "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; ",
+            "font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; ",
+            "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'"
+        )
+    );
+    assert_eq!(
+        headers["permissions-policy"],
+        concat!(
+            "camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), ",
+            "payment=(), usb=(), serial=(), hid=(), bluetooth=(), display-capture=(), ",
+            "fullscreen=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), ",
+            "midi=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), ",
+            "web-share=(), xr-spatial-tracking=()"
+        )
+    );
+    for method in ["GET", "HEAD", "POST"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{PATH}?file=ignored"))
+            .header("Host", harness.address.to_string())
+            .header("Authorization", "invalid")
+            .header("Cookie", "ignored=yes")
+            .header("If-None-Match", "*")
+            .body(Full::new(Bytes::new()))?;
+        let reply = send(TcpStream::connect(harness.address).await?, request).await?;
+        for (name, value) in headers {
+            if name != "date" && name != "content-length" {
+                assert_eq!(&reply.headers()[name], value);
+            }
+        }
+        for key in ["set-cookie", "access-control-allow-origin", "x-board-unread"] {
+            assert!(!reply.headers().contains_key(key));
+        }
+        if method == "POST" {
+            assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(reply.headers()["allow"], "GET, HEAD");
+        } else {
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["content-length"], headers["content-length"]);
+            let body = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), if method == "HEAD" { &[] } else { SHELL });
+        }
+    }
+    let bad = Request::builder()
+        .uri(PATH)
+        .header("Host", "invalid.example")
+        .body(Full::new(Bytes::new()))?;
+    let refused = send(TcpStream::connect(harness.address).await?, bad).await?;
+    assert_eq!(refused.status(), StatusCode::MISDIRECTED_REQUEST);
+    let near = harness.tcp("/attachment-viewer/v1/extra", &[]).await?;
+    assert_eq!(near.headers()["x-frame-options"], "DENY");
+    let body = direct.into_body().collect().await?.to_bytes();
+    assert_eq!(body.as_ref(), SHELL);
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_security_protocol_and_ui_headers() -> TestResult {
     let h = Harness::start().await?;
     assert_eq!(h.tcp("/api/v1/hello", &[]).await?.status(), StatusCode::OK);

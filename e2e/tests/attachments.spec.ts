@@ -10,6 +10,64 @@ import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, open
 const panel = (page: Page) => page.locator('[data-testid="item-panel"]');
 const section = (page: Page) => panel(page).locator('[data-testid="attachments-section"]');
 
+test("HTML report: style, chart, consent, Stop and tab lifetime", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "disk");
+  const item = `${board}#1`;
+  await createTask(state, board, "Capacity");
+  const html = `<!doctype html><style>td{color:rgb(12,34,56)}</style>
+    <table><tbody><tr><td>90</td></tr><tr><td>12</td></tr></tbody></table>
+    <button>Sort</button><canvas></canvas><output>Idle</output>
+    <script>document.querySelector('button').onclick = () => {
+      const rows = document.querySelector('tbody');
+      rows.append(rows.firstElementChild);
+      const chart = document.querySelector('canvas').getContext('2d');
+      chart.fillRect(0,0,+rows.rows[0].textContent,10);
+      document.querySelector('output').value = 'Sorted';
+    }</script>`;
+  await upload(state, { item, name: "disk.html", type: "text/html" }, Buffer.from(html.padEnd(262144)));
+  await upload(state, { item, name: "other.txt", type: "text/plain" }, Buffer.from("Notes"));
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const open = section(page).getByTestId("attachment-open").filter({ hasText: "disk.html" });
+  const report = page.getByTestId("report");
+  const check = page.getByRole("button", { name: "Check for HTML" });
+  const guest = report.frameLocator("iframe").frameLocator("iframe");
+  const run = report.getByRole("button", { name: "Run scripts" });
+  await open.click();
+  await expect(page.getByTestId("preview-unavailable")).toBeVisible();
+  await expect(check, "HTML report requires an explicit check").toHaveCount(1);
+  await check.click();
+  await expect(guest.locator("td").first()).toHaveCSS("color", "rgb(12, 34, 56)");
+  await guest.getByRole("button").click();
+  await expect(guest.locator("output")).toHaveText("Idle");
+  if (process.env.VITE_REPORT_SCRIPTS === "1") {
+    await run.click();
+    await guest.getByRole("button").click();
+    await expect(guest.locator("output")).toHaveText("Sorted");
+    await expect(guest.locator("td")).toHaveText(["12", "90"]);
+    expect(await guest.locator("canvas").evaluate((canvas: HTMLCanvasElement) =>
+      canvas.getContext("2d")!.getImageData(1, 1, 1, 1).data[3])).toBe(255);
+    await report.getByRole("button", { name: "Stop" }).click();
+    await expect(guest.locator("output")).toHaveText("Idle");
+    await expect(run).toBeFocused();
+    await run.click();
+  } else await expect(run).toHaveCount(0);
+  await report.getByRole("button", { name: "Source" }).click();
+  await expect(report.locator("iframe")).toHaveCount(0);
+  await expect(report.getByTestId("preview-text")).toContainText("fillRect");
+  await report.getByRole("button", { name: "Rendered" }).click();
+  await expect(guest.locator("output")).toHaveText("Idle");
+  await section(page).getByTestId("attachment-open").filter({ hasText: "other.txt" }).click();
+  await expect(page.locator("iframe")).toHaveCount(0);
+  await open.click();
+  await check.click();
+  await expect(guest.locator("output")).toHaveText("Idle");
+  await report.getByRole("button", { name: /Rendered/ }).press("Escape");
+  await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
+  await expect(open).toBeFocused();
+});
+
 test("uploads, previews, downloads and removes attachments, live across actors", async ({ page }) => {
   const state = readState();
   const errors: string[] = [];
