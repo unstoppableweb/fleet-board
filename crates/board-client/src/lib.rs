@@ -1539,6 +1539,8 @@ async fn spawn_daemon(
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr_log))
         .kill_on_drop(false);
+    // Removes FLEET_*, CLAUDE_* and the four database secret names. The
+    // other BOARD_DATABASE_* names are kept.
     for name in start::scrubbed_env_names() {
         command.env_remove(name);
     }
@@ -1863,9 +1865,15 @@ async fn process_is_alive(pid: u32) -> Result<bool, ClientError> {
     let Some(pid) = board_core::SignalPid::from_u32(pid) else {
         return Ok(false);
     };
-    let status = Command::new("/bin/kill")
-        .arg("-0")
-        .arg(pid.to_string())
+    let mut probe = Command::new("/bin/kill");
+    probe.arg("-0").arg(pid.to_string());
+    run_probe(probe).await
+}
+
+/// Runs the probe `command` and answers whether it exits with success.
+async fn run_probe(mut command: Command) -> Result<bool, ClientError> {
+    let status = command
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3023,6 +3031,21 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert!(!process_is_alive(pid).await.unwrap(), "{pid}");
         }
+    }
+
+    /// The probe starts with an empty environment. The test sets a
+    /// variable that only this test names, on the command it passes
+    /// to `run_probe`. The test process environment stays unchanged,
+    /// and parallel tests are not affected. The probe command succeeds
+    /// only when the variable is unset. `run_probe` clears the
+    /// environment of the command, set variables included.
+    #[tokio::test]
+    async fn the_pid_probe_starts_with_an_empty_environment() {
+        let mut command = Command::new("/bin/sh");
+        command
+            .env("BOARD_CLIENT_TEST_PID_PROBE_SENTINEL", "set")
+            .args(["-c", "test -z \"$BOARD_CLIENT_TEST_PID_PROBE_SENTINEL\""]);
+        assert!(run_probe(command).await.unwrap());
     }
 
     #[test]

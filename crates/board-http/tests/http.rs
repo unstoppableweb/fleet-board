@@ -981,6 +981,141 @@ async fn hello_mutations_conflicts_and_idempotent_results() -> TestResult {
     h.finish().await
 }
 
+struct V4Attachment {
+    id: board_core::AttachmentId,
+    name: String,
+}
+
+impl V4Attachment {
+    fn decode(value: &Value) -> TestResult<Self> {
+        let name: String = serde_json::from_value(value["name"].clone())?;
+        if name.contains(['/', '\\'])
+            || name.len() > 255
+            || name.trim() != name
+            || name.chars().all(|ch| ch == '.')
+            || name.chars().any(|ch| {
+                ch.is_control()
+                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("v4 requires a flat attachment name".into());
+        }
+        Ok(Self {
+            id: serde_json::from_value(value["id"].clone())?,
+            name,
+        })
+    }
+}
+
+#[tokio::test]
+async fn v4_reads_folder_attachments_and_live_events() -> TestResult {
+    let harness = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&harness, "flat-attachments").await?;
+    let after = harness.board.store().head().await?;
+    let mut stream = harness
+        .uds(get(&format!("/api/v1/events?after={after}&protocol=4"))?)
+        .await?
+        .into_body();
+    let response = harness
+        .uds(upload_request(
+            &item,
+            "docs%2Freport.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?)
+        .await?;
+    let upload: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let uploaded = &upload["result"]["attachment"];
+    let id = uploaded["id"].as_str().ok_or("missing attachment")?;
+    let (_, list) = harness
+        .rpc(json!({"method":"list_attachments","params":{"item":item}}))
+        .await?;
+    let (_, metadata) = harness
+        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+        .await?;
+    let download = harness
+        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+        .await?;
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''report.txt"
+    );
+    assert_eq!(
+        download.into_body().collect().await?.to_bytes().as_ref(),
+        b"x"
+    );
+    let mut parser = SseParser::new();
+    let live: EventEnvelope =
+        serde_json::from_str(&next_message(&mut stream, &mut parser).await?.data)?;
+    assert_eq!(live.kind, "attachment_added");
+    let copies = [
+        &list["result"]["items"][0],
+        &metadata["result"]["attachment"],
+        &live.data["attachment"],
+        uploaded,
+    ];
+    let decoded = copies.map(V4Attachment::decode);
+    assert!(
+        decoded.iter().all(Result::is_ok),
+        "v4 list, get, live event and upload must decode flat names: {:?}",
+        copies.map(|value| &value["name"])
+    );
+    for (old, wire) in decoded.into_iter().zip(copies) {
+        let old = old?;
+        assert_eq!(old.id.to_string(), id);
+        assert_eq!(old.name, "report.txt");
+        assert_eq!(wire["path"], "docs/report.txt");
+    }
+    harness
+        .rpc(json!({"method":"delete_attachment","params":{"attachment":id}}))
+        .await?;
+    let removed: EventEnvelope =
+        serde_json::from_str(&next_message(&mut stream, &mut parser).await?.data)?;
+    assert_eq!(removed.kind, "attachment_removed");
+    assert_eq!(removed.data["attachment"], *uploaded);
+    drop(stream);
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn legacy_invisible_attachment_has_a_visible_download_header() -> TestResult {
+    let harness = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&harness, "legacy-download").await?;
+    let response = harness
+        .uds(upload_request(
+            &item,
+            "legacy.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?)
+        .await?;
+    let upload: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let id = upload["result"]["attachment"]["id"]
+        .as_str()
+        .ok_or("missing attachment")?;
+    assert_eq!(
+        board_store_sqlite::test_support::Connection::open(harness.temp.path().join("board.db"))?
+            .execute("UPDATE attachments SET name=? WHERE id=?", ["\u{034f}", id])?,
+        1
+    );
+    let download = harness
+        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+        .await?;
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''attachment",
+        "legacy invisible leaf needs a visible download header"
+    );
+    let (_, metadata) = harness
+        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+        .await?;
+    assert_eq!(metadata["result"]["attachment"]["name"], "\u{034f}");
+    drop(download);
+    harness.finish().await
+}
+
 #[tokio::test]
 async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let harness = Harness::start_with_attachments(1024).await?;
@@ -988,7 +1123,7 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let cases: &[(&str, &str, &[u8])] = &[
         ("page.html", "text/html", b"<html><script>x</script></html>"),
         (
-            "report%22%0A%C3%A9.svg",
+            "docs%2Freport%22%3B%0A%C3%A9.svg",
             "image/svg+xml",
             b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
         ),
@@ -1045,6 +1180,18 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
         assert!(!disposition.contains('"'));
         assert!(!disposition.contains('\n'));
         if name.contains("report") {
+            assert_eq!(
+                disposition, "attachment; filename*=UTF-8''report%22%3B%C3%A9.svg",
+                "download header must encode only the final segment"
+            );
+            assert_eq!(
+                result["result"]["attachment"]["name"], "report\";é.svg",
+                "v4 header metadata needs a flat name"
+            );
+            assert_eq!(
+                result["result"]["attachment"]["path"],
+                "docs/report\";é.svg"
+            );
             assert!(disposition.contains("%22"));
             assert!(disposition.contains("%C3%A9.svg"));
             assert!(!disposition.contains("é"));
@@ -1184,6 +1331,87 @@ async fn attachment_authentication_and_size_limits_cover_both_transports() -> Te
     assert_eq!(refused["error"]["details"]["reason"], "quota_exceeded");
     assert_eq!(file_count(&sha256)?, published_before);
     assert_eq!(file_count(&staging)?, staged_before);
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_report_shell() -> TestResult {
+    const PATH: &str = "/attachment-viewer/v1";
+    const SHELL: &[u8] = include_bytes!("../src/attachment-viewer.html");
+    let harness = Harness::start().await?;
+    let direct = harness.tcp(PATH, &[]).await?;
+    assert_eq!(direct.status(), StatusCode::OK);
+    let headers = direct.headers();
+    assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
+    assert_eq!(headers["content-type"], "text/html; charset=utf-8");
+    assert_eq!(headers["cache-control"], "no-store");
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(headers["x-dns-prefetch-control"], "off");
+    assert_eq!(
+        headers["content-security-policy"],
+        concat!(
+            "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ",
+            "connect-src 'none'; form-action 'none'; ",
+            "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'"
+        )
+    );
+    assert_eq!(
+        headers["permissions-policy"],
+        concat!(
+            "camera=(), microphone=(), geolocation=(), clipboard-read=(), clipboard-write=(), ",
+            "payment=(), usb=(), serial=(), hid=(), bluetooth=(), display-capture=(), ",
+            "fullscreen=(), autoplay=(), accelerometer=(), gyroscope=(), magnetometer=(), ",
+            "midi=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), ",
+            "web-share=(), xr-spatial-tracking=()"
+        )
+    );
+    for method in ["GET", "HEAD", "POST"] {
+        let request = Request::builder()
+            .method(method)
+            .uri(format!("{PATH}?file=ignored"))
+            .header("Host", harness.address.to_string())
+            .header("Authorization", "invalid")
+            .header("Cookie", "ignored=yes")
+            .header("If-None-Match", "*")
+            .body(Full::new(Bytes::new()))?;
+        let reply = send(TcpStream::connect(harness.address).await?, request).await?;
+        for (name, value) in headers {
+            if name != "date" && name != "content-length" {
+                assert_eq!(&reply.headers()[name], value);
+            }
+        }
+        for key in [
+            "set-cookie",
+            "access-control-allow-origin",
+            "x-board-unread",
+        ] {
+            assert!(!reply.headers().contains_key(key));
+        }
+        if method == "POST" {
+            assert_eq!(reply.status(), StatusCode::METHOD_NOT_ALLOWED);
+            assert_eq!(reply.headers()["allow"], "GET, HEAD");
+        } else {
+            assert_eq!(reply.status(), StatusCode::OK);
+            assert_eq!(reply.headers()["content-length"], headers["content-length"]);
+            let body = reply.into_body().collect().await?.to_bytes();
+            assert_eq!(body.as_ref(), if method == "HEAD" { &[] } else { SHELL });
+        }
+    }
+    let bad = Request::builder()
+        .uri(PATH)
+        .header("Host", "invalid.example")
+        .body(Full::new(Bytes::new()))?;
+    let refused = send(TcpStream::connect(harness.address).await?, bad).await?;
+    assert_eq!(refused.status(), StatusCode::MISDIRECTED_REQUEST);
+    let near = harness.tcp("/attachment-viewer/v1/extra", &[]).await?;
+    assert_eq!(near.headers()["x-frame-options"], "DENY");
+    let body = direct.into_body().collect().await?.to_bytes();
+    assert_eq!(body.as_ref(), SHELL);
+    let shell = std::str::from_utf8(&body)?;
+    assert!(shell.contains("\"complex\""));
+    assert!(shell.contains("\"limit\""));
     harness.finish().await
 }
 
@@ -2322,6 +2550,153 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
         assert_eq!(page["result"]["events"], json!([]));
     }
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestResult {
+    use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let harness =
+        Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
+    let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let watches = move_watch_calls(&harness.sqlite);
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    set_query_probe(
+        &harness.sqlite,
+        Some(Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    for scope in [
+        json!({"board":"missing-board"}),
+        json!({"project":"missing-project#1"}),
+        json!({"item":"missing-item#1"}),
+        json!({}),
+    ] {
+        for field in [
+            json!({"all_boards":true}),
+            json!({"source":"missing-source"}),
+            json!({"boards":["missing-board"]}),
+            json!({"projects":["missing-project#1"]}),
+        ] {
+            let mut params = scope.clone();
+            for (key, value) in field.as_object().ok_or("activity field")? {
+                params[key] = value.clone();
+            }
+            let (status, reply) = harness
+                .rpc_as(
+                    true,
+                    Some(&reader),
+                    json!({"method":"activity","params":params}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(reply["error"]["code"], "unsupported");
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "HTTP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "HTTP activity refusal ran a query"
+            );
+            assert_eq!(
+                reply["error"]["message"],
+                "activity filters are unavailable"
+            );
+            let tool = harness
+                .mcp_send(McpRequest {
+                    path: "/mcp?toolsets=all",
+                    token: Some(&reader),
+                    message: Some(&mcp_call(1, "board_activity", &params)),
+                    ..McpRequest::default()
+                })
+                .await?;
+            assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
+            assert_eq!(tool.body["error"]["code"], -32602);
+            assert!(
+                tool.body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("activity.filters"))
+            );
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "MCP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "MCP activity refusal ran a query"
+            );
+        }
+    }
+    for params in [
+        json!({"all_boards":true,"boards":["hidden"]}),
+        json!({"all_boards":true}),
+    ] {
+        let (status, reply) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reply["error"]["code"], "unsupported");
+        assert_eq!(
+            reply["error"]["message"],
+            "activity filters are unavailable"
+        );
+    }
+    set_query_probe(&harness.sqlite, None);
+    for params in [
+        json!({"board":"granted","kind":"project","title":"Project"}),
+        json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
+    ] {
+        harness
+            .fixture_ok(None, json!({"method":"create_item","params":params}))
+            .await?;
+    }
+    for mut params in [
+        json!({"board":"granted","since":0,"limit":1}),
+        json!({"project":"granted#1","kinds":["edits"],"limit":1}),
+        json!({"item":"granted#2","kinds":["edits"],"limit":1}),
+    ] {
+        let read = |params| {
+            harness.rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+        };
+        let (status, reply) = read(params.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(reply["result"]["items"].is_array());
+        if params.get("board").is_some() {
+            params["after"] = reply["result"]["next"]
+                .as_str()
+                .ok_or("activity next")?
+                .into();
+            assert_eq!(read(params).await?.0, StatusCode::OK);
+        }
+    }
+    let announces = |host: &Harness| {
+        host.board
+            .manifest()
+            .features
+            .iter()
+            .any(|feature| feature == "activity.filters")
+    };
+    assert!(!announces(&harness));
+    let local = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, false).await?;
+    assert!(announces(&local));
+    local.finish().await?;
+    harness.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14775,6 +15150,16 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     // whole process, so a thread-local one misses events while other tests
     // run. No other test in this binary installs one.
     tracing::subscriber::set_global_default(subscriber)?;
+    // The driver and TLS targets pass only at `error`; the platform
+    // verifier's target never passes, at any level.
+    for target_marker in ["driver-trace-marker", "driver-debug-marker"] {
+        tracing::trace!(target: "tokio_postgres::connection", "{target_marker}");
+        tracing::debug!(target: "rustls::client::hs", "{target_marker}");
+    }
+    tracing::error!(target: "tokio_postgres::connection", "driver-error-marker");
+    tracing::error!(target: "rustls::client::hs", "tls-error-marker");
+    tracing::error!(target: "rustls_platform_verifier::verification", "verifier-error-marker");
+    tracing::trace!(target: "rustls_platform_verifier", "verifier-trace-marker");
     let h = Harness::start_with_mcp().await?;
     let secret = "message-text-that-must-never-be-logged";
     let sent = h
@@ -14964,6 +15349,18 @@ async fn mcp_never_logs_tool_arguments_or_message_text() -> TestResult {
     assert!(
         !text.contains(stored_text),
         "the log carried stored text from a store error"
+    );
+    assert!(
+        text.contains("driver-error-marker") && text.contains("tls-error-marker"),
+        "the driver and TLS targets dropped their error events"
+    );
+    assert!(
+        !text.contains("driver-trace-marker") && !text.contains("driver-debug-marker"),
+        "a driver or TLS target logged below error"
+    );
+    assert!(
+        !text.contains("verifier-error-marker") && !text.contains("verifier-trace-marker"),
+        "the platform verifier's target logged"
     );
     let refusals: Vec<&str> = text
         .lines()
@@ -15410,6 +15807,55 @@ async fn mcp_task_wait_timeout_after_snapshot_required_says_so() -> TestResult {
         "a timeout after snapshot_required does not say so"
     );
     h.finish().await
+}
+
+/// A store that never serves an operation answers over HTTP with 501,
+/// `unsupported`, `retryable: false` and `details.reason: store_unsupported`,
+/// and the fixed message. The real store returns the gap from the event read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_gap_answers_501_over_http() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    board_store_sqlite::test_support::fail_next_events_after_budgeted(
+        &h.sqlite,
+        board_store::StoreError::Unsupported("member-scoped event reads"),
+    );
+    let after = board_core::Cursor::start(h.board.store().store_id());
+    let (status, reply) = h
+        .rpc(json!({"method":"events_after","params":{"after":after,"budgeted":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{reply}");
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": "unsupported",
+            "message": "member-scoped event reads is not supported by this store",
+            "details": { "reason": "store_unsupported" },
+            "retryable": false,
+        })
+    );
+    h.finish().await
+}
+
+/// A stream that fails to start keeps a store gap as its reply; every other
+/// failure is the fixed retryable reply.
+#[test]
+fn a_stream_start_failure_keeps_a_store_gap() {
+    use board_protocol::{ApiError, ErrorCode};
+    let gap =
+        board_http::test_support::stream_start_error(ApiError::store_unsupported("scoped reads"));
+    assert_eq!(gap.code, ErrorCode::Unsupported);
+    assert!(!gap.retryable);
+    assert_eq!(gap.details, Some(json!({"reason": "store_unsupported"})));
+    for error in [
+        ApiError::unavailable("database is locked", true),
+        ApiError::unsupported("unknown method"),
+        ApiError::internal("internal store error"),
+    ] {
+        let reply = board_http::test_support::stream_start_error(error);
+        assert_eq!(reply.code, ErrorCode::Unavailable);
+        assert!(reply.retryable);
+        assert_eq!(reply.message, "the stream could not start");
+    }
 }
 
 /// The HTTP MCP task wait reads the log in budgeted pages

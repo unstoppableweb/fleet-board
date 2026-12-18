@@ -45,7 +45,9 @@ cases! {
     hosted_board_scope_contract, token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
-    sessions_close_after_the_store, host_lists_follow_the_driver_rules,
+    sessions_close_after_the_store, close_waits_for_dropped_reads, close_gives_up_on_a_stalled_read,
+    close_gives_up_on_a_stalled_writer,
+    close_ends_after_a_panicking_reconnect, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
     hosted_results_refuse_plain_readers, hosted_scans_resume_past_hidden_events,
     hosted_scan_issues_one_token,
@@ -111,7 +113,8 @@ mod items {
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
         stale_credential_writes_contract, unresolved_mentions_contract,
         // Comments, subscribers, history, activity and mentions.
-        activity_paging_filters_and_scope_contract, bounds_contract, client_session_contract,
+        activity_filters_refused_for_members, activity_paging_filters_and_scope_contract,
+        bounds_contract, client_session_contract,
         done_claim_reopen_contract,
         history_keyed_replay_race_contract, identity_attribution_contract,
         if_owner_handoff_race_contract, item_history_since_cursor_contract,
@@ -123,9 +126,12 @@ mod items {
         due_move_board_contract, duplicate_permission_and_races_contract,
         estimate_move_board_contract, move_board_duplicate_cards_contract,
         move_board_hosted_enrollment_contract, move_board_member_limit_contract, move_board_permissions_contract,
-        move_board_status_associations_contract, multi_wait_contract, related_items_contract, wait_identity_contract,
+        move_board_status_associations_contract, multi_wait_contract,
+        multi_wait_concurrency_contract, multi_wait_duplicate_contract,
+        related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
+        waiting_on_search_contract,
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
@@ -1176,6 +1182,7 @@ mod comments {
             scope,
             kinds: Vec::new(),
             since: None,
+            filters: board_core::ActivityFilters::default(),
         }
     }
 
@@ -1886,11 +1893,11 @@ mod graph {
             let set = run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?;
             let wait_id = set.value.wait_id.ok_or("wait id")?;
             let head = store.head().await?;
-            let requests = [
-                run(eid, "set_waiting", at(a1), store.set_waiting_with_replace(&editor, a1, wait()?, None, NONE)).await,
-                run(tid, "clear_waiting", at(a1), store.clear_waiting_with_options(&target, a1, board_store::ClearWaiting::default(), NONE)).await,
-            ];
-            assert_eq!(requests.map(|result| matches!(result, Err(StoreError::Unavailable(_)))), [true, true], "multi-wait method support");
+            let conflict = run(id(&owner)?, "set_waiting", at(a1), store.set_waiting_with_replace(&owner, a1, wait()?, Some(wait_id), NONE)).await;
+            assert!(matches!(conflict, Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id: active, .. })) if active == wait_id), "another asker must get the active wait ID");
+            let clear = board_store::ClearWaiting { wait: Some(wait_id), ..board_store::ClearWaiting::default() };
+            let refused = run(oid, "clear_waiting", at(a1), store.clear_waiting_with_options(&outsider, a1, clear, NONE)).await;
+            assert!(missing(&refused, "item"));
             assert_eq!(store.head().await?, head);
             assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
             let read = store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("wait")?;
@@ -2532,8 +2539,24 @@ mod graph {
             let pre = Precondition { if_version: Some(left.get_item(t1).await?.value.card.version), ..NONE };
             let wait = || input::<SetWaiting>(json!({ "agent": id(&carol).ok(), "question": "ready?" }));
             let (one, two) = tokio::join!(left.set_waiting(&alice, t1, wait()?, pre), right.set_waiting(&bob, t1, wait()?, pre));
-            let lost = |r: &Result<_, StoreError>| matches!(r, Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })));
-            assert!((one.is_ok() && lost(&two)) || (lost(&one) && two.is_ok()), "{one:?} {two:?}");
+            let asker = if one.is_ok() { &alice } else { &bob };
+            let ((Ok(winner), Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })))
+                | (Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })), Ok(winner))) = (one, two)
+                else { return Err("competing askers must produce one WaitExists".into()) };
+            assert_eq!(winner.value.wait_id, Some(wait_id));
+            let pre = Precondition { if_version: Some(winner.value.version), ..NONE };
+            let head = left.head().await?;
+            let replacement = match tokio::join!(left.set_waiting(asker, t1, wait()?, pre), right.set_waiting(asker, t1, wait()?, pre)) {
+                (Ok(changed), Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })))
+                | (Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })), Ok(changed)) => changed,
+                (Ok(_), Ok(_)) => return Err("both same-asker replacements committed at one version".into()),
+                _ => return Err("same-asker replacements require one success and one VersionMismatch".into()),
+            };
+            assert_eq!(replacement.events.len(), 1);
+            assert_eq!(right.head().await?.seq.0, head.seq.0 + 1);
+            assert_eq!(replacement.value.version, winner.value.version + 1);
+            assert_ne!(replacement.value.wait_id, Some(wait_id));
+            assert_eq!(left.get_item(t1).await?.value.card, replacement.value);
             let (one, two) = tokio::join!(left.relate_items(&alice, t1, t2), right.relate_items(&bob, t2, t1));
             let mut counts = [one?.events.len(), two?.events.len()];
             counts.sort_unstable();
@@ -2595,6 +2618,9 @@ mod graph {
             let child = store.create_item(&editor, input(json!({ "board": a, "kind": "task", "title": "child", "parent": parent, "creator_level": "none" }))?, None).await?.value.item.id;
             store.set_waiting(&owner, waited, input(json!({ "agent": eid, "question": "q" }))?, NONE).await?;
             store.clear_waiting(&editor, waited, None, NONE).await?;
+            let waited_ref = ItemRef::Id(waited);
+            let read = |member| store.get_wait_for_member(&waited_ref, None, member);
+            let wait_id = read(eid).await?.wait.ok_or("source wait")?.wait_id;
             store.move_item_board(&owner, waited, b, None, None, None, NONE, u64::MAX).await?;
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
@@ -2637,14 +2663,12 @@ mod graph {
             assert_eq!(card.parent_id, None);
             // A wait that ended on board A is not read or brought back by a
             // member of board B only.
-            let waited_ref = ItemRef::Id(waited);
-            let read = |member| store.get_wait_for_member(&waited_ref, None, member);
-            assert!(read(eid).await?.wait.is_some() && read(rid).await?.wait.is_none());
+            assert!(read(eid).await?.wait.is_none() && read(rid).await?.wait.is_none());
+            assert_eq!(store.get_wait(waited).await?.wait.ok_or("local wait")?.wait_id, wait_id);
             let refused = run(rid, "reactivate_wait", at(waited), store.reactivate_wait(&reader, waited, None, NONE)).await;
             assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::WaitCleared))), "{refused:?}");
             // A wait that ended on board A is not answered or brought back on
             // board B, also by a member of both boards.
-            let wait_id = read(eid).await?.wait.ok_or("wait")?.wait_id;
             let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [] }))?;
             let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
             let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
@@ -3106,6 +3130,179 @@ mod statements {
         tokio::time::timeout(limit, case)
             .await
             .map_err(|_| Box::<dyn std::error::Error>::from("the case took over 12 s"))?
+    }
+
+    #[test]
+    fn recipient_rank_plan_and_pages() -> TestResult {
+        use board_store::{FindItemsQuery, ItemSearch};
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (recipient, statements) = runtime()?.block_on(within(async {
+            let asker = agent(&store, "rank-asker", 91).await?;
+            let recipient = agent(&store, "rank-agent", 92)
+                .await?
+                .actor
+                .id()
+                .ok_or("agent")?;
+            let other = agent(&store, "rank-other", 93)
+                .await?
+                .actor
+                .id()
+                .ok_or("other")?;
+            let mut boards = [
+                board(&store, &asker, "rank-a").await?,
+                board(&store, &asker, "rank-b").await?,
+            ];
+            boards.sort_by_key(ToString::to_string);
+            let mut expected = Vec::new();
+            let pre = Precondition::default();
+            for board_id in boards {
+                let statuses = store
+                    .list_statuses(board_id, board_core::ItemKind::Task)
+                    .await?
+                    .value;
+                for index in 0..3 {
+                    let title = if board_id == boards[0] && index == 0 {
+                        "Other"
+                    } else {
+                        "Item"
+                    };
+                    let category = if board_id == boards[1] && index == 2 {
+                        board_core::StatusCategory::Active
+                    } else {
+                        board_core::StatusCategory::Queued
+                    };
+                    let status = statuses
+                        .iter()
+                        .find(|status| status.category == category)
+                        .ok_or("task status")?;
+                    let new = input(json!({
+                        "board": board_id, "kind": "task", "title": title,
+                        "status": status.id, "creator_level": "none"
+                    }))?;
+                    let item = store.create_item(&asker, new, None).await?.value.item.id;
+                    let ask = input(json!({"agent":other, "question":"Ready?"}))?;
+                    store
+                        .set_waiting_with_replace(&asker, item, ask, None, pre)
+                        .await?;
+                    if index != 1 {
+                        expected.push(item);
+                    }
+                }
+            }
+            let lower = expected[1].min(expected[2]);
+            let higher = expected[1].max(expected[2]);
+            let waiting = [expected[3], lower, higher, expected[0]];
+            for (item, offset) in [(expected[3], 1), (higher, 2), (lower, 2), (expected[0], 3)] {
+                let timed = WriteCtx {
+                    now: Timestamp(asker.now.0 + offset),
+                    ..asker.clone()
+                };
+                let ask = input(json!({"agent":recipient, "question":"Ready?"}))?;
+                store
+                    .set_waiting_with_replace(&timed, item, ask, None, pre)
+                    .await?;
+            }
+            let mut query = FindItemsQuery::from_search(ItemSearch {
+                waiting_on: Some(recipient),
+                ..ItemSearch::default()
+            });
+            let recording = capture.start(".item_waits");
+            let all = expected.clone();
+            for pass in 0..3 {
+                if pass == 1 {
+                    query.prefer_board = Some(boards[1]);
+                    query.search.title = Some(board_core::TitleQuery::parse("ITEM")?);
+                    expected.rotate_left(2);
+                    expected.retain(|item| *item != all[0]);
+                } else if pass == 2 {
+                    query.search.category = store
+                        .get_item(expected[0])
+                        .await?
+                        .value
+                        .card
+                        .status_category;
+                    assert!(query.search.category.is_some());
+                    expected.retain(|item| *item != all[3]);
+                }
+                for limit in [1, 2] {
+                    let mut after = None;
+                    let mut found = Vec::new();
+                    for _ in 0..=all.len() {
+                        let page = store
+                            .find_items(
+                                query.clone(),
+                                PageRequest {
+                                    limit,
+                                    after: after.take(),
+                                },
+                            )
+                            .await?;
+                        found.extend(page.items.iter().map(|card| card.id));
+                        after = page.next;
+                        if after.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(after.is_none());
+                    assert_eq!(
+                        found, expected,
+                        "title and category must each exclude a separate waited item: {pass}/{limit}"
+                    );
+                }
+            }
+            query.sort = board_core::ItemSort::Waiting;
+            query.prefer_board = None;
+            query.search = ItemSearch {
+                waiting_on: Some(recipient),
+                ..ItemSearch::default()
+            };
+            for limit in [1, 2] {
+                let mut after = None;
+                for want in waiting.chunks(usize::try_from(limit)?) {
+                    let page = store
+                        .find_items(query.clone(), PageRequest { limit, after })
+                        .await?;
+                    let ids: Vec<_> = page.items.iter().map(|card| card.id).collect();
+                    assert_eq!(
+                        ids, want,
+                        "waiting pages must follow recipient start time and item ID (limit {limit})"
+                    );
+                    after = page.next;
+                    assert_eq!(after.is_some(), want.last() != waiting.last());
+                }
+            }
+            Ok((recipient, recording.take()?))
+        }))?;
+        let seek = statements
+            .iter()
+            .find(|sql| sql.contains("(w.board_id,w.item_number)>($2,$3)"))
+            .ok_or("missing rank cursor")?;
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("w.item_id=i.id AND w.agent_id="))
+        );
+        let mut client = workspace.runtime()?;
+        client.batch_execute(
+            "SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_sort=off",
+        )?;
+        let plan = client
+            .query(
+                &format!("EXPLAIN (COSTS OFF) {seek}"),
+                &[&recipient.to_string(), &"", &0_i64, &2_i64],
+            )?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("item_waits_active_agent_rank")
+                && plan.contains("Index Cond:")
+                && !plan.contains("Sort "),
+            "{plan}"
+        );
+        Ok(())
     }
 
     /// The first page and the continuation of the activity list order by the

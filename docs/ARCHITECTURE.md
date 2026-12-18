@@ -60,6 +60,9 @@ departs from it.
 - **One daemon per data root** (`$BOARD_HOME`, default `~/.fleet-board`).
   A lock file (`run/boardd.lock`, `File::try_lock`) is the single-instance
   guard; the bound socket is the rendezvous.
+- **One store backend.** The store is SQLite by default. `--store
+  postgres` starts the daemon on PostgreSQL, for internal use only (see
+  section 6, the PostgreSQL store).
 - **One protocol, two listeners.** The daemon serves the same HTTP router on
   a Unix domain socket (`$BOARD_HOME/run/boardd.sock`; the CLI, local tools
   and `board mcp`, the stdio MCP bridge) and on a loopback TCP port (the
@@ -547,11 +550,10 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions? }` sets a wait or
-    replaces the asker's sole wait. On SQLite, another asker's active wait
-    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
-    regardless of the asker. A non-member target joins with the board's
-    instructions. Both stores accept structured groups on tasks. Only
-    SQLite accepts structured groups on projects. The store
+    replaces the asker's sole wait. Another asker's active wait gives
+    `conflict/wait_exists`. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks and
+    projects. The store
     validates them and renders them into `question` for clients that read
     plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
@@ -597,7 +599,7 @@ that duplicate's board.
     All others, including board and local administrators, need `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
     records `forced: true`, `clear_kind: "forced"` and any supplied reason.
-    Only the SQLite options method accepts force until `wait.multi` ships.
+    Both stores accept force through `clear_waiting_with_options`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
@@ -629,10 +631,9 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Reactivating the active wait writes nothing. If another wait is active,
-    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
-    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
-    other than the active ID. An answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. In single-wait mode,
+    another active wait gives `conflict/wait_exists` for an eligible end.
+    An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
@@ -640,12 +641,16 @@ that duplicate's board.
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
-  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
     mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    PostgreSQL wait writes and recipient searches are store operations
+    only. The daemon does not serve PostgreSQL. The store records expiry
+    events but defers private wait notices with the inbox. Its manifest
+    omits `wait.target_expired` and the general `find_items` method.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -806,12 +811,13 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `waiting_on` returns each item once. In rank order both stores use
   `item_waits_active_agent_rank` only for `waiting_on` alone or with
   any combination of title, item kind and preferred board.
-  On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  `find_items` with `sort: "waiting"` requires `waiting_on`
   and uses `item_waits_active_agent_since` to page by the recipient's
-  active wait start time and item ID.
+  active wait start time and item ID. PostgreSQL implements `find_items`
+  only for searches that include `waiting_on`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -1194,17 +1200,34 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
 - **Wire object** `Attachment` (`att_…`): `id`, `board_id`, `item_id`,
   `comment_id` (omitted when the item itself is the target), `name`, `size`,
   `content_type`, `sha256`, `uploader` (an agent ref) and `created_at`. The
-  blob key is never on the wire.
-- **Names** are sanitised on upload and stored sanitised: path separators
-  (`/`, `\`), `.` and `..` segments, NUL and control characters, bidi
-  controls (U+061C, U+200E–U+200F, U+202A–U+202E, U+2066–U+2069),
-  zero-width and format characters (U+200B–U+200D, U+2060–U+2064, U+FEFF)
-  and the line and paragraph separators (U+2028, U+2029) are removed, whitespace is trimmed, the result is cut to 255 bytes on a
-  character boundary and trimmed again, and an empty or dots-only result
-  becomes `attachment`. A sanitised name sanitises to itself, so every
-  stored name parses back. Decoding also accepts a name the first
-  release's sanitiser left unchanged (it kept the zero-width and format
-  characters removed since), so names stored then stay readable.
+  blob key is never on the wire. Protocol 4 keeps `name` flat. With the
+  `attachment.paths` feature, a file in a folder also has `path`, including
+  the file name (`docs/report.pdf` for `name` = `report.pdf`). Flat files
+  omit `path`. Without the feature, clients use only `name`. The same
+  mapping applies to reads, events, snapshots and stored replay results.
+- **Names** include virtual folders, not storage paths. On upload the daemon
+  takes one raw name, splits on `/` and `\` and removes Unicode
+  default-ignorable code points, controls, bidi controls (U+061C,
+  U+200E–U+200F, U+202A–U+202E, U+2066–U+2069), zero-width and format
+  characters (U+200B–U+200D, U+2060–U+2064, U+FEFF) and line and paragraph
+  separators (U+2028, U+2029). It trims whitespace and trailing dots and
+  drops empty segments (including `.` and `..`). A Windows device
+  stem before the first dot (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`,
+  `LPT1` to `LPT9`, case-insensitive) gets a leading `_`. The daemon joins
+  segments with `/`, folding segments past the eighth into it with `_`.
+  It cuts the last segment first at a UTF-8 boundary to fit 255 bytes,
+  keeping the final extension when possible. An empty name becomes
+  `attachment`. A cut or fold can form an agent token pattern (§9).
+  For each segment with a match, the daemon tries to replace the last
+  literal `_` with `-`. If there is no `_` or the result matches a token
+  pattern, the daemon replaces the entire segment with `attachment`.
+  It checks all segments, including the file name, and the full path.
+  If any match remains or the path exceeds 255 bytes, the daemon uses
+  `attachment` with no folder. SQLite stores the result in the `name` column;
+  no migration is needed. Older flat names decode unchanged. The download
+  header and the CLI's default terminal file name use only the sanitised
+  last segment (`attachment` if nothing visible remains). The CLI replaces
+  a leading dot with `_` and refuses to overwrite an existing file.
 - **Content type** is sniffed from the first bytes (a built-in table: PNG,
   JPEG, GIF, WebP, PDF, ZIP, gzip; UTF-8 text and JSON by content: text is
   JSON only when it parses, or, in a full 512-byte head, is a valid prefix
@@ -1455,11 +1478,37 @@ the daemon and the client can be built in parallel.
   spawner's job. `boardd --version` prints `boardd <version>`.
   `boardd redact-tokens --count DB` is a one-shot operator command that
   runs and exits without the daemon (§9, "Count of stored tokens").
+  `--store sqlite|postgres` (`BOARD_STORE`, default `sqlite`) selects
+  the store. With `postgres` the daemon needs `--database-schema`, a
+  runtime URL from the environment and, as options,
+  `--database-sslmode`, `--database-ca-file` and `--database-store-id`
+  (a pin). The home directory keeps the run directory, the socket and
+  the logs; boardd opens no `board.db` and no blob store.
 - **Single instance**: `boardd` takes `run/boardd.lock` with
-  `File::try_lock` before anything else. If the lock is held it exits with
+  `File::try_lock`. If another boardd has the lock, it exits with
   code 3 and the message `already running` (not an error for a spawner).
   After taking the lock, the daemon truncates this file and writes its pid
   and a newline through the same handle. A competing daemon never changes it.
+  On PostgreSQL a second lock follows: a session-level advisory lock
+  on the workspace schema, taken before the store opens and freed after
+  the store closes. A boardd of another host, or of another data root,
+  that finds it taken exits with code 5 and a text that names the
+  schema: code 3 keeps its one meaning for a spawner, that another
+  boardd owns this data root. `boardd migrate` takes the same lock and
+  exits 3. The lock does not fence the store's writer (see section 6).
+  The start order on PostgreSQL is: (1) read and check the options, the
+  URL and the CA file (a refusal leaves no run directory file, also in a
+  data root that another boardd owns); (2) the run lock; (3) the
+  workspace lock; (4) open the store. A SQLite start has steps 2 and 4.
+  A stop closes the store first and frees the workspace lock after. A
+  successful close drains the store: the writer ran its queued writes
+  and every session is closed. If the store does not close in 15
+  seconds, or the close fails, boardd exits with code 1 and keeps the
+  lock to the exit. This forced exit closes the local connections
+  only. PostgreSQL ends the server sessions on its own, and the end of
+  the writer and the release of the lock can be at different times. The
+  result of a COMMIT that the server did not acknowledge can be unknown
+  to the caller.
 - **Readiness**: the daemon is ready when `run/daemon.json` exists, its `pid`
   is alive, and `GET /api/v1/hello` over its `socket` answers. `daemon.json`
   is written (atomically: temp file + rename) only after the store is open
@@ -1473,13 +1522,15 @@ the daemon and the client can be built in parallel.
   `$BOARD_HOME/logs/boardd.log`), then poll readiness every 50 ms (each
   probe at most 2 s). The wait follows progress, not a fixed deadline
  : once it holds the run lock, `boardd` writes each startup
-  phase (`locked`, `store_open`, `store_ready`, `listening`) to
+  phase (`locked`, `workspace_lock` on PostgreSQL only, `store_open`,
+  `store_ready`, `listening`) to
   `run/starting` as `<pid> <phase>` and logs it (`daemon.starting` with
   `elapsed_ms`); the file is removed at readiness. The client fails at once
   when its child exits (other than 3), when its child reported a phase and
   then none for 10 s, or after 60 s in all; a live child with no phase yet
   (process start, the lock) gets the 60 s. The error names the reason, the
   last phase, the elapsed time and the log tail. A start takes about 0.1 s.
+  A start that ends with an error removes `run/starting` too.
   Two clients starting at once is safe: the loser's `boardd` exits 3 and
   both clients wait for the winner's readiness (and its phases).
   A `$BOARD_HOME/launchd.json` marker disables client starts for a launchd
@@ -1500,6 +1551,15 @@ the daemon and the client can be built in parallel.
 - **Stop**: the `shutdown` method answers, then the daemon stops accepting,
   ends SSE streams, drains the writer, removes `daemon.json` and the socket,
   releases the lock and exits 0. SIGTERM/SIGINT do the same.
+- **Exit codes**: 0 a clean stop; 1 any other failure; 2 a usage or
+  configuration error (also a schema name that is not valid, and a
+  PostgreSQL URL with more than one host); 3 another boardd owns the
+  data root; 4 the PostgreSQL workspace refuses the start (the
+  schema is missing, not migrated, newer than this boardd, changed, or
+  has another `store_id` than the pin; the runtime role lacks a
+  privilege; the server logs bind values); 5 another boardd serves the
+  PostgreSQL workspace schema (the workspace lock). A usage error prints
+  one fixed line with no argument and no variable value.
 - **Exit with a parent** (tests and tools): `--exit-with-pid PID` or
   `BOARD_EXIT_WITH_PID` makes the daemon stop the same way once that process
   no longer exists (checked every two seconds). An autostarted daemon
@@ -1578,6 +1638,11 @@ The manifest is how clients gate optional behaviour, as in fleet-rs:
   `task.keys`, `task.parent`, `events.sse`, `presence`) marks a change in what an
   existing method or event *does*, where a missing field cannot be told
   apart from an older daemon;
+- a daemon lists only the methods and features its store serves: it leaves
+  out `Store::gaps()` (section 6) from `methods` and `features`, and a gated method
+  answers `unsupported` with `details.reason` `store_unsupported`. For a
+  store without attachments it also leaves out the three attachment limits;
+  for a store with `comment.reactions` in its gaps, the `reactions` names list is empty;
 - `events` lists the event kinds this daemon may send;
 - `conflict_reasons` and `topics` (optional, added in orchestrator-gaps
   phase 04) list the `conflict` reasons and inbox notification topics this
@@ -1632,7 +1697,9 @@ unauthenticated local-administrator Unix socket.
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
   `conflict` 409, `snapshot_required` 410, `rate_limited` 429 (retryable;
-  `send_message` beyond its per-sender limits), `unsupported` 501,
+  `send_message` beyond its per-sender limits), `unsupported` 501 (also an
+  operation the store never serves: `details.reason` is `store_unsupported`
+  and `retryable` is false),
   `unavailable` 503, `timeout` 504 (the client gave up waiting; the request
   outcome is unknown), `internal` 500. The one exception to the mapping is
   413 for an upload over the file cap, which keeps the code
@@ -1973,7 +2040,7 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
 | `X-Content-Type-Options` | `nosniff` |
 | `Content-Security-Policy` | `sandbox; default-src 'none'` |
 | `Cache-Control` | `no-store` |
-| `Content-Disposition` | `attachment; filename*=UTF-8''<percent-encoded sanitised name>`; a raw name never goes into a header |
+| `Content-Disposition` | `attachment; filename*=UTF-8''<percent-encoded sanitised last segment>`; a raw name never goes into a header |
 
 - Authorisation is checked when the response starts. A download in progress
   completes even if the token is revoked mid-stream (bounded by the file cap).
@@ -2346,7 +2413,8 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   data)` for the kinds the client knows. An unknown kind is skipped and its
   cursor still advances.
 - Snapshot (golden) tests pin the JSON of every request, response and event;
-  a change to a golden file is a protocol change and is reviewed as one.
+  a change to a golden file is a protocol change and is reviewed as one. The
+  error entries include `unsupported_store_unsupported`.
 
 ## 5. Events
 
@@ -2685,10 +2753,10 @@ of every deleted item (below, "What an item or board delete clears").
   stored results of keyed `read_messages` calls (`idempotency`, which copy
   the whole message);
 - removes the comment's attachments (rows, board bytes and the item's count,
-  with an `attachment_removed` each), and erases their names: each stored
+  with an `attachment_removed` each), and erases their names and paths: each stored
   copy of an attachment of the comment (an `attachment_added` event, a
   keyed upload result, the attachment list of a comment snapshot) gets the
-  name `deleted-attachment`, the type `application/octet-stream` and a zero
+  name `deleted-attachment`, no `path`, the type `application/octet-stream` and a zero
   hash, and the removal events and the delete's own result carry only that
   metadata (id, size, uploader and time stay); each blob file that no
   attachment uses any more gets a `blob_erasures` record in the same
@@ -3707,14 +3775,38 @@ when the claim also steals, and the previous owner remains recorded.
 refs and current owner in the event card preserve their display names.
 
 **Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
-`activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
-exactly one scope and returns newest first. Both return
+`activity {board?, project?, item?, all_boards?, source?, boards?, projects?, kinds?, since?, limit?, after?}`
+requires exactly one scope and returns newest first. Both reads return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
 head, and `after` is an opaque keyset token. Limits default to 100, maximum
 500. `since` is either a cursor string (exclusive sequence bound, validated
 against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
+
+**Activity filters.** A local daemon announces `activity.filters` if its
+store supports it. Hosted daemons omit this feature and return
+`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+Select one `board`,
+`project`, `item` or `all_boards: true`. The last scope combines the
+feeds of current boards the caller can read. The other optional fields
+restrict any scope. Different filters must all match. Within a list,
+one match is sufficient.
+
+- `source` selects the event actor by name or ID. `me` selects the
+  caller.
+- `boards` accepts 1 to 200 board references. `projects` accepts 1 to 50
+  project references and matches the event's project or, for a move, its old project.
+  The daemon checks list sizes before it removes duplicates. An empty
+  or oversized list returns `invalid_request`.
+
+The local daemon checks page and list bounds before it resolves
+references. A continuation belongs to the viewer, timeline, scope and
+filters. A mismatch returns `snapshot_required`. Local activity reads
+have no page deadline.
+Continue with `next` as `after` until `next` is absent.
+SQLite migration `0048` and PostgreSQL migration `0008` add the
+`events_actor` index on `events(actor, seq)` for reads by source.
 
 | `kinds` group | Selected events |
 |---|---|
@@ -3733,8 +3825,10 @@ bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
-Reads use the existing registered-agent read access; they require no board
-membership. A deleted item no longer resolves by reference, but board and
+Local reads require a registered identity but not board membership.
+Hosted reads apply the same board grants and redaction rules in each
+scope. Neither local administrator form can read activity.
+A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
 **Historical projects.** Migration `0008` adds `events.project_id` and
@@ -3846,6 +3940,24 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. The cascade must remove hidden favorites without
 notifying their owners.
+
+`StoreError::Unsupported(&'static str)` is the answer of a store that never
+serves an operation: the daemon maps it to `unsupported` with
+`details.reason` `store_unsupported`. A permanent gap is `Unsupported`; a
+transient failure (writer closed, database locked, blob I/O, a dropped
+connection) is `Unavailable`. The trait defaults of the operations a backend
+may leave out return `Unsupported`. An `Unsupported` answer means the store
+changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
+runs inside the write transaction before the commit and rolls back.
+
+`Store::gaps()` returns a `StoreGaps { methods, features }` of wire names the
+store never serves (the default is none, and SQLite has none). The daemon reads
+it at start and leaves those names out of the manifest. `dispatch` answers a gated
+method with `unsupported` before any authorization, write scope or store call.
+The daemon does not start the delivery worker for a store whose gaps list
+`inbox.delivery`. The PostgreSQL store builds its lists from one table in
+`store/gaps.rs`, and a unit test ties the table to its stubs and to the
+protocol names.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per
@@ -4442,7 +4554,10 @@ One database file `$BOARD_HOME/board.db`.
     Tasks and projects share the `items` foreign key. The migration keeps
     all data, the store ID and both cursor sequences.
     PostgreSQL migration `0007` adds the same table and index.
-    `CURRENT_SCHEMA_VERSION = 47` (exported as
+  - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
+    actor can seek by sequence without scanning other actors' events.
+    The index adds no text columns to the token pass.
+    `CURRENT_SCHEMA_VERSION = 48` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4530,6 +4645,24 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **48 → 47 downgrade (activity index).** Stop the daemon and every agent
+  that can start it. Keep the schema 47 backup. Use the file-based
+  procedure above. This step removes only the index.
+
+  ```sql
+  -- 48 → 47: drop the event actor index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 48" CHECK (v=48));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP INDEX events_actor;
+  PRAGMA user_version=47;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -5043,7 +5176,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5363,11 +5496,14 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 - **Events** (§5) are written in the same transaction. Item deletion writes only
   `item_deleted`.
 - **Idempotency.** The add uses the existing ledger, method `attachment.add`,
-  with fingerprint `(item, comment, name, declared content type, sha256, size)`;
-  the declared type is the request's value, before sniffing. A keyed retry with
-  the same fingerprint replays the stored result, even after the attachment was
-  deleted. The same key with different content is
-  `conflict/idempotency_key_reused`.
+  with fingerprint `(item, comment, full sanitised name, declared content type,
+  sha256, size)`; the declared type is the request's value, before sniffing.
+  All new writes use the v2 digest domain, including flat names. A keyed retry
+  with the same fingerprint replays the stored result, even after deletion.
+  Only on `conflict/idempotency_key_reused` does the daemon check the v1
+  digest with the old flat rewrite under the same actor, key and method.
+  A live match returns the saved flat result and cursor without adding a
+  path or writing a new row. A mismatch remains a conflict.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
@@ -5520,12 +5656,88 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
+The `store` feature also has the connection input (`connect.rs`).
+`Endpoint::new` takes a `postgres://` or `postgresql://` URL of at most
+4,096 bytes with no control character, the TLS mode and an optional CA file.
+It binds the parsed URL and the `Connector` of the same mode, and its
+`migrate`, `open_runtime` and `open_store` methods are the only public way
+to connect with the URL. The driver `Config` stays private: no public item
+returns it. `Endpoint` keeps no copy of the URL text; its `Debug` prints
+`<redacted>`, and it has no `Display`, `Clone`, `Serialize` or `PartialEq`.
+A URL that sets `sslmode`, `sslnegotiation`, `sslrootcert`, `sslcert`,
+`sslkey`, `channel_binding` or `target_session_attrs` is refused with a
+fixed message, also when the key is percent-encoded. A URL with a `hostaddr`
+and no `host` is refused. `verify-full` (the default) sets the driver's
+`Require` mode and refuses a Unix socket host. `disable` needs every host to
+be a loopback IP address (`127.0.0.0/8` or `::1`) or a Unix socket; a host
+name, `localhost` included, is refused. There is no `require`, `prefer` or
+`verify-ca` mode. `Connector` makes the TLS side with rustls (the aws-lc-rs
+provider is passed to the builder). It checks the certificate chain and the
+server name (the URL host) against the platform roots, or, with a CA file,
+against exactly the certificates of that file. It reports no channel
+binding: SCRAM runs without `-PLUS`. Every error type of this layer is a
+fixed-text enum with no `source` and no text from the driver, the URL, a
+path or a certificate. A failed handshake sets a class (`Untrusted`,
+`NameMismatch`, `Expired` or `Other`), which `Endpoint::last_failure`
+returns.
+
+`boardd migrate --database-schema NAME [--database-sslmode MODE]
+[--database-ca-file PATH]` runs `Endpoint::migrate` on a blocking thread. It
+starts no daemon, uses no `--home` directory, takes the workspace lock
+(exit 3 if another session holds the lock) and installs no tracing
+subscriber, as `redact-tokens` does. It prints `schema:`, `store_id:`
+and `version: <from> -> <to> (created|upgraded|already current)` on stdout.
+Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server,
+parameter logging or commit failure; 2 a usage or configuration error;
+3 another session holds the lock; 4 a workspace that refuses
+migration (`SchemaMissing`, `SchemaNotEmpty`, `SchemaCorrupt`,
+`SchemaNotCurrent`, `Newer`, `VersionUnreadable`). The owner URL is read only
+from `BOARD_DATABASE_OWNER_URL` or `BOARD_DATABASE_OWNER_URL_FILE` (the runtime
+pair is `BOARD_DATABASE_URL` and `BOARD_DATABASE_URL_FILE`); never from an
+argument; `clap` never echoes it. Both of a pair set, or neither, is exit
+2. A URL file is opened, then checked on the opened handle: a regular file with
+no group or other permission bit, at most 4,097 bytes; a symbolic link is
+followed. Messages name the variable, never the path, the value or the text of
+an `io::Error`. A usage error of `migrate` prints one fixed usage line. The
+daemon turns the targets that start with `rustls`, `tokio_rustls`,
+`tokio_postgres` and `postgres` off at any `--log`, and installs no
+`log` bridge. TLS mode
+`disable` prints one fixed warning line. A delivery process never receives a
+`BOARD_DATABASE_*` variable, and the pin helper starts with an empty
+environment. The runbook is [`postgres.md`](postgres.md).
+
+The workspace lock (`lock.rs`) is a session-level advisory lock on one
+64-bit key: the first 8 bytes of a SHA-256 hash of a fixed domain text
+and the schema name, with the top bit cleared. The domain text and the
+values of the one-number key form are reserved in the database
+([`postgres.md`](postgres.md)). `Endpoint::lock_workspace` takes it on a
+dedicated session without waiting, and refuses a read-only server.
+`WorkspaceLock::release` returns after the session is closed and the
+lock is free. The daemon takes it before it opens the store and frees
+it after `PgStore::close` returns. A successful `close` drains the
+store: the writer ran its queued writes, every read that a caller
+dropped returned its session and every reconnect ended. After 15
+seconds `close` returns an error, and the daemon exits with code 1
+with the lock kept. An error or a panic after the lock keeps
+it to the end of the process (the daemon's `KeptLock`). `boardd
+migrate` takes it too. The URL must send the lock, migrate and daemon
+sessions to the same writable server: the daemon and `boardd migrate`
+refuse a URL with more than one host, and no code checks a DNS name or
+a proxy. The lock is not a fence: a boardd whose
+session ends keeps its writer to its end, and no code detects that yet
+(fencing and detection are follow-up work).
+
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
-`PgStore::close` ends its writer thread and readers. `boardd` does not depend
-on the crate and does not use them. It is not ready for production use: the
-store wiring follow-up is open. The
-crate README lists the per-table privileges and server
+`PgStore::close` ends its writer thread and readers. `boardd --store
+postgres` opens it as the runtime role, with hosted mode off. The start
+is for internal use only; do not run it in production: the daemon does
+not stop itself when it loses the workspace lock. The store's gaps
+(`Store::gaps`) leave the delivery worker off, drop the gap methods and
+features from the manifest, and answer a gap method with `unsupported`
+and no write. The daemon opens no blob store: it has no attachments and
+no attachment collector.
+The crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
 `VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
@@ -5617,6 +5829,15 @@ the delete source ID (comment, item, or board). Under the lock,
 a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.
+
+The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
+traffic and automatic restarts, drain and close all workspace pools, and
+run the migration. Start matching clients only on success. The migration
+holds the `settings.postgres_write_lock` row lock for its transaction.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. An open version 8 writer can
+resume writes at commit. The per-schema advisory lock held by
+`boardd migrate` excludes other lock holders, not these writers.
 
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer
@@ -6072,8 +6293,22 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     JSON and plain text as text nodes; text keeps its first 256 KB at
     first, cancelling the stream once it has them. The stored type and the response's
     decide the kind, never the name. Object URLs are revoked when the
-    preview closes. Other types, SVG and HTML among them, are never
-    rendered inline: they offer the download.
+    preview closes. Other types, including SVG, offer the download.
+  - **Isolated HTML reports.** This narrow exception supports self-contained
+    reports with tables, CSS and charts. Check generic binary files only
+    on request. Reuse a plain text read. Require matching MIME types, a
+    complete UTF-8 document of at most 256 KiB and an HTML start marker.
+    Never render cut text. Check the source and the inert markup projection
+    before showing Source or rendering. A detected token leaves only a notice and
+    Download. Keep the original bytes, attachment route and sniff rules.
+    The board context never inserts report content as HTML or runs it;
+    it displays report bytes only as text nodes.
+    The network test counts browser requests and arrivals at the local
+    listeners, but an IP literal cannot show a DNS lookup.
+    Reports are static. Guest scripts do not run. Chromium sent UDP from
+    the interactive test guest. Script support requires stronger isolation.
+    Source, tab changes and close destroy the current
+    guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it
   preloads. Panels opened on interaction (the item panel, the unified
@@ -6092,7 +6327,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 323,131 B (about 315.6 KB)
+  and the total JS and CSS stays at or below 333,066 B (about 325.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -7239,9 +7474,45 @@ default is a later step.
   API responses, and every refusal from the host checks, carry
   `Cache-Control: no-store`. Full descriptions and comments are not logged
   at info level.
+- **Isolated report boundary (§8.2).** The only HTML exception lives
+  outside the board document. After the host and alias checks, the daemon
+  serves fixed bytes at `/attachment-viewer/v1` without authentication or
+  backend access. The shell has its own response CSP, Permissions Policy,
+  `SAMEORIGIN`, `no-store` and no referrer. Both frames have opaque origins.
+  The fixed shell keeps `allow-scripts` because it owns the private channel
+  and creates the guest. A fresh nested `srcdoc` inherits the shell policy.
+  The guest always has an empty sandbox attribute. It cannot run scripts.
+  No forms, top navigation, popups, downloads, modal dialogs or same origin.
+  Deny network resources, connections, workers, base URLs and string evaluation.
+  Permit the shell script, inline styles and checked raster data images.
+  Apply the standalone image limits to each raster before display.
+  Deny fonts and media. For embedded fonts, audio or video, offer checked
+  Source and Download instead. Do not widen the board CSP.
+  - The board validates the shell window, opaque origin, random challenge
+    and one transferred port. The shell checks the exact parent origin and
+    window. Send only attachment text and approval to the shell on that
+    channel. The guest gets the document alone. Ignore guest messages.
+  - Require zero guest traffic, including API requests and remote HTTP.
+    Do not enable interactive mode until stronger
+    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    CSP is not a packet filter. Browser features can reveal the daemon
+    origin, network information and timing. A document can imitate a login,
+    read user input, trap focus, change guest history or stall the tab.
+    Close the browser tab if necessary.
+  - The credential scan reads text in document order. Author CSS can reorder
+    or join text in the rendered view, so the scan does not cover text that
+    only appears after layout.
+    The credential scan reads the text of the report and two default views of
+    it (as loaded, and with disclosure content shown). Author CSS, combined
+    disclosure states and the browser's own widgets can place text next to
+    other text in ways the scan does not follow, so the scan does not cover
+    text that only appears after such layout or state changes. The report
+    shows only text its author wrote; the frame holds no token.
+    The board cannot scan generated pixels or
+    control native guest copies.
 - **Rendering agent-written content.** Descriptions, comments and labels are
   untrusted. The UI renders markdown with raw HTML disabled (HTML is shown as
-  text) and sets every page's `Content-Security-Policy` to `default-src
+  text) and sets every board page's `Content-Security-Policy` to `default-src
   'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'` (same-origin scripts,
   styles and API calls; no inline script; asset responses also carry
   `X-Content-Type-Options: nosniff`). `img-src` adds `blob:` for one reason:
@@ -7326,11 +7597,11 @@ default is a later step.
     meta is
     checked first, before any lookup: its idempotency key is stored with
     the result (field `meta.idempotency_key`; `on_behalf_of` is an agent
-    id). The HTTP upload checks the attachment name (as sent and as
-    sanitised), its `X-Board-Idempotency-Key` header (field
-    `idempotency_key`) and its declared `Content-Type` (field
-    `content_type`, stored when the bytes are text), before any store call
-    or byte written.
+    id). The HTTP upload refuses a token in the raw attachment name,
+    `X-Board-Idempotency-Key` (field `idempotency_key`) or the declared
+    `Content-Type` (field `content_type`, stored when the bytes are text).
+    The name rewrite checks and removes token patterns it creates (§4,
+    Attachments). Both checks precede any store call or byte written.
   - **The shape** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written
@@ -7505,12 +7776,14 @@ default is a later step.
       JSON counts under those places).
 
     A later pass rewrites the places that the count reads.
-- **No framing.** Every UI response carries `Content-Security-Policy:
+- **No framing.** Every UI response except the fixed report shell carries
+  `Content-Security-Policy:
   frame-ancestors 'none'` (with the policy above) and `X-Frame-Options:
   DENY`, so a page on another loopback port (same site, different origin)
   cannot frame the board, which holds its token in `localStorage`, and trick
   the user into drags that become authenticated moves. The headless e2e
-  checks both headers.
+  checks both headers. Only the shell uses `frame-ancestors 'self'` and
+  `X-Frame-Options: SAMEORIGIN` so the board page can frame it.
 
 - **Attachment storage and downloads.**
   - The attachments root and its `staging/` and `sha256/` directories, and each
@@ -7522,8 +7795,8 @@ default is a later step.
     directory that holds or would hold it before it returns success.
   - Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
     sandbox; default-src 'none'`, the stored type, and `Content-Disposition:
-    attachment` with the name in RFC 5987 form (`filename*=UTF-8''…`). A raw name
-    never goes into a header.
+    attachment` with the last name segment in RFC 5987 form
+    (`filename*=UTF-8''…`). A raw name never goes into a header.
   - Types are sniffed, not trusted: HTML, SVG and XML are never served as their
     own type (§3).
   - Attachment bytes and names are never logged, at any level.

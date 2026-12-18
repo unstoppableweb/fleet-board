@@ -35,7 +35,7 @@ import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
 import { parsePrFilter } from "../pullRequests";
-import { hashQuery, itemHash, parseUnifiedRoute, unifiedItemHash, UNIFIED_HASH, withQuery } from "../route";
+import { hashQuery, itemHash, parseUnifiedRoute, unifiedItemHash, UNIFIED_HASH, withAttachment, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
@@ -62,7 +62,7 @@ import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, read
 import { propertyPicker, propertyShortcuts } from "./properties";
 import type { PresenceUi } from "./Presence";
 import { hasPullRequests } from "./PullRequests";
-import { createToast, Topbar } from "./Topbar";
+import { createToast, Topbar, type Drawer } from "./Topbar";
 import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
@@ -705,8 +705,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     };
   };
   const openItem = (entry: Entry, number: number, id?: string): void => opener.open(openable(entry, number, id));
+  const drawer = createSignal<Drawer>(null);
+  createEffect(() => {
+    if (props.item() !== null) drawer[1](null);
+  });
+  const itemExit = (): string | undefined => props.item() === null ? undefined : withQuery(UNIFIED_HASH, egressText(query()));
   const closeItem = (): void => {
-    if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, egressText(query())));
+    const to = itemExit();
+    if (to !== undefined) setHash(to);
   };
   const pageOpen = (): boolean => opener.pageOpen();
   const pageRequested = (): boolean => pageOpen() || ((open() !== null || aliasPending()) && opener.layout() === "page");
@@ -859,6 +865,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
   const opener = itemOpener({
     root: () => root,
+    drawer: drawer[0],
     openKey: () => {
       const current = open();
       return current === null ? null : `${current.entry.id} ${current.number}`;
@@ -918,7 +925,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         if (meta?.layout !== "peek") return;
         queueMicrotask(() =>
           queueMicrotask(() => {
-            if (open() !== null) return;
+            if (open() !== null || drawer[0]() === "mine") return;
             const active = document.activeElement;
             const matchingActive =
               id !== undefined &&
@@ -963,7 +970,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
     const slug = current.entry.ctx.slug();
-    const hash = unifiedRowHref(slug, current.number, q);
+    const hash = withAttachment(unifiedRowHref(slug, current.number, q), shown.attachment ?? null);
     if (location.hash !== hash) props.replaceItem(hash);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
@@ -986,6 +993,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       <Topbar
         client={props.client}
         identity={props.identity}
+        drawer={drawer}
+        itemExit={itemExit}
         title="Unified"
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
         waiting={props.waiting}

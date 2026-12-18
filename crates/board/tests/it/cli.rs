@@ -6947,6 +6947,151 @@ fn inbox_hook_blocked_stdout_exits_on_deadline_without_acknowledging() -> Result
 }
 
 #[test]
+fn folder_name_replays_the_canonical_upload() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let item = board.json(&["-b", "web", "task", "create", "Folder replay"])?;
+    let id = item["item"]["id"].as_str().context("item id")?;
+    let files = tempfile::tempdir()?;
+    let file = files.path().join("report.txt");
+    fs::write(&file, b"report")?;
+    let path = file.to_str().context("path")?;
+    let plain = board.json(&["-b", "web", "attach", "add", id, path])?;
+    assert_eq!(plain["attachment"]["name"], "report.txt");
+    assert!(plain["attachment"].get("path").is_none());
+    let upload = |name: &str| {
+        board.json(&[
+            "--idempotency-key",
+            "folder-upload",
+            "-b",
+            "web",
+            "attach",
+            "add",
+            id,
+            path,
+            "--name",
+            name,
+        ])
+    };
+    let first = upload("a//b/report.txt")?;
+    assert_eq!(first["replayed"], false);
+    for name in ["a//b/report.txt", "a/b/report.txt"] {
+        let replay = upload(name)?;
+        assert_eq!(replay["replayed"], true);
+        assert_eq!(replay["cursor"], first["cursor"]);
+        assert_eq!(replay["attachment"], first["attachment"]);
+    }
+    assert_eq!(
+        first["attachment"]["path"], "a/b/report.txt",
+        "keyed uploads must retain the canonical folder name"
+    );
+    assert_eq!(first["attachment"]["name"], "report.txt");
+    let listed = board.json(&["-b", "web", "attach", "list", id])?;
+    assert_eq!(listed["items"].as_array().context("list")?.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn folder_download_uses_only_the_terminal_leaf() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let item = board.json(&["-b", "web", "task", "create", "Folder download"])?;
+    let id = item["item"]["id"].as_str().context("item id")?;
+    let files = tempfile::tempdir()?;
+    let source = files.path().join("source.txt");
+    fs::write(&source, b"report")?;
+    let output = files.path().join("save");
+    fs::create_dir(&output)?;
+    let command = board.cli().command();
+    let terminal = |attachment: &str| -> Result<Output> {
+        let mut run = Command::new("python3");
+        for (key, value) in command.get_envs() {
+            if let Some(value) = value {
+                run.env(key, value);
+            } else {
+                run.env_remove(key);
+            }
+        }
+        Ok(run
+            .current_dir(&output)
+            .arg("-c")
+            .arg(
+                r"
+import os, subprocess, sys
+master, slave = os.openpty()
+try:
+    result = subprocess.run(sys.argv[1:], stdout=slave, stdin=subprocess.DEVNULL, timeout=45)
+    sys.exit(result.returncode)
+finally:
+    os.close(slave)
+    os.close(master)
+",
+            )
+            .arg(command.get_program())
+            .args(["-b", "web", "attach", "get", attachment])
+            .output()?)
+    };
+    for (name, leaf) in [
+        ("../outside/../.note.txt", "_note.txt"),
+        ("docs/..plan.txt", "_.plan.txt"),
+        ("docs/CON.txt", "_CON.txt"),
+        ("legacy.txt", "attachment"),
+        ("docs/\u{034f}", "docs"),
+        ("../..", "attachment"),
+    ] {
+        let uploaded = board.json(&[
+            "-b",
+            "web",
+            "attach",
+            "add",
+            id,
+            source.to_str().context("path")?,
+            "--name",
+            name,
+        ])?;
+        let attachment = uploaded["attachment"]["id"]
+            .as_str()
+            .context("attachment")?;
+        if name == "legacy.txt" {
+            let db = board_store_sqlite::test_support::Connection::open(
+                board.home.path().join("board.db"),
+            )?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE attachments SET name=? WHERE id=?",
+                    ["\u{034f}", attachment]
+                )?,
+                1
+            );
+        }
+        let piped = board.output(&["-b", "web", "attach", "get", attachment], 0)?;
+        assert_eq!(piped.stdout, b"report");
+        let result = terminal(attachment)?;
+        assert!(result.status.success(), "terminal download failed");
+        let target = output.join(leaf);
+        assert!(
+            target.is_file(),
+            "terminal download must use only the safe leaf: {name} -> {leaf}"
+        );
+        assert_eq!(fs::read(&target)?, b"report");
+        fs::write(&target, b"keep")?;
+        let refusal = terminal(attachment)?;
+        assert!(!refusal.status.success());
+        assert!(
+            String::from_utf8_lossy(&refusal.stderr)
+                .contains("refusing to overwrite existing file")
+        );
+        assert_eq!(fs::read(&target)?, b"keep");
+        if name == "legacy.txt" {
+            fs::remove_file(target)?;
+        }
+    }
+    assert_eq!(fs::read_dir(&output)?.count(), 5);
+    assert_eq!(fs::read_dir(files.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
 fn attachments_upload_replay_download_and_remove() -> Result<()> {
     let board = Board::new()?;
     board.board()?;
@@ -7483,9 +7628,10 @@ fn filter_parse_json_golden_round_trip_and_exit_codes() -> Result<()> {
 }
 
 /// Security boundary (a maintainer decision): boardd
-/// never passes `FLEET_*` or `CLAUDE_*` to a delivery process, so a new exec
-/// registration or update that names one in `env` is refused (exit 64) with
-/// a message that names the variables. Other names still work.
+/// never passes `FLEET_*`, `CLAUDE_*` or `BOARD_DATABASE_*` to a delivery
+/// process, and a new exec registration or update that names one in `env` is
+/// refused (exit 64) with a message that names the variables. Other names
+/// work as before.
 #[test]
 fn exec_env_naming_fleet_or_claude_variables_is_refused() -> Result<()> {
     let board = Board::new()?;
@@ -7495,6 +7641,8 @@ fn exec_env_naming_fleet_or_claude_variables_is_refused() -> Result<()> {
     for env in [
         vec!["FLEET_HOME"],
         vec!["RELAY_CONFIG", "CLAUDE_CODE_TOKEN"],
+        vec!["BOARD_DATABASE_OWNER_URL"],
+        vec!["RELAY_CONFIG", "BOARD_DATABASE_URL_FILE"],
     ] {
         let out = board.output(
             &[

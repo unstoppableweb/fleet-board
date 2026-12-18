@@ -597,6 +597,27 @@ fn attachment() -> Attachment {
     }
 }
 
+#[test]
+fn attachment_path_extends_a_flat_name_without_replacing_it() {
+    let mut file = attachment();
+    let mut wire = serde_json::to_value(&file).unwrap();
+    assert!(wire.get("path").is_none());
+    file.name = AttachmentName::sanitize("docs/protocol.pdf");
+    wire["path"] = serde_json::json!("docs/protocol.pdf");
+    assert_eq!(serde_json::to_value(&file).unwrap(), wire);
+    assert_eq!(
+        serde_json::from_value::<Attachment>(wire.clone()).unwrap(),
+        file
+    );
+    for path in ["docs/other.pdf", "protocol.pdf", "../protocol.pdf"] {
+        wire["path"] = serde_json::json!(path);
+        assert!(serde_json::from_value::<Attachment>(wire.clone()).is_err());
+    }
+    wire["path"] = serde_json::Value::Null;
+    wire["name"] = serde_json::json!("docs/protocol.pdf");
+    assert!(serde_json::from_value::<Attachment>(wire).is_err());
+}
+
 fn inbox_message() -> board_core::Message {
     board_core::Message {
         id: message_id(),
@@ -1250,9 +1271,13 @@ fn requests() -> Vec<Request> {
             newest_first: true,
         })),
         request(RequestBody::Activity(ActivityParams {
-            board: Some(board_ref()),
+            all_boards: Some(true),
+            board: None,
             project: None,
             item: None,
+            source: Some("me".into()),
+            boards: Some(vec![board_ref()]),
+            projects: Some(vec![ItemRef::Id(ItemId::Project(project_id()))]),
             kinds: Some(vec![
                 ActivityKind::Handoff,
                 ActivityKind::Fields,
@@ -4046,6 +4071,10 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         round_trip(&ApiError::malformed_request(Some("name"))),
     );
     error_values.insert(
+        "unsupported_store_unsupported".to_owned(),
+        round_trip(&ApiError::store_unsupported("wiki pages")),
+    );
+    error_values.insert(
         "unavailable_query_budget".to_owned(),
         round_trip(&ApiError::query_budget(
             "the query used all of its time budget (500 ms); narrow the filter or the scope",
@@ -4236,6 +4265,10 @@ fn manifest_lists_exact_methods_events_and_features() {
             serde_json::from_value::<Request>(json!({"method":method,"params":params})).is_err()
         );
     }
+    assert!(
+        manifest.has_feature("attachment.paths"),
+        "manifest must advertise attachment.paths"
+    );
     assert_eq!(manifest.methods, METHOD_NAMES.map(str::to_owned));
     let mut expected_events: Vec<_> = EventKind::ALL
         .iter()
@@ -4289,8 +4322,10 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::INBOX,
         feature::INBOX_STREAM,
         feature::ACTIVITY,
+        feature::ACTIVITY_FILTERS,
         feature::ITEM_OWNER_GUARD,
         feature::ATTACHMENTS,
+        feature::ATTACHMENT_PATHS,
         feature::WIKI_WRITE,
         feature::WIKI_READ,
         feature::BOARD_ROLES,
@@ -4444,6 +4479,21 @@ fn request_mutation_classification_is_consistent() {
 
 #[test]
 fn activity_since_supports_cursors_and_timestamps_and_history_remains_compatible() {
+    for params in [
+        json!({"board":"web"}),
+        json!({
+            "all_boards":true,
+            "source":"me",
+            "boards":["web", "ops"],
+            "projects":["web#42"],
+            "kinds":["comments"],
+            "limit":25
+        }),
+    ] {
+        let activity: ActivityParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(round_trip(&activity), params);
+    }
+
     let cursor_since = ActivitySince::Cursor(cursor());
     let encoded_cursor = round_trip(&cursor_since);
     assert_eq!(encoded_cursor, json!(cursor().to_string()));

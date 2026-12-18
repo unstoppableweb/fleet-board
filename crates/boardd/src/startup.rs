@@ -40,6 +40,12 @@ impl Startup {
         let _ = std::fs::write(&self.path, format!("{} {phase}\n", std::process::id()));
     }
 
+    /// Removes the record of a start that ends with an error. Call it
+    /// only while this process holds the run lock.
+    pub(crate) fn failed(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+
     /// Removes the record once discovery is published (readiness has its
     /// own record, `run/daemon.json`).
     pub(crate) fn ready(&self) {

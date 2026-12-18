@@ -1979,6 +1979,9 @@ pub struct ItemHistoryParams {
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ActivityParams {
+    /// Select all readable boards as the scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub all_boards: Option<bool>,
     /// Board whose activity is requested; exactly one scope is required.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardRef>,
@@ -1988,6 +1991,15 @@ pub struct ActivityParams {
     /// Item whose activity is requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<ItemRef>,
+    /// Event author by name or ID, or `me` for the caller.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    /// Restrict the scope to 1 to 200 boards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards: Option<Vec<BoardRef>>,
+    /// Match 1 to 50 projects at the time of the event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ItemRef>>,
     /// Optional event groups to include.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kinds: Option<Vec<ActivityKind>>,

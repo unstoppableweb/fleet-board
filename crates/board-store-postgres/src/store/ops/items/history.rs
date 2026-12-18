@@ -180,7 +180,7 @@ type Member = (u64, VecDeque<(PageToken, String, PageToken)>);
 /// its 32 newest tokens, and the store the 128 members that used one
 /// last.
 #[derive(Default)]
-pub(in crate::store) struct Scans(Mutex<(u64, HashMap<AgentId, Member>)>);
+pub(in crate::store) struct Scans(Mutex<(u64, HashMap<Option<AgentId>, Member>)>);
 
 const SCAN_TOKEN: &str = "\"scan:";
 
@@ -188,7 +188,7 @@ impl Scans {
     /// The request that a scan token of this member and read stands for.
     pub(in crate::store) fn resolve(
         &self,
-        member: AgentId,
+        member: impl Into<Option<AgentId>>,
         read: &str,
         request: &PageRequest,
     ) -> Result<PageRequest> {
@@ -202,7 +202,7 @@ impl Scans {
         let mut scans = self.0.lock().map_err(invalid)?;
         let (clock, members) = &mut *scans;
         let entries = members
-            .get_mut(&member)
+            .get_mut(&member.into())
             .ok_or(StoreError::SnapshotRequired)?;
         let found = entries.1.iter().find(|s| s.0 == *token && s.1 == read);
         let after = Some(found.ok_or(StoreError::SnapshotRequired)?.2.clone());
@@ -218,10 +218,11 @@ impl Scans {
     /// or a new one.
     pub(in crate::store) fn issue(
         &self,
-        member: AgentId,
+        member: impl Into<Option<AgentId>>,
         read: String,
         position: PageToken,
     ) -> Result<PageToken> {
+        let member = member.into();
         let mut scans = self.0.lock().map_err(invalid)?;
         let (clock, members) = &mut *scans;
         let oldest = members.iter().min_by_key(|(_, m)| m.0).map(|(id, _)| *id);
@@ -456,6 +457,7 @@ struct Filters {
     since_at: Option<i64>,
     kinds: Vec<String>,
     extra: Vec<&'static str>,
+    activity: board_core::ActivityFilters,
 }
 
 impl Filters {
@@ -467,6 +469,20 @@ impl Filters {
         }
         if let Some(at) = self.since_at {
             query.bind(" AND at>=?", at);
+        }
+        if let Some(source) = self.activity.source {
+            query.bind(" AND actor=?", source.to_string());
+        }
+        if let Some(boards) = &self.activity.boards {
+            query.bind(
+                " AND board_id=ANY(?::text[])",
+                boards.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            );
+        }
+        if let Some(projects) = &self.activity.projects {
+            let projects = projects.iter().map(ToString::to_string).collect::<Vec<_>>();
+            query.bind(" AND (project_id=ANY(?::text[])", projects.clone());
+            query.bind(" OR from_project_id=ANY(?::text[]))", projects);
         }
         let extra = self.extra.join(" OR ");
         match (self.kinds.is_empty(), self.extra.is_empty()) {
@@ -488,12 +504,18 @@ impl Filters {
 pub(in crate::store) fn activity(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    (mut query, scan): (ActivityQuery, Option<Scan>),
+    (mut query, scan, scans): (ActivityQuery, Option<Scan>, Arc<Scans>),
     request: &PageRequest,
 ) -> Result<Page<Event>> {
+    query.normalize(request).map_err(invalid)?;
     let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
         match query.scope {
+            ActivityScope::AllBoards => {
+                return Err(StoreError::Unavailable(
+                    "activity filters are unavailable".into(),
+                ));
+            }
             ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
                 .map_err(|error| match error {
                     StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
@@ -509,13 +531,17 @@ pub(in crate::store) fn activity(
             }
         }
     }
-    query.kinds.sort_unstable_by_key(|kind| *kind as u8);
-    query.kinds.dedup();
-    let key = format!("activity {query:?}");
-    let request = &match &scan {
-        Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
-        None => request.clone(),
-    };
+    let viewer = member.or(query.filters.viewer);
+    let key = format!("activity {store:?} {member:?} {query:?}");
+    if member.is_none()
+        && request
+            .after
+            .as_ref()
+            .is_some_and(|page| !page.0.starts_with(SCAN_TOKEN))
+    {
+        return Err(StoreError::SnapshotRequired);
+    }
+    let request = &scans.resolve(viewer, &key, request)?;
     let after: Option<u64> = token(request)?;
     let (since_seq, since_at) = since(c, store, query.since)?;
     let mut kinds = Vec::new();
@@ -585,6 +611,7 @@ pub(in crate::store) fn activity(
             since_at,
             kinds: kinds.clone(),
             extra: extra.clone(),
+            activity: query.filters.clone(),
         };
         events(
             c,
@@ -601,7 +628,11 @@ pub(in crate::store) fn activity(
         }
         let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
-        resume(&mut found, &issuer, (&key, position))?;
+        if member.is_some() {
+            resume(&mut found, &issuer, (&key, position))?;
+        } else if let Some(position) = found.next.take().or(position) {
+            found.next = Some(scans.issue(viewer, key.clone(), position)?);
+        }
         Ok(found)
     });
     scanned(c, (scan.as_ref(), request.limit), read, &finish)
@@ -626,6 +657,15 @@ fn activity_query(
         Ok(())
     };
     match *scope {
+        ActivityScope::AllBoards => {
+            sql.push(&select);
+            sql.push(
+                "EXISTS(SELECT 1 FROM @.boards b WHERE b.id=events.board_id) AND (item_id IS NOT NULL OR kind IN \
+                ('board_updated','member_joined','member_left','member_role_changed'))",
+            );
+            filters.apply(&mut sql)?;
+            sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
+        }
         ActivityScope::Board(board) => {
             // Item events, and the board events that record who may do
             // what (membership, roles) and the board's own settings.

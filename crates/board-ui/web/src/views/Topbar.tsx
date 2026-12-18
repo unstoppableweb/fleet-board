@@ -3,10 +3,11 @@
 // actions when the bar is narrow. The bar stays one row at every width: below
 // 1100 px the actions collapse into ⋯ (shell.css), below 768 px the markers
 // turn into icons with counts, a compact identity and a connection dot.
-import { createSignal, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show, type Accessor, type JSX, type Setter } from "solid-js";
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import { withStyles } from "../lazyStyles";
+import { navigateAnyway, navigationBlocked } from "../navGuard";
 import { redactText } from "../safeLinks";
 import type { Identity } from "../session";
 import { BoardsIcon, MoreIcon } from "../ui/icons";
@@ -14,6 +15,10 @@ import type { MenuItem } from "../ui/Menu";
 import { InboxButton, type InboxUi } from "./Inbox";
 import { SignedIn } from "./SignedIn";
 import { WaitingEntry, type WaitingUi } from "./Waiting";
+import { lazyPanel } from "./lazy";
+
+export const BoardActivityPanel = lazyPanel(() => import("./BoardActivity").then((m) => m.default), "activity");
+export type Drawer = "instructions" | "activity" | "members" | "mine" | null;
 
 const STATE_LABEL: Record<ConnectionState, string> = {
   connecting: "Connecting…",
@@ -54,24 +59,52 @@ export function Topbar(props: {
   waiting?: WaitingUi | null;
   inbox: InboxUi | null;
   connection?: ConnectionState;
+  drawer?: [Accessor<Drawer>, Setter<Drawer>];
+  itemExit?: () => string | undefined;
 }): JSX.Element {
+  const [drawer, setDrawer] = props.drawer ?? createSignal<Drawer>(null);
+  const mine = () => drawer() === "mine";
+  const enabled = () => props.identity === "signed-in" && props.client.manifest?.features.includes("activity.filters");
+  const toggle = (): void => {
+    if (mine()) return void setDrawer(null);
+    const to = props.itemExit?.();
+    const open = (): void => {
+      if (to) navigateAnyway(to);
+      props.inbox?.setOpen(false);
+      setDrawer("mine");
+    };
+    if (!to || !navigationBlocked(to, open)) open();
+  };
+  createEffect(() => {
+    if (props.inbox?.open()) setDrawer(null);
+  });
   return (
-    <header class="topbar">
-      <Brand />
-      <span class="crumb-sep" aria-hidden="true">
-        /
-      </span>
-      <h1 class="board-name" title={props.titleTooltip}>
-        {props.title}
-      </h1>
-      {props.afterTitle}
-      <span class="spacer" />
-      {props.actions}
-      <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
-      <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-      <SignedIn agent={props.client.agent} identity={props.identity} />
-      <Show when={props.connection}>{(state) => <Connection state={state()} />}</Show>
-    </header>
+    <>
+      <header class="topbar">
+        <Brand />
+        <span class="crumb-sep" aria-hidden="true">
+          /
+        </span>
+        <h1 class="board-name" title={props.titleTooltip}>
+          {props.title}
+        </h1>
+        {props.afterTitle}
+        <span class="spacer" />
+        {props.actions}
+        <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
+        <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
+        <SignedIn agent={props.client.agent} identity={props.identity} activity={enabled() ? mine() : undefined} toggle={toggle} />
+        <Show when={props.connection}>{(state) => <Connection state={state()} />}</Show>
+      </header>
+      <Show when={mine() && enabled() && props.itemExit?.() === undefined && props.client.agent?.id} keyed>
+        {(_id) => <BoardActivityPanel
+          mine
+          rpc={props.client.rpc}
+          features={props.client.manifest?.features}
+          close={() => setDrawer(null)}
+        />}
+      </Show>
+    </>
   );
 }
 

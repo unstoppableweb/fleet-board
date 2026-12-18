@@ -1,0 +1,305 @@
+# PostgreSQL workspace: operator runbook
+
+`boardd migrate` makes or upgrades a PostgreSQL workspace schema.
+`boardd --store postgres` serves it. The crate needs PostgreSQL 17 and a
+UTF8 database.
+
+**PostgreSQL mode is internal. Do not run it in production: lock-loss
+shutdown is not built yet.** A boardd that loses its workspace lock does
+not stop itself, and its writer is not fenced (see "The workspace
+lock").
+
+## Two roles
+
+Use two login roles. The administrator makes them one time.
+
+- The **owner** role owns the workspace schema. `boardd migrate` uses it. It
+  can change the schema.
+- The **runtime** role has data privileges only. The daemon uses it. It
+  does not change the schema.
+
+The two SQL blocks below are run by the live test of `boardd`
+(`crates/boardd/tests/lifecycle.rs`). The fixture of the crate tests
+(`crates/board-store-postgres/tests/it/fixture.rs`) makes the same
+roles and the keepalive lines are added here. Replace `SCHEMA`, `OWNER`
+and `RUNTIME`. `SCHEMA` is a plain lowercase identifier.
+
+```sql
+CREATE ROLE OWNER   LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
+CREATE ROLE RUNTIME LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
+ALTER ROLE OWNER SET log_parameter_max_length = 0;
+ALTER ROLE OWNER SET debug_print_plan = off;
+ALTER ROLE OWNER SET tcp_keepalives_idle = 30;
+ALTER ROLE OWNER SET tcp_keepalives_interval = 10;
+ALTER ROLE OWNER SET tcp_keepalives_count = 3;
+ALTER ROLE RUNTIME SET log_parameter_max_length = 0;
+ALTER ROLE RUNTIME SET log_parameter_max_length_on_error = 0;
+ALTER ROLE RUNTIME SET debug_print_plan = off;
+ALTER ROLE RUNTIME SET tcp_keepalives_idle = 30;
+ALTER ROLE RUNTIME SET tcp_keepalives_interval = 10;
+ALTER ROLE RUNTIME SET tcp_keepalives_count = 3;
+CREATE SCHEMA SCHEMA AUTHORIZATION OWNER;
+SET ROLE OWNER;
+CREATE TABLE SCHEMA.migration_lock ();
+RESET ROLE;
+GRANT USAGE ON SCHEMA SCHEMA TO RUNTIME;
+ALTER DEFAULT PRIVILEGES FOR ROLE OWNER IN SCHEMA SCHEMA
+    GRANT USAGE, SELECT ON SEQUENCES TO RUNTIME;
+```
+
+Set each password in `psql` with `\password OWNER` and
+`\password RUNTIME`. Never write a password in SQL text: the server can
+log the statement, and `psql` keeps it in its history.
+
+Run `boardd migrate` (below). Then connect as the owner and grant the runtime
+role its table privileges:
+
+```sql
+GRANT SELECT, INSERT, UPDATE, DELETE ON
+    SCHEMA.attachments, SCHEMA.blob_erasures, SCHEMA.comments,
+    SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items TO RUNTIME;
+GRANT SELECT, INSERT, UPDATE ON
+    SCHEMA.blob_states, SCHEMA.item_waits, SCHEMA.mention_events, SCHEMA.mention_sources,
+    SCHEMA.wiki_pages, SCHEMA.wiki_vault_usage TO RUNTIME;
+GRANT SELECT, INSERT, DELETE ON
+    SCHEMA.favorites, SCHEMA.comment_reaction_notices, SCHEMA.comment_reactions,
+    SCHEMA.comment_revisions, SCHEMA.comment_thread_participants,
+    SCHEMA.item_description_revisions, SCHEMA.item_fields, SCHEMA.item_labels,
+    SCHEMA.item_links, SCHEMA.item_pull_requests, SCHEMA.mentions,
+    SCHEMA.task_deps, SCHEMA.wiki_revisions TO RUNTIME;
+GRANT SELECT, INSERT ON
+    SCHEMA.blob_erasure_sources, SCHEMA.item_aliases,
+    SCHEMA.item_key_aliases TO RUNTIME;
+GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
+    SCHEMA.board_watches, SCHEMA.boards, SCHEMA.deliveries,
+    SCHEMA.delivery_channels, SCHEMA.events, SCHEMA.hook_cursors,
+    SCHEMA.idempotency, SCHEMA.inbox_events, SCHEMA.inbox_overflow_items,
+    SCHEMA.inbox_overflow_topics, SCHEMA.instruction_revisions, SCHEMA.labels,
+    SCHEMA.messages, SCHEMA.meta, SCHEMA.settings, SCHEMA.statuses TO RUNTIME;
+GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
+    SCHEMA.instruction_revisions TO RUNTIME;
+GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings TO RUNTIME;
+GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
+GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
+    SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
+```
+
+Keep `migration_lock`, `board_slug_locks` and `item_key_locks` private to the
+owner. A grant on one of them is refused by the schema check.
+
+## Run `boardd migrate`
+
+Stop `boardd` and automatic restarts. Drain and close all workspace pools.
+The wait upgrade requires an offline workspace. Apply the owner logging
+settings above to existing roles. If `auto_explain` is loaded, pin
+`auto_explain.log_min_duration = -1` for both roles. Keep clients offline
+through the runtime check below.
+
+The command takes the [workspace lock](#the-workspace-lock). If another
+session holds the lock, the command exits 3 and changes nothing. It
+creates or upgrades the schema. A run on a current schema changes
+nothing. The command starts no daemon and uses no `--home` directory.
+
+```sh
+export BOARD_DATABASE_OWNER_URL_FILE=/run/secrets/board-owner-url
+boardd migrate --database-schema SCHEMA [--database-sslmode MODE] [--database-ca-file PATH]
+```
+
+The command prints these lines on stdout:
+
+```text
+schema: SCHEMA
+store_id: dbs_...
+version: 0 -> 9 (created)        # or "8 -> 9 (upgraded)", or "9 -> 9 (already current)"
+```
+
+The `store_id` stays the same on every next run.
+
+When `boardd migrate` succeeds, copy `store_id` from its stdout. For an
+upgrade to version 9, connect as the owner and grant the runtime role
+access to the new table:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON SCHEMA.item_waits TO RUNTIME;
+```
+
+Use the runtime role for the open check. On the `board_store_postgres`
+runtime `Endpoint`, call `open_runtime(schema, Some(store_id))` with the
+schema and store ID from the command output. Start matching clients only
+if the check returns the same store ID.
+
+| Option | Variable | Meaning |
+|---|---|---|
+| `--database-schema NAME` | `BOARD_DATABASE_SCHEMA` | Required. A plain lowercase identifier. There is no default. |
+| `--database-sslmode MODE` | `BOARD_DATABASE_SSLMODE` | `verify-full` (default) checks the certificate chain and the server name. `disable` is plain text. It needs a loopback IP address (`127.0.0.1`, `::1`) or a Unix socket, and prints one warning line. |
+| `--database-ca-file PATH` | `BOARD_DATABASE_CA_FILE` | PEM file of the certificates to trust, in place of the system roots. `verify-full` only. |
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | Done, also when the schema was already current. |
+| 1 | A failure: connection, TLS, authentication, lock wait, server version, encoding or parameter logging, or an unknown commit result (run the command again). |
+| 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
+| 3 | Another session holds the workspace lock. |
+| 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
+
+After a TLS failure, a second line names the class: the certificate is not
+trusted, not valid for the host, or expired.
+
+## The workspace lock
+
+One boardd serves a schema. A session-level advisory lock on a key made
+from the schema name enforces this. The daemon takes the lock before it
+opens the store and frees it after it closes the store. After an error
+or a panic, the daemon keeps the lock to the end of the process. The
+lock is per database, not per role. It never waits: a second daemon
+exits 5 immediately. `boardd migrate` takes the lock too and
+exits 3. The lock does not replace the offline upgrade.
+
+- **The key:** one 64-bit number for `pg_try_advisory_lock(bigint)`. It
+  is the first 8 bytes of SHA-256 over the text `fleet-board workspace
+  lock v1`, a zero byte and the schema name, read as a big-endian number
+  with the top bit cleared. In `pg_locks` the row has `locktype =
+  'advisory'`, `objsubid = 1`, `classid` = the high 32 bits of the key and
+  `objid` = the low 32 bits. The key of the schema `workspace` is
+  `5190153455420183273`: `classid = 1208426769`, `objid = 2954236649`.
+- **Reserved values:** a program that uses the one-number form of the
+  advisory lock functions in the same database must not use these
+  values. The two-number form is a different key space.
+- **A stopped lock holder:** a clean stop and a crash free the lock when the
+  server ends the session. After a crash of the host, or a network
+  partition, the server ends the session when its server-side keepalive
+  probes fail. Exit 5 (exit 3 for `boardd migrate`) after such a stop
+  is normal: try again after a minute.
+- **A forced exit:** a clean stop drains the store: the writer ran its
+  queued writes and every session is closed. If the store does not
+  close in 15 seconds, boardd exits with code 1 and keeps the lock to
+  the exit. This closes the local connections only. PostgreSQL ends the
+  server sessions on its own, and the end of the writer and the release
+  of the lock can be at different times. The result of a COMMIT that
+  the server did not acknowledge can be unknown to the caller.
+- **Server-side keepalives:** the `ALTER ROLE` lines above for both the
+  `OWNER` and the `RUNTIME` role make the server probe an idle client
+  every 10 seconds after 30 seconds, and end the session after 3 missed
+  probes: about a minute. They free the lock after the host of a client
+  vanished. `boardd migrate` uses the owner role and the daemon will use
+  the runtime role: set both.
+- **Client keepalives:** `boardd` sets these on the lock session and on
+  the store sessions (10 seconds idle, 5 seconds between probes, 3
+  probes), not on the SQL connection of `boardd migrate`. They end the
+  client socket of a session when the server or the network path is
+  dead. They are a separate setting: they do not free the lock on the
+  server, and the writer does not react to them (see "Not a fence").
+- **Not a fence:** the store writer uses a separate session. Loss of the
+  lock session frees the lock without stopping the writer. Another
+  session can then take the lock while that writer is active.
+- **One writable server:** the lock session uses the same URL as the
+  migrate session and the store. The URL must send all of these sessions
+  to the same writable server. Not supported: a DNS name or a proxy that
+  spreads sessions over several servers, and a read-only standby. boardd
+  refuses a lock on a read-only server. The daemon and `boardd migrate`
+  refuse a URL with more than one host (exit 2). It does not check
+  that two sessions reach the same server.
+- **Pooling:** do not connect through a proxy in transaction pooling
+  mode (for example PgBouncer): it breaks session locks. Connect to the
+  server, or use session pooling.
+- **Role settings:** do not set `idle_session_timeout` or
+  `idle_in_transaction_session_timeout` for the runtime role.
+- **Connections:** the planned daemon uses 7 sessions of the runtime role: 1
+  writer, 5 readers and 1 lock session. `boardd migrate` uses 1 for the
+  lock and 1 for the migration. Set `max_connections` and the connection
+  cap of the roles for them.
+
+## Start the daemon
+
+**Do not run it in production: lock-loss shutdown is not built yet.**
+Make the schema first (`boardd migrate`). Then start boardd as the
+runtime role:
+
+```sh
+export BOARD_DATABASE_URL_FILE=/run/secrets/board-runtime-url
+boardd --store postgres --database-schema SCHEMA \
+    [--database-sslmode MODE] [--database-ca-file PATH] \
+    [--database-store-id dbs_...]
+```
+
+`--store` (`BOARD_STORE`) is `sqlite` (the default) or `postgres`. With
+`postgres`, the options above and the runtime pair of variables (see
+"The database URL") apply. The data root (`--home`) keeps the run
+directory, the socket and the logs. boardd opens no `board.db` and no
+attachment directory. With `--store sqlite`, a runtime URL variable has
+no effect: boardd logs one warning line, and a bad `BOARD_DATABASE_*`
+value does not stop a start. `boardd migrate` has no `--store` and no
+pin. It takes `--database-schema`, `--database-sslmode` and
+`--database-ca-file` after `migrate`, and ignores the same options
+before it.
+
+`--database-store-id ID` (`BOARD_DATABASE_STORE_ID`) is the `store_id`
+that the schema must have (the `store_id:` line of `boardd migrate`).
+Another id is exit 4. Set it: with no pin, a wrong schema name that
+names another workspace starts with no error.
+
+The store has gaps: delivery, the inbox, queries and search,
+attachments, comment edits, deletes, reactions and threads, wiki pages,
+`delete_item`, `delete_board` and `backup`. The manifest does not list
+them, and a call answers `unsupported` and writes nothing. Hosted mode
+is off. Use `pg_dump` for a backup. The first agent registers as on
+SQLite, over the socket with no token, and without delivery channels.
+
+| Exit | Meaning |
+|---|---|
+| 0 | A clean stop. |
+| 1 | A failure: connection, TLS, authentication, server version or encoding, or a lock wait that timed out (start again). |
+| 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
+| 3 | Another boardd has the data root (`already running`). |
+| 4 | The workspace refuses the start: the schema is missing, not migrated, at another version than this boardd, changed, or has another `store_id` than the pin; the runtime role lacks a privilege; or the server can log bind values. |
+| 5 | Another boardd serves the schema (the workspace lock). |
+
+A refusal prints one fixed line that says what to do, with no part of
+the URL. To upgrade: stop boardd, run `boardd migrate` with the owner
+role, start the new boardd. A schema at another version is exit 4: never
+migrate down. On Linux, boardd sets the process non-dumpable before it
+reads the URL. macOS has no such switch: use the URL file and never the
+plist (see [`macos-launchd.md`](macos-launchd.md)).
+
+## The database URL
+
+The URL has a password. `boardd` reads it only from the environment, never
+from an argument. An argument is shown by `ps`, shell history and usage errors.
+
+| Role | URL variable | File variable |
+|---|---|---|
+| Owner (`boardd migrate`) | `BOARD_DATABASE_OWNER_URL` | `BOARD_DATABASE_OWNER_URL_FILE` |
+| Runtime (the daemon) | `BOARD_DATABASE_URL` | `BOARD_DATABASE_URL_FILE` |
+
+- Set one of the two variables of a role. Both set, or neither set, is exit 2.
+- The URL starts with `postgres://` or `postgresql://`. It is at most 4,096
+  bytes. It does not set `sslmode`, `sslnegotiation`, `sslrootcert`, `sslcert`,
+  `sslkey`, `channel_binding` or `target_session_attrs`: use the options above.
+- **The URL file** must be a regular file with no group or other permission
+  bit: mode `0400` or `0600`. A symbolic link is followed, and the file behind
+  it is checked. The file holds the URL and at most one line end, up to 4,097
+  bytes. Messages name the variable, never the path.
+- **Owner:** the user that runs `boardd` must own the file. Another
+  owner gets a permission error.
+- **Containers:** Docker secrets default to mode `0444` and Kubernetes secret
+  volumes to `0644`. Both are refused.
+  - Docker Swarm secret: set `uid` to the `boardd` user and `mode: 0400`
+    in the secret entry of the service.
+  - Compose secret from a file: the secret is a bind mount. The owner
+    and mode come from the source file on the host. Set them there.
+  - Kubernetes: a secret volume file is owned by root. In an init
+    container, create the copy with mode `0400` at creation, in a file
+    on an `emptyDir` volume. For example
+    `install -m 0400 -o <boardd uid> SRC DEST`. Do not copy the file
+    and then run `chmod`.
+- **Named pipes:** a named pipe (or a link to one) is refused with no
+  wait, as a URL file or a CA file.
+- **`ps` and `/proc`:** a URL in `BOARD_DATABASE_OWNER_URL` is in the process
+  environment. The same user (and root) can read it with `ps eww` on macOS or
+  `/proc/<pid>/environ` on Linux. Use the `_FILE` variable.
+- `boardd` does not pass `BOARD_DATABASE_*` variables to a delivery process.
+  An exec channel that names one is refused.
+- `boardd` logs no part of the URL. The driver and TLS log targets are
+  off at any `--log`, and boardd installs no `log` bridge.

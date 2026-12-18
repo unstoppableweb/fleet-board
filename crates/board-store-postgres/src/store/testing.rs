@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -25,7 +25,7 @@ use board_core::{
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
 use postgres::{Config, NoTls};
 
-use super::{PgStore, READERS, Slot, check_in, pool};
+use super::{CLOSE_TIMEOUT, PgStore, READERS, Reconnect, Slot, check_in, pool};
 use crate::{MigrateError, RuntimeOpenError};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -197,7 +197,7 @@ pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
         let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
         let missing = store.delete_board(&ctx, first.board.id).await;
-        expect!(missing, Err(StoreError::Internal(text)) if text.contains("not yet implemented"));
+        expect!(missing, Err(StoreError::Unsupported(_)));
         Ok(())
     })
 }
@@ -862,9 +862,15 @@ pub fn member_event_filter_fails_closed(new: NewFixture<'_>) -> TestResult {
     };
     run(async {
         let plain = store.events_after(&start, &filter, 10).await;
-        expect!(plain, Err(StoreError::Unavailable(_)));
+        expect!(
+            plain,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         let budgeted = store.events_after_budgeted(&start, &filter, 10).await;
-        expect!(budgeted, Err(StoreError::Unavailable(_)));
+        expect!(
+            budgeted,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         Ok(())
     })
 }
@@ -938,6 +944,22 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
         expect!(busy, Err(StoreError::QueryBusy(_)));
         let favorites = store.list_favorites(&reader.actor, true, None, None).await;
         expect!(favorites, Err(StoreError::QueryBusy(_)));
+        let recipient = board_core::AgentId::new();
+        let query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            waiting_on: Some(recipient),
+            title: Some(board_core::TitleQuery::parse("ready")?),
+            ..board_store::ItemSearch::default()
+        });
+        let local = store.find_items(query.clone(), PageRequest::first()).await;
+        let hosted = store
+            .find_items_for_member(query, PageRequest::first(), recipient)
+            .await;
+        store.head().await?;
+        assert!(
+            matches!(local, Err(StoreError::QueryBusy(_)))
+                && matches!(hosted, Err(StoreError::QueryBusy(_))),
+            "both recipient searches must take a query permit"
+        );
         Ok(())
     })?;
     // A poll whose worker cannot start before its deadline (the one blocking
@@ -1007,25 +1029,53 @@ pub fn sessions_refuse_parameter_logging(new: NewFixture<'_>) -> TestResult {
     Ok(())
 }
 
+/// The `log` records of this process, kept as text for the cases that check
+/// that no secret reaches a log.
+#[derive(Debug)]
+pub struct LogCapture(Mutex<String>);
+
+impl log::Log for LogCapture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        use std::fmt::Write as _;
+        if let Ok(mut text) = self.0.lock() {
+            let _ = writeln!(text, "{}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+impl LogCapture {
+    /// Every record, one per line.
+    pub fn text(&self) -> String {
+        self.0.lock().map(|text| text.clone()).unwrap_or_default()
+    }
+}
+
+/// Installs the process-wide capture at `trace` on the first call. Other
+/// calls return the same capture. Other cases also write to it: a case checks
+/// only its own sentinels.
+pub fn capture_logs() -> Result<&'static LogCapture, String> {
+    static CAPTURE: LogCapture = LogCapture(Mutex::new(String::new()));
+    static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            log::set_logger(&CAPTURE).map_err(|e| e.to_string())?;
+            log::set_max_level(log::LevelFilter::Trace);
+            Ok(())
+        })
+        .clone()
+        .map(|()| &CAPTURE)
+}
+
 /// The driver logs statements and bind values at debug level. The bind
 /// values show as hidden, so no name, digest or text reaches the log.
 pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult {
-    use std::fmt::Write as _;
-    struct Capture(Mutex<String>);
-    impl log::Log for Capture {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if let Ok(mut text) = self.0.lock() {
-                let _ = writeln!(text, "{}", record.args());
-            }
-        }
-        fn flush(&self) {}
-    }
-    static CAPTURE: Capture = Capture(Mutex::new(String::new()));
-    log::set_logger(&CAPTURE).map_err(|e| e.to_string())?;
-    log::set_max_level(log::LevelFilter::Debug);
+    let capture = capture_logs()?;
     let workspace = new()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let proxy = Proxy::listen(&workspace, listener, Startup::Notice)?;
@@ -1039,7 +1089,7 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
         store.create_board(&ctx, new).await?;
         Ok(())
     })?;
-    let text = CAPTURE.0.lock().map_err(|e| e.to_string())?.clone();
+    let text = capture.text();
     assert!(text.contains("executing statement"), "no statement");
     assert!(text.contains("<hidden>"), "no hidden value");
     assert!(!text.contains("5c1e"), "a bind value reached the log");
@@ -1599,6 +1649,166 @@ pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// A lock on `meta` that ends with a rollback when it drops: a failed
+/// assert leaves no read that waits on it.
+struct MetaLock(postgres::Client);
+
+impl Drop for MetaLock {
+    fn drop(&mut self) {
+        let _ = self.0.batch_execute("ROLLBACK");
+    }
+}
+
+/// Locks `meta`, then starts a read (or, with `write`, a write) on
+/// `runtime` and drops its caller after 300 ms: the worker stays with
+/// its reader and permit (the writer thread stays with its job).
+/// Returns when the server shows the statement as blocked. Declare
+/// `runtime` before the lock: the lock drops first.
+fn stall_read(
+    workspace: &Fixture,
+    store: &PgStore,
+    runtime: &tokio::runtime::Runtime,
+    write: bool,
+) -> Result<MetaLock, Box<dyn Error>> {
+    let mut lock = MetaLock(workspace.admin.connect(NoTls).map_err(MigrateError::from)?);
+    let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    lock.0
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+            workspace.schema
+        ))
+        .map_err(MigrateError::from)?;
+    let blocker: i32 = lock
+        .0
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let read = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(300), async {
+            if write {
+                agent(store, "stalled").await.map(|_| ())
+            } else {
+                store.head().await.map(|_| ()).map_err(Into::into)
+            }
+        })
+        .await
+    });
+    assert!(read.is_err(), "the statement must wait on meta");
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename = $1 \
+                   AND $2 = ANY(pg_blocking_pids(pid)))";
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let blocked: bool = observer
+            .query_one(waiting, &[&role, &blocker])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if blocked {
+            return Ok(lock);
+        }
+        assert!(Instant::now() < until, "the read must wait on meta");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `close` returns after a read that its caller dropped has ended: no
+/// session of the store is open when it returns.
+pub fn close_waits_for_dropped_reads(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &store, &runtime, false)?;
+    let mut closing = Box::pin(store.close());
+    let early = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_millis(500), &mut closing).await });
+    drop(lock);
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), closing).await })??;
+    assert!(early.is_err(), "close returned while a read ran");
+    let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let count = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let open: i64 = observer
+            .query_one(count, &[&role])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if open == 0 {
+            return Ok(());
+        }
+        assert!(Instant::now() < until, "{open} sessions open after close");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `close` gives up with a fixed `Unavailable` text when a read that
+/// its caller dropped does not end before the deadline (here 700 ms).
+pub fn close_gives_up_on_a_stalled_read(new: NewFixture<'_>) -> TestResult {
+    gives_up(new, false)
+}
+
+/// The same when the writer thread waits on a write that its caller
+/// dropped: the join of the writer is inside the deadline.
+pub fn close_gives_up_on_a_stalled_writer(new: NewFixture<'_>) -> TestResult {
+    gives_up(new, true)
+}
+
+fn gives_up(new: NewFixture<'_>, write: bool) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &store, &runtime, write)?;
+    let begun = Instant::now();
+    let closed = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.close_within(Duration::from_millis(700)),
+        )
+        .await
+    });
+    drop(lock);
+    let Ok(closed) = closed else {
+        return Err("close did not end".into());
+    };
+    assert!(
+        matches!(&closed, Err(StoreError::Unavailable(text)) if text == CLOSE_TIMEOUT),
+        "close must give up with the fixed text"
+    );
+    assert!(begun.elapsed() < Duration::from_secs(3), "close was late");
+    Ok(())
+}
+
+/// A reconnect thread that panics leaves the count: `close` returns and
+/// the count is zero.
+pub fn close_ends_after_a_panicking_reconnect(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, mut store) = workspace(new)?;
+    store.reconnect = Arc::new(Reconnect {
+        open: Arc::new(
+            |_: Option<StoreId>, _: Option<Duration>| -> super::Session {
+                panic!("reconnect hook")
+            },
+        ),
+        attempt: Duration::from_secs(1),
+        running: AtomicUsize::new(0),
+        next: AtomicU64::new(0),
+    });
+    store.forget_readers()?;
+    let reconnect = Arc::clone(&store.reconnect);
+    run(async {
+        for _ in 0..READERS {
+            let read = store.head().await;
+            expect!(read, Err(StoreError::Unavailable(_)));
+        }
+        let closed = store.close_within(Duration::from_secs(5)).await;
+        assert!(closed.is_ok(), "close must end after the panic");
+        Ok(())
+    })?;
+    assert_eq!(reconnect.running.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 /// A refused write ends its transaction before it returns: another handle

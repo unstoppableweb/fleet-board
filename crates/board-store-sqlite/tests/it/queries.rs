@@ -11,6 +11,7 @@ fn project_activity_uses_bounded_indexed_sequence_ranges()
         scope: ActivityScope::Project(board_core::ProjectId::new()),
         kinds: vec![ActivityKind::Handoff],
         since: Some(ActivitySince::Timestamp(Timestamp(500))),
+        filters: board_core::ActivityFilters::default(),
     };
     let kinds = ["owner_changed", "item_claimed", "item_released"];
     let (sql, values) = activity_sql(&query, Some(99), 11, Some(500), &kinds, 21)?;

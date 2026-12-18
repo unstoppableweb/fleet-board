@@ -41,6 +41,13 @@ use super::{
 
 #[async_trait]
 impl Store for PgStore {
+    fn supports_activity_filters(&self) -> bool {
+        true
+    }
+
+    fn gaps(&self) -> board_store::StoreGaps {
+        super::gaps::GAPS
+    }
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
     #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::new(self.inbox_feed.subscribe()) }
@@ -546,8 +553,30 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
     // Hosted event reads have the page budget, as in the SQLite store.
     #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
-    #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
-    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::activity(c, store, (query, Some(scan)), &page)).await }
+    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> {
+        let scans = Arc::clone(&self.scans);
+        self.read(move |conn, store| items::activity(conn, store, (query, None, scans), &page))
+            .await
+    }
+    async fn activity_for_member(
+        &self,
+        query: ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>> {
+        if query.scope == board_core::ActivityScope::AllBoards
+            || query.filters != board_core::ActivityFilters::default()
+        {
+            return Err(StoreError::Unavailable(
+                "activity filters are unavailable".into(),
+            ));
+        }
+        self.scanned(member, move |conn, store, scan| {
+            let scans = Arc::clone(&scan.scans);
+            items::activity(conn, store, (query, Some(scan), scans), &page)
+        })
+        .await
+    }
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
     // A hosted mention read groups and orders the agent's mentions before
     // its limit, so it has the page budget too.
@@ -557,32 +586,32 @@ impl Store for PgStore {
     // Item and board deletes redact stored text in place (events, keyed
     // results, instruction revisions). The runtime role only appends events
     // and cannot delete boards, so these wait for that privilege change.
-    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("delete_item")) }
-    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("delete_board")) }
+    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("item deletion")) }
+    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("board deletion")) }
 
     // Operations outside the PostgreSQL store surface.
-    #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>> { Err(deferred("claim_delivery")) }
-    #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<()> { Err(deferred("finish_delivery_with_failure")) }
-    #[rustfmt::skip]    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool> { Err(deferred("delivery_is_current")) }
-    #[rustfmt::skip]    async fn renew_delivery(&self, _batch: &DeliveryBatch, _now: Timestamp) -> Result<bool> { Err(deferred("renew_delivery")) }
-    #[rustfmt::skip]    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> { Err(deferred("delivery_counts")) }
-    #[rustfmt::skip]    async fn next_delivery_due(&self, _excluded: &ChannelExclusion) -> Result<Option<Timestamp>> { Err(deferred("next_delivery_due")) }
-    #[rustfmt::skip]    async fn maintain_deliveries(&self, _now: Timestamp) -> Result<()> { Err(deferred("maintain_deliveries")) }
-    #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>> { Err(deferred("claim_channel_probes")) }
-    #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<()> { Err(deferred("test_delivery_succeeded")) }
-    #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("delivery_probe_failed")) }
-    #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages> { Err(deferred("inbox_hook")) }
-    #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>> { Err(deferred("ack_inbox_hook")) }
+    #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn renew_delivery(&self, _batch: &DeliveryBatch, _now: Timestamp) -> Result<bool> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn next_delivery_due(&self, _excluded: &ChannelExclusion) -> Result<Option<Timestamp>> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn maintain_deliveries(&self, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
+    #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages> { Err(deferred("inbox hooks")) }
+    #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>> { Err(deferred("inbox hooks")) }
     async fn inbox_head(&self, agent: AgentId) -> Result<Cursor> {
         self.read(move |conn, store| inbox::head(conn, store, agent))
             .await
     }
-    #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>> { Err(deferred("send_message")) }
-    #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage> { Err(deferred("list_inbox")) }
-    #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>> { Err(deferred("read_messages")) }
-    #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>> { Err(deferred("mark_read")) }
-    #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("unread_count")) }
-    #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox_counts")) }
+    #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>> { Err(deferred("inbox")) }
+    #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage> { Err(deferred("inbox")) }
+    #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>> { Err(deferred("inbox")) }
+    #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>> { Err(deferred("inbox")) }
+    #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("inbox")) }
+    #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox")) }
     async fn inbox_after(
         &self,
         agent: AgentId,
@@ -593,52 +622,58 @@ impl Store for PgStore {
         self.read(move |conn, store| inbox::after(conn, store, agent, cursor, limit))
             .await
     }
-    #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
-    #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
-    #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
-    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, pre), items::set_waiting).await }
-    #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::clear_waiting).await }
-    #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::reactivate_wait).await }
-    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, None))).await }
+    #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("fleet repoint")) }
+    #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("fleet repoint")) }
+    #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("fleet repoint")) }
+    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Single, None, pre), items::set_waiting).await }
+    #[rustfmt::skip]    async fn set_waiting_with_replace(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, replace_wait: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Multiple, replace_wait, pre), items::set_waiting).await }
+    #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.clear_waiting_with_options(ctx, item, board_store::ClearWaiting { wait: expected, ..board_store::ClearWaiting::default() }, pre).await }
+    #[rustfmt::skip]    async fn clear_waiting_with_options(&self, ctx: &WriteCtx, item: ItemId, clear: board_store::ClearWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, clear, pre), items::clear_waiting).await }
+    #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, items::WaitMode::Multiple, pre), items::reactivate_wait).await }
+    #[rustfmt::skip]    async fn reactivate_wait_single(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, items::WaitMode::Single, pre), items::reactivate_wait).await }
+    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.get_wait_filtered(item, board_store::WaitFilter::default()).await }
+    #[rustfmt::skip]    async fn get_wait_filtered(&self, item: ItemId, filter: board_store::WaitFilter) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, filter, None))).await }
     // A hosted reader resolves, checks and reads in one snapshot; an item
     // outside its grants is missing.
+    #[rustfmt::skip]    async fn get_wait_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, member: AgentId) -> Result<board_core::WaitRead> { self.get_wait_filtered_for_member(item, kind, board_store::WaitFilter::default(), member).await }
     #[rustfmt::skip]
-    async fn get_wait_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, member: AgentId) -> Result<board_core::WaitRead> {
+    async fn get_wait_filtered_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, filter: board_store::WaitFilter, member: AgentId) -> Result<board_core::WaitRead> {
         let item = item.clone();
         self.read(move |c, store| {
             let id = items::member_item(c, &item, member)?;
             if let Some(kind) = kind.filter(|kind| *kind != id.kind()) {
                 return Err(StoreError::Invalid(format!("expected a {} item", kind.as_str())));
             }
-            items::wait_read(c, store, (id, Some(member)))
+            items::wait_read(c, store, (id, filter, Some(member)))
         }).await
     }
     #[rustfmt::skip]    async fn answer_wait(&self, ctx: &WriteCtx, item: ItemId, answer: AnswerWait, pre: Precondition) -> Result<Written<WaitAnswered>> { self.write(ctx, (item, answer, pre), items::answer_wait).await }
     #[rustfmt::skip]    async fn mark_duplicate(&self, ctx: &WriteCtx, item: ItemId, of: ItemId, options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { self.write(ctx, (item, of, options), items::mark_duplicate).await }
     #[rustfmt::skip]    async fn relate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<RelationRecord>> { self.write(ctx, (a, b), items::relate_items).await }
     #[rustfmt::skip]    async fn unrelate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<Option<RelationRecord>>> { self.write(ctx, (a, b), items::unrelate_items).await }
-    #[rustfmt::skip]    async fn resolve_items(&self, _refs: &[String], _member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { Err(deferred("resolve_items")) }
-    #[rustfmt::skip]    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("find_items")) }
-    #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("query_items")) }
-    #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("query_groups")) }
-    #[rustfmt::skip]    async fn facet_counts(&self, _query: FilterQuery, _property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts> { Err(deferred("facet_counts")) }
+    #[rustfmt::skip]    async fn resolve_items(&self, _refs: &[String], _member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { Err(deferred("item reference resolution")) }
+    #[rustfmt::skip]    async fn find_items(&self, query: FindItemsQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, None)).await }
+    #[rustfmt::skip]    async fn find_items_for_member(&self, query: FindItemsQuery, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, Some(member))).await }
+    #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("item queries")) }
+    #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("item queries")) }
+    #[rustfmt::skip]    async fn facet_counts(&self, _query: FilterQuery, _property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts> { Err(deferred("item facets")) }
     #[rustfmt::skip]    async fn stats(&self, _query: StatsQuery) -> Result<board_core::Stats> { Err(deferred("stats")) }
-    #[rustfmt::skip]    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("query_items_in_scope").into()) }
-    #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("query_groups_in_scope").into()) }
-    #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("facet_counts_in_scope").into()) }
-    #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("filter_catalog")) }
-    #[rustfmt::skip]    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> { Err(deferred("checked_blob_erasures")) }
-    #[rustfmt::skip]    async fn recorded_blob_erasures(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("recorded_blob_erasures")) }
-    #[rustfmt::skip]    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>> { Err(deferred("add_attachment")) }
-    #[rustfmt::skip]    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>> { Err(deferred("delete_attachment")) }
-    #[rustfmt::skip]    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>> { Err(deferred("list_attachments")) }
-    #[rustfmt::skip]    async fn get_attachment(&self, _attachment: AttachmentId) -> Result<Snapshot<Attachment>> { Err(deferred("get_attachment")) }
-    #[rustfmt::skip]    async fn attachment_blob(&self, _attachment: AttachmentId) -> Result<Snapshot<(Attachment, String)>> { Err(deferred("attachment_blob")) }
-    #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachment_keys_referenced")) }
-    #[rustfmt::skip]    async fn attachment_parent_deleted(&self, _item: ItemId, _comment: Option<CommentId>) -> Result<bool> { Err(deferred("attachment_parent_deleted")) }
-    #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission> { Err(deferred("attachment_admission")) }
-    #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64> { Err(deferred("attachment_bytes_total")) }
-    #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backup")) }
+    #[rustfmt::skip]    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("item queries").into()) }
+    #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("item queries").into()) }
+    #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("item facets").into()) }
+    #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("item queries")) }
+    #[rustfmt::skip]    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> { Err(deferred("attachment erasure")) }
+    #[rustfmt::skip]    async fn recorded_blob_erasures(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachment erasure")) }
+    #[rustfmt::skip]    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn get_attachment(&self, _attachment: AttachmentId) -> Result<Snapshot<Attachment>> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn attachment_blob(&self, _attachment: AttachmentId) -> Result<Snapshot<(Attachment, String)>> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn attachment_parent_deleted(&self, _item: ItemId, _comment: Option<CommentId>) -> Result<bool> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64> { Err(deferred("attachments")) }
+    #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
 }
 
 /// One telemetry transaction (see `touch_agent`).

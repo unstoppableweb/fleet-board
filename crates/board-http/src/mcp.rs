@@ -2367,7 +2367,7 @@ impl HttpBackend {
             .get_or_try_init(|| super::watch_hosted(&self.board, &actor, false, None));
         match tokio::time::timeout_at(by, watch).await {
             Ok(Ok(_)) if tokio::time::Instant::now() < by => Ok(()),
-            Ok(Err(_)) => Err(ApiError::unavailable("the stream could not start", true)),
+            Ok(Err(error)) => Err(super::stream_start_error(error)),
             _ => Err(ApiError::unavailable("the read ran out of time", true)),
         }
     }

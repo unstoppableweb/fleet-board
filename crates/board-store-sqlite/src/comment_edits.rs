@@ -534,6 +534,7 @@ impl Redaction<'_> {
                 {
                     // An attachment of the deleted comment, in an
                     // `attachment_added` event or a keyed upload result.
+                    changed |= map.remove("path").is_some();
                     for (key, safe) in [
                         ("name", attachments::DELETED_ATTACHMENT_NAME),
                         ("content_type", attachments::DELETED_ATTACHMENT_TYPE),

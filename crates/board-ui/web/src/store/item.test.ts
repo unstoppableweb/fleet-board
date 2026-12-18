@@ -1235,6 +1235,26 @@ describe("ItemController", () => {
     item_history: () => page([], 5),
   };
 
+  it("confirms a missing attachment only for a not_found from the current epoch", async () => {
+    let fail!: (error: ApiError) => void;
+    const lookup = new Promise<never>((_, reject) => { fail = reject; });
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      list_attachments: () => page([], 5),
+      get_attachment: () => lookup,
+    });
+    const unused = () => Promise.reject(new Error("unused"));
+    const controller = new ItemController(fake.rpc, itemId, boardId, { attachments: { upload: unused, download: unused } });
+    await controller.load();
+    const stale = controller.fetchAttachment("att_one");
+    await controller.load();
+    const current = controller.fetchAttachment("att_one");
+    fail(new ApiError({ code: "not_found", message: "no such attachment", retryable: false }, 404));
+    expect(await stale).toBe(false);
+    expect(await current).toBe("missing");
+  });
+
   it("guards Clear with the loaded version", async () => {
     const fake = fakeRpc({
       ...waitReads,

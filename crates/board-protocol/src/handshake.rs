@@ -146,6 +146,8 @@ pub mod feature {
     pub const INBOX_STREAM: &str = "inbox.stream";
     /// The daemon exposes item and project activity feeds.
     pub const ACTIVITY: &str = "activity";
+    /// Activity supports all readable boards and source, board and project filters.
+    pub const ACTIVITY_FILTERS: &str = "activity.filters";
     /// Item mutations support owner guards and explicit stealing or reopening.
     pub const ITEM_OWNER_GUARD: &str = "item.owner_guard";
     /// Degraded delivery channels are probed and recover; registrations and
@@ -209,6 +211,7 @@ pub mod feature {
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
+    pub const ATTACHMENT_PATHS: &str = "attachment.paths";
     /// The raw Markdown wiki write route is available.
     pub const WIKI_WRITE: &str = "wiki.write";
     /// The wiki read and list routes are available.
@@ -435,8 +438,10 @@ impl Manifest {
                 feature::INBOX_DELIVERY,
                 feature::INBOX_HOOK,
                 feature::ACTIVITY,
+                feature::ACTIVITY_FILTERS,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
+                feature::ATTACHMENT_PATHS,
                 feature::WIKI_WRITE,
                 feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,

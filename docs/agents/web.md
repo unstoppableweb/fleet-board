@@ -38,6 +38,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
 | `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
+| `crates/board-ui/web/src/views/BoardActivity.tsx`, `ActivityFilters.tsx` | One lazy drawer serves board Activity and My Activity. My Activity sends `all_boards: true` and `source: "me"`. The pickers send IDs in `boards` and `projects`. Without `activity.filters`, the UI hides My Activity and sends no personal request. |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
@@ -156,7 +157,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 323,131 B** (about 315.6 KB) covers all JS and CSS in
+- **Total at most 333,066 B** (about 325.3 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -374,8 +375,9 @@ script and the entry stylesheet: nothing is preloaded, and the lazy chunks
 are never preloaded.
 
 The task panel loads `attachments.css` for the file list, chips and Attach button.
-Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The scrim,
-dialog and viewer styles load when the first preview opens.
+Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The split,
+tab bar and viewer styles load when the first file opens; the task keeps only
+the click bridge and the empty preview slot on its usual path.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
@@ -639,7 +641,7 @@ No component library, no CSS framework, no runtime dependency besides
 
 ## CSP and security constraints
 
-Every UI response carries
+Every board UI response except the fixed report shell carries
 `Content-Security-Policy: default-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'`,
 `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. Consequences:
 
@@ -1257,8 +1259,8 @@ Discard. A session change (a switch, a 401, a heal) closes it without going
 on, and so does any navigation App carries out meanwhile (`moveTo`): a
 leave a newer move made moot is dropped, never carried out late by a
 question that loads after it. When the switch question opens over it, the
-keys are the topmost question's (`modalStack.ts`). It is portalled onto the modal layer after any open dialog (the create
-form, an attachment preview) and takes the keys first, as the switch
+keys are the topmost question's (`modalStack.ts`). It is portalled onto the modal layer after any open dialog (such as the create
+form) and takes the keys first, as the switch
 question does. This follows Linear, which asks before an unsaved comment is
 left. Closing or reloading the tab with any registered draft unsaved gets
 the browser's `beforeunload` warning (App's, for every editor and the
@@ -1831,7 +1833,9 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   task.
 - **Preview** (`AttachmentPreview.tsx`, a lazy chunk): a
   click on an attachment's name in the section or on a comment's chip
-  opens a lightbox over the panel (`attachment-preview-dialog`). The kind
+  opens a split preview beside the task (`attachment-preview`). The task
+  keeps the full list. Only files opened by the viewer or a link become tabs.
+  The task stays editable. Tab moves freely between the two panes. The kind
   is judged by the stored `content_type` and the response's, never the
   name (`previewKind`): the raster allowlist (`image/png`, `image/jpeg`,
   `image/gif`, `image/webp`) as an `<img>` from a `blob:` URL, fitted to
@@ -1850,8 +1854,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   pretty-printed when the whole file parses and the result stays within
   1 MB and 64 levels (the printer counts its output as it builds it and
   stops at the cap, so a file built to expand shows as it is); `text/plain`, `text/csv`,
-  `text/x-log` as a text node in monospace; anything else (SVG and HTML
-  included) offers its download. Text keeps the first 256 KB, and reads
+  `text/x-log` as a text node in monospace. See the isolated report exception
+  below. Other types offer Download. Text keeps the first 256 KB, and reads
   1 KB more so a token across the cut is read whole: the text read is
   redacted in both readings, then its last 768 characters are withheld
   (the longest form the scanner accepts, percent-encoded with a break, is
@@ -1880,17 +1884,26 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   between, and a CRLF (in a link title, say) is never one (PR #127 re-check
   2). With no blank line before that point, nothing is shown; "Show all"
   renders it whole
-  (`downloadAttachment(…, maxBytes)` cancels the stream once it has them;
+  (`readHead` in the lazy preview cancels the stream once it has them;
   the browser may already hold one more network chunk, about 1 MB at most,
   but no more is read) and says so, with "Show all" up to 2 MB. Actions: View raw (markdown and JSON),
-  Copy link, Download, Close. Keys: Esc closes the preview only and focus
-  returns to the opener; ← and → step through the group (a comment's
-  files, or the section's list); Tab stays inside. The address shows the
+  Copy link, Download, Close all tabs. Hover, focus or press File information
+  for the name, type, size, uploader, date and position among open tabs.
+  On a tab, ← and → cycle through the strip. Home and End select the first
+  and last tabs. Delete or the tab's close button closes one file. Closing
+  the selected tab selects its right neighbor, or the left one at the end.
+  Closing the last tab or pressing Esc closes the preview and returns focus
+  to the opener. Editors and overlays handle Esc first. The address shows the
   open file (`…/i/<n>/a/<att_…>`, `withAttachment`), so a copied link or a
   reload reopens it, even for an attachment beyond the loaded pages (read
   alone with `get_attachment`); following another attachment's address on
   the same item switches the preview. The object URL is revoked and the fetch aborted when
-  the preview closes or steps.
+  the preview closes or changes tabs. Switching tasks clears the tabs.
+  Drag the divider or focus it and use the arrow keys (16 px per step).
+  Home and End set the limits. Enter or a double-click resets the size.
+  The preview spans 360–960 px and leaves at least 480 px for the task.
+  Below 900 px of available width it sits under the task. Only the wide
+  width is saved locally, in `fleet-board.attachment-preview-width`.
 - **Section** (`AttachmentsSection`, below Links; `attachments-section`,
   `data-count`): every attachment of the item and its comments in upload
   order (`list_attachments`, 100 a page, "More attachments"): the name
@@ -1907,7 +1920,7 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   The panel's write rules apply: disabled and refused while a reload's read
   is pending, an answer applied only on the timeline it was sent in.
 - **Comments**: each comment shows its attachments as chips (a click
-  downloads). The comment form's Attach picks up to 20 files, shown as
+  opens a preview tab). The comment form's Attach picks up to 20 files, shown as
   removable chips; Post adds the comment first, then uploads each file with
   `X-Board-Comment`, and reports which did not attach.
 - **Reconciliation** (`store/attachments.ts`, `item.ts`): attachments never
@@ -1920,13 +1933,85 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   add (a later page may remove it). The count (`attachment_count`, the
   item's own plus its comments') applies by seq, on the card (the board's
   counter map) and in the panel. A reload empties the set and its
-  tombstones and lists again; a reset reloads the board as before.
+  tombstones and requests the first page. Open tabs keep the file name
+  and type. The preview checks each missing ID with `get_attachment`.
+  A removal event or a `not_found` response closes that tab. A failed
+  connection does not. Only current metadata enables the viewer and actions.
 - **Activity**: `attachment_added`/`_removed` read "attached report.pdf
   (to a comment)" / "removed the attachment report.pdf" with a `file-chip`
   part, in the panel feed and the board activity panel, whose Files filter
   (`attachments` kind) is offered only with the feature.
 - **Card**: a paperclip count (`data-attachments`) when `attachment_count`
   is above 0.
+
+### Isolated HTML reports
+
+`views/report.ts` and `store/attachmentPreview.ts` load only with
+`AttachmentPreview.tsx`. Keep them out of the task and board entry. The
+preview passes its capped reader to `downloadAttachment`. The client
+authenticates the request and handles errors before it calls the reader.
+**Check for HTML** reads a generic binary
+attachment through the authenticated client, up to the declared size plus
+one byte. A plain text candidate uses its existing Blob. Check the MIME
+essence and exact length. Require UTF-8 without NUL, at most 262,144 bytes,
+and a leading HTML doctype or `html` tag. Never infer HTML from a name.
+If a plain text file fails the format or markup checks or the reference
+table is unavailable, use its normal redacted text preview, including
+the size limit and **Show all**. For a binary file, ask for a page
+reload if the table is unavailable.
+
+Wait for the entity table. Scan source with `redactShown`. The fixed shell
+in `crates/board-http/src/attachment-viewer.html` uses `DOMParser` to read
+a complete document with scripts off, as in the guest. For a quirks-mode
+document, require the same tree in standards mode. Check the original tree.
+Resolve destinations against the shell URL. Check the URL and its first
+percent decoding. Permit HTTP, HTTPS and fragments for navigation.
+In the board, check bounded text, attribute and URL groups separately
+and joined. Never insert the results into the board DOM.
+For images, accept literal base64 PNG, JPEG, GIF and WebP data URLs in
+markup and CSS. Apply `imageInfo` and `imageBudgetProblem` before display.
+Use checked Source and Download for embedded fonts, audio, video,
+unsupported image formats and unsupported CSS URL syntax.
+Show Source only after both checks pass. Otherwise use a fixed notice.
+The shell checks up to 262,144 nodes and 262,144 attributes. This allows
+large tables within the file limit. For unsupported markup or a depth
+greater than 128, show checked source instead of rendering. If a limit
+stops the checks, withhold Source. Offer Retry only for temporary failures.
+Keep Download original with a redacted name. Copy link uses the redacted
+board URL. Neither action reads the guest. Keep the Markdown renderer unchanged.
+
+The credential scan reads text in document order. Author CSS can reorder
+or join text in the rendered view, so the scan does not cover text that
+only appears after layout.
+The credential scan reads the text of the report and two default views of
+it (as loaded, and with disclosure content shown). Author CSS, combined
+disclosure states and the browser's own widgets can place text next to
+other text in ways the scan does not follow, so the scan does not cover
+text that only appears after such layout or state changes. The report
+shows only text its author wrote; the frame holds no token.
+The board cannot scan generated pixels or
+control native guest copies.
+
+Each render uses a fresh shell, random challenge and private channel. Send
+only the challenge with `*`. Bind the port to that shell and close it on
+failure, replacement or disposal. Author CSS works without scripts.
+Never change a live sandbox. The guest has no
+message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
+
+Report scripts do not run. The guest always has an empty sandbox attribute.
+Only the fixed shell has a script grant for the private channel. Chromium
+sent WebRTC UDP packets from the interactive test guest. Script support
+requires stronger isolation and a probe with zero UDP arrivals.
+Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
+`token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
+ICE traffic. Check the exact list of static CSP failures separately. Count
+responses, unknown failures and pending requests as possible egress.
+Reject all guest traffic. The local scratch probe serves a separate test
+page to measure interactive UDP.
+Also check DNS and speculative loads in a controlled
+network. A passing HTTP test alone does not prove zero packets.
+Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
+part of the UI budget. Do not change the first-load or task-open limits.
 
 ## Task relations
 

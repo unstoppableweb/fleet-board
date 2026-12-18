@@ -706,7 +706,7 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
                 item.id,
                 None,
                 "crud-item-blob",
-                "item.bin",
+                "docs/item.bin",
                 5,
                 100,
                 Some(None),
@@ -741,7 +741,7 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
                 item.id,
                 Some(comment),
                 "crud-comment-blob",
-                "comment.bin",
+                "docs/comment.bin",
                 7,
                 100,
                 None,
@@ -765,6 +765,12 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
 
     let comments = store.list_comments(item.id, PageRequest::first()).await?;
     assert_eq!(comments.items.len(), 1);
+    let wire = serde_json::json!(&comments.items[0].attachments[0]);
+    assert_eq!(
+        wire["name"], "comment.bin",
+        "comment snapshots need a flat name"
+    );
+    assert_eq!(wire["path"], "docs/comment.bin");
     assert_eq!(
         comments.items[0].attachments,
         vec![comment_attachment.value.clone()]
@@ -806,6 +812,7 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(paged, sorted);
 
     let read = store.get_attachment(item_attachment.value.id).await?;
+    assert_eq!(serde_json::json!(&read.value)["path"], "docs/item.bin");
     assert_eq!(read.value, item_attachment.value);
     let blob = store.attachment_blob(item_attachment.value.id).await?;
     assert_eq!(blob.value.0, item_attachment.value);
@@ -817,6 +824,7 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(item.id),
                 kinds: vec![ActivityKind::Attachments],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -1014,6 +1022,7 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
                 scope: ActivityScope::Item(item.id),
                 kinds: vec![ActivityKind::Attachments],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -1293,7 +1302,7 @@ pub async fn attachment_idempotency_contract(store: Arc<dyn Store>) -> CaseResul
     let item = make_item(&store, board.board.id, None, "idempotent attachment", 62)
         .await?
         .item;
-    let name = AttachmentName::sanitize("retry.bin");
+    let name = AttachmentName::sanitize("docs/retry.bin");
     let content_type = ContentType::parse("application/octet-stream")
         .map_err(|error| StoreError::Invalid(error.to_string()))?;
     let blob = fixture_blob_digest("idempotent-blob", 8)?;
@@ -1329,6 +1338,12 @@ pub async fn attachment_idempotency_contract(store: Arc<dyn Store>) -> CaseResul
     let replay = store.add_attachment(&actor, new.clone()).await?;
     assert!(replay.replayed);
     assert_eq!(replay.value, first.value);
+    let wire = serde_json::json!(&replay.value);
+    assert_eq!(
+        wire["path"], "docs/retry.bin",
+        "attachment ledger must replay the full path"
+    );
+    assert_eq!(wire["name"], "retry.bin");
     assert_eq!(replay.events, Vec::new());
     assert_eq!(replay.cursor, first.cursor);
     let after_retry = store.item_history(item.id, PageRequest::first()).await?;

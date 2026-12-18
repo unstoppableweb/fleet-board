@@ -262,28 +262,7 @@ export function forgetToken(rejected: string): void {
   );
 }
 
-/**
- * At most the first `maxBytes` of a response body, typed like the response:
- * reading stops, and the rest of the stream is cancelled, once that many
- * bytes have arrived, so a preview never fetches a whole large file.
- */
-async function readHead(response: Response, body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Blob> {
-  const reader = body.getReader();
-  const parts: Uint8Array[] = [];
-  let read = 0;
-  try {
-    while (read < maxBytes) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      const part = value.byteLength > maxBytes - read ? value.subarray(0, maxBytes - read) : value;
-      parts.push(part);
-      read += part.byteLength;
-    }
-  } finally {
-    void reader.cancel().catch(() => undefined);
-  }
-  return new Blob(parts as BlobPart[], { type: response.headers.get("Content-Type") ?? "" });
-}
+export type AttachmentReader = (response: Response) => Promise<Blob>;
 
 export class ApiClient {
   readonly token: string;
@@ -384,12 +363,11 @@ export class ApiClient {
    * Downloads an attachment's bytes with the bearer header (never a token in
    * a URL); the caller makes an object URL of the Blob and revokes it.
    */
-  async downloadAttachment(id: string, signal?: AbortSignal, maxBytes?: number): Promise<Blob> {
+  async downloadAttachment(id: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob> {
     const response = await this.send(`${PATH_ATTACHMENTS}/${encodeURIComponent(id)}/content`, { method: "GET", headers: this.headers(), signal });
     if (response.ok) {
       try {
-        if (maxBytes !== undefined && response.body !== null) return await readHead(response, response.body, maxBytes);
-        return await response.blob();
+        return await (read ? read(response) : response.blob());
       } catch (error) {
         throw unreachable(error);
       }

@@ -249,7 +249,7 @@ allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
 `wait` from the item (omission is `invalid_request`). The CLI limits structured
-waits and answers to tasks. The daemon accepts them on projects only with SQLite.
+waits and answers to tasks. Both stores accept them on projects.
 
 A complete `--questions` file is a JSON array of one to ten questions. This
 example shows every field. `options`, `multi_select`, `recommended` and
@@ -295,7 +295,7 @@ An `--answers` file is an array with one entry for each answered question:
 
 ## Attachments and backups
 
-A successful one-file upload prints its `AttachmentUploaded` result directly:
+`name` is always the file name alone. With `attachment.paths`, a file in a folder also has `path`, for example `docs/report.pdf`. Without that feature use `name` only. A successful one-file upload prints its `AttachmentUploaded` result directly:
 
 ```json
 {

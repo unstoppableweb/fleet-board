@@ -16,6 +16,7 @@ board-blob = { path = "crates/board-blob" }
 board-protocol = { path = "crates/board-protocol" }
 board-store = { path = "crates/board-store" }
 board-store-sqlite = { path = "crates/board-store-sqlite" }
+board-store-postgres = { path = "crates/board-store-postgres" }
 board-daemon = { path = "crates/board-daemon" }
 board-http = { path = "crates/board-http" }
 board-ui = { path = "crates/board-ui" }
@@ -65,6 +66,14 @@ postgres = "0.19"
 # Its async client (the same crate `postgres` wraps), for a connect that
 # ends at its deadline.
 tokio-postgres = "0.7"
+
+# The store's TLS connector: rustls with the aws-lc-rs provider (the one
+# `reqwest` uses), the system roots through the platform verifier, and PEM
+# parsing from `rustls-pki-types`. No glue crate for the driver.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
+rustls-pki-types = "1"
+rustls-platform-verifier = "0.7"
 
 # HTTP.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

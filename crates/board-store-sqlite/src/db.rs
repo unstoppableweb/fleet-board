@@ -67,8 +67,10 @@ pub(crate) const ITEM_WAITS_SCHEMA_VERSION: u32 = 46;
 
 pub(crate) const FAVORITES_SCHEMA_VERSION: u32 = 47;
 
+const EVENTS_ACTOR_SCHEMA_VERSION: u32 = 48;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = FAVORITES_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = EVENTS_ACTOR_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1049,6 +1051,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.execute_batch(include_str!("../migrations/0047_favorites.sql"))
             .map_err(error)?;
         conn.pragma_update(None, "user_version", FAVORITES_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < EVENTS_ACTOR_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0048_events_actor.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", EVENTS_ACTOR_SCHEMA_VERSION)
             .map_err(error)?;
     }
     Ok(())

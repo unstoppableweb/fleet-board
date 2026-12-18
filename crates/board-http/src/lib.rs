@@ -197,9 +197,32 @@ struct HttpState {
 /// tokens are never logged (AGENTS.md; ADR 0002). boardd adds this to its
 /// subscriber next to the `--log` filter, so no `--log` directive can turn
 /// those events on.
+///
+/// The PostgreSQL driver and TLS targets (`tokio_postgres`, `postgres`,
+/// `postgres_protocol`, `rustls`, `tokio_rustls`) pass only at `error`, and
+/// the target `rustls_platform_verifier` never passes, at any `--log`.
 pub fn log_allowed(metadata: &tracing::Metadata<'_>) -> bool {
-    let rmcp = metadata.target() == "rmcp" || metadata.target().starts_with("rmcp::");
-    !rmcp || *metadata.level() <= tracing::Level::ERROR
+    let target = metadata.target();
+    let under = |name: &str| {
+        target == name
+            || target
+                .strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with("::"))
+    };
+    if under("rustls_platform_verifier") {
+        return false;
+    }
+    let error_only = [
+        "rmcp",
+        "tokio_postgres",
+        "postgres",
+        "postgres_protocol",
+        "rustls",
+        "tokio_rustls",
+    ]
+    .into_iter()
+    .any(under);
+    !error_only || *metadata.level() <= tracing::Level::ERROR
 }
 
 /// How long one reply waits, in all, for the agent's unread count. The
@@ -528,6 +551,8 @@ async fn guard(
         ))
     } else if let Some(moved) = ui_on_alias(&state.policy, &request, api || mcp) {
         moved
+    } else if request.uri().path() == "/attachment-viewer/v1" {
+        assets::attachment_viewer(request.method())
     } else {
         let attachment_download = request.method() == http::Method::GET
             && request
@@ -1632,6 +1657,19 @@ fn scope_write(
     scoped
 }
 
+/// The reply to a stream that could not start: a store gap passes through,
+/// every other failure is the fixed retryable reply.
+pub(crate) fn stream_start_error(error: ApiError) -> ApiError {
+    let gap = error.code == board_protocol::ErrorCode::Unsupported
+        && error.details.as_ref().and_then(|d| d["reason"].as_str())
+            == Some(board_protocol::STORE_UNSUPPORTED);
+    if gap {
+        error
+    } else {
+        ApiError::unavailable("the stream could not start", true)
+    }
+}
+
 async fn watch_hosted(
     board: &Board,
     actor: &ActorRef,
@@ -1784,6 +1822,12 @@ async fn dispatch_checked(
     mut request: Request,
 ) -> (Result<serde_json::Value, ApiError>, Option<LastCheck>) {
     let member = board.hosted_read_member(&identity.actor());
+    if member.is_some()
+        && let RequestBody::Activity(params) = &request.body
+        && let Err(error) = board.check_activity_filters(params)
+    {
+        return (Err(error), None);
+    }
     let shutdown = matches!(request.body, RequestBody::Shutdown(_));
     // A probe waits on worker I/O and has no credential-bearing store write.
     // Recheck its caller as for reads before returning the outcome.
@@ -2219,7 +2263,7 @@ async fn download_attachment(
 
     let disposition = format!(
         "attachment; filename*=UTF-8''{}",
-        encode_rfc5987_filename(attachment.name.as_str())
+        encode_rfc5987_filename(attachment.name.download_name().as_str())
     );
     let membership = opening.map(|(_, opening)| {
         Arc::new(DownloadGrant {
@@ -2842,9 +2886,7 @@ async fn inbox_events(
         let watch = watch_hosted(&state.board, &actor, false, None);
         stream.visibility = match tokio::time::timeout_at(by, watch).await {
             Ok(Ok(watch)) if tokio::time::Instant::now() < by => watch,
-            Ok(Err(_)) => {
-                return api_error(ApiError::unavailable("the stream could not start", true));
-            }
+            Ok(Err(error)) => return api_error(stream_start_error(error)),
             _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
         };
     }
@@ -3310,6 +3352,12 @@ pub mod test_support {
         Step as McpStep, snapshot_step as mcp_snapshot_step,
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
+
+    /// The reply to a stream that could not start ([`super::stream_start_error`]).
+    #[must_use]
+    pub fn stream_start_error(error: board_protocol::ApiError) -> board_protocol::ApiError {
+        super::stream_start_error(error)
+    }
 
     pub fn reply_holds_decision(lock: &board_daemon::CredentialLock) -> bool {
         let Some(guard) = lock.try_decide() else {

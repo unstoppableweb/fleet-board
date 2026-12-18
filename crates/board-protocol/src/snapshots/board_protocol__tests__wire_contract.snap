@@ -684,6 +684,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "code": "unsupported",
       "message": "unsupported",
       "retryable": false
+    },
+    "unsupported_store_unsupported": {
+      "code": "unsupported",
+      "details": {
+        "reason": "store_unsupported"
+      },
+      "message": "wiki pages is not supported by this store",
+      "retryable": false
     }
   },
   "events": {
@@ -2774,7 +2782,10 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "activity",
       "params": {
         "after": "activity-next",
-        "board": "web",
+        "all_boards": true,
+        "boards": [
+          "web"
+        ],
         "kinds": [
           "handoff",
           "fields",
@@ -2782,7 +2793,11 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "relations"
         ],
         "limit": 25,
-        "since": 1800000000123
+        "projects": [
+          "prj_00000000000000000000000000"
+        ],
+        "since": 1800000000123,
+        "source": "me"
       }
     },
     "add_comment": {
@@ -8477,8 +8492,10 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "inbox.delivery",
         "inbox.hook",
         "activity",
+        "activity.filters",
         "item.owner_guard",
         "attachments",
+        "attachment.paths",
         "wiki.write",
         "wiki.read",
         "delivery.recovery",

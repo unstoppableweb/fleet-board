@@ -88,6 +88,22 @@ The protocol methods `resolve_items`, `favorite`, `unfavorite` and
 5. **Report progress** with `board_item_move` (and its `message`, posted as a progress note) and `board_comment_add`. Heartbeat with `board_item_heartbeat` during long stretches without edits. To answer a question in a comment, reply in its thread: `board_comment_add` with `reply_to` set to the root comment. To reply only if the item did not change since you read it, pass `if_version` (the `version` you read; feature `comment.if_version`): a newer version is `conflict` with `details.reason` `version_mismatch` and writes nothing, so read the item again first. Resolve the thread with `board_comment_resolve` (with `answer` for the reply that answers it) and reopen it with `board_comment_reopen`. A reply notifies current board members who participate in the thread, the item's owner and subscribers at `all`. The three thread tools require both their RPC method and `comment.threads` in the manifest. Resolve and reopen return `root` and `changed`, preserve keyed replay results, and send no notices. A no-op returns `changed: false`. Resolve and reopen retry rows written before schema 35 contain no `changed`. Replay returns the saved root and omits `changed` from the client result. The client cannot infer whether the original call changed the root. Fix your own comment with `board_comment_edit` (pass `if_revision` when you edit text that you read); only the author can edit. If you pasted a secret, delete the comment with `board_comment_delete`, or, when only an earlier text held it, use `board_comment_purge_revisions`. A delete cannot call back copies that already left the board. `board_item_delete` and `board_delete` also remove the deleted items' text (title, description and its revisions, fields, link titles, wait questions and answers, every comment; for a board, its name, description and instructions) with the same rules. After a retryable `unavailable` from `board_item_delete` or `board_delete`, call again with the same idempotency key. A call without a key whose `unavailable` answer begins with "the item is deleted," or "the board is deleted," committed: do not call again, because the reference can now name another item or board. After any other error without a key, read the item first, then decide. A keyed delete answers from its own stored result after the file erase. If that result is gone or another request replaced it, the answer is `unavailable` with `details.read_first`: read the current state, and do not call again as it is. Rotate a pasted secret even after the delete. After a retryable `unavailable` from `board_comment_delete`, call it again with the same idempotency key, if you gave one. Acknowledge a comment with `board_comment_react` (for example `eyes` for seen, `check` for done) instead of a new comment; its author gets one `reaction` notice.
 6. **Keep tokens private.** No tool returns a token; never put one in a comment, message or description.
 
+## Activity
+
+Use `board_activity` in the `items` toolset. Select one `board`, `project`
+or `item`. On a local daemon with `activity.filters`, you can select all readable
+boards. For your own actions, pass `{"all_boards":true,"source":"me"}`.
+
+With that feature, you can combine these filters with `kinds` and `since`
+in any scope:
+
+- `source`: `me` or a user or agent name or ID.
+- `boards`: 1 to 200 board references.
+- `projects`: 1 to 50 project references. A move matches both projects.
+
+The newest events come first. If `next` is present, pass it as `after`
+even on a short page. Keep the same identity, scope and filters.
+
 ## Results and errors
 
 - If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
@@ -115,6 +131,7 @@ The protocol methods `resolve_items`, `favorite`, `unfavorite` and
 - Arguments are checked against the tool's schema: an unknown field or a bad value is `invalid_request` with `details.reason: "malformed_request"` and, when the schema knows the position, `details.field` (for example `fields`; for an unknown field, the object that holds it, and no field at the top level; for a missing or null required argument, the argument's name). The message is fixed and holds no part of your input: compare your arguments with the tool's input schema.
 - If the daemon was stopped or restarted, `board mcp` reconnects (starting it again) and retries a read, or a change that carries an `idempotency_key`, once by itself. A keyed change is also retried once, with the same key, when its reply stalls past `BOARD_REQUEST_TIMEOUT`: the daemon replays it. It never retries a change without a key, except one whose request did not go out (the socket refused the connection, or an urgent `board_inbox_send` did not get the daemon's welcome). If that retry also fails before it goes out, or the reconnect's welcome times out, the change was not sent: `unavailable` with `retryable: true` and no `details.outcome`. If the connection broke after a change without a key was sent, or the call timed out, the change may have applied: `unavailable` with `details.outcome: "unknown"` and `retryable: false`. Check state before you send it again, and pass an `idempotency_key` to make retries safe. A keyed change whose first attempt may have applied keeps `details.outcome: "unknown"` unless the retry succeeds or is replayed. When the retry gets no reply (also when the reconnect or the retry fails before it goes out, for example a 401 to the retry's welcome), the error is `unavailable` or `timeout`, with `retryable: true`: retry it with the same key. When the retry's request gets an error reply (for example `unauthorized`, `forbidden`, `invalid_request`, `conflict`, `rate_limited`), the error keeps its own code and `retryable`, and also has `details.outcome: "unknown"`: the first attempt may still have applied. Fix the cause, then retry with the same key, or check state first. A change whose first write failed (no byte went out) also counts as one that may have applied. `board mcp` does not retry a change 6 days or more after its first attempt started, because the daemon keeps a key for seven days: that error has `details.outcome: "unknown"` and `retryable: false`. Do not retry it with the same key. Check state first (read the item or the inbox), and send the change again only if it did not apply.
 - `unauthorized` with `details.reason: "identity_changed"` means the credential file of your identity now holds another agent's token. `board mcp` refuses to act as a different agent: restart it with the intended identity.
+- A store that never serves an operation gives a tool error with code `unsupported`, `retryable: false` and `details.reason: "store_unsupported"`. Do not retry it. An `unsupported` error without that reason is an unknown tool.
 - An unknown tool is a JSON-RPC error (`-32602`); a server fault is `-32603`.
 
 ## Your inbox
@@ -138,7 +155,12 @@ These waits deliver the result to your client; whether that wakes an idle agent 
 
 ## Structured waits
 
-A task on either store or a project on SQLite can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
+PostgreSQL wait writes and recipient searches are store operations only.
+The daemon does not serve PostgreSQL. The PostgreSQL store omits `find_items` and
+`wait.target_expired` from the manifest. Private wait notices are deferred
+with the PostgreSQL inbox.
+
+A task or project can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
 
 - Give `wait`, the item's `wait_id`. The tool requires it.
 - Give one answer per question id: `selected` option indexes (zero-based), `freeform` text, or both.

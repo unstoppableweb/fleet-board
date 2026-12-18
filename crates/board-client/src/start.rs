@@ -185,15 +185,53 @@ pub(super) async fn connect_managed(
     Err(ClientError::Api(error))
 }
 
-/// The names in this process's environment that a started boardd must not
-/// inherit (`FLEET_*`, `CLAUDE_*`), so its `ps eww` output
-/// never shows a fleet session credential. Values are never read.
+/// The names in this process's environment that the CLI removes before
+/// it starts boardd: `FLEET_*` and `CLAUDE_*` (session credentials) and
+/// the four database secret names (the owner and runtime URL variables
+/// and their `_FILE` variables). The CLI gives no database access to a
+/// boardd it starts. The schema, sslmode and CA file names are kept.
+/// Values are never read.
 pub fn scrubbed_env_names() -> Vec<std::ffi::OsString> {
-    std::env::vars_os()
-        .map(|(name, _)| name)
+    scrubbed_names_in(std::env::vars_os().map(|(name, _)| name))
+}
+
+/// The names in `names` that the start scrub removes (see
+/// `board_core::delivery::scrubbed_start_env_name`). A name that is not
+/// UTF-8 is kept.
+fn scrubbed_names_in(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    names
         .filter(|name| {
             name.to_str()
-                .is_some_and(board_core::delivery::scrubbed_env_name)
+                .is_some_and(board_core::delivery::scrubbed_start_env_name)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    /// The CLI start scrub removes the session names and the four
+    /// secret database names. It keeps the schema, sslmode and CA file
+    /// names.
+    #[test]
+    fn the_start_scrub_keeps_the_schema_and_mode_names() {
+        let names = [
+            "FLEET_SESSION_ID",
+            "CLAUDE_CODE_TOKEN",
+            "BOARD_DATABASE_OWNER_URL",
+            "BOARD_DATABASE_OWNER_URL_FILE",
+            "BOARD_DATABASE_URL",
+            "BOARD_DATABASE_URL_FILE",
+            "BOARD_DATABASE_SCHEMA",
+            "BOARD_DATABASE_SSLMODE",
+            "BOARD_DATABASE_CA_FILE",
+            "BOARD_HOME",
+        ];
+        let removed = super::scrubbed_names_in(names.iter().map(OsString::from));
+        assert_eq!(
+            removed,
+            names[..6].iter().map(OsString::from).collect::<Vec<_>>()
+        );
+    }
 }

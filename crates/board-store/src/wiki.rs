@@ -11,6 +11,6 @@ pub struct WikiRevision {
     pub markdown: String,
 }
 
-pub(crate) fn unavailable() -> StoreError {
-    StoreError::Unavailable("wiki pages are not supported by this store".into())
+pub(crate) fn unsupported() -> StoreError {
+    StoreError::Unsupported("wiki pages")
 }

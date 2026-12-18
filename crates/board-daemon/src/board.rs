@@ -40,7 +40,7 @@ use board_protocol::{
 };
 use board_store::{
     AgentListQuery, DeliveryReader, EventFilter, Idempotency, LedgerRow, MemberListQuery, Store,
-    StoreError, StoredResult, WriteCtx, Written,
+    StoreError, StoreGaps, StoredResult, WriteCtx, Written,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -75,6 +75,8 @@ pub struct DaemonMeta {
 #[derive(Debug, Clone)]
 pub struct Board {
     store: Arc<dyn Store>,
+    /// The methods and features the store never serves (`Store::gaps`).
+    pub(crate) gaps: StoreGaps,
     meta: DaemonMeta,
     hub: Arc<EventHub>,
     presence: PresenceRegistry,
@@ -432,6 +434,7 @@ impl Board {
         let hub = Arc::new(EventHub::new(Arc::clone(&store)));
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
+            gaps: store.gaps(),
             store,
             meta,
             hub,
@@ -754,6 +757,64 @@ impl Board {
         self.store.resolve_item(item).await.map_err(map_store_error)
     }
 
+    async fn activity_project(
+        &self,
+        reference: &ItemRef,
+        actor: &ActorRef,
+    ) -> Result<ProjectId, ApiError> {
+        match self.resolve_event_item(reference, actor).await? {
+            ItemId::Project(id) => Ok(id),
+            ItemId::Task(_) => Err(ApiError::invalid_request(
+                "expected a project item reference",
+            )),
+        }
+    }
+
+    /// Checks activity feature fields before any hosted read scope is opened.
+    pub fn check_activity_filters(&self, params: &rpc::ActivityParams) -> Result<(), ApiError> {
+        if (params.all_boards.is_some()
+            || params.source.is_some()
+            || params.boards.is_some()
+            || params.projects.is_some())
+            && (self.store.admin_grants_only() || !self.store.supports_activity_filters())
+        {
+            return Err(ApiError::unsupported("activity filters are unavailable"));
+        }
+        Ok(())
+    }
+
+    async fn activity_filters(
+        &self,
+        params: &rpc::ActivityParams,
+        actor: &ActorRef,
+    ) -> Result<board_core::ActivityFilters, ApiError> {
+        let member = self.hosted_read_member(actor);
+        let mut filters = board_core::ActivityFilters {
+            viewer: actor.id(),
+            ..board_core::ActivityFilters::default()
+        };
+        if let Some(source) = &params.source {
+            let lookup = activity_source(source, filters.viewer)?;
+            let id = self.store.get_agent(&lookup).await.map(|agent| agent.id);
+            filters.source = Some(id.map_err(|error| map_read_error(member, error, "agent"))?);
+        }
+        if let Some(boards) = &params.boards {
+            let mut ids = Vec::with_capacity(boards.len());
+            for board in boards {
+                ids.push(self.resolve_read_board(board, member).await?);
+            }
+            filters.boards = Some(ids);
+        }
+        if let Some(projects) = &params.projects {
+            let mut ids = Vec::with_capacity(projects.len());
+            for project in projects {
+                ids.push(self.activity_project(project, actor).await?);
+            }
+            filters.projects = Some(ids);
+        }
+        Ok(filters)
+    }
+
     async fn event_envelopes<'a>(
         &self,
         events: impl IntoIterator<Item = &'a Event>,
@@ -977,6 +1038,11 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
+        if self.store.admin_grants_only() || !self.store.supports_activity_filters() {
+            manifest
+                .features
+                .retain(|name| *name != feature::ACTIVITY_FILTERS);
+        }
         if !self.store.supports_resolve_items() {
             manifest
                 .features
@@ -989,6 +1055,27 @@ impl Board {
                 !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
             });
             manifest.events.retain(|kind| kind != "favorites_changed");
+        }
+        manifest
+            .methods
+            .retain(|name| !self.gaps.methods.contains(&name.as_str()));
+        manifest
+            .features
+            .retain(|name| !self.gaps.features.contains(&name.as_str()));
+        if !manifest.has_feature(feature::ATTACHMENTS) {
+            manifest
+                .features
+                .retain(|name| name != feature::ATTACHMENT_PATHS);
+        }
+        if self.gaps.features.contains(&feature::ATTACHMENTS)
+            && let Some(limits) = &mut manifest.limits
+        {
+            limits.attachment_max_bytes = None;
+            limits.attachment_board_quota_bytes = None;
+            limits.attachment_total_bytes = None;
+        }
+        if self.gaps.features.contains(&feature::COMMENT_REACTIONS) {
+            manifest.reactions.clear();
         }
         manifest
     }
@@ -1208,11 +1295,9 @@ impl Board {
             #[cfg(feature = "test-support")]
             let refused_by_hook = board.hooks().take_refuse_credential_change();
             #[cfg(not(feature = "test-support"))]
-            let refused_by_hook = false;
-            let written = if refused_by_hook {
-                Err(StoreError::Invalid(
-                    "test hook: the store refused the credential change".to_owned(),
-                ))
+            let refused_by_hook: Option<StoreError> = None;
+            let written = if let Some(error) = refused_by_hook {
+                Err(error)
             } else {
                 match change {
                     CredentialChange::Rotate(digest) => {
@@ -1234,6 +1319,7 @@ impl Board {
                     | StoreError::Conflict(_)
                     | StoreError::Invalid(_)
                     | StoreError::Forbidden(_)
+                    | StoreError::Unsupported(_)
                     | StoreError::LocalAdminRequired),
                 ) => {
                     // Flags clear before the lock goes, so no frame decides
@@ -1506,6 +1592,9 @@ impl Board {
             .hosted_read_member(actor)
             .filter(|_| request.body.mutates());
         let method = request.body.name();
+        if self.gaps.methods.contains(&method) {
+            return Err(ApiError::store_unsupported(gap_label(method)));
+        }
         let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch =
             Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
@@ -3724,9 +3813,7 @@ impl Board {
             // re-checks the credential before it answers.
             RequestBody::ResolveItems(params) => {
                 if !self.store.supports_resolve_items() {
-                    return Err(ApiError::unsupported(
-                        "resolve_items is not supported by this store",
-                    ));
+                    return Err(ApiError::store_unsupported("item reference resolution"));
                 }
                 if params.refs.is_empty() || params.refs.len() > limits::MAX_RESOLVE_REFS {
                     return Err(ApiError::invalid_request(format!(
@@ -4486,47 +4573,55 @@ impl Board {
                 };
                 self.event_page(events, member.is_some())
             }
-            RequestBody::Activity(params) => {
+            RequestBody::Activity(mut params) => {
+                self.check_activity_filters(&params)?;
                 let member = self.hosted_read_member(&ctx.actor);
-                let scope_count = usize::from(params.board.is_some())
-                    + usize::from(params.project.is_some())
-                    + usize::from(params.item.is_some());
-                if scope_count != 1 {
-                    return Err(ApiError::invalid_request(
-                        "exactly one of board, project or item is required",
-                    ));
-                }
-                let scope = match (params.board, params.project, params.item) {
-                    (Some(board), None, None) => {
-                        ActivityScope::Board(self.resolve_read_board(&board, member).await?)
+                let local_page = if member.is_none() {
+                    Some(page_request(params.limit, params.after.take())?)
+                } else {
+                    None
+                };
+                board_core::ActivityFilters::validate_counts(
+                    params.boards.as_ref().map(Vec::len),
+                    params.projects.as_ref().map(Vec::len),
+                )
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+                let scope = match (
+                    params.all_boards.unwrap_or(false),
+                    &params.board,
+                    &params.project,
+                    &params.item,
+                ) {
+                    (true, None, None, None) => ActivityScope::AllBoards,
+                    (false, Some(board), None, None) => {
+                        ActivityScope::Board(self.resolve_read_board(board, member).await?)
                     }
-                    (None, Some(project), None) if member.is_some() => {
-                        let ItemId::Project(project) =
-                            self.resolve_event_item(&project, &ctx.actor).await?
-                        else {
-                            return Err(ApiError::invalid_request(
-                                "expected a project item reference",
-                            ));
-                        };
-                        ActivityScope::Project(project)
+                    (false, None, Some(project), None) => {
+                        ActivityScope::Project(self.activity_project(project, &ctx.actor).await?)
                     }
-                    (None, Some(project), None) => {
-                        ActivityScope::Project(self.project_ref(&project).await?)
-                    }
-                    (None, None, Some(item)) => {
-                        ActivityScope::Item(self.resolve_event_item(&item, &ctx.actor).await?)
+                    (false, None, None, Some(item)) => {
+                        ActivityScope::Item(self.resolve_event_item(item, &ctx.actor).await?)
                     }
                     _ => {
-                        return Err(ApiError::invalid_request(
-                            "exactly one of board, project or item is required",
-                        ));
+                        return Err(ApiError::invalid_request(if member.is_some() {
+                            "exactly one of board, project or item is required"
+                        } else {
+                            "exactly one of all_boards, board, project or item is required"
+                        }));
                     }
                 };
-                let page = page_request(params.limit, params.after)?;
+                let (page, filters) = match local_page {
+                    Some(page) => (page, self.activity_filters(&params, &ctx.actor).await?),
+                    None => (
+                        page_request(params.limit, params.after)?,
+                        board_core::ActivityFilters::default(),
+                    ),
+                };
                 let query = ActivityQuery {
                     scope,
                     kinds: params.kinds.unwrap_or_default(),
                     since: params.since,
+                    filters,
                 };
                 let events = if let Some(member) = member {
                     self.store.activity_for_member(query, page, member).await
@@ -5983,6 +6078,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
+        StoreError::Unsupported(_) => "unsupported",
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
         StoreError::Internal(_) => "internal",
@@ -6121,6 +6217,14 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
     Target::Item(item.clone(), None)
 }
 
+fn activity_source(source: &str, viewer: Option<AgentId>) -> Result<AgentLookup, ApiError> {
+    use board_core::event::ActivitySourceError;
+    board_core::ActivityFilters::source_ref(source, viewer).map_err(|error| match error {
+        ActivitySourceError::IdentityRequired => ApiError::forbidden(error.to_string()),
+        ActivitySourceError::Invalid => ApiError::invalid_request(error.to_string()),
+    })
+}
+
 fn map_hosted_read_error(error: StoreError, what: &'static str) -> ApiError {
     match error {
         StoreError::NotFound { .. }
@@ -6136,6 +6240,30 @@ fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str
         map_hosted_read_error(error, what)
     } else {
         map_store_error(error)
+    }
+}
+
+/// The public name of the operation group a gap method belongs to.
+fn gap_label(method: &str) -> &'static str {
+    match method {
+        "delete_item" => "item deletion",
+        "delete_board" => "board deletion",
+        "test_delivery" | "delivery_report" => "message delivery",
+        "inbox_hook" | "ack_inbox_hook" => "inbox hooks",
+        "send_message" | "list_inbox" | "read_messages" | "mark_read" | "inbox_counts"
+        | "inbox_after" => "inbox",
+        "repoint_fleet_channel" => "fleet repoint",
+        "resolve_items" => "item reference resolution",
+        "find_items" | "query_items" | "get_unified_column" | "parse_filter" => "item queries",
+        "facet_counts" => "item facets",
+        "stats" => "stats",
+        "list_attachments" | "get_attachment" | "delete_attachment" => "attachments",
+        "backup" => "backups",
+        "list_thread" | "resolve_thread" | "reopen_thread" => "comment threads",
+        "edit_comment" | "list_comment_revisions" => "comment edits",
+        "delete_comment" | "purge_comment_revisions" => "comment deletes",
+        "react" | "unreact" | "list_reactions" => "reactions",
+        _ => "this operation",
     }
 }
 
@@ -6158,6 +6286,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
+        StoreError::Unsupported(what) => ApiError::store_unsupported(what),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
         StoreError::QueryBusy(message) => ApiError::query_busy(message),
         StoreError::Internal(_) => {
@@ -7137,10 +7266,10 @@ fn log_session_mismatch(agent: AgentId, method: &str, session: &str, expected: &
     }
 }
 
-/// Refuses exec channels whose `env` names `FLEET_*` or `CLAUDE_*` variables
-/// in a new registration or update (the orchestrator's
-/// decision): boardd never passes them, so naming one is a mistake to report,
-/// not to drop without a word.
+/// Refuses exec channels whose `env` names `FLEET_*`, `CLAUDE_*` or
+/// `BOARD_DATABASE_*` variables in a new registration or update (the
+/// orchestrator's decision): boardd never passes them; naming one is a
+/// mistake to report, not to drop without a word.
 fn refuse_scrubbed_env(
     channels: &[board_core::DeliveryChannelRegistration],
 ) -> Result<(), ApiError> {
@@ -7152,8 +7281,9 @@ fn refuse_scrubbed_env(
         return Ok(());
     }
     Err(ApiError::invalid_request(format!(
-        "exec channel env names {}: boardd never passes FLEET_* or CLAUDE_* variables to a \
-         delivery process; remove them (give a relay fleet settings in a wrapper script)",
+        "exec channel env names {}: boardd never passes FLEET_* or CLAUDE_* variables (or \
+         BOARD_DATABASE_* ones) to a delivery process; remove them (give a relay fleet \
+         settings in a wrapper script)",
         names.join(", ")
     )))
 }
@@ -7430,6 +7560,65 @@ mod tests {
         }
     }
 
+    /// A disable that the store refuses with `Unsupported` ends known: the
+    /// agent's credential flags clear and its token stays valid.
+    #[tokio::test]
+    async fn a_disable_refused_as_unsupported_leaves_the_credential_state_known() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        store
+            .register_agent(
+                &admin,
+                NewAgent {
+                    name: board_core::AgentName::parse("kept").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                TokenDigest::new(Sha256::digest(b"bat_kept").into()),
+            )
+            .await
+            .unwrap();
+        let kept = board.authenticate("bat_kept").await.unwrap();
+        crate::test_support::refuse_next_credential_change_with(
+            &board,
+            StoreError::Unsupported("cancel agent deliveries"),
+        );
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "method": "disable_agent",
+            "params": { "agent": "kept" },
+        }))
+        .unwrap();
+        let error = board
+            .dispatch(request, &ActorRef::LocalAdmin)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, board_protocol::ErrorCode::Unsupported);
+        assert!(
+            !*kept.revoked.borrow(),
+            "the refused disable left a flag set"
+        );
+        board.still_valid(&kept).await.unwrap();
+    }
+
     /// Two rotations finishing out of commit order must not revoke the newer
     /// token: revocation follows the committed state, per credential.
     #[tokio::test]
@@ -7540,6 +7729,96 @@ mod tests {
         Arc::try_unwrap(store).unwrap().close().await.unwrap();
     }
 
+    /// A store error that is a permanent gap answers `unsupported` (HTTP 501,
+    /// not retryable, reason `store_unsupported`); a transient store error
+    /// answers a retryable `unavailable`.
+    #[tokio::test]
+    async fn a_permanent_store_gap_answers_unsupported_and_a_transient_one_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        store
+            .register_agent(
+                &admin,
+                NewAgent {
+                    name: board_core::AgentName::parse("reader").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                TokenDigest::new(Sha256::digest(b"bat_reader").into()),
+            )
+            .await
+            .unwrap();
+        let reader = board.authenticate("bat_reader").await.unwrap();
+        let cases = [
+            (
+                StoreError::Unsupported("item queries"),
+                board_protocol::ErrorCode::Unsupported,
+                501,
+                false,
+                Some("store_unsupported"),
+            ),
+            (
+                StoreError::Unavailable("database is locked".to_owned()),
+                board_protocol::ErrorCode::Unavailable,
+                503,
+                true,
+                None,
+            ),
+        ];
+        for (store_error, code, status, retryable, reason) in cases {
+            crate::test_support::fail_next_events_after(&board, store_error);
+            let body: Request = serde_json::from_value(serde_json::json!({
+                "method": "events_after",
+                "params": {
+                    "after": board_core::Cursor::start(store.store_id()),
+                    "limit": 1,
+                    "budgeted": false,
+                },
+            }))
+            .unwrap();
+            let error = board.dispatch(body, &reader.actor()).await.unwrap_err();
+            let wire = serde_json::to_string(&error).unwrap();
+            assert_eq!(error.code, code, "{wire}");
+            assert_eq!(error.code.http_status(), status, "{wire}");
+            assert_eq!(error.retryable, retryable, "{wire}");
+            assert_eq!(
+                error.details.as_ref().and_then(|d| d["reason"].as_str()),
+                reason,
+                "{wire}"
+            );
+            if reason.is_some() {
+                assert_eq!(error.message, "item queries is not supported by this store");
+            }
+        }
+    }
+
+    #[test]
+    fn activity_me_requires_a_viewer() {
+        assert_eq!(
+            activity_source("me", None).err().map(|error| error.code),
+            Some(board_protocol::ErrorCode::Forbidden)
+        );
+    }
+
     #[test]
     fn store_errors_keep_protocol_codes_and_conflict_details() {
         let cases = [
@@ -7562,6 +7841,10 @@ mod tests {
             (
                 StoreError::Unavailable("writer closed".to_owned()),
                 board_protocol::ErrorCode::Unavailable,
+            ),
+            (
+                StoreError::Unsupported("wiki pages"),
+                board_protocol::ErrorCode::Unsupported,
             ),
         ];
         for (store_error, expected_code) in cases {

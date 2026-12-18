@@ -796,7 +796,7 @@ export function isSubscriberEcho(event: EventEnvelope): boolean {
 }
 
 /** `item:version` of an event's card, when it carries one. */
-function cardKey(event: EventEnvelope): string | undefined {
+export function cardKey(event: EventEnvelope): string | undefined {
   const item = record(record(event.data).item);
   return event.item !== undefined && typeof item.version === "number" ? `${event.item}:${item.version}` : undefined;
 }

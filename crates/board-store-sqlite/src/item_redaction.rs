@@ -388,6 +388,7 @@ impl Removal {
                 if map.contains_key("sha256")
                     && (self.is_item(map.get("item_id")) || self.is_comment(map.get("comment_id")))
                 {
+                    changed |= map.remove("path").is_some();
                     for (key, safe) in [
                         ("name", attachments::DELETED_ATTACHMENT_NAME),
                         ("content_type", attachments::DELETED_ATTACHMENT_TYPE),

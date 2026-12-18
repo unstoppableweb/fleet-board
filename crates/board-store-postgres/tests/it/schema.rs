@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 46] = [
+const PORTED: [&str; 47] = [
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -58,6 +58,7 @@ const PORTED: [&str; 46] = [
     "item_pull_requests",
     "item_relations",
     "item_subscribers",
+    "item_waits",
     "items",
     "labels",
     "mention_events",
@@ -696,6 +697,19 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
         .parse::<StoreId>()
         .map_err(|_| "store_id is not a valid store id")?;
     assert!(first.len() == 3, "meta does not have exactly three rows");
+    let indexes = migrator
+        .query(
+            "SELECT indexname::text FROM pg_catalog.pg_indexes \
+             WHERE schemaname = $1 AND tablename = 'item_waits'",
+            &[&workspace.schema],
+        )
+        .map_err(safe("list wait indexes"))?;
+    for name in ["item_waits_active_key", "item_waits_active_agent_rank"] {
+        assert!(
+            indexes.iter().any(|row| row.get::<_, String>(0) == name),
+            "missing wait index {name}"
+        );
+    }
     assert!(
         tables(&mut migrator, &workspace.schema)? == PORTED,
         "the workspace schema does not hold exactly the ported tables"
@@ -1037,7 +1051,52 @@ fn version_five_workspace() -> Result<Workspace, Box<dyn Error>> {
 }
 
 #[test]
-fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
+fn a_version_seven_workspace_indexes_existing_events_by_actor() -> TestResult {
+    let workspace = version_five_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '6' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0006_client_session.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0006"))?;
+    migrator
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '7' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0007_favorites.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0007"))?;
+    seed_slug_owner(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data)
+             VALUES (12, 13, 14, 'agent_a', 'Alice', 'board_created', '{{}}')"
+        ))
+        .map_err(safe("seed the version 7 event"))?;
+    let mut expected = meta(&mut migrator, schema)?;
+    expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
+    migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(meta(&mut migrator, schema)?, expected);
+    let indexed: bool = migrator
+        .query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {schema}.events WHERE actor='agent_a' AND seq=12)
+                    AND to_regclass('{schema}.events_actor') IS NOT NULL"
+            ),
+            &[],
+        )
+        .map_err(safe("query indexed event"))?
+        .try_get(0)
+        .map_err(safe("read indexed event"))?;
+    assert!(indexed);
+    Ok(())
+}
+
+fn predecessor_workspace(version: i64) -> Result<Workspace, Box<dyn Error>> {
     let workspace = version_five_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -1050,11 +1109,11 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
             .ok_or("name")?;
         let (number, _) = name.split_once('_').ok_or("step")?;
         let number = number.parse::<i64>()?;
-        if (6..CURRENT_VERSION).contains(&number) {
+        if (6..=version).contains(&number) {
             steps.insert(number, path);
         }
     }
-    assert_eq!(steps.keys().next_back(), Some(&(CURRENT_VERSION - 1)));
+    assert!(steps.keys().copied().eq(6..=version));
     for (number, path) in steps {
         let sql =
             std::fs::read_to_string(path)?.replace("\"__workspace__\"", &format!("\"{schema}\""));
@@ -1064,6 +1123,314 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
             ))
             .map_err(safe("apply the predecessor migration"))?;
     }
+    Ok(workspace)
+}
+
+#[test]
+fn wait_upgrade_keeps_active_identity_and_recipient_key() -> TestResult {
+    check_wait_upgrade(WaitUpgrade::Copy)
+}
+
+#[test]
+fn wait_upgrade_refuses_parameter_logging() -> TestResult {
+    check_wait_upgrade(WaitUpgrade::Logging)
+}
+
+#[test]
+fn wait_upgrade_rolls_back_inconsistent_rows() -> TestResult {
+    check_wait_upgrade(WaitUpgrade::Rollback)
+}
+
+#[derive(Clone, Copy)]
+enum WaitUpgrade {
+    Copy,
+    Logging,
+    Rollback,
+}
+
+fn check_wait_upgrade(case: WaitUpgrade) -> TestResult {
+    let workspace = predecessor_workspace(8)?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let asker = AgentId::new();
+    let recipient = AgentId::new();
+    let board = board_core::BoardId::new();
+    let status = board_core::StatusId::new();
+    let item = ItemId::Task(board_core::TaskId::new());
+    let wait = board_core::WaitId::new();
+    let title = format!("item-title-{wait}");
+    let question = format!("wait-question-{wait}");
+    let card = serde_json::json!({
+        "id": item, "kind": "task", "board_id": board, "number": 1, "status_id": status,
+        "title": title, "rank": "a0", "version": 2, "created_at": 1, "updated_at": 2,
+        "status_changed_at": 1, "created_by": {"id": asker, "name": "asker"},
+        "waiting_by": {"id": asker, "name": "asker"}, "wait_id": wait,
+        "waiting_on": {"id": recipient, "name": "recipient"},
+        "waiting_question": question, "waiting_since": 2
+    });
+    let detail: board_core::ItemDetail = serde_json::from_value(card)?;
+    let owner = insert_agent(schema, &asker.to_string(), "asker", 1);
+    let target = insert_agent(schema, &recipient.to_string(), "recipient", 2);
+    migrator
+        .batch_execute(&format!(
+            "{owner}; {target};
+             INSERT INTO {schema}.boards (id,slug,name,description,instructions,instructions_version,
+                 version,created_by,created_at,updated_at,data)
+                 VALUES ('{board}','waits','Waits','','',1,1,'{asker}',1,1,'{{}}');
+             INSERT INTO {schema}.statuses (id,board_id,kind,name,category,position,data)
+                 VALUES ('{status}','{board}','task','Open','active',1,'{{}}')"
+        ))
+        .map_err(safe("seed wait participants"))?;
+    let variant = |number, since: Option<i64>| {
+        let mut other = detail.clone();
+        other.card.id = ItemId::Task(board_core::TaskId::new());
+        other.card.number = number;
+        other.card.wait_id = Some(board_core::WaitId::new());
+        other.card.waiting_since = since.map(Timestamp);
+        other.card.updated_at = Timestamp(since.unwrap_or(40));
+        other
+    };
+    let mut structured = variant(2, Some(12));
+    structured.card.waiting_question = Some("é".repeat(501));
+    structured.card.waiting_questions = Some(serde_json::from_value(serde_json::json!([
+        {"id":"scope", "header":"Scope", "question":"Which items?"}
+    ]))?);
+    let expired = variant(3, Some(23));
+    let sparse = variant(4, None);
+    let rows = [&detail, &structured, &expired, &sparse];
+    let insert = format!(
+        "INSERT INTO {schema}.items (id,board_id,kind,status_id,number,title,description,
+         priority,rank,version,comment_count,created_by,created_by_name,created_at,updated_at,
+         status_changed_at,waiting_on,waiting_by,waiting_question,waiting_since,card,data)
+         VALUES ($1,'{board}','task','{status}',$2,$3,'',0,'a0',2,0,'{asker}',
+         'asker',1,$4,1,'{recipient}','{asker}',$5,$6,$7,$8)"
+    );
+    for legacy in rows {
+        let card = &legacy.card;
+        migrator
+            .execute(
+                &insert,
+                &[
+                    &card.id.to_string(),
+                    &i64::try_from(card.number)?,
+                    &title,
+                    &card.updated_at.0,
+                    &card.waiting_question,
+                    &card.waiting_since.map(|time| time.0),
+                    &serde_json::to_string(card)?,
+                    &serde_json::to_string(legacy)?,
+                ],
+            )
+            .map_err(safe("seed active wait"))?;
+    }
+    let snapshot = serde_json::json!({
+        "agent":expired.card.waiting_on, "asker":expired.card.waiting_by,
+        "question":question, "wait_id":expired.card.wait_id
+    });
+    let event = serde_json::json!({"changes":[{
+        "field":"waiting_on", "from":snapshot, "to":snapshot, "target_expired":true
+    }]});
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.events (seq,tag,at,board_id,item_id,actor_name,kind,data)
+                 VALUES (1,2,24,'{board}',$1,'system','item_updated',$2)"
+            ),
+            &[&expired.card.id.to_string(), &event.to_string()],
+        )
+        .map_err(safe("seed expired target"))?;
+    let mut expected = meta(&mut migrator, schema)?;
+    if matches!(case, WaitUpgrade::Rollback) {
+        let mut ordered = rows;
+        ordered.sort_by_key(|row| row.card.id.to_string());
+        let mut second = ordered[1].clone();
+        let original = |client: &mut Client| {
+            client
+                .query_one(
+                    &format!("SELECT json_agg(i ORDER BY id)::text FROM {schema}.items i"),
+                    &[],
+                )
+                .map(|row| row.get::<_, String>(0))
+                .map_err(safe("snapshot waiting items"))
+        };
+        let duplicate = MigrateError::Database {
+            sqlstate: Some("23505".into()),
+        };
+        for (target, error) in [(asker, MigrateError::SchemaCorrupt), (recipient, duplicate)] {
+            if target == recipient {
+                second.card.wait_id = ordered[0].card.wait_id;
+            }
+            migrator
+                .execute(
+                    &format!(
+                        "UPDATE {schema}.items SET waiting_on=$1, card=$2, data=$3 WHERE id=$4"
+                    ),
+                    &[
+                        &target.to_string(),
+                        &serde_json::to_string(&second.card)?,
+                        &serde_json::to_string(&second)?,
+                        &second.card.id.to_string(),
+                    ],
+                )
+                .map_err(safe("seed inconsistent second row"))?;
+            let before = original(&mut migrator)?;
+            assert_eq!(
+                migrate(&workspace.migrator_config(), NoTls, schema),
+                Err(error),
+                "wait upgrade must refuse the inconsistent second row"
+            );
+            assert_eq!(meta(&mut migrator, schema)?, expected);
+            assert!(
+                !tables(&mut migrator, schema)?
+                    .iter()
+                    .any(|table| table == "item_waits")
+            );
+            assert!(
+                original(&mut migrator)? == before,
+                "failed wait upgrade must restore every source row"
+            );
+        }
+        return Ok(());
+    }
+    if matches!(case, WaitUpgrade::Logging) {
+        let config = workspace.migrator_config();
+        let role = config.get_user().ok_or("no migrator role")?;
+        workspace
+            .admin()?
+            .batch_execute(&format!(
+                "ALTER ROLE {role} SET log_parameter_max_length = -1"
+            ))
+            .map_err(safe("configure the migrator role"))?;
+        assert_eq!(
+            migrate(&config, NoTls, schema),
+            Err(MigrateError::ParameterLogging),
+            "wait upgrade must refuse parameter logging"
+        );
+        assert_eq!(meta(&mut migrator, schema)?, expected);
+        assert!(
+            !tables(&mut migrator, schema)?
+                .iter()
+                .any(|table| table == "item_waits")
+        );
+        return Ok(());
+    }
+    let capture = board_store_postgres::store_tests::capture_logs()?;
+    let start = capture.text().len();
+    expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert_eq!(meta(&mut migrator, schema)?, expected);
+        assert!(
+            tables(&mut migrator, schema)?
+                .iter()
+                .any(|table| table == "item_waits"),
+            "upgrade must backfill active waits"
+        );
+        let row = migrator
+            .query_one(
+                &format!(
+                    "SELECT wait_id FROM {schema}.item_waits WHERE item_id='{item}' AND \
+                     agent_id='{recipient}' AND asker_id='{asker}' AND state='active' AND since=2"
+                ),
+                &[],
+            )
+            .map_err(safe("read migrated recipient"))?;
+        assert_eq!(row.get::<_, String>(0), wait.to_string());
+    }
+    let log = capture.text();
+    let upgrade = &log[start..];
+    assert!(upgrade.contains("executing statement"));
+    assert!(
+        !upgrade.contains(&title) && !upgrade.contains(&question),
+        "wait upgrade must hide private bind values"
+    );
+    let duplicate = migrator.execute(
+        &format!(
+            "INSERT INTO {schema}.item_waits (wait_id,item_id,board_id,item_number,agent_id,
+             asker_id,state,question,since,data) SELECT $1,item_id,board_id,item_number,agent_id,
+             $2,state,question,since,data FROM {schema}.item_waits WHERE wait_id='{wait}'"
+        ),
+        &[
+            &board_core::WaitId::new().to_string(),
+            &AgentId::new().to_string(),
+        ],
+    );
+    assert_eq!(sqlstate(duplicate).as_deref(), Some(UNIQUE_VIOLATION));
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        waiting_on: Some(recipient),
+        ..board_store::ItemSearch::default()
+    });
+    let page = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(store.find_items(query, board_core::PageRequest::first()))?;
+    let ids: Vec<_> = page.items.iter().map(|card| card.id).collect();
+    assert_eq!(ids, rows.map(|legacy| legacy.card.id));
+    for legacy in rows {
+        let source = &legacy.card;
+        let row = migrator
+            .query_one(
+                &format!(
+                    "SELECT i.waiting_since,w.since,i.card,i.data,w.target_expired,w.data
+                     FROM {schema}.items i JOIN {schema}.item_waits w ON w.item_id=i.id
+                     WHERE i.id=$1 AND w.wait_id=$2 AND w.item_number=i.number AND w.state='active'"
+                ),
+                &[
+                    &source.id.to_string(),
+                    &source.wait_id.ok_or("wait")?.to_string(),
+                ],
+            )
+            .map_err(safe("read projected wait"))?;
+        let card: board_core::ItemCard = serde_json::from_str(row.get(2))?;
+        let detail: board_core::ItemDetail = serde_json::from_str(row.get(3))?;
+        let data: serde_json::Value = serde_json::from_str(row.get(5))?;
+        let questions = serde_json::to_value(&source.waiting_questions)?;
+        assert_eq!(data["questions"], questions);
+        assert_eq!(card, detail.card, "wait detail must match the card");
+        assert_eq!(card.waits.len(), 1, "missing migrated wait entry");
+        let entry = &card.waits[0];
+        let since = source.waiting_since.unwrap_or(source.updated_at);
+        assert_eq!(Some(entry.wait_id), source.wait_id);
+        assert_eq!(Some(&entry.agent), source.waiting_on.as_ref());
+        assert_eq!(entry.asker, source.waiting_by);
+        assert_eq!(entry.since, since);
+        assert_eq!(card.waiting_since, Some(since));
+        assert_eq!(row.get::<_, i64>(1), since.0);
+        let full = source.waiting_question.as_deref().ok_or("question")?;
+        let preview = board_core::wait_question_preview(full);
+        assert_eq!(entry.question_preview, preview.0);
+        assert_eq!(entry.question_truncated, preview.1);
+        assert_eq!(entry.question_count, (source.number == 2).then_some(1));
+        let marked = source.number == 3;
+        assert_eq!(entry.target_expired, marked, "lost target expiry");
+        assert_eq!(row.get::<_, i64>(4), i64::from(marked));
+        let column: Option<i64> = row.get(0);
+        assert_eq!(
+            column,
+            Some(since.0),
+            "sparse wait column must match updated_at"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(7)
+}
+
+#[test]
+fn wait_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(8)
+}
+
+fn check_private_head(version: i64) -> TestResult {
+    let workspace = predecessor_workspace(version)?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
     let recipient = AgentId::new();
     let recipient_text = recipient.to_string();
@@ -1121,7 +1488,8 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
             store_id: store.store_id(),
             seq: Seq(1),
             tag: EventTag(9),
-        }
+        },
+        "private head must survive the upgrade from version {version}"
     );
     let preserved: bool = migrator
         .query_one(
@@ -3043,6 +3411,12 @@ const EQUIVALENT: &[(&str, &str)] = &[
         "kind='task'or(project_idisnullandparent_idisnull)",
         "kind='task'orproject_idisnullandparent_idisnull",
     ),
+    (
+        "statein('active','cleared','answered','withdrawn','forced','replaced')",
+        "state=any(array['active','cleared','answered','withdrawn','forced','replaced'])",
+    ),
+    ("target_expiredin(0,1)", "target_expired=any(array[0,1])"),
+    ("state!='active'", "state<>'active'"),
 ];
 
 /// One table as sorted fact lines, by kind (columns keep their order).

@@ -73,6 +73,8 @@ pub(crate) fn from_error(
         ErrorCode::Internal | ErrorCode::Unknown => {
             Err(ErrorData::internal_error(error.message, None))
         }
+        // A store that never serves the operation answers with a tool error.
+        ErrorCode::Unsupported if is_store_unsupported(&error) => Ok(tool_error(&error, unread)),
         // The tool is listed only when the manifest lists its method, so this
         // is a call to a tool the daemon does not have.
         ErrorCode::Unsupported => Err(ErrorData::invalid_params(
@@ -81,6 +83,16 @@ pub(crate) fn from_error(
         )),
         _ => Ok(tool_error(&error, unread)),
     }
+}
+
+/// Whether the error carries the `store_unsupported` reason.
+fn is_store_unsupported(error: &ApiError) -> bool {
+    error
+        .details
+        .as_ref()
+        .and_then(|details| details.get("reason"))
+        .and_then(Value::as_str)
+        == Some(board_protocol::STORE_UNSUPPORTED)
 }
 
 /// A tool execution error carrying the RPC error envelope.
