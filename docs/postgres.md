@@ -21,6 +21,8 @@ and `RUNTIME`. `SCHEMA` is a plain lowercase identifier.
 ```sql
 CREATE ROLE OWNER   LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
 CREATE ROLE RUNTIME LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
+ALTER ROLE OWNER SET log_parameter_max_length = 0;
+ALTER ROLE OWNER SET debug_print_plan = off;
 ALTER ROLE RUNTIME SET log_parameter_max_length = 0;
 ALTER ROLE RUNTIME SET log_parameter_max_length_on_error = 0;
 ALTER ROLE RUNTIME SET debug_print_plan = off;
@@ -45,7 +47,7 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON
     SCHEMA.attachments, SCHEMA.blob_erasures, SCHEMA.comments,
     SCHEMA.item_relations, SCHEMA.item_subscribers, SCHEMA.items TO RUNTIME;
 GRANT SELECT, INSERT, UPDATE ON
-    SCHEMA.blob_states, SCHEMA.mention_events, SCHEMA.mention_sources,
+    SCHEMA.blob_states, SCHEMA.item_waits, SCHEMA.mention_events, SCHEMA.mention_sources,
     SCHEMA.wiki_pages, SCHEMA.wiki_vault_usage TO RUNTIME;
 GRANT SELECT, INSERT, DELETE ON
     SCHEMA.favorites, SCHEMA.comment_reaction_notices, SCHEMA.comment_reactions,
@@ -75,7 +77,13 @@ owner. A grant on one of them is refused by the schema check.
 
 ## Run `boardd migrate`
 
-Stop `boardd` first. The command takes no lock and starts no daemon. It makes
+Stop `boardd` and automatic restarts. Drain and close all workspace pools.
+The wait upgrade requires an offline workspace. Apply the owner logging
+settings above to existing roles. If `auto_explain` is loaded, pin
+`auto_explain.log_min_duration = -1` for both roles. Start matching clients
+only on success.
+
+The command takes no daemon lock and starts no daemon. It makes
 the schema the first time and upgrades it on a next run. A second run on a current
 schema changes nothing. It uses no `--home` directory.
 
@@ -89,7 +97,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 8 (created)        # or "5 -> 8 (upgraded)", or "8 -> 8 (already current)"
+version: 0 -> 9 (created)        # or "8 -> 9 (upgraded)", or "9 -> 9 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
@@ -105,7 +113,7 @@ The `store_id` stays the same on every next run.
 | Code | Meaning |
 |---|---|
 | 0 | Done, also when the schema was already current. |
-| 1 | A failure: connection, TLS, authentication, lock wait, server version or encoding, or an unknown commit result (run the command again). |
+| 1 | A failure: connection, TLS, authentication, lock wait, server version, encoding or parameter logging, or an unknown commit result (run the command again). |
 | 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
 | 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
 
