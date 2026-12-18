@@ -547,11 +547,10 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions? }` sets a wait or
-    replaces the asker's sole wait. On SQLite, another asker's active wait
-    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
-    regardless of the asker. A non-member target joins with the board's
-    instructions. Both stores accept structured groups on tasks. Only
-    SQLite accepts structured groups on projects. The store
+    replaces the asker's sole wait. Another asker's active wait gives
+    `conflict/wait_exists`. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks and
+    projects. The store
     validates them and renders them into `question` for clients that read
     plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
@@ -597,7 +596,7 @@ that duplicate's board.
     All others, including board and local administrators, need `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
     records `forced: true`, `clear_kind: "forced"` and any supplied reason.
-    Only the SQLite options method accepts force until `wait.multi` ships.
+    Both stores accept force through `clear_waiting_with_options`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
@@ -629,10 +628,9 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Reactivating the active wait writes nothing. If another wait is active,
-    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
-    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
-    other than the active ID. An answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. In single-wait mode,
+    another active wait gives `conflict/wait_exists` for an eligible end.
+    An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
@@ -640,12 +638,16 @@ that duplicate's board.
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
-  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
     mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    PostgreSQL wait writes and recipient searches are store operations
+    only. The daemon does not serve PostgreSQL. The store records expiry
+    events but defers private wait notices with the inbox. Its manifest
+    omits `wait.target_expired` and the general `find_items` method.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -806,12 +808,13 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `waiting_on` returns each item once. In rank order both stores use
   `item_waits_active_agent_rank` only for `waiting_on` alone or with
   any combination of title, item kind and preferred board.
-  On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  `find_items` with `sort: "waiting"` requires `waiting_on`
   and uses `item_waits_active_agent_since` to page by the recipient's
-  active wait start time and item ID.
+  active wait start time and item ID. PostgreSQL implements `find_items`
+  only for searches that include `waiting_on`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -5590,12 +5593,12 @@ returns.
 `boardd migrate --database-schema NAME [--database-sslmode MODE]
 [--database-ca-file PATH]` runs `Endpoint::migrate` on a blocking thread. It
 starts no daemon, uses no `--home` directory, takes the workspace lock
-(exit 3 while a boardd serves the schema) and installs no tracing
+(exit 3 if another session holds the lock) and installs no tracing
 subscriber, as `redact-tokens` does. It prints `schema:`, `store_id:`
 and `version: <from> -> <to> (created|upgraded|already current)` on stdout.
-Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server or
-commit failure; 2 a usage or configuration error; 3 a boardd serves the
-schema; 4 a workspace that refuses
+Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server,
+parameter logging or commit failure; 2 a usage or configuration error;
+3 another session holds the lock; 4 a workspace that refuses
 migration (`SchemaMissing`, `SchemaNotEmpty`, `SchemaCorrupt`,
 `SchemaNotCurrent`, `Newer`, `VersionUnreadable`). The owner URL is read only
 from `BOARD_DATABASE_OWNER_URL` or `BOARD_DATABASE_OWNER_URL_FILE` (the runtime
@@ -5621,9 +5624,9 @@ dedicated session without waiting, and refuses a read-only server.
 `WorkspaceLock::release` returns after the session is closed and the
 lock is free. `boardd migrate` takes it. The URL must send the lock,
 migrate and daemon sessions to the same writable server: no code checks
-this. The lock is not a fence: a boardd whose session ends keeps its
-writer to its end, and no code detects that yet (fencing and detection
-are follow-up work).
+this. The daemon does not take the lock. The lock does not fence the
+store writer: loss of the lock session releases the lock without stopping
+the writer. Daemon locking and detection of lock loss are separate work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
@@ -5723,6 +5726,15 @@ the delete source ID (comment, item, or board). Under the lock,
 a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.
+
+The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
+traffic and automatic restarts, drain and close all workspace pools, and
+run the migration. Start matching clients only on success. The migration
+holds the `settings.postgres_write_lock` row lock for its transaction.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. An open version 8 writer can
+resume writes at commit. The per-schema advisory lock held by
+`boardd migrate` excludes other lock holders, not these writers.
 
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer

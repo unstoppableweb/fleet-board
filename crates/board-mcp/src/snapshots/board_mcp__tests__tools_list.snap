@@ -3008,7 +3008,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Ask an agent a question on an item. SQLite replaces your own wait, but another asker's active wait returns `conflict/wait_exists`. PostgreSQL replaces the active wait regardless of asker.",
+    "description": "Ask an agent a question on an item. You can replace your sole wait. Another asker's active wait returns `conflict/wait_exists`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `set_waiting`.",
@@ -3357,7 +3357,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, SQLite returns `conflict/wait_exists` for an eligible cleared wait. PostgreSQL returns `conflict/wait_cleared` for a different ID while a wait is active. A missing or ineligible wait returns `conflict/wait_cleared`.",
+    "description": "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, an eligible cleared wait returns `conflict/wait_exists`. A missing or ineligible wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nselected eligible wait of an item back as its active wait.",

@@ -144,6 +144,7 @@ pub(in crate::store) fn item_snapshot(
         crate::store::ops::require_member(c, detail.card.board_id, member).map_err(hidden)?;
     }
     detail.mentions.clear();
+    detail.active_waits = super::waits::active_wait_views(c, id)?;
     detail.subscribers = subscribers(c, id)?;
     relations::relations(c, &mut detail, member)?;
     deps::read(c, &mut detail, member)?;

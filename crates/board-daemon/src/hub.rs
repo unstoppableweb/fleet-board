@@ -1970,8 +1970,13 @@ mod tests {
     async fn store_gaps_leave_the_manifest_and_gate_the_methods() {
         use board_protocol::{ErrorCode, feature, rpc::RequestMeta};
         let gaps = board_store::StoreGaps {
-            methods: &["delete_board", "stats"],
-            features: &["attachments", "stats"],
+            methods: &["delete_board", "stats", "find_items"],
+            features: &[
+                "attachments",
+                "stats",
+                "item.title_search",
+                "wait.target_expired",
+            ],
         };
         let dir = tempfile::tempdir().expect("tempdir");
         let blobs = board_blob::LocalBlobStore::open(dir.path().join("blobs"))
@@ -1985,6 +1990,9 @@ mod tests {
         .with_attachments(Arc::new(blobs), board_blob::BlobLock::default(), limits);
         let manifest = gapped.manifest();
         assert!(!manifest.has_method("delete_board") && !manifest.has_method("stats"));
+        assert!(!manifest.has_method("find_items"));
+        assert!(!manifest.has_feature(feature::ITEM_TITLE_SEARCH));
+        assert!(!manifest.has_feature(feature::WAIT_TARGET_EXPIRED));
         assert!(
             !manifest.has_feature(feature::ATTACHMENTS) && !manifest.has_feature(feature::STATS)
         );

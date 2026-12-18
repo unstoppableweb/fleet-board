@@ -14,11 +14,10 @@ use board_store::{
     StoreError, WriteCtx,
     write_scope::{self, Scope},
 };
-use bytes::BytesMut;
 use postgres::{
     IsolationLevel, Row,
     error::SqlState,
-    types::{Format, FromSql, IsNull, ToSql, Type},
+    types::{FromSql, ToSql},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -27,7 +26,7 @@ use super::{
     client::{PgClient, Tx},
     hosted,
 };
-use crate::open::Sql;
+use crate::open::{Hidden, Sql};
 
 /// The `settings` key of the row that serializes writers.
 pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
@@ -132,32 +131,6 @@ fn parsed<T: std::str::FromStr<Err: std::fmt::Display>>(
         .map(|value| value.parse().map_err(invalid))
         .transpose()
 }
-
-/// A bind value whose `Debug` shows no value.
-struct Hidden<'p>(&'p (dyn ToSql + Sync));
-
-impl std::fmt::Debug for Hidden<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("<hidden>")
-    }
-}
-
-impl ToSql for Hidden<'_> {
-    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
-        self.0.to_sql_checked(ty, out)
-    }
-    fn accepts(_: &Type) -> bool {
-        true
-    }
-    fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
-        self.0.to_sql_checked(ty, out)
-    }
-    fn encode_format(&self, ty: &Type) -> Format {
-        self.0.encode_format(ty)
-    }
-}
-
-type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
 
 /// The most statements, and the most bytes of statement text, that a
 /// capture keeps.
@@ -747,7 +720,7 @@ impl Mutation<'_, '_> {
 /// Rejects filters whose membership predicate this backend cannot apply.
 pub(crate) fn check_event_filter(filter: &board_store::EventFilter) -> Result<()> {
     if filter.member.is_some() {
-        return Err(StoreError::Unsupported("member-scoped event reads"));
+        return Err(deferred("member-scoped event reads"));
     }
     Ok(())
 }

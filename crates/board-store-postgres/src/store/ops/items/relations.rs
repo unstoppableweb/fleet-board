@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     cards, changed, comments::subscriber_changes, deps, emit, is_open, load, member, move_policy,
-    precondition, relocate, status_change, subscribers, waits::snapshot as wait_snapshot,
+    precondition, relocate, status_change, subscribers,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -551,10 +551,12 @@ pub(in crate::store) fn mark_duplicate(
     let all = statuses(&mut m.c, duplicate.card.board_id, ItemKind::Task)?;
     let role = all.iter().find(|s| s.role == Some(StatusRole::Duplicate));
     let already = old_id == Some(of);
+    let old_waits = super::waits::active_for_item(&mut m.c, id)?;
     if already
         && role.is_some_and(|s| s.id == duplicate.card.status_id)
         && duplicate.card.owner.is_none()
         && duplicate.card.waiting_on.is_none()
+        && old_waits.is_empty()
         && children.is_empty()
         && plan.is_empty()
     {
@@ -566,7 +568,6 @@ pub(in crate::store) fn mark_duplicate(
     }
     let target = duplicate_status(m, duplicate.card.board_id)?;
     let old_card = duplicate.card.clone();
-    let old_wait = wait_snapshot(&duplicate.card);
     let old_ref = old_id.map(|old| related_item(&mut m.c, old)).transpose()?;
     let new_ref = related_item(&mut m.c, of)?;
     let applied = (options.repoint_deps && !dependents.is_empty())
@@ -619,10 +620,22 @@ pub(in crate::store) fn mark_duplicate(
     if duplicate.card.status_id != target.id {
         relocate(m, &mut duplicate, &target, Position::Bottom)?;
     }
+    let old_owner = duplicate.card.owner.take();
+    (duplicate.card.claimed_at, duplicate.card.owner_active_at) = (None, None);
+    for wait in &old_waits {
+        super::waits::mark_ended(
+            &mut m.c,
+            wait,
+            "cleared",
+            m.ctx.now,
+            m.ctx.actor.id(),
+            None,
+            board_core::WaitClearKind::Duplicate,
+            None,
+        )?;
+    }
+    super::waits::sync_projection(&mut m.c, &mut duplicate)?;
     let card = &mut duplicate.card;
-    let old_owner = card.owner.take();
-    (card.claimed_at, card.owner_active_at) = (None, None);
-    super::waits::clear(card);
     card.duplicate_of = Some(pointer(&new_ref));
     card.subscriber_count = u64::try_from(card.subscriber_ids.len()).map_err(invalid)?;
     if old_card != duplicate.card {
@@ -664,10 +677,16 @@ pub(in crate::store) fn mark_duplicate(
             repointed: repointed.clone(),
         });
     }
-    if let Some(from) = old_wait {
+    for wait in &old_waits {
+        let mut from = wait.to_snapshot();
+        if old_waits.len() > 1 {
+            from.question = board_core::wait_question_preview(&from.question).0;
+            from.questions = None;
+        }
         #[rustfmt::skip]
         changes.push(ItemChange::WaitingOn {
-            from: Some(from), to: None, comment: None, answers: None, reactivated: false, target_expired: false,
+            from: Some(from), to: None, comment: None, answers: None,
+            reactivated: false, target_expired: false,
             clear_kind: Some(board_core::WaitClearKind::Duplicate), forced: false, reason: None,
         });
     }

@@ -1,14 +1,13 @@
-//! Waits, as in the SQLite store: the active wait is on the item row and
-//! its card, and a cleared or answered wait is read from the newest wait
-//! change in the item's events. Each write changes the item row only, in
-//! targeted statements.
+//! Multi-wait persistence, projection sync, and mutations for PostgreSQL.
 
 use board_core::{
-    AgentId, AgentRef, AnswerWait, CommentBody, ConflictReason, EventBody, ItemCard, ItemChange,
-    ItemDetail, ItemId, ItemKind, SetWaiting, StoreId, StructuredWaitAnswers, WaitClearKind,
-    WaitId, WaitQuestion, WaitRead, WaitState, WaitView, WaitingSnapshot, input::Precondition,
+    AgentId, AgentRef, AnswerWait, BoardId, CommentBody, CommentId, ConflictReason, EventBody,
+    ItemCard, ItemChange, ItemDetail, ItemId, SetWaiting, StoreId, StructuredWaitAnswers,
+    Timestamp, WaitCardEntry, WaitClearKind, WaitId, WaitQuestion, WaitRead, WaitState, WaitView,
+    WaitingSnapshot, input::Precondition, wait_question_preview,
 };
-use board_store::{EndedWait, ForbiddenReason, StoreError, WaitAnswered};
+use board_store::{ClearWaiting, EndedWait, ForbiddenReason, StoreError, WaitAnswered, WaitFilter};
+use serde::{Deserialize, Serialize};
 
 use super::{
     comments::{Ending, post},
@@ -16,31 +15,353 @@ use super::{
 };
 use crate::store::{
     Conn, Mutation, Result,
-    db::{EVENT_COLUMNS, col, event, head, invalid},
+    db::{EVENT_COLUMNS, col, decode, encode, event, head, integer, invalid},
     ops::join,
 };
 
 const REFUSED: &str = "the stored wait text cannot be used again";
 
-/// The active wait of a card.
-pub(super) fn snapshot(card: &ItemCard) -> Option<WaitingSnapshot> {
-    Some(WaitingSnapshot {
-        agent: card.waiting_on.clone()?,
-        question: card.waiting_question.clone()?,
-        wait_id: card.wait_id,
-        questions: card.waiting_questions.clone().map(Vec::into_boxed_slice),
-        asker: card.waiting_by.clone().map(Box::new),
+const SELECT_COLS: &str = "wait_id,item_id,board_id,agent_id,asker_id,state,question,since,ended_at,ended_comment,target_expired,data,ended_by";
+
+/// JSON payload stored in `item_waits.data`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct StoredWaitData {
+    pub(super) agent: AgentRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) asker: Option<AgentRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) questions: Option<Vec<WaitQuestion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) clear_kind: Option<WaitClearKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) clear_reason: Option<String>,
+}
+
+/// Decoded row from `item_waits`.
+#[derive(Debug, Clone)]
+pub(super) struct WaitRow {
+    pub(super) wait_id: WaitId,
+    pub(super) item_id: ItemId,
+    pub(super) board_id: BoardId,
+    pub(super) agent_id: AgentId,
+    pub(super) asker_id: Option<AgentId>,
+    pub(super) state: String,
+    pub(super) question: String,
+    pub(super) since: Timestamp,
+    pub(super) ended_at: Option<Timestamp>,
+    pub(super) ended_by: Option<AgentId>,
+    pub(super) ended_comment: Option<CommentId>,
+    pub(super) target_expired: bool,
+    pub(super) data: StoredWaitData,
+}
+
+impl WaitRow {
+    pub(super) fn is_active(&self) -> bool {
+        self.state == "active"
+    }
+
+    pub(super) fn is_late_answerable(&self) -> bool {
+        self.effective_clear_kind()
+            .is_some_and(WaitClearKind::allows_late_answer)
+    }
+
+    pub(super) fn wire_state(&self) -> WaitState {
+        match self.state.as_str() {
+            "active" => WaitState::Active,
+            "answered" => WaitState::Answered,
+            _ => WaitState::Cleared,
+        }
+    }
+
+    pub(super) fn effective_clear_kind(&self) -> Option<WaitClearKind> {
+        if self.is_active() {
+            return None;
+        }
+        let recorded = self.data.clear_kind.or(match self.state.as_str() {
+            "answered" => Some(WaitClearKind::Answered),
+            "cleared" => None,
+            "withdrawn" => Some(WaitClearKind::Withdrawn),
+            "forced" => Some(WaitClearKind::Forced),
+            "replaced" => Some(WaitClearKind::Replaced),
+            _ => Some(WaitClearKind::Unknown),
+        });
+        Some(board_store::effective_wait_clear_kind(
+            recorded,
+            self.ended_by,
+            self.agent_id,
+            self.asker_id,
+            self.ended_comment,
+        ))
+    }
+
+    pub(super) fn to_snapshot(&self) -> WaitingSnapshot {
+        WaitingSnapshot {
+            agent: self.data.agent.clone(),
+            question: self.question.clone(),
+            wait_id: Some(self.wait_id),
+            questions: self
+                .data
+                .questions
+                .as_ref()
+                .map(|q| q.clone().into_boxed_slice()),
+            asker: self.data.asker.clone().map(Box::new),
+        }
+    }
+
+    pub(super) fn to_card_entry(&self) -> WaitCardEntry {
+        let (question_preview, question_truncated) = wait_question_preview(&self.question);
+        let question_count = self
+            .data
+            .questions
+            .as_ref()
+            .and_then(|q| u32::try_from(q.len()).ok());
+        WaitCardEntry {
+            wait_id: self.wait_id,
+            agent: self.data.agent.clone(),
+            asker: self.data.asker.clone(),
+            since: self.since,
+            question_preview,
+            question_truncated,
+            question_count,
+            target_expired: self.target_expired,
+        }
+    }
+
+    pub(super) fn to_view(&self) -> WaitView {
+        WaitView {
+            state: self.wire_state(),
+            wait_id: self.wait_id,
+            agent: self.data.agent.clone(),
+            asker: self.data.asker.clone(),
+            question: self.question.clone(),
+            questions: self.data.questions.clone(),
+            since: self.is_active().then_some(self.since),
+            ended_at: self.ended_at,
+            comment: self.ended_comment,
+            clear_kind: self.effective_clear_kind(),
+            reason: self.data.clear_reason.clone(),
+            target_expired: self.target_expired,
+        }
+    }
+}
+
+fn read_row(row: &postgres::Row) -> Result<WaitRow> {
+    let wait_id: &str = col(row, 0)?;
+    let item_id: &str = col(row, 1)?;
+    let board_id: &str = col(row, 2)?;
+    let agent_id: &str = col(row, 3)?;
+    let asker_id: Option<&str> = col(row, 4)?;
+    let state: String = col(row, 5)?;
+    let question: String = col(row, 6)?;
+    let since: i64 = col(row, 7)?;
+    let ended_at: Option<i64> = col(row, 8)?;
+    let ended_comment: Option<&str> = col(row, 9)?;
+    let target_expired: i64 = col(row, 10)?;
+    let data: &str = col(row, 11)?;
+    let ended_by: Option<&str> = col(row, 12)?;
+    Ok(WaitRow {
+        wait_id: wait_id.parse().map_err(invalid)?,
+        item_id: item_id.parse().map_err(invalid)?,
+        board_id: board_id.parse().map_err(invalid)?,
+        agent_id: agent_id.parse().map_err(invalid)?,
+        asker_id: asker_id.map(str::parse).transpose().map_err(invalid)?,
+        state,
+        question,
+        since: Timestamp(since),
+        ended_at: ended_at.map(Timestamp),
+        ended_by: ended_by.map(str::parse).transpose().map_err(invalid)?,
+        ended_comment: ended_comment.map(str::parse).transpose().map_err(invalid)?,
+        target_expired: target_expired != 0,
+        data: decode(data)?,
     })
 }
 
-/// Ends the active wait of a card.
-pub(super) fn clear(card: &mut ItemCard) {
-    card.waiting_on = None;
-    card.waiting_by = None;
-    card.waiting_question = None;
-    card.waiting_questions = None;
-    card.wait_id = None;
-    card.waiting_since = None;
+/// All active waits on `item_id`, ordered oldest first (`since ASC, wait_id ASC`).
+pub(super) fn active_for_item(c: &mut Conn<'_, '_>, item_id: ItemId) -> Result<Vec<WaitRow>> {
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM @.item_waits \
+         WHERE item_id=$1 AND state='active' ORDER BY since,wait_id"
+    );
+    c.rows(&sql, &[&item_id.to_string()])?
+        .iter()
+        .map(read_row)
+        .collect()
+}
+
+/// Full active wait views for `ItemDetail.active_waits`, ordered oldest first.
+pub(super) fn active_wait_views(c: &mut Conn<'_, '_>, item_id: ItemId) -> Result<Vec<WaitView>> {
+    Ok(active_for_item(c, item_id)?
+        .iter()
+        .map(WaitRow::to_view)
+        .collect())
+}
+
+/// Looks up one wait row on `item_id` by exact `wait_id` (any state).
+pub(super) fn get_by_id(
+    c: &mut Conn<'_, '_>,
+    item_id: ItemId,
+    wait_id: WaitId,
+) -> Result<Option<WaitRow>> {
+    let sql = format!("SELECT {SELECT_COLS} FROM @.item_waits WHERE wait_id=$1 AND item_id=$2");
+    c.opt(&sql, &[&wait_id.to_string(), &item_id.to_string()])?
+        .as_ref()
+        .map(read_row)
+        .transpose()
+}
+
+pub(super) fn active_for_key(
+    c: &mut Conn<'_, '_>,
+    item_id: ItemId,
+    agent_id: AgentId,
+) -> Result<Option<WaitRow>> {
+    let sql = format!(
+        "SELECT {SELECT_COLS} FROM @.item_waits \
+         WHERE item_id=$1 AND agent_id=$2 AND state='active'"
+    );
+    c.opt(&sql, &[&item_id.to_string(), &agent_id.to_string()])?
+        .as_ref()
+        .map(read_row)
+        .transpose()
+}
+
+/// Latest ended wait that matches the filters and board scope.
+fn latest_ended(
+    c: &mut Conn<'_, '_>,
+    item_id: ItemId,
+    filter: WaitFilter,
+    board: Option<BoardId>,
+) -> Result<Option<WaitRow>> {
+    let mut query = super::Query::new(&format!(
+        "SELECT {SELECT_COLS} FROM @.item_waits WHERE item_id=$1 AND state<>'active'"
+    ));
+    query.params.push(Box::new(item_id.to_string()));
+    if let Some(agent) = filter.agent {
+        query.bind(" AND agent_id=?", agent.to_string());
+    }
+    if let Some(asker) = filter.asker {
+        query.bind(" AND asker_id=?", asker.to_string());
+    }
+    if let Some(board) = board {
+        query.bind(" AND board_id=?", board.to_string());
+    }
+    query.push(" ORDER BY ended_seq DESC,wait_id DESC LIMIT 1");
+    let rows = query.rows(c)?;
+    rows.first().map(read_row).transpose()
+}
+
+/// Inserts a new active row into `item_waits`.
+fn insert_active(c: &mut Conn<'_, '_>, row: &WaitRow, item_number: u64) -> Result<()> {
+    let wait_id = row.wait_id.to_string();
+    let item_id = row.item_id.to_string();
+    let board_id = row.board_id.to_string();
+    let agent_id = row.agent_id.to_string();
+    let asker_id = row.asker_id.map(|id| id.to_string());
+    let target_expired = i64::from(row.target_expired);
+    let data = encode(&row.data)?;
+    #[rustfmt::skip]
+    let params: crate::store::db::Params<'_> = &[
+        &wait_id, &item_id, &board_id, &agent_id, &asker_id,
+        &row.question.as_str(), &row.since.0, &target_expired, &data, &integer(item_number)?,
+    ];
+    c.exec(
+        "INSERT INTO @.item_waits(wait_id,item_id,board_id,agent_id,asker_id,state,question,\
+         since,ended_at,ended_seq,ended_by,ended_comment,target_expired,data,item_number) \
+         VALUES($1,$2,$3,$4,$5,'active',$6,$7,NULL,NULL,NULL,NULL,$8,$9,$10)",
+        params,
+    )?;
+    Ok(())
+}
+
+/// Marks an existing wait row ended with a strictly increasing per-item `ended_seq`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "maps directly to item_waits columns"
+)]
+pub(super) fn mark_ended(
+    c: &mut Conn<'_, '_>,
+    row: &WaitRow,
+    state: &str,
+    ended_at: Timestamp,
+    ended_by: Option<AgentId>,
+    ended_comment: Option<CommentId>,
+    clear_kind: WaitClearKind,
+    clear_reason: Option<String>,
+) -> Result<()> {
+    let mut data = row.data.clone();
+    data.clear_kind = Some(clear_kind);
+    data.clear_reason = clear_reason;
+    let wait_id = row.wait_id.to_string();
+    let item_id = row.item_id.to_string();
+    let ended_by = ended_by.map(|id| id.to_string());
+    let ended_comment = ended_comment.map(|id| id.to_string());
+    let encoded = encode(&data)?;
+    #[rustfmt::skip]
+    let params: crate::store::db::Params<'_> = &[
+        &wait_id, &state, &ended_at.0, &ended_by, &ended_comment, &encoded, &item_id,
+    ];
+    c.exec(
+        "UPDATE @.item_waits SET state=$2,ended_at=$3,\
+         ended_seq=COALESCE((SELECT MAX(ended_seq) FROM @.item_waits WHERE item_id=$7 AND state<>'active'),0)+1,\
+         ended_by=$4,ended_comment=$5,data=$6 WHERE wait_id=$1",
+        params,
+    )?;
+    Ok(())
+}
+
+/// Restores an ended `item_waits` row back to `active` with the same `wait_id`.
+fn reactivate_row(
+    c: &mut Conn<'_, '_>,
+    row: &WaitRow,
+    card: &ItemCard,
+    agent: AgentRef,
+    since: Timestamp,
+) -> Result<()> {
+    let mut data = row.data.clone();
+    data.agent = agent;
+    data.clear_kind = None;
+    data.clear_reason = None;
+    let wait_id = row.wait_id.to_string();
+    let board_id = card.board_id.to_string();
+    let encoded = encode(&data)?;
+    c.exec(
+        "UPDATE @.item_waits SET state='active',board_id=$2,since=$3,ended_at=NULL,\
+         ended_seq=NULL,ended_by=NULL,ended_comment=NULL,target_expired=0,data=$4,item_number=$5 \
+         WHERE wait_id=$1",
+        &[
+            &wait_id,
+            &board_id,
+            &since.0,
+            &encoded,
+            &integer(card.number)?,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Syncs `item.card` (single-wait fields + `waits`) and `item.active_waits`
+/// from `item_waits`.
+pub(super) fn sync_projection(c: &mut Conn<'_, '_>, item: &mut ItemDetail) -> Result<()> {
+    let active = active_for_item(c, item.card.id)?;
+    item.card.waits = active.iter().map(WaitRow::to_card_entry).collect();
+    if let Some(oldest) = active.first() {
+        item.card.waiting_on = Some(oldest.data.agent.clone());
+        item.card.waiting_by.clone_from(&oldest.data.asker);
+        item.card.waiting_question = Some(oldest.question.clone());
+        item.card
+            .waiting_questions
+            .clone_from(&oldest.data.questions);
+        item.card.wait_id = Some(oldest.wait_id);
+        item.card.waiting_since = Some(oldest.since);
+    } else {
+        item.card.waiting_on = None;
+        item.card.waiting_by = None;
+        item.card.waiting_question = None;
+        item.card.waiting_questions = None;
+        item.card.wait_id = None;
+        item.card.waiting_since = None;
+    }
+    item.active_waits = active.iter().map(WaitRow::to_view).collect();
+    Ok(())
 }
 
 /// Writes the wait columns of an item row from its card.
@@ -76,18 +397,6 @@ fn wait_event(card: &ItemCard, change: ItemChange) -> EventBody {
         changes: Some(vec![change]),
         dependency_recount_boards: Vec::new(),
     }
-}
-
-const fn change(
-    from: Option<WaitingSnapshot>,
-    to: Option<WaitingSnapshot>,
-    clear_kind: Option<WaitClearKind>,
-) -> ItemChange {
-    #[rustfmt::skip]
-    return ItemChange::WaitingOn {
-        from, to, comment: None, answers: None, reactivated: false, target_expired: false,
-        clear_kind, forced: false, reason: None,
-    };
 }
 
 fn refused_text(text: &str) -> bool {
@@ -195,13 +504,15 @@ fn gone() -> StoreError {
     StoreError::Conflict(ConflictReason::WaitCleared)
 }
 
-/// The newest wait change in the newest `WAIT_LOOKUP_EVENTS` events of an
-/// item, when it ends a wait that has an id: two statements on the
-/// `events` item index.
-/// A hosted `member` reads it only when it holds each board that the
-/// event names.
+/// Searches the newest `WAIT_LOOKUP_EVENTS` events for a wait with no table row.
 fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<Option<EndedWait>> {
     let id = item.to_string();
+    if c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.item_waits WHERE item_id=$1)",
+        &[&id],
+    )? {
+        return Ok(None);
+    }
     let bound: Option<i64> = c
         .opt(
             "SELECT seq FROM @.events WHERE item_id=$1 ORDER BY seq DESC LIMIT 1 OFFSET $2",
@@ -227,198 +538,415 @@ fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<
     Ok(EndedWait::from_event(&found))
 }
 
-/// The latest wait of an item.
+/// Active and ended waits of an item, optionally filtered by `filter`.
 pub(in crate::store) fn wait_read(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    (id, member): (ItemId, Option<AgentId>),
+    (id, filter, member): (ItemId, WaitFilter, Option<AgentId>),
 ) -> Result<WaitRead> {
     let card = c.data::<ItemDetail>("items", id, "item")?.card;
-    let wait = if card.waiting_on.is_some() {
-        card.wait_id
-            .zip(snapshot(&card))
-            .map(|(wait_id, active)| WaitView {
-                state: WaitState::Active,
-                wait_id,
-                agent: active.agent,
-                asker: active.asker.map(|asker| *asker),
-                question: active.question,
-                questions: active.questions.map(Vec::from),
-                since: card.waiting_since,
-                ended_at: None,
-                comment: None,
-                clear_kind: None,
-                reason: None,
-                target_expired: false,
-            })
+    let hosted_board = member.map(|_| card.board_id);
+    let matches_filter = |view: &WaitView| {
+        filter.agent.is_none_or(|a| view.agent.id == a)
+            && filter
+                .asker
+                .is_none_or(|k| view.asker.as_ref().is_some_and(|a| a.id == k))
+    };
+    let fallback = |conn: &mut Conn<'_, '_>| -> Result<Option<WaitView>> {
+        Ok(ended(conn, id, member)?
+            .filter(|ended| hosted_board.is_none_or(|board| ended.origin == Some(board)))
+            .filter(|ended| filter.wait.is_none_or(|wait| wait == ended.wait_id))
+            .map(EndedWait::into_view)
+            .filter(matches_filter))
+    };
+    let (wait, waits) = if let Some(wait_id) = filter.wait {
+        if let Some(row) = get_by_id(c, id, wait_id)? {
+            let visible = row.is_active() || hosted_board.is_none_or(|board| board == row.board_id);
+            let view = visible.then(|| row.to_view()).filter(matches_filter);
+            let active = view
+                .as_ref()
+                .filter(|v| v.state == WaitState::Active)
+                .cloned()
+                .into_iter()
+                .collect();
+            (view, active)
+        } else {
+            (fallback(c)?, Vec::new())
+        }
     } else {
-        ended(c, id, member)?.map(EndedWait::into_view)
+        let active: Vec<WaitView> = active_for_item(c, id)?
+            .iter()
+            .map(WaitRow::to_view)
+            .filter(matches_filter)
+            .collect();
+        if !active.is_empty() {
+            (Some(active[0].clone()), active)
+        } else if let Some(row) = latest_ended(c, id, filter, hosted_board)? {
+            (Some(row.to_view()), Vec::new())
+        } else {
+            (fallback(c)?, Vec::new())
+        }
     };
     Ok(WaitRead {
         wait,
-        waits: Vec::new(),
+        waits,
         cursor: head(c, store)?,
     })
 }
 
-/// Sets or replaces the wait of an item. The waited-on agent joins the
-/// board (in hosted mode with a board admin's grant).
+#[derive(Clone, Copy)]
+pub(in crate::store) enum WaitMode {
+    Single,
+    Multiple,
+}
+
+fn check_wait_slot(blocking: Option<&WaitRow>) -> Result<()> {
+    if let Some(wait) = blocking {
+        return Err(StoreError::Conflict(ConflictReason::WaitExists {
+            wait_id: wait.wait_id,
+            agent: Box::new(wait.data.agent.clone()),
+            asker: wait.data.asker.clone().map(Box::new),
+        }));
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn set_waiting(
     m: &mut Mutation<'_, '_>,
-    (id, waiting, pre): (ItemId, SetWaiting, Precondition),
+    (id, waiting, mode, replace_wait, pre): (
+        ItemId,
+        SetWaiting,
+        WaitMode,
+        Option<WaitId>,
+        Precondition,
+    ),
 ) -> Result<ItemCard> {
     let waiting = waiting.validate()?;
     let mut t = item(m, id, false)?;
-    if waiting.questions.is_some() && t.card.kind != ItemKind::Task {
-        return Err(invalid("structured questions are only supported on tasks"));
-    }
     if let Some(questions) = waiting.questions.as_deref() {
         check_contexts(&mut m.c, t.card.board_id, questions)?;
     }
-    precondition(&t.card, pre)?;
     if m.ctx.actor.id() == Some(waiting.agent) {
         return Err(invalid("cannot wait on yourself"));
     }
+    let asker_id = m.ctx.actor.id();
+    let existing = match mode {
+        WaitMode::Multiple => {
+            let current = active_for_key(&mut m.c, id, waiting.agent)?;
+            check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
+            current
+        }
+        WaitMode::Single => {
+            let mut rows = active_for_item(&mut m.c, id)?;
+            check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
+            if rows.len() > 1 {
+                return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(rows.len()).map_err(invalid)?,
+                }));
+            }
+            rows.pop()
+        }
+    };
+    if let Some(expected_wid) = replace_wait
+        && existing
+            .as_ref()
+            .is_none_or(|row| row.wait_id != expected_wid)
+    {
+        return Err(gone());
+    }
+    if existing.is_none() {
+        let active_count = active_for_item(&mut m.c, id)?.len();
+        if active_count >= board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM {
+            return Err(StoreError::Conflict(ConflictReason::TooManyWaits {
+                limit: u64::try_from(board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM)
+                    .map_err(invalid)?,
+            }));
+        }
+    }
+    precondition(&t.card, pre)?;
     let agent = active(m, waiting.agent)?;
     join(m, t.card.board_id, agent.id, true)?;
-    let from = snapshot(&t.card);
-    let card = &mut t.card;
-    card.waiting_on = Some(agent);
-    card.waiting_by = m.ctx.actor.as_agent().cloned();
-    card.waiting_question = Some(waiting.question.into_string());
-    // Each wait has its own id: the events that end it name it.
-    card.wait_id = Some(WaitId::new());
-    card.waiting_questions = waiting.questions;
-    card.waiting_since = Some(m.ctx.now);
+    let from = if let Some(old) = &existing {
+        mark_ended(
+            &mut m.c,
+            old,
+            "replaced",
+            m.ctx.now,
+            asker_id,
+            None,
+            WaitClearKind::Replaced,
+            None,
+        )?;
+        Some(old.to_snapshot())
+    } else {
+        None
+    };
+    let new_row = WaitRow {
+        wait_id: WaitId::new(),
+        item_id: id,
+        board_id: t.card.board_id,
+        agent_id: agent.id,
+        asker_id,
+        state: "active".to_owned(),
+        question: waiting.question.into_string(),
+        since: m.ctx.now,
+        ended_at: None,
+        ended_by: None,
+        ended_comment: None,
+        target_expired: false,
+        data: StoredWaitData {
+            agent,
+            asker: m.ctx.actor.as_agent().cloned(),
+            questions: waiting.questions,
+            clear_kind: None,
+            clear_reason: None,
+        },
+    };
+    insert_active(&mut m.c, &new_row, t.card.number)?;
+    let to = Some(new_row.to_snapshot());
+    sync_projection(&mut m.c, &mut t)?;
     save(m, &mut t)?;
-    let kind = from.as_ref().map(|_| WaitClearKind::Replaced);
-    let change = change(from, snapshot(&t.card), kind);
+    #[rustfmt::skip]
+    let change = ItemChange::WaitingOn {
+        clear_kind: from.as_ref().map(|_| WaitClearKind::Replaced),
+        from, to, comment: None, answers: None, reactivated: false, target_expired: false,
+        forced: false, reason: None,
+    };
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
 
-/// Clears the wait of an item. With `expected`, only that wait: the wait
-/// check comes before the item preconditions.
+/// Clears one targeted active wait of an item.
 pub(in crate::store) fn clear_waiting(
     m: &mut Mutation<'_, '_>,
-    (id, expected, pre): (ItemId, Option<WaitId>, Precondition),
+    (id, clear, pre): (ItemId, ClearWaiting, Precondition),
 ) -> Result<ItemCard> {
+    let reason =
+        board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(invalid)?;
     let mut t = item(m, id, true)?;
-    if expected.is_some_and(|w| t.card.waiting_on.is_none() || t.card.wait_id != Some(w)) {
-        return Err(gone());
-    }
-    let Some(from) = snapshot(&t.card) else {
+    let active_rows = active_for_item(&mut m.c, id)?;
+
+    let mut selected = active_rows.into_iter().filter(|row| {
+        clear.wait.is_none_or(|wait| row.wait_id == wait)
+            && clear.agent.is_none_or(|agent| row.agent_id == agent)
+            && clear.asker.is_none_or(|asker| row.asker_id == Some(asker))
+    });
+    let Some(target) = selected.next() else {
+        if clear.wait.is_some() {
+            return Err(gone());
+        }
         precondition(&t.card, pre)?;
         return Ok(t.card);
     };
-    let kind = board_store::wait_clear_kind(
+    let count = selected.count() + 1;
+    if count > 1 {
+        return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            count: u64::try_from(count).map_err(invalid)?,
+        }));
+    }
+    let actor_id = m.ctx.actor.id();
+    let clear_kind = board_store::wait_clear_kind(
         &m.ctx.actor,
-        from.wait_id,
-        &from.agent,
-        from.asker.as_deref(),
-        false,
+        Some(target.wait_id),
+        &target.data.agent,
+        target.data.asker.as_ref(),
+        clear.force,
     )?;
     precondition(&t.card, pre)?;
-    clear(&mut t.card);
-    save(m, &mut t)?;
-    emit(
-        m,
-        t.card.board_id,
-        id,
-        wait_event(&t.card, change(Some(from), None, Some(kind))),
+    let forced = clear_kind == WaitClearKind::Forced;
+    let stored_reason = reason.filter(|_| forced);
+    let from = Some(target.to_snapshot());
+    mark_ended(
+        &mut m.c,
+        &target,
+        clear_kind.as_str(),
+        m.ctx.now,
+        actor_id,
+        None,
+        clear_kind,
+        stored_reason.clone(),
     )?;
+    sync_projection(&mut m.c, &mut t)?;
+    save(m, &mut t)?;
+    #[rustfmt::skip]
+    let change = ItemChange::WaitingOn {
+        from, to: None, comment: None, answers: None, reactivated: false, target_expired: false,
+        clear_kind: Some(clear_kind), forced, reason: stored_reason,
+    };
+    emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
 
-/// Brings the latest cleared wait of an item back with its id.
+/// Brings a cleared or withdrawn wait of an item back with its `wait_id`.
 pub(in crate::store) fn reactivate_wait(
     m: &mut Mutation<'_, '_>,
-    (id, expected, pre): (ItemId, Option<WaitId>, Precondition),
+    (id, expected, mode, pre): (ItemId, Option<WaitId>, WaitMode, Precondition),
 ) -> Result<ItemCard> {
     let mut t = item(m, id, true)?;
     if t.card.duplicate_of.is_some() {
         return Err(gone());
     }
-    if t.card.waiting_on.is_some() {
-        if expected.is_some_and(|w| t.card.wait_id != Some(w)) {
-            return Err(gone());
+    let member_id = hosted(m);
+    let hosted_board = member_id.map(|_| t.card.board_id);
+    let active_rows = active_for_item(&mut m.c, id)?;
+
+    let (stored_row, fallback_ended) = if let Some(wid) = expected {
+        match get_by_id(&mut m.c, id, wid)? {
+            Some(row) if row.is_active() => {
+                let snap = row.to_snapshot();
+                if refused(m, Some(&snap), &t.card)? {
+                    return Err(invalid(REFUSED));
+                }
+                precondition(&t.card, pre)?;
+                return Ok(t.card);
+            }
+            Some(row) if hosted_board.is_none_or(|b| row.board_id == b) => (Some(row), None),
+            Some(_) => return Err(gone()),
+            None => match ended(&mut m.c, id, member_id)? {
+                Some(e) if e.wait_id == wid && hosted_board.is_none_or(|b| e.origin == Some(b)) => {
+                    (None, Some(e))
+                }
+                _ => return Err(gone()),
+            },
         }
-        let active = snapshot(&t.card);
-        if refused(m, active.as_ref(), &t.card)? {
-            return Err(invalid(REFUSED));
+    } else {
+        if !active_rows.is_empty() {
+            if active_rows.len() == 1 {
+                let snap = active_rows[0].to_snapshot();
+                if refused(m, Some(&snap), &t.card)? {
+                    return Err(invalid(REFUSED));
+                }
+                precondition(&t.card, pre)?;
+                return Ok(t.card);
+            }
+            return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                count: u64::try_from(active_rows.len()).map_err(invalid)?,
+            }));
         }
-        precondition(&t.card, pre)?;
-        return Ok(t.card);
-    }
-    let member = hosted(m);
-    // A hosted caller does not bring back a wait that ended on another board.
-    let ended = ended(&mut m.c, id, member)?.ok_or_else(gone)?;
-    let elsewhere = member.is_some() && ended.origin != Some(t.card.board_id);
-    let asker = ended.snapshot.asker.as_deref().map(|agent| agent.id);
-    if !ended.kind.allows_reactivation(&m.ctx.actor, asker)
-        || elsewhere
-        || expected.is_some_and(|w| w != ended.wait_id)
-    {
+        match latest_ended(&mut m.c, id, WaitFilter::default(), hosted_board)? {
+            Some(row) => (Some(row), None),
+            None => match ended(&mut m.c, id, member_id)? {
+                Some(e) if hosted_board.is_none_or(|b| e.origin == Some(b)) => (None, Some(e)),
+                _ => return Err(gone()),
+            },
+        }
+    };
+
+    let (wait_id, snapshot, kind) = if let Some(row) = &stored_row {
+        (row.wait_id, row.to_snapshot(), row.effective_clear_kind())
+    } else if let Some(ended) = fallback_ended {
+        (ended.wait_id, ended.snapshot, Some(ended.kind))
+    } else {
+        return Err(gone());
+    };
+    let asker_id = snapshot.asker.as_deref().map(|a| a.id);
+    if !kind.is_some_and(|kind| kind.allows_reactivation(&m.ctx.actor, asker_id)) {
         return Err(gone());
     }
-    if refused(m, Some(&ended.snapshot), &t.card)? {
+    check_wait_slot(match mode {
+        WaitMode::Single => active_rows.first(),
+        WaitMode::Multiple => active_rows
+            .iter()
+            .find(|row| row.agent_id == snapshot.agent.id),
+    })?;
+    if active_rows.len() >= board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM {
+        return Err(StoreError::Conflict(ConflictReason::TooManyWaits {
+            limit: u64::try_from(board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM).map_err(invalid)?,
+        }));
+    }
+    if refused(m, Some(&snapshot), &t.card)? {
         return Err(invalid(REFUSED));
     }
-    if let Some(questions) = ended.snapshot.questions.as_deref() {
+    if let Some(questions) = snapshot.questions.as_deref() {
         check_contexts(&mut m.c, t.card.board_id, questions)?;
     }
     precondition(&t.card, pre)?;
-    let agent = active(m, ended.snapshot.agent.id)?;
+    let agent = active(m, snapshot.agent.id)?;
     join(m, t.card.board_id, agent.id, true)?;
-    let w = ended.snapshot;
-    let card = &mut t.card;
-    card.waiting_on = Some(agent);
-    card.waiting_by = w.asker.map(|a| *a);
-    card.waiting_question = Some(w.question);
-    card.waiting_questions = w.questions.map(Vec::from);
-    card.wait_id = Some(ended.wait_id);
-    card.waiting_since = Some(m.ctx.now);
+    let to_snap = WaitingSnapshot {
+        agent: agent.clone(),
+        question: snapshot.question.clone(),
+        wait_id: Some(wait_id),
+        questions: snapshot.questions.clone(),
+        asker: snapshot.asker.clone(),
+    };
+    if let Some(row) = &stored_row {
+        reactivate_row(&mut m.c, row, &t.card, agent, m.ctx.now)?;
+    } else {
+        let new_row = WaitRow {
+            wait_id,
+            item_id: id,
+            board_id: t.card.board_id,
+            agent_id: agent.id,
+            asker_id,
+            state: "active".to_owned(),
+            question: snapshot.question,
+            since: m.ctx.now,
+            ended_at: None,
+            ended_by: None,
+            ended_comment: None,
+            target_expired: false,
+            data: StoredWaitData {
+                agent,
+                asker: snapshot.asker.map(|a| *a),
+                questions: snapshot.questions.map(Vec::from),
+                clear_kind: None,
+                clear_reason: None,
+            },
+        };
+        insert_active(&mut m.c, &new_row, t.card.number)?;
+    }
+    sync_projection(&mut m.c, &mut t)?;
     save(m, &mut t)?;
     #[rustfmt::skip]
     let change = ItemChange::WaitingOn {
-        from: None, to: snapshot(&t.card), comment: None, answers: None, reactivated: true, target_expired: false,
-        clear_kind: None, forced: false, reason: None,
+        from: None, to: Some(to_snap), comment: None, answers: None, reactivated: true,
+        target_expired: false, clear_kind: None, forced: false, reason: None,
     };
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
 
-/// Stores one structured answer comment and ends its wait. A cleared wait
-/// that is not answered can be answered too.
+/// Stores one structured answer comment and ends its wait on a task or project.
 pub(in crate::store) fn answer_wait(
     m: &mut Mutation<'_, '_>,
     (id, answer, pre): (ItemId, AnswerWait, Precondition),
 ) -> Result<WaitAnswered> {
     let expected = answer
         .wait
-        .ok_or_else(|| invalid("wait is required: pass the wait_id from the task card"))?;
+        .ok_or_else(|| invalid("wait is required: pass the wait_id from the item card"))?;
     let t = item(m, id, false)?;
-    if t.card.kind != ItemKind::Task {
-        return Err(invalid("structured questions are only supported on tasks"));
-    }
-    let member = hosted(m);
+    let member_id = hosted(m);
+    let hosted_board = member_id.map(|_| t.card.board_id);
     let no_group = || invalid("this wait does not have a structured question group");
-    let (wait, wait_id) = match &t.card.waiting_on {
-        None => match ended(&mut m.c, id, member)? {
-            // A hosted caller does not answer a wait that ended on another board.
+
+    let (stored_row, fallback_snapshot) = match get_by_id(&mut m.c, id, expected)? {
+        Some(row) if row.is_active() => (Some(row), None),
+        Some(row)
+            if row.is_late_answerable()
+                && t.card.duplicate_of.is_none()
+                && hosted_board.is_none_or(|b| row.board_id == b) =>
+        {
+            (Some(row), None)
+        }
+        Some(_) => return Err(gone()),
+        None => match ended(&mut m.c, id, member_id)? {
             Some(e)
                 if e.wait_id == expected
                     && e.kind.allows_late_answer()
                     && t.card.duplicate_of.is_none()
-                    && (member.is_none() || e.origin == Some(t.card.board_id)) =>
+                    && hosted_board.is_none_or(|b| e.origin == Some(b)) =>
             {
-                (e.snapshot, e.wait_id)
+                (None, Some(e.snapshot))
             }
             _ => return Err(gone()),
         },
-        Some(_) if t.card.wait_id != Some(expected) => return Err(gone()),
-        Some(_) => (snapshot(&t.card).ok_or_else(gone)?, expected),
     };
+    let wait = stored_row
+        .as_ref()
+        .map(WaitRow::to_snapshot)
+        .or(fallback_snapshot)
+        .ok_or_else(gone)?;
     let questions = wait.questions.as_deref().ok_or_else(no_group)?.to_vec();
     let author = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     if wait.agent.id != author {
@@ -427,18 +955,19 @@ pub(in crate::store) fn answer_wait(
     if refused(m, Some(&wait), &t.card)? {
         return Err(invalid(REFUSED));
     }
-    // The wait check comes before the version check: a second submit
-    // reads `wait_cleared`.
     precondition(&t.card, pre)?;
     let resolved = board_core::resolve_wait_answers(&questions, answer.answers)?;
     let body = CommentBody::parse(&board_core::render_wait_answers(&questions, &resolved)?)?;
     let structured = StructuredWaitAnswers {
-        wait_id,
+        wait_id: expected,
         answers: resolved.clone(),
     };
     let ending = Ending {
+        row: stored_row,
         from: Some(wait),
         answers: Some(resolved.into_boxed_slice()),
+        state: "answered",
+        clear_kind: WaitClearKind::Answered,
     };
     let (added, item) = post(m, t, body, Some(structured), Some(ending))?;
     Ok(WaitAnswered {
@@ -449,63 +978,124 @@ pub(in crate::store) fn answer_wait(
 }
 
 /// Writes one `target_expired` event for each active wait on an expired
-/// agent, in the order the waits began: the cards, their versions and
-/// their waits do not change. One statement reads the item ids, and one
-/// the stored card of each wait. A wait whose card does not read or is not
-/// the card of its row (its item, board, asker, start and question), whose
-/// text a new wait refuses or whose marker cannot be written (in its own
-/// savepoint) is skipped. The result counts those three classes.
+/// agent in start order. The card must match the item, board, projected
+/// wait fields and selected wait ID and target. Each wait has a separate
+/// savepoint. Item versions and `updated_at` do not change.
+/// Returns skip counts `[refused, unreadable, emit_failed]`.
 pub(in crate::store) fn mark_expired_waits(
     m: &mut Mutation<'_, '_>,
     agent: board_core::AgentId,
 ) -> Result<[u64; 3]> {
-    let (mut skips, sql) = (
-        [0; 3],
-        "SELECT id FROM @.items WHERE waiting_on=$1 ORDER BY waiting_since,id",
-    );
-    for row in m.c.rows(sql, &[&agent.to_string()])? {
-        let row = m.c.row(
-            "SELECT i.card,b.slug,i.id,i.board_id,i.waiting_by,i.waiting_since,i.waiting_question \
-             FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
-            &[&col::<&str>(&row, 0)?],
-        )?;
-        let card = crate::store::db::decode::<ItemCard>(col(&row, 0)?).ok();
-        let indexed = (
-            col::<&str>(&row, 2)?,
-            col::<&str>(&row, 3)?,
-            col::<Option<&str>>(&row, 4)?,
-            col::<Option<i64>>(&row, 5)?,
-            col::<Option<&str>>(&row, 6)?,
-        );
-        let card = card.filter(|c| {
-            let asker = c.waiting_by.as_ref().map(|a| a.id.to_string());
-            (
-                c.id.to_string().as_str(),
-                c.board_id.to_string().as_str(),
-                asker.as_deref(),
-            ) == (indexed.0, indexed.1, indexed.2)
-                && (
-                    c.waiting_since.map(|at| at.0),
-                    c.waiting_question.as_deref(),
-                ) == (indexed.3, indexed.4)
-        });
-        let Some((wait, card)) =
-            card.and_then(|c| Some((snapshot(&c).filter(|w| w.agent.id == agent)?, c)))
+    let mut skips = [0; 3];
+    let rows = m.c.rows(
+        "SELECT wait_id,item_id FROM @.item_waits WHERE agent_id=$1 AND state='active' \
+         ORDER BY since,item_id,wait_id",
+        &[&agent.to_string()],
+    )?;
+    for row in rows {
+        let Ok(wait_id) = col::<&str>(&row, 0).and_then(|s| s.parse::<WaitId>().map_err(invalid))
         else {
             skips[1] += 1;
             continue;
         };
-        if refused_value(&card) || refused_text(col(&row, 1)?) || refused_text(m.ctx.actor.name()) {
+        let Ok(item_id) = col::<&str>(&row, 1).and_then(|s| s.parse::<ItemId>().map_err(invalid))
+        else {
+            skips[1] += 1;
+            continue;
+        };
+        let Some(wait_row) = get_by_id(&mut m.c, item_id, wait_id)
+            .ok()
+            .flatten()
+            .filter(|w| w.is_active() && w.agent_id == agent)
+        else {
+            skips[1] += 1;
+            continue;
+        };
+        let stored = m.c.row(
+            "SELECT i.card,i.data,i.board_id,i.waiting_on,i.waiting_by,i.waiting_question,\
+                    i.waiting_since,b.slug \
+             FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
+            &[&item_id.to_string()],
+        )?;
+        let Ok(mut card) = col::<&str>(&stored, 0).and_then(decode::<ItemCard>) else {
+            skips[1] += 1;
+            continue;
+        };
+        let board_col: &str = col(&stored, 2)?;
+        let on_col: Option<&str> = col(&stored, 3)?;
+        let by_col: Option<&str> = col(&stored, 4)?;
+        let q_col: Option<&str> = col(&stored, 5)?;
+        let since_col: Option<i64> = col(&stored, 6)?;
+        let slug: &str = col(&stored, 7)?;
+        let card_matches_single = card
+            .waiting_on
+            .as_ref()
+            .map(|a| a.id.to_string())
+            .as_deref()
+            == on_col
+            && card
+                .waiting_by
+                .as_ref()
+                .map(|a| a.id.to_string())
+                .as_deref()
+                == by_col
+            && card.waiting_question.as_deref() == q_col
+            && card.waiting_since.map(|t| t.0) == since_col;
+        let wait_on_card = card
+            .waits
+            .iter()
+            .any(|w| w.wait_id == wait_id && w.agent.id == agent);
+        if card.id != item_id
+            || card.board_id != wait_row.board_id
+            || card.board_id.to_string() != board_col
+            || !card_matches_single
+            || !wait_on_card
+        {
+            skips[1] += 1;
+            continue;
+        }
+        let snapshot = wait_row.to_snapshot();
+        if refused_value(&snapshot)
+            || refused_value(&card)
+            || refused_text(slug)
+            || refused_text(m.ctx.actor.name())
+        {
             skips[0] += 1;
             continue;
         }
+        for entry in &mut card.waits {
+            if entry.wait_id == wait_id {
+                entry.target_expired = true;
+            }
+        }
+        let Ok(encoded_card) = encode(&card) else {
+            skips[2] += 1;
+            continue;
+        };
+        let Ok(mut detail) = decode::<ItemDetail>(col(&stored, 1)?) else {
+            skips[1] += 1;
+            continue;
+        };
+        detail.card.waits.clone_from(&card.waits);
+        let encoded_detail = encode(&detail)?;
         #[rustfmt::skip]
         let change = ItemChange::WaitingOn {
-            from: Some(wait.clone()), to: Some(wait), comment: None, answers: None, reactivated: false,
-            target_expired: true, clear_kind: None, forced: false, reason: None,
+            from: Some(snapshot.clone()), to: Some(snapshot), comment: None, answers: None,
+            reactivated: false, target_expired: true, clear_kind: None, forced: false, reason: None,
         };
         m.c.exec("SAVEPOINT expiry_marker", &[])?;
-        if emit(m, card.board_id, card.id, wait_event(&card, change)).is_err() {
+        let marked = (|| -> Result<()> {
+            m.c.exec(
+                "UPDATE @.item_waits SET target_expired=1 WHERE wait_id=$1 AND state='active'",
+                &[&wait_id.to_string()],
+            )?;
+            m.c.exec(
+                "UPDATE @.items SET card=$1,data=$2 WHERE id=$3",
+                &[&encoded_card, &encoded_detail, &item_id.to_string()],
+            )?;
+            emit(m, card.board_id, card.id, wait_event(&card, change))
+        })();
+        if marked.is_err() {
             skips[2] += 1;
             m.c.exec("ROLLBACK TO SAVEPOINT expiry_marker", &[])?;
         }

@@ -3,12 +3,87 @@
 use std::fmt;
 
 use board_core::StoreId;
-use postgres::{Client, IsolationLevel, Row, Transaction, error::SqlState, types::ToSql};
+use bytes::BytesMut;
+use postgres::{
+    Client, IsolationLevel, Row, Transaction,
+    error::SqlState,
+    types::{Format, IsNull, ToSql, Type},
+};
 
 use crate::migrate::{
     CURRENT_VERSION, MigrateError, SCHEMA_FACTS, check_server_settings, lock_runtime_tables,
     read_version, set_verifier_settings, valid_schema_name, verify_schema,
 };
+
+/// A bind value whose `Debug` shows no value.
+pub(crate) struct Hidden<'p>(pub(crate) &'p (dyn ToSql + Sync));
+
+impl std::fmt::Debug for Hidden<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<hidden>")
+    }
+}
+
+impl ToSql for Hidden<'_> {
+    fn to_sql(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn accepts(_: &Type) -> bool {
+        true
+    }
+    fn to_sql_checked(&self, ty: &Type, out: &mut BytesMut) -> ToSqlResult {
+        self.0.to_sql_checked(ty, out)
+    }
+    fn encode_format(&self, ty: &Type) -> Format {
+        self.0.encode_format(ty)
+    }
+}
+
+type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
+
+pub(crate) const LOG_SETTINGS: &str = "SELECT name, setting, source FROM pg_catalog.pg_settings \
+    WHERE name IN ('log_parameter_max_length', 'log_parameter_max_length_on_error', \
+    'debug_print_plan', 'auto_explain.log_min_duration', 'auto_explain.log_parameter_max_length')";
+
+pub(crate) fn logging_is_safe(rows: &[Row]) -> Result<bool, postgres::Error> {
+    let settings = rows
+        .iter()
+        .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+        .collect::<Result<Vec<_>, postgres::Error>>()?;
+    Ok(logs_no_bind_values(&settings))
+}
+
+/// Whether the server cannot log bind values or plans with them: the
+/// parameter limits are 0, plan printing is off, and a loaded `auto_explain`
+/// logs no plan. Each of these, except the session's own `_on_error` limit,
+/// is pinned for the role, database or session, not in a configuration file
+/// that a reload can change.
+pub(crate) fn logs_no_bind_values(settings: &[(String, String, String)]) -> bool {
+    let pinned = |source: &str| {
+        matches!(
+            source,
+            "user" | "database" | "database user" | "session" | "client" | "command line"
+        )
+    };
+    let has = |wanted: &str| settings.iter().any(|(name, ..)| name == wanted);
+    let explain = settings
+        .iter()
+        .any(|(name, ..)| name.starts_with("auto_explain."));
+    has("log_parameter_max_length")
+        && has("log_parameter_max_length_on_error")
+        && has("debug_print_plan")
+        && (!explain || has("auto_explain.log_min_duration"))
+        && settings
+            .iter()
+            .all(|(name, setting, source)| match name.as_str() {
+                "log_parameter_max_length_on_error" => setting == "0",
+                "log_parameter_max_length" => setting == "0" && pinned(source),
+                "debug_print_plan" => setting == "off" && pinned(source),
+                "auto_explain.log_min_duration" => setting == "-1" && pinned(source),
+                // With no plan logged, `auto_explain`'s own parameter limit is moot.
+                _ => true,
+            })
+}
 
 /// Why a runtime session could not read a current workspace's identity.
 ///

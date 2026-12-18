@@ -941,6 +941,22 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
         let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(busy, Err(StoreError::QueryBusy(_)));
+        let recipient = board_core::AgentId::new();
+        let query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            waiting_on: Some(recipient),
+            title: Some(board_core::TitleQuery::parse("ready")?),
+            ..board_store::ItemSearch::default()
+        });
+        let local = store.find_items(query.clone(), PageRequest::first()).await;
+        let hosted = store
+            .find_items_for_member(query, PageRequest::first(), recipient)
+            .await;
+        store.head().await?;
+        assert!(
+            matches!(local, Err(StoreError::QueryBusy(_)))
+                && matches!(hosted, Err(StoreError::QueryBusy(_))),
+            "both recipient searches must take a query permit"
+        );
         Ok(())
     })?;
     // A poll whose worker cannot start before its deadline (the one blocking
