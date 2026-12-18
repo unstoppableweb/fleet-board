@@ -4,7 +4,7 @@ import { redactText } from "../../safeLinks";
 import { ChevronRightIcon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import type { AttachmentsEnv } from "../Attachments";
-import { attachmentGroups, attachmentIndex } from "../attachmentTree";
+import { attachmentGroups, attachmentIndex, attachmentSearchLimit } from "../attachmentTree";
 import { attachmentName } from "../attachmentName";
 import "../../styles/attachment-tree.css";
 
@@ -51,13 +51,14 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     }, true);
   }
 
+  const limit = () => attachmentSearchLimit(files().length);
   const searching = createMemo(() => {
     track();
     return query() && !controller.store.attachments.complete && controller.attachmentsFailed === null && !controller.reloading;
   });
   createEffect(() => {
     track();
-    if (searching() && controller.store.attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments();
+    if (searching() && !limit() && controller.store.attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments();
   });
   const empty = () => {
     track();
@@ -156,7 +157,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   return (
     <>
       <SearchField label="Search attachments" placeholder="Search attachments" ref={bind} value={query()} onInput={search} onEnter={() => nodes[0]?.focus()} />
-      <div role="status" class="muted">{searching() ? "Searching…" : empty() ? "No matching attachments" : ""}</div>
+      <div role="status" class="muted">{searching() ? limit() || "Searching…" : empty() ? "No matching attachments" : ""}</div>
       <ul ref={tree} class="attachments attachment-tree" data-testid="attachments" role="tree" aria-label="Attachments"
         onKeyDown={keys} onFocusIn={event => {
           if (event.target instanceof Element) activate(event.target.closest<HTMLElement>("[role=treeitem]") ?? undefined);

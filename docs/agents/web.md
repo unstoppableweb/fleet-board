@@ -1941,6 +1941,7 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   a file in the same preview as the flat list. Tab reaches file actions.
   Search matches part of the full redacted path without regard to case.
   The tree expands matching paths and reads one metadata page at a time.
+  At 1,000 loaded files, automatic paging stops. Use More attachments to continue.
   A failure keeps partial matches and offers Retry. Only a complete list
   can show `No matching attachments`. Clear returns to the manual expansion.
   After editors and overlays, Escape closes the preview before it clears

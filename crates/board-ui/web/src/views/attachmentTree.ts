@@ -1,6 +1,10 @@
 import { attachmentPath, type Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
 
+export function attachmentSearchLimit(count: number): string {
+  return count >= 1000 ? `Showing the first ${count} files; refine the search` : "";
+}
+
 export function attachmentIndex(files: readonly Attachment[], paths?: boolean) {
   return files.map(file => {
     const full = attachmentPath(file, paths);
