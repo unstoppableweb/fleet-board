@@ -353,24 +353,26 @@ impl AttachmentService {
         // idempotency key (stored with the result) and the declared content
         // type (stored when the bytes are text). Attachment contents are not
         // scanned (ARCHITECTURE §9).
-        let refused =
-            if board_core::holds_token(&request.name) || board_core::holds_token(stored.as_str()) {
-                Some("attachment.name")
-            } else if request
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|key| board_core::holds_token(key.as_str()))
-            {
-                Some("idempotency_key")
-            } else if request
-                .content_type
-                .as_deref()
-                .is_some_and(board_core::holds_token)
-            {
-                Some("content_type")
-            } else {
-                None
-            };
+        let refused = if board_core::holds_token(&request.name)
+            || board_core::holds_token(stored.as_str())
+            || board_core::holds_token(stored.file_name())
+        {
+            Some("attachment.name")
+        } else if request
+            .idempotency_key
+            .as_ref()
+            .is_some_and(|key| board_core::holds_token(key.as_str()))
+        {
+            Some("idempotency_key")
+        } else if request
+            .content_type
+            .as_deref()
+            .is_some_and(board_core::holds_token)
+        {
+            Some("content_type")
+        } else {
+            None
+        };
         if let Some(field) = refused {
             return Err(crate::board::token_refused("attachment.add", field));
         }
@@ -480,7 +482,7 @@ impl AttachmentService {
         let ctx = WriteCtx {
             actor: actor.clone(),
             now,
-            idempotency: idempotency.clone(),
+            idempotency,
             surface,
             client_session: sanitized_session,
         };
@@ -488,19 +490,31 @@ impl AttachmentService {
             .acquire_owned()
             .await
             .map_err(|_| ApiError::internal("attachment admission gate closed"))?;
-        if let Some(identity) = &idempotency {
-            let stored = if board_store::write_scope::agent().is_some() {
-                self.store.lookup_scoped_idempotency(&ctx).await
-            } else {
-                self.store
-                    .lookup_idempotency(
-                        uploader,
-                        &identity.key,
-                        &identity.method,
-                        &identity.fingerprint,
-                        now,
-                    )
-                    .await
+        if let Some(identity) = &ctx.idempotency {
+            let stored = match self.lookup_upload(uploader, &ctx).await {
+                Err(
+                    error @ board_store::StoreError::Conflict(ConflictReason::IdempotencyKeyReused),
+                ) => {
+                    let legacy = WriteCtx {
+                        idempotency: Some(Idempotency {
+                            fingerprint: board_store::legacy_attachment_add_fingerprint(
+                                item,
+                                request.comment,
+                                &request.name,
+                                declared_type.as_ref(),
+                                &sha256,
+                                staged.size(),
+                            ),
+                            ..identity.clone()
+                        }),
+                        ..ctx.clone()
+                    };
+                    match self.lookup_upload(uploader, &legacy).await {
+                        Ok(None) => Err(error),
+                        result => result,
+                    }
+                }
+                result => result,
             };
             match stored {
                 Ok(Some(stored)) => {
@@ -1220,6 +1234,29 @@ impl AttachmentService {
             }));
         }
         Ok(())
+    }
+
+    async fn lookup_upload(
+        &self,
+        uploader: AgentId,
+        ctx: &WriteCtx,
+    ) -> Result<Option<StoredResult>, board_store::StoreError> {
+        let Some(identity) = &ctx.idempotency else {
+            return Ok(None);
+        };
+        if board_store::write_scope::agent().is_some() {
+            self.store.lookup_scoped_idempotency(ctx).await
+        } else {
+            self.store
+                .lookup_idempotency(
+                    uploader,
+                    &identity.key,
+                    &identity.method,
+                    &identity.fingerprint,
+                    ctx.now,
+                )
+                .await
+        }
     }
 
     /// Whether the ledger holds a live `attachment.add` row under this agent's key.

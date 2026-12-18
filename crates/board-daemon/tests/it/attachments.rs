@@ -871,6 +871,119 @@ async fn a_pin_lists_the_detached_directory() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_replays_a_flat_v1_result_across_the_upgrade() -> TestResult {
+    use sha2::{Digest as _, Sha256};
+
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let request = |name: &str| UploadRequest {
+        name: name.to_owned(),
+        content_type: None,
+        idempotency_key: Some(key.clone()),
+        ..upload_request(item, 1)
+    };
+    let flat = "docsreport.txt";
+    let folder = "docs/report.txt";
+    let first = service
+        .upload(request(flat), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    let collision = service
+        .upload(request(folder), &actor, None, &mut Cursor::new(b"x"))
+        .await;
+    assert!(
+        matches!(collision, Err(ApiError { code: ErrorCode::Conflict, details: Some(ref details), .. }) if details["reason"] == "idempotency_key_reused"),
+        "a new flat upload must not replay as a folder"
+    );
+
+    let mut digest = Sha256::new();
+    digest.update(b"board.attachment.add.v1\0");
+    for field in [
+        item.to_string().as_str(),
+        "",
+        flat,
+        first.attachment.sha256.as_str(),
+    ] {
+        digest.update(u64::try_from(field.len())?.to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.update([0]);
+    digest.update(1_u64.to_be_bytes());
+    let old = board_core::Fingerprint::from_bytes(digest.finalize().into());
+    rewrite_delete_ledger(
+        &home,
+        "UPDATE idempotency SET fingerprint=? WHERE key='upgrade-upload'".into(),
+        Some(old.to_string()),
+    )
+    .await?;
+    let uploader = actor.id().ok_or("upload actor")?;
+    let legacy = || {
+        board
+            .store()
+            .lookup_idempotency(uploader, &key, "attachment.add", &old, Timestamp::now())
+    };
+    assert_eq!(
+        legacy().await?.ok_or("v1 fixture missing")?.cursor,
+        first.cursor
+    );
+    let retry = service
+        .upload(request(folder), &actor, None, &mut Cursor::new(b"x"))
+        .await;
+    assert!(
+        retry.is_ok(),
+        "v1 folder retry must replay the saved flat upload: {:?}",
+        retry
+            .as_ref()
+            .err()
+            .and_then(|error| error.details.as_ref())
+            .and_then(|details| details["reason"].as_str())
+    );
+    let replay = retry?;
+    assert!(replay.replayed);
+    assert_eq!(replay.cursor, first.cursor);
+    assert_eq!(replay.attachment, first.attachment);
+    assert_eq!(replay.attachment.name.as_str(), flat);
+    assert!(
+        serde_json::to_value(&replay.attachment)?
+            .get("path")
+            .is_none()
+    );
+    let changed = service
+        .upload(request(folder), &actor, None, &mut Cursor::new(b"y"))
+        .await;
+    assert!(
+        matches!(changed, Err(ApiError { code: ErrorCode::Conflict, details: Some(ref details), .. }) if details["reason"] == "idempotency_key_reused")
+    );
+    assert_eq!(board.store().head().await?, first.cursor);
+    rewrite_delete_ledger(
+        &home,
+        "UPDATE idempotency SET created_at=0 WHERE key='upgrade-upload'".into(),
+        None,
+    )
+    .await?;
+    assert!(legacy().await?.is_none());
+    match service
+        .upload(request(folder), &actor, None, &mut Cursor::new(b"x"))
+        .await
+    {
+        Ok(fresh) => {
+            assert!(!fresh.replayed);
+            assert_ne!(fresh.attachment.id, first.attachment.id);
+        }
+        Err(error) => {
+            assert_eq!(error.code, ErrorCode::Conflict);
+            assert_eq!(
+                error.details.ok_or("missing conflict reason")?["reason"],
+                "idempotency_key_reused"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// A keyed retry of an upload that committed replays even when admission
 /// would now refuse it: here the original filled the board's quota, so a
 /// fresh upload is refused, but the retry is answered from the idempotency

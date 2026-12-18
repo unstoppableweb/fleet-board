@@ -145,6 +145,45 @@ pub fn attachment_add_fingerprint(
     sha256: &Sha256Hex,
     size: u64,
 ) -> Fingerprint {
+    attachment_fingerprint(
+        b"board.attachment.add.v2\0",
+        item,
+        comment,
+        name,
+        declared_type,
+        sha256,
+        size,
+    )
+}
+
+pub fn legacy_attachment_add_fingerprint(
+    item: ItemId,
+    comment: Option<CommentId>,
+    raw_name: &str,
+    declared_type: Option<&ContentType>,
+    sha256: &Sha256Hex,
+    size: u64,
+) -> Fingerprint {
+    attachment_fingerprint(
+        b"board.attachment.add.v1\0",
+        item,
+        comment,
+        &AttachmentName::legacy_upload_name(raw_name),
+        declared_type,
+        sha256,
+        size,
+    )
+}
+
+fn attachment_fingerprint(
+    domain: &[u8],
+    item: ItemId,
+    comment: Option<CommentId>,
+    name: &AttachmentName,
+    declared_type: Option<&ContentType>,
+    sha256: &Sha256Hex,
+    size: u64,
+) -> Fingerprint {
     let fields = [
         item.to_string(),
         comment.map_or_else(String::new, |id| id.to_string()),
@@ -152,7 +191,7 @@ pub fn attachment_add_fingerprint(
         sha256.as_str().to_owned(),
     ];
     let mut digest = Sha256::new();
-    digest.update(b"board.attachment.add.v1\0");
+    digest.update(domain);
     for field in fields {
         let bytes = field.as_bytes();
         digest.update(u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_be_bytes());

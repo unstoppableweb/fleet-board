@@ -61,8 +61,29 @@ impl AttachmentName {
             .map_or(self.as_str(), |(_, leaf)| leaf)
     }
 
+    #[must_use]
     pub fn download_name(&self) -> Self {
         Self::sanitize(self.file_name())
+    }
+
+    pub fn legacy_upload_name(raw: &str) -> Self {
+        let mut flat = String::new();
+        for part in raw.split(['/', '\\']) {
+            let segment: String = part
+                .chars()
+                .filter(|&ch| !ch.is_control() && !is_removed_name_character(ch))
+                .collect();
+            if !matches!(segment.trim(), "." | "..") {
+                flat.push_str(&segment);
+            }
+        }
+        let flat = flat.trim();
+        let name = flat[..flat.floor_char_boundary(MAX_NAME_BYTES)].trim_end();
+        if name.chars().all(|ch| ch == '.') {
+            Self("attachment".into())
+        } else {
+            Self(name.to_owned())
+        }
     }
 
     /// Consumes this value and returns its sanitised text.
