@@ -963,11 +963,21 @@ async fn assert_flat_upload_retry(case: &str, raw: &str, flat: &str) -> TestResu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
     let folder = "x".repeat(198);
-    let leaf = format!("bat_{}", "a".repeat(53));
+    let leaf = format!("note{}", "a".repeat(53));
     let raw = format!("{folder}/{leaf}");
     let flat = format!("{folder}{leaf}");
     assert_eq!((raw.len(), flat.len()), (256, 255));
     assert_flat_upload_retry("255-byte edge", &raw, &flat).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_checks_the_name_at_the_path_edge() -> TestResult {
+    let folder = "x".repeat(198);
+    let leaf = format!("bat_{}", "a".repeat(53));
+    let raw = format!("{folder}/{leaf}");
+    let flat = format!("{folder}{leaf}");
+    assert_eq!((raw.len(), flat.len()), (256, 255));
+    assert_upload_name_refused(&raw, Some(&flat)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -981,25 +991,74 @@ async fn keyed_upload_replays_across_a_segment_fold() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_attachment_token_is_refused_without_reading_the_body() -> TestResult {
+    assert_upload_name_refused(&format!("docs/bat_{}", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_folder_names() -> TestResult {
+    assert_upload_name_refused(&format!("item-bat_{}x/note", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_leaf_names() -> TestResult {
+    assert_upload_name_refused(&format!("docs/item-bat_{}9.txt", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_mixed_case_names() -> TestResult {
+    assert_upload_name_refused(&format!("BaT_{}Z", "aB27".repeat(13)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_percent_encoded_names() -> TestResult {
+    assert_upload_name_refused(&format!("bat%5F{}x", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_reference_encoded_names() -> TestResult {
+    assert_upload_name_refused(&format!("bat&#95;{}9", "a".repeat(52)), None).await
+}
+
+async fn assert_upload_name_refused(name: &str, flat: Option<&str>) -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let (_home, board, actor, item) = Box::pin(setup(local)).await?;
+    let (home, board, actor, item) = Box::pin(setup(local)).await?;
     let service = board.attachments().ok_or("attachments disabled")?;
-    let head = board.store().head().await?;
-    let request = UploadRequest {
-        name: format!("docs/bat_{}", "a".repeat(52)),
-        idempotency_key: Some(IdempotencyKey::parse("raw-name-control")?),
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let request = |name: &str| UploadRequest {
+        name: name.to_owned(),
+        content_type: None,
+        idempotency_key: Some(key.clone()),
         ..upload_request(item, 1)
     };
-    assert!(board_core::holds_token(&request.name));
+    if let Some(flat) = flat {
+        assert_eq!(
+            board_core::AttachmentName::legacy_upload_name(name).as_str(),
+            flat
+        );
+        let first = service
+            .upload(request("note.txt"), &actor, None, &mut Cursor::new(b"x"))
+            .await?;
+        seed_flat_upload_digest(&home, &first.attachment, flat).await?;
+    }
+    let head = board.store().head().await?;
     let mut body = Cursor::new(b"x");
-    let result = service.upload(request, &actor, None, &mut body).await;
-    assert!(matches!(result,
+    let result = service.upload(request(name), &actor, None, &mut body).await;
+    let replay = result.as_ref().is_ok_and(|reply| reply.replayed);
+    let refused = matches!(result,
         Err(ApiError { code: ErrorCode::InvalidRequest, details: Some(details), retryable: false, .. })
             if details["reason"] == "token_in_text" && details["field"] == "attachment.name"
-    ));
-    assert_eq!(body.position(), 0);
-    assert_eq!(board.store().head().await?, head);
+    );
+    assert_eq!(
+        (
+            refused,
+            replay,
+            body.position(),
+            board.store().head().await? == head
+        ),
+        (true, false, 0, true),
+        "upload name refusal must preserve the body and head"
+    );
     Ok(())
 }
 

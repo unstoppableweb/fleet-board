@@ -347,7 +347,7 @@ impl AttachmentService {
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
         let declared_type = parse_declared_type(request.content_type.as_deref())?;
-        let refused = if board_core::holds_token(&request.name) {
+        let refused = if board_core::secret::holds_attachment_token(&request.name) {
             Some("attachment.name")
         } else if request
             .idempotency_key

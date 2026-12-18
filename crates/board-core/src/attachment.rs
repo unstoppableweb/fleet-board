@@ -19,6 +19,10 @@ impl AttachmentName {
     /// Rewrites an upload name into at most eight slash-separated segments.
     /// The result always parses back and sanitises to itself.
     pub fn sanitize(raw: &str) -> Self {
+        Self::rewrite(raw, crate::secret::holds_attachment_token)
+    }
+
+    fn rewrite(raw: &str, matches_token: fn(&str) -> bool) -> Self {
         let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
         let cleaned: String = raw
             .chars()
@@ -47,12 +51,12 @@ impl AttachmentName {
         }
         fit_name(&mut parts);
         for part in &mut parts {
-            if !crate::holds_token(part) {
+            if !matches_token(part) {
                 continue;
             }
             if let Some(index) = part.rfind('_') {
                 part.replace_range(index..=index, "-");
-                if !crate::holds_token(part) {
+                if !matches_token(part) {
                     continue;
                 }
             }
@@ -60,8 +64,8 @@ impl AttachmentName {
         }
         let path = parts.join("/");
         if path.len() > MAX_NAME_BYTES
-            || parts.iter().any(|part| crate::holds_token(part))
-            || crate::holds_token(&path)
+            || parts.iter().any(|part| matches_token(part))
+            || matches_token(&path)
         {
             return Self("attachment".into());
         }
@@ -201,7 +205,7 @@ impl TryFrom<String> for AttachmentName {
         let valid = if value.len() > MAX_NAME_BYTES {
             false
         } else if value.contains('/') {
-            Self::sanitize(&value).as_str() == value
+            Self::rewrite(&value, crate::holds_token).as_str() == value
         } else {
             value.trim() == value
                 && !value.chars().all(|ch| ch == '.')
@@ -568,6 +572,46 @@ mod tests {
         let safe = AttachmentName::sanitize(&extra);
         assert_eq!(safe.as_str(), "x/x/x/x/x/x/x/attachment");
         assert_eq!(AttachmentName::sanitize(safe.as_str()), safe);
+    }
+
+    #[test]
+    fn folded_attachment_names_have_stable_segments() {
+        let folder = "x/".repeat(7);
+        let body = "a".repeat(53);
+        let raw = format!("{folder}bat/{body}");
+        let leaf = format!("bat-{body}");
+        let extra = format!("{raw}.other_name");
+        let canonical = [
+            (raw, leaf.as_str()),
+            (extra, "attachment"),
+            (format!("{folder}bat%5F{body}"), "attachment"),
+        ]
+        .map(|(input, expected)| {
+            let stored = AttachmentName::sanitize(&input);
+            let path = format!("{folder}{expected}");
+            stored.file_name() == expected
+                && stored.as_str() == path
+                && AttachmentName::sanitize(stored.as_str()) == stored
+                && stored.download_name().as_str() == expected
+                && stored
+                    .as_str()
+                    .parse::<AttachmentName>()
+                    .is_ok_and(|name| name == stored)
+        });
+        assert_eq!(
+            canonical, [true; 3],
+            "fold and fixed segments must give stable leaves and paths"
+        );
+    }
+
+    #[test]
+    fn stored_attachment_paths_decode_verbatim() {
+        let segment = format!("bat_{}", "a".repeat(53));
+        for path in [format!("{segment}/note"), format!("docs/{segment}")] {
+            let wire = serde_json::to_string(&path).unwrap();
+            let name: AttachmentName = serde_json::from_str(&wire).unwrap();
+            assert_eq!(name.as_str(), path);
+        }
     }
 
     #[test]

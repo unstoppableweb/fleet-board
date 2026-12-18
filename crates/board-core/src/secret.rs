@@ -102,9 +102,25 @@ const DEFAULT_IGNORABLE: CodePointSetDataBorrowed<'static> =
     CodePointSetData::new::<DefaultIgnorableCodePoint>();
 const NFKC: ComposingNormalizerBorrowed<'static> = ComposingNormalizerBorrowed::new_nfkc();
 
+#[derive(Clone, Copy)]
+enum TokenRule {
+    Text,
+    AttachmentName,
+}
+
 /// Whether `text` holds an agent token in some decoding and either reading
 /// (module docs).
 pub fn holds_token(text: &str) -> bool {
+    matches_token(text, TokenRule::Text)
+}
+
+/// Attachment names protect the full credential regardless of the file
+/// suffix, so the match needs no right boundary.
+pub fn holds_attachment_token(name: &str) -> bool {
+    matches_token(name, TokenRule::AttachmentName)
+}
+
+fn matches_token(text: &str, rule: TokenRule) -> bool {
     if !may_hold_token(text) {
         return false;
     }
@@ -126,7 +142,7 @@ pub fn holds_token(text: &str) -> bool {
         seen.push(decoded);
         [Reading::Plain, Reading::Markdown]
             .into_iter()
-            .any(|reading| reading_holds_token(&symbols, reading))
+            .any(|reading| reading_holds_token(&symbols, reading, rule))
     })
 }
 
@@ -880,7 +896,7 @@ fn drop_held(held: &mut Vec<Separator>, separator: &mut Separator) {
 }
 
 /// Whether one reading of the normalized text holds a token.
-fn reading_holds_token(symbols: &[Symbol], reading: Reading) -> bool {
+fn reading_holds_token(symbols: &[Symbol], reading: Reading, rule: TokenRule) -> bool {
     let (chars, separators, made) = kept(symbols, reading);
     let len = chars.len();
     let markdown = reading == Reading::Markdown;
@@ -997,6 +1013,9 @@ fn reading_holds_token(symbols: &[Symbol], reading: Reading) -> bool {
         };
         if run[body] < BODY_LEN {
             return false;
+        }
+        if matches!(rule, TokenRule::AttachmentName) {
+            return true;
         }
         // Walk 51 body steps to find the 52nd body character; kept hard-break
         // backslashes shift its index past `body + 51`.
@@ -1575,6 +1594,21 @@ mod tests {
             .map(|k| char::from(alphabet[(k * 7 + seed) % alphabet.len()]))
             .collect();
         format!("bat_{body}")
+    }
+
+    #[test]
+    fn attachment_and_text_length_rules() {
+        let names = [51, 52, 53].map(|len| format!("bat_{}", "a".repeat(len)));
+        let text = names.each_ref().map(|name| holds_token(name));
+        assert_eq!(text, [false, true, false], "text keeps its length rule");
+        let changed = names
+            .each_ref()
+            .map(|name| crate::AttachmentName::sanitize(name).as_str() != name.as_str());
+        assert_eq!(
+            changed,
+            [false, true, true],
+            "attachment names must protect every complete pattern"
+        );
     }
 
     #[test]
