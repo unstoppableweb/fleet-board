@@ -30,6 +30,12 @@ the delete transaction. Hosted stores check current board membership.
 The cascade must remove hidden favorites without notifying their owners.
 General inbox operations and scoped item queries remain unavailable.
 
+Wait writes and recipient searches are store operations only. The daemon
+does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
+so it is absent from the public method list. Expiry records a board event.
+Private wait notices are deferred with the inbox, and the feature list
+omits `wait.target_expired`.
+
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
 defend against a hostile owner. Rules, policies, table access method, and
@@ -80,8 +86,10 @@ restarts. Drain and close all reader and writer pools for the workspace.
 Run the migration with the migrator role. The wait backfill checks the
 logging settings and sets `log_parameter_max_length_on_error` to zero in
 the transaction. On success, start only clients for the new schema version.
-The migration does not block an old session from resuming writes upon
-commit. Do not use a rolling upgrade.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. From schema 9 on, the
+planned fence is a per-schema lock that `boardd` and
+`boardd migrate` take. Do not use a rolling upgrade.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a

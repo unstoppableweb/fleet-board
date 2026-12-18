@@ -644,6 +644,10 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    PostgreSQL wait writes and recipient searches are store operations
+    only. The daemon does not serve PostgreSQL. The store records expiry
+    events but defers private wait notices with the inbox. Its manifest
+    omits `wait.target_expired` and the general `find_items` method.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -5712,9 +5716,10 @@ The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
 traffic and automatic restarts, drain and close all workspace pools, and
 run the migration. Start matching clients only on success. The migration
 holds the `settings.postgres_write_lock` row lock for its transaction.
-Sessions check the schema version on open and reconnect. A write checks
-the `store_id`, which the migration keeps. An open version 8 writer can
-resume writes at commit. The operator enforces the offline interval.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. An open version 8 writer can
+resume writes at commit. From schema 9 on, the planned fence is a
+per-schema lock that `boardd` and `boardd migrate` take.
 
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer
