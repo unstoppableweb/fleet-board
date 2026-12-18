@@ -32,7 +32,7 @@ const STATE_LABEL: Record<ConnectionState, string> = {
   offline: "Offline",
 };
 
-export function Connection(props: { state: ConnectionState }): JSX.Element {
+function Connection(props: { state: ConnectionState }): JSX.Element {
   return (
     <span class="conn" data-testid="connection" data-state={props.state} role="status" title={STATE_LABEL[props.state]}>
       <span class="conn-dot" aria-hidden="true" />
@@ -73,6 +73,7 @@ export function Shell(props: {
   const enter = (): void => {
     if (!wide()) setDrawer(true);
     queueMicrotask(() => {
+      if (!wide() && !drawer()) return;
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current]');
       (current ?? nav.querySelector<HTMLElement>(".nav-links a, .nav-links button:not([aria-disabled=true])"))?.focus();
     });
@@ -81,7 +82,7 @@ export function Shell(props: {
     const inside = nav.contains(document.activeElement);
     setWide(desktop.matches);
     setDrawer(false);
-    if (inside && !desktop.matches) opener?.focus();
+    if (inside && !desktop.matches) queueMicrotask(() => opener?.focus());
   };
   desktop.addEventListener("change", resize);
   onCleanup(() => desktop.removeEventListener("change", resize));
@@ -104,8 +105,8 @@ export function Shell(props: {
       event.stopPropagation();
       close();
     } else if (event.key === "Tab") {
-      const stops = Array.from(nav.querySelectorAll<HTMLElement>("a[href], button:enabled, input:enabled, select:enabled, textarea:enabled"))
-        .filter((node) => node.getClientRects().length);
+      const stops = Array.from(nav.querySelectorAll<HTMLElement>("a[href], button:enabled, input:enabled, select:enabled, textarea:enabled, [tabindex=\"0\"]"))
+        .filter((node) => node.tabIndex >= 0 && node.getClientRects().length);
       if (event.target === (event.shiftKey ? stops[0] : stops.at(-1))) {
         event.preventDefault();
         (event.shiftKey ? stops.at(-1) : stops[0])?.focus();

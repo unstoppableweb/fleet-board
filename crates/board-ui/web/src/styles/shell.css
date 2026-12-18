@@ -36,6 +36,7 @@
 .nav-skip:not(:focus) {
   position: absolute;
   clip-path: inset(100%);
+  pointer-events: none;
 }
 
 .nav-head,
@@ -77,6 +78,7 @@
   text-decoration: none;
   font: inherit;
   text-align: start;
+  cursor: pointer;
 }
 
 .left-nav .waiting-link + .waiting-toggle {
@@ -99,8 +101,8 @@
 
 .left-nav .settings-menu {
   position: fixed;
-  inset: 180px auto auto var(--space-inline);
-  max-height: calc(100dvh - 196px);
+  inset: 96px auto auto min(var(--nav-width), calc(100vw - 600px));
+  max-height: calc(100dvh - 112px);
   max-width: calc(100vw - 2 * var(--space-inline));
   overflow-y: auto;
 }
@@ -127,6 +129,11 @@
     z-index: var(--z-index-modal);
   }
 
+  .left-nav .settings-menu {
+    left: 280px;
+    max-width: calc(100vw - 288px);
+  }
+
   .left-nav {
     width: min(280px, 85vw);
     box-shadow: var(--shadow-surface-lg);
@@ -136,6 +143,15 @@
   .topbar [data-testid="nav-open"] {
     min-height: 44px;
     min-width: 44px;
+  }
+}
+
+@media (width < 640px) {
+  .left-nav .settings-menu {
+    left: var(--space-inline);
+    top: min(300px, 45dvh);
+    max-width: calc(100vw - 2 * var(--space-inline));
+    max-height: calc(100dvh - min(300px, 45dvh) - 16px);
   }
 }
 
@@ -225,7 +241,6 @@
   opacity: 0.55;
   cursor: default;
 }
-
 
 .gate {
   margin: auto;

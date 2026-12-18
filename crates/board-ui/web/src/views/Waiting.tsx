@@ -56,7 +56,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
 const WaitingList = lazyPanel(() => import("./WaitingList").then((m) => m.default), "what waits on you");
 
 /**
- * The header's "Waiting on me": the live entry when signed in, else a
+ * The rail's "Waiting on me": the live entry when signed in, else a
  * disabled one saying why (`waitingEntry`); nothing without `item.waiting`.
  */
 export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | null | undefined; identity: Identity; manifest: Manifest | null }): JSX.Element {
@@ -81,7 +81,7 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
 }
 
 /**
- * The header entry, a split control: "Waiting on me N" opens the view
+ * The navigation entry, a split control: "Waiting on me N" opens the view
  * (`#/waiting`), and the chevron beside it (`waiting-toggle`) the quick view,
  * a dropdown with the list.
  */
@@ -97,13 +97,13 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
   const name = (): string => (count() === "" ? "Waiting on me" : `Waiting on me, ${count()}`);
   const label = () => (
     <>
-        <span class="topbar-icon" aria-hidden="true">
-          <WaitingIcon />
-        </span>
-        <span class="topbar-label">Waiting on me</span>
-        <Show when={feed().items.length > 0}>
-          <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
-        </Show>
+      <span class="topbar-icon" aria-hidden="true">
+        <WaitingIcon />
+      </span>
+      <span class="topbar-label">Waiting on me</span>
+      <Show when={feed().items.length > 0}>
+        <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
+      </Show>
     </>
   );
   createEffect(() => {
