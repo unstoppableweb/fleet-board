@@ -17,13 +17,14 @@ import { itemHash } from "../route";
 import { parseTask, pickedTaskRef, readRelatedItem, relatedRef, relationMembershipRefusal, repointRefusal, type TypedTask } from "../relations";
 import { conflictOwner, errorCode, errorReason, isNotMember, type ItemController } from "../store/itemController";
 import type { ItemPickerProps } from "./ItemPicker";
-import { looksLikeRef } from "./itemRef";
 import { withStyles } from "../lazyStyles";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
 import type { AddForm } from "./addForm";
 import { CloseIcon } from "../ui/icons";
+
+const looksLikeRef = (text: string): boolean => /^(?:#?\d+|[\w-]+#\d+)$/.test(text.trim());
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
