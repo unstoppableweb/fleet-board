@@ -1582,6 +1582,7 @@ The manifest is how clients gate optional behaviour, as in fleet-rs:
   out `Store::gaps()` (section 6) from `methods` and `features`, and a gated method
   answers `unsupported` with `details.reason` `store_unsupported`. For a
   store without attachments it also leaves out the three attachment limits;
+  for a store with `comment.reactions` in its gaps, the `reactions` names list is empty;
 - `events` lists the event kinds this daemon may send;
 - `conflict_reasons` and `topics` (optional, added in orchestrator-gaps
   phase 04) list the `conflict` reasons and inbox notification topics this
