@@ -981,6 +981,141 @@ async fn hello_mutations_conflicts_and_idempotent_results() -> TestResult {
     h.finish().await
 }
 
+struct V4Attachment {
+    id: board_core::AttachmentId,
+    name: String,
+}
+
+impl V4Attachment {
+    fn decode(value: &Value) -> TestResult<Self> {
+        let name: String = serde_json::from_value(value["name"].clone())?;
+        if name.contains(['/', '\\'])
+            || name.len() > 255
+            || name.trim() != name
+            || name.chars().all(|ch| ch == '.')
+            || name.chars().any(|ch| {
+                ch.is_control()
+                    || matches!(ch, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            })
+        {
+            return Err("v4 requires a flat attachment name".into());
+        }
+        Ok(Self {
+            id: serde_json::from_value(value["id"].clone())?,
+            name,
+        })
+    }
+}
+
+#[tokio::test]
+async fn v4_reads_folder_attachments_and_live_events() -> TestResult {
+    let harness = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&harness, "flat-attachments").await?;
+    let after = harness.board.store().head().await?;
+    let mut stream = harness
+        .uds(get(&format!("/api/v1/events?after={after}&protocol=4"))?)
+        .await?
+        .into_body();
+    let response = harness
+        .uds(upload_request(
+            &item,
+            "docs%2Freport.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?)
+        .await?;
+    let upload: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let uploaded = &upload["result"]["attachment"];
+    let id = uploaded["id"].as_str().ok_or("missing attachment")?;
+    let (_, list) = harness
+        .rpc(json!({"method":"list_attachments","params":{"item":item}}))
+        .await?;
+    let (_, metadata) = harness
+        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+        .await?;
+    let download = harness
+        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+        .await?;
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''report.txt"
+    );
+    assert_eq!(
+        download.into_body().collect().await?.to_bytes().as_ref(),
+        b"x"
+    );
+    let mut parser = SseParser::new();
+    let live: EventEnvelope =
+        serde_json::from_str(&next_message(&mut stream, &mut parser).await?.data)?;
+    assert_eq!(live.kind, "attachment_added");
+    let copies = [
+        &list["result"]["items"][0],
+        &metadata["result"]["attachment"],
+        &live.data["attachment"],
+        uploaded,
+    ];
+    let decoded = copies.map(V4Attachment::decode);
+    assert!(
+        decoded.iter().all(Result::is_ok),
+        "v4 list, get, live event and upload must decode flat names: {:?}",
+        copies.map(|value| &value["name"])
+    );
+    for (old, wire) in decoded.into_iter().zip(copies) {
+        let old = old?;
+        assert_eq!(old.id.to_string(), id);
+        assert_eq!(old.name, "report.txt");
+        assert_eq!(wire["path"], "docs/report.txt");
+    }
+    harness
+        .rpc(json!({"method":"delete_attachment","params":{"attachment":id}}))
+        .await?;
+    let removed: EventEnvelope =
+        serde_json::from_str(&next_message(&mut stream, &mut parser).await?.data)?;
+    assert_eq!(removed.kind, "attachment_removed");
+    assert_eq!(removed.data["attachment"], *uploaded);
+    drop(stream);
+    harness.finish().await
+}
+
+#[tokio::test]
+async fn legacy_invisible_attachment_has_a_visible_download_header() -> TestResult {
+    let harness = Harness::start_with_attachments(1024).await?;
+    let item = create_item(&harness, "legacy-download").await?;
+    let response = harness
+        .uds(upload_request(
+            &item,
+            "legacy.txt",
+            "text/plain",
+            Some(1),
+            Full::new(Bytes::from_static(b"x")),
+        )?)
+        .await?;
+    let upload: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let id = upload["result"]["attachment"]["id"]
+        .as_str()
+        .ok_or("missing attachment")?;
+    assert_eq!(
+        board_store_sqlite::test_support::Connection::open(harness.temp.path().join("board.db"))?
+            .execute("UPDATE attachments SET name=? WHERE id=?", ["\u{034f}", id])?,
+        1
+    );
+    let download = harness
+        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+        .await?;
+    assert_eq!(
+        download.headers()["content-disposition"],
+        "attachment; filename*=UTF-8''attachment",
+        "legacy invisible leaf needs a visible download header"
+    );
+    let (_, metadata) = harness
+        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+        .await?;
+    assert_eq!(metadata["result"]["attachment"]["name"], "\u{034f}");
+    drop(download);
+    harness.finish().await
+}
+
 #[tokio::test]
 async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let harness = Harness::start_with_attachments(1024).await?;
@@ -1050,7 +1185,11 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
                 "download header must encode only the final segment"
             );
             assert_eq!(
-                result["result"]["attachment"]["name"],
+                result["result"]["attachment"]["name"], "report\";é.svg",
+                "v4 header metadata needs a flat name"
+            );
+            assert_eq!(
+                result["result"]["attachment"]["path"],
                 "docs/report\";é.svg"
             );
             assert!(disposition.contains("%22"));

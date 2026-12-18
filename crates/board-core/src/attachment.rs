@@ -3,6 +3,7 @@
 
 use std::{fmt, str::FromStr};
 
+use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{AgentRef, AttachmentId, BoardId, CommentId, CoreError, ItemId, Timestamp};
@@ -18,9 +19,12 @@ impl AttachmentName {
     /// Rewrites an upload name into at most eight slash-separated segments.
     /// The result always parses back and sanitises to itself.
     pub fn sanitize(raw: &str) -> Self {
+        let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
         let cleaned: String = raw
             .chars()
-            .filter(|&ch| !ch.is_control() && !is_removed_name_character(ch))
+            .filter(|&ch| {
+                !ch.is_control() && !is_removed_name_character(ch) && !ignorable.contains(ch)
+            })
             .collect();
         let mut parts: Vec<String> = Vec::new();
         for part in cleaned.split(['/', '\\']) {
@@ -55,6 +59,10 @@ impl AttachmentName {
         self.0
             .rsplit_once('/')
             .map_or(self.as_str(), |(_, leaf)| leaf)
+    }
+
+    pub fn download_name(&self) -> Self {
+        Self::sanitize(self.file_name())
     }
 
     /// Consumes this value and returns its sanitised text.
@@ -386,6 +394,41 @@ pub struct BlobDigest {
     pub sha256: Sha256Hex,
 }
 
+mod wire_name {
+    use super::{AttachmentName, Deserialize, Deserializer, Serialize, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Fields<Text> {
+        name: Text,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<Text>,
+    }
+
+    pub(super) fn serialize<S: Serializer>(
+        name: &AttachmentName,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        Fields {
+            name: name.file_name(),
+            path: name.as_str().contains('/').then_some(name.as_str()),
+        }
+        .serialize(serializer)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<AttachmentName, D::Error> {
+        let Fields { name, path } = Fields::<AttachmentName>::deserialize(deserializer)?;
+        match path {
+            Some(path) if path.as_str().contains('/') && path.file_name() == name.as_str() => {
+                Ok(path)
+            }
+            None if !name.as_str().contains('/') => Ok(name),
+            _ => Err(serde::de::Error::custom("invalid attachment name and path")),
+        }
+    }
+}
+
 /// Public metadata for a file attached to an item or comment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
@@ -398,7 +441,8 @@ pub struct Attachment {
     /// Comment containing the attachment, when attached to a comment.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment_id: Option<CommentId>,
-    /// Sanitised display name.
+    /// Full display name. The wire carries a flat `name` and an optional full `path`.
+    #[serde(flatten, with = "wire_name")]
     pub name: AttachmentName,
     /// Size in bytes.
     pub size: u64,
@@ -438,6 +482,7 @@ mod tests {
     #[test]
     fn attachment_name_sanitization_is_a_stable_security_boundary() {
         for legacy in [
+            "\u{034f}",
             "CON.txt",
             "Con.tar.gz",
             "trailing.",
@@ -457,6 +502,33 @@ mod tests {
                 decoded
             );
         }
+        for hidden in [
+            '\u{034f}',
+            '\u{ad}',
+            '\u{115f}',
+            '\u{fe0f}',
+            '\u{e0061}',
+            '\u{e0100}',
+        ] {
+            assert_eq!(
+                AttachmentName::sanitize(&format!("docs/{hidden}")).as_str(),
+                "docs",
+                "drop default-ignorable segments U+{:04X}",
+                u32::from(hidden)
+            );
+            assert_eq!(
+                AttachmentName::sanitize(&hidden.to_string()).as_str(),
+                "attachment"
+            );
+            assert_eq!(
+                AttachmentName::sanitize(&format!("x{hidden}y/z")).as_str(),
+                "xy/z"
+            );
+        }
+        assert_eq!(
+            AttachmentName::sanitize("e\u{301}.txt").as_str(),
+            "e\u{301}.txt"
+        );
         let name = AttachmentName::sanitize("  ../reports\\..\\ok\0\u{0085}\u{202e}.pdf  ");
         assert_eq!(name.as_str(), "reports/ok.pdf", "keep the folder separator");
         for (raw, stored) in [

@@ -6958,6 +6958,7 @@ fn folder_name_replays_the_canonical_upload() -> Result<()> {
     let path = file.to_str().context("path")?;
     let plain = board.json(&["-b", "web", "attach", "add", id, path])?;
     assert_eq!(plain["attachment"]["name"], "report.txt");
+    assert!(plain["attachment"].get("path").is_none());
     let upload = |name: &str| {
         board.json(&[
             "--idempotency-key",
@@ -6981,9 +6982,10 @@ fn folder_name_replays_the_canonical_upload() -> Result<()> {
         assert_eq!(replay["attachment"], first["attachment"]);
     }
     assert_eq!(
-        first["attachment"]["name"], "a/b/report.txt",
+        first["attachment"]["path"], "a/b/report.txt",
         "keyed uploads must retain the canonical folder name"
     );
+    assert_eq!(first["attachment"]["name"], "report.txt");
     let listed = board.json(&["-b", "web", "attach", "list", id])?;
     assert_eq!(listed["items"].as_array().context("list")?.len(), 2);
     Ok(())
@@ -7033,6 +7035,8 @@ finally:
         ("../outside/../.note.txt", "_note.txt"),
         ("docs/..plan.txt", "_.plan.txt"),
         ("docs/CON.txt", "_CON.txt"),
+        ("legacy.txt", "attachment"),
+        ("docs/\u{034f}", "docs"),
         ("../..", "attachment"),
     ] {
         let uploaded = board.json(&[
@@ -7048,6 +7052,18 @@ finally:
         let attachment = uploaded["attachment"]["id"]
             .as_str()
             .context("attachment")?;
+        if name == "legacy.txt" {
+            let db = board_store_sqlite::test_support::Connection::open(
+                board.home.path().join("board.db"),
+            )?;
+            assert_eq!(
+                db.execute(
+                    "UPDATE attachments SET name=? WHERE id=?",
+                    ["\u{034f}", attachment]
+                )?,
+                1
+            );
+        }
         let piped = board.output(&["-b", "web", "attach", "get", attachment], 0)?;
         assert_eq!(piped.stdout, b"report");
         let result = terminal(attachment)?;
@@ -7066,8 +7082,11 @@ finally:
                 .contains("refusing to overwrite existing file")
         );
         assert_eq!(fs::read(&target)?, b"keep");
+        if name == "legacy.txt" {
+            fs::remove_file(target)?;
+        }
     }
-    assert_eq!(fs::read_dir(&output)?.count(), 4);
+    assert_eq!(fs::read_dir(&output)?.count(), 5);
     assert_eq!(fs::read_dir(files.path())?.count(), 2);
     Ok(())
 }

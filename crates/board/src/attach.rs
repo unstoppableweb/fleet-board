@@ -615,7 +615,7 @@ fn get_target(output: Option<PathBuf>, attachment_name: &AttachmentName) -> GetT
             automatic: false,
         },
         None if std::io::stdout().is_terminal() => {
-            let name = AttachmentName::sanitize(attachment_name.file_name());
+            let name = attachment_name.download_name();
             let name = if let Some(rest) = name.as_str().strip_prefix('.') {
                 format!("_{rest}")
             } else {
