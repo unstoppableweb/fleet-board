@@ -6053,7 +6053,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     on request. Reuse a plain text read. Require matching MIME types, a
     complete UTF-8 document of at most 256 KiB and an HTML start marker.
     Never render cut text. Check the source and the inert markup projection
-    before rendering. A detected token leaves only redacted Source and
+    before showing Source or rendering. A detected token leaves only a notice and
     Download. Keep the original bytes, attachment route and sniff rules.
     Reports are static. Guest scripts do not run. Chromium sent UDP from
     the interactive test guest. Script support requires stronger isolation

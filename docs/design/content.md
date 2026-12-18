@@ -42,7 +42,7 @@ Only the guest frame can display an HTML attachment as a document.
 Keep the compact preview tabs, split and focus order. Keep **Isolated report**
 and the border visible in both themes. Do not change the report colors.
 Use **Rendered** and **Source**. Do not render a partial file. If a scan
-finds a possible sign-in token, offer redacted Source and Download only.
+finds a possible sign-in token, show a fixed notice and Download only.
 
 Show a static report. Say that scripts do not run.
 Tell people not to enter credentials or drop

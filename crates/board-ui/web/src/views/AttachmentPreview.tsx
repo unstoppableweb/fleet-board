@@ -35,7 +35,7 @@ type Loaded =
   | { state: "loading" }
   | { state: "failed"; why: string; detail?: string }
   | { state: "image"; url: string }
-  | { state: "report"; source: string; blocked: boolean }
+  | { state: "report"; source: string }
   | { state: "text"; text: string; whole: boolean };
 
 /**
@@ -128,14 +128,14 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
-function Report(props: { tab: PreviewTab; source: string; blocked: boolean; fallback?: () => void }): JSX.Element {
+function Report(props: { tab: PreviewTab; source: string; fallback?: () => void }): JSX.Element {
   const [source, setSource] = props.tab.mode;
-  const [state, setState] = createSignal<ReportState>(props.blocked ? "blocked" : "loading");
+  const [state, setState] = createSignal<ReportState>(props.source ? "loading" : "blocked");
   const [retry, setRetry] = createSignal(0);
   let host!: HTMLDivElement;
   let checked = false;
   createEffect(on(() => [source(), retry()] as const, ([raw]) => {
-    if (props.blocked) return;
+    if (!props.source) return;
     if (raw && checked) return void setState("source");
     setState("loading");
     onCleanup(showReport(host, props.source, raw, result => {
@@ -146,7 +146,7 @@ function Report(props: { tab: PreviewTab; source: string; blocked: boolean; fall
   }));
   return (
     <div class="report" data-testid="report" data-state={state()}>
-      <Show when={state() !== "blocked"} fallback={<p role="status">Only redacted source is available here.</p>}>
+      <Show when={state() !== "blocked"} fallback={<pre role="status" class="preview-text" data-testid="preview-text">Source redacted.</pre>}>
         <div class="report-controls" role="group" aria-label="HTML preview">
           <strong>Isolated report</strong>
           <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>
@@ -160,8 +160,8 @@ function Report(props: { tab: PreviewTab; source: string; blocked: boolean; fall
       <Show when={state() === "failed"}>
         <div role="status">Could not show this report. <Button size="sm" onClick={() => setRetry(value => value + 1)}>Retry</Button></div>
       </Show>
-      <Show when={state() === "source" || state() === "blocked"}>
-        <pre class="preview-text" data-testid="preview-text">{state() === "blocked" && !props.blocked ? "Source redacted." : props.source}</pre>
+      <Show when={state() === "source"}>
+        <pre class="preview-text" data-testid="preview-text">{props.source}</pre>
       </Show>
       <div class="report-frame" ref={host} hidden={state() !== "loaded" && state() !== "loading"} />
     </div>
@@ -244,7 +244,7 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
         )}
       </Show>
       <Show when={(() => { const value = loaded(); return value.state === "report" ? value : null; })()} keyed>
-        {value => <Report tab={tab} source={value.source} blocked={value.blocked}
+        {value => <Report tab={tab} source={value.source}
           fallback={generic ? undefined : () => setLoaded({ state: "text", text: value.source, whole: true })} />}
       </Show>
       <Show when={(() => { const v = loaded(); return v.state === "image" ? v.url : null; })()}>

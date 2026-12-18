@@ -19,8 +19,7 @@ export async function readReport(blob: Blob, size: number, type: string) {
   }
   if (html.includes("\0") || !looksLikeReport(html)) return refused("No HTML document found.");
   await loadTokenTable();
-  const source = redactShown(html, true);
-  return { state: "report", source, blocked: source !== html } as const;
+  return { state: "report", source: redactShown(html, true) === html ? html : "" } as const;
 }
 
 function clean(groups: unknown): boolean {

@@ -1963,10 +1963,9 @@ in `crates/board-http/src/attachment-viewer.html` uses `DOMParser` to read
 a complete document with scripts off, as in the guest. Use that one tree
 for all markup checks. In the board, check bounded text and attribute
 groups separately and joined. Never insert the results into the board DOM.
-Withhold Source if a token spans markup that cannot be mapped safely.
-Keep Download original
-with a redacted name. Copy link uses the redacted board URL. Neither action
-reads the guest. Keep the Markdown renderer unchanged.
+Show Source only after both checks pass. Otherwise use a fixed notice.
+Keep Download original with a redacted name. Copy link uses the redacted
+board URL. Neither action reads the guest. Keep the Markdown renderer unchanged.
 
 The credential scan reads text in document order. Author CSS can reorder
 or join text in the rendered view, so the scan does not cover text that

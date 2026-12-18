@@ -666,6 +666,7 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
     `<template><svg><text>${token.slice(0, 30)}<tspan>${token.slice(30)}</tspan></text></svg></template>`,
     '<div><template shadowrootmode="open">Summary</template></div>',
     `<body><noscript>${split}</noscript>`,
+    `<p>${token}</p><p>${split}</p>`,
     "a".repeat(262144) + token];
   for (const [index, body] of files.entries()) {
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;
@@ -687,6 +688,7 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
       await preview.getByRole("button", { name: "Check for HTML" }).click();
       await expect(page.getByTestId("report")).toHaveAttribute("data-state", "blocked");
       await expect(preview.getByTestId("preview-text")).toBeVisible();
+      await showsText(preview.getByTestId("preview-text"), "Source redacted.", "equals", "source notice");
     }
     await expect(preview.locator("iframe")).toHaveCount(0);
     await expect(preview.getByRole("button", { name: /Run scripts|Rendered/ })).toHaveCount(0);
