@@ -1,6 +1,9 @@
 import { Show, type JSX } from "solid-js";
 import { askForDropMessage, setDropMessage } from "../settings";
 import { navigationMenu } from "../ui/dismiss";
+import { lazyPanel } from "./lazy";
+
+const SignInHelp = lazyPanel(() => import("./SignInHelp").then((module) => module.default), "how to sign in");
 
 export function SettingsMenu(): JSX.Element {
   const menu = navigationMenu();
@@ -27,6 +30,46 @@ export function SettingsMenu(): JSX.Element {
             />
             <span>Ask for a message when I move a card to another column</span>
           </label>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
+export function SignedOut(props: { reconnecting: boolean }): JSX.Element {
+  return (
+    <Show when={props.reconnecting} fallback={<NotSignedIn />}>
+      <span class="signed-out" data-testid="signed-out" data-state="reconnecting" role="status" title="Waiting for the daemon to say who this tab is signed in as">
+        Reconnecting…
+      </span>
+    </Show>
+  );
+}
+
+function NotSignedIn(): JSX.Element {
+  const menu = navigationMenu();
+  return (
+    <div class="settings" ref={menu.ref} onKeyDown={menu.keydown}>
+      <button
+        type="button"
+        class="signed-out"
+        data-testid="signed-out"
+        data-state="signed-out"
+        aria-expanded={menu.open()}
+        aria-controls="sign-in-panel"
+        onClick={menu.toggle}
+      >
+        Not signed in
+      </button>
+      <Show when={menu.open()}>
+        <div
+          class="settings-menu sign-in-menu"
+          id="sign-in-panel"
+          role="dialog"
+          aria-label="Sign in"
+          data-testid="sign-in-panel"
+        >
+          <SignInHelp />
         </div>
       </Show>
     </div>

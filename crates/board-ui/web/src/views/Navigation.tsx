@@ -57,7 +57,7 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const [width, setWidth] = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
-  const loaded = createMemo((before: boolean) => before || (props.wanted && (wide() || drawer())), false);
+  const loaded = createMemo((before: boolean) => before || drawer() || (props.wanted && wide()), false);
   const view = () => props.route.view;
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
@@ -93,7 +93,10 @@ export function Shell(props: {
     run: enter,
   }));
   createEffect(on(() => props.route, () => {
-    if (drawer() || nav.contains(document.activeElement)) skip();
+    if (drawer() || nav.contains(document.activeElement)) {
+      props.inbox?.setOpen(false);
+      skip();
+    }
   }, { defer: true }));
   createEffect(() => {
     if (props.inbox?.open() || account()?.activity) setDrawer(false);
@@ -120,7 +123,7 @@ export function Shell(props: {
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
     }}>
       <div class="shell" style={{ "--nav-width": `${width()}px` }}>
-        <div class="nav-slot" hidden={!props.wanted || (!wide() && !drawer())} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={!drawer() && (!wide() || !props.wanted)} role={drawer() ? "dialog" : undefined}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined} onKeyDown={keyboard}
           onClick={(event) => {
             if (event.target === event.currentTarget && drawer()) close();
@@ -130,7 +133,7 @@ export function Shell(props: {
               if (drawer() && event.target instanceof Element && event.target.closest("a")?.hash === location.hash) close();
             }}>
             <div class="nav-head">
-              <a class="brand" href="#/" aria-label="Board list"><BoardsIcon />fleet-board</a>
+              <a class="brand" href="#/" aria-label="Board list" title="All boards"><BoardsIcon />fleet-board</a>
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
             <div class="nav-links">
@@ -142,9 +145,12 @@ export function Shell(props: {
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={loaded()}>
               <LeftNav client={props.client} view={props.alias ?? view()} settings={props.route.settings !== null} wide={wide()}
-                connection={account()?.connection} width={width()} resize={setWidth} onUnauthorized={props.onUnauthorized} />
+                connection={account()?.connection} reconnecting={props.identity === "reconnecting"}
+                width={width()} resize={setWidth} onUnauthorized={props.onUnauthorized} />
             </Show>
-            <SignedIn agent={props.client.agent} identity={props.identity} activity={account()?.activity} toggle={() => account()?.toggle()} />
+            <Show when={props.client.agent}>
+              {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}
+            </Show>
             <Show when={account()?.connection}>{(state) => <Connection state={state()} />}</Show>
           </nav>
         </div>

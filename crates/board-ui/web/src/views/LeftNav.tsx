@@ -9,7 +9,7 @@ import { ChevronDownIcon } from "../ui/icons";
 import { allBoards } from "./allBoards";
 import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
-import { SettingsMenu } from "./NavAccount";
+import { SettingsMenu, SignedOut } from "./NavAccount";
 import { navWidth, WIDTH_KEY } from "./navWidth";
 import { hasPullRequests } from "./PullRequests";
 import "../styles/left-nav.css";
@@ -49,6 +49,7 @@ export default function LeftNav(props: ResizeProps & {
   settings: boolean;
   wide: boolean;
   connection?: string;
+  reconnecting: boolean;
   onUnauthorized: () => void;
 }): JSX.Element {
   const saved = readPreference(SECTIONS);
@@ -151,6 +152,7 @@ export default function LeftNav(props: ResizeProps & {
         </Show>
       </div>
       <div class="nav-footer"><SettingsMenu /></div>
+      <Show when={!client.agent}><SignedOut reconnecting={props.reconnecting} /></Show>
       <Show when={props.wide}><ResizeHandle width={props.width} resize={props.resize} /></Show>
     </>
   );

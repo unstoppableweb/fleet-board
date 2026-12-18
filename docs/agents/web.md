@@ -336,8 +336,7 @@ presence dots and cache stay in the entry), the board settings page
 `store/statuses.ts`, loaded on a board Settings link or address;
 the route stays in the entry, and it loads `Members` alongside
 for the member rows), how to sign in
-(`SignInHelp.tsx`, opened by the "Not signed in" chip, which stays in the
-entry), App's two questions (`prompts.ts`: the switch question
+(`SignInHelp.tsx`, opened by the "Not signed in" chip in the lazy rail), App's two questions (`prompts.ts`: the switch question
 `TokenSwitch.tsx` and the unsaved-changes question `UnsavedPrompt.tsx`,
 fetched when a `#token=` link is first checked or a draft first blocks a
 move; stripping, the history lifecycle, the adoption rule, the generation
