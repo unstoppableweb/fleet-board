@@ -14,29 +14,45 @@ use std::{fmt, sync::mpsc, thread};
 
 use postgres::Client;
 use sha2::{Digest, Sha256};
+use tokio::sync::oneshot;
 
 use crate::{connect::Connector, migrate::valid_schema_name};
 
 /// How long one statement of the lock session can run, in milliseconds.
 const STATEMENT_TIMEOUT_MS: u32 = 3000;
 
-/// The first key of every lock: the bytes `fbd1`.
-const KEY_TAG: i32 = i32::from_be_bytes(*b"fbd1");
+/// The text that starts the hash of every key.
+const KEY_DOMAIN: &[u8] = b"fleet-board workspace lock v1\0";
 
-/// The two keys of the lock of `schema`. The first is fixed. The
-/// second is 31 bits of a SHA-256 hash of the name. Both keys are
-/// positive: the `pg_locks` row shows the same numbers.
+/// The key of the lock of `schema`: the first 8 bytes of the SHA-256
+/// hash of the domain text and the name, as a big-endian number with
+/// the top bit cleared. It has 63 bits and is never negative.
+///
+/// The lock uses the one-number form of the advisory lock functions
+/// (`pg_try_advisory_lock(bigint)`). The domain text and the values of
+/// that form are reserved in the database: another program that uses
+/// that form there must not use them.
+///
+/// In `pg_locks` the row has `locktype = 'advisory'` and `objsubid =
+/// 1`. `classid` has the high 32 bits of the key and `objid` has the
+/// low 32 bits. To find the row of a key:
+///
+/// ```sql
+/// SELECT * FROM pg_locks
+/// WHERE locktype = 'advisory' AND objsubid = 1
+///   AND (classid::bigint << 32) | objid::bigint = 5190153455420183273;
+/// ```
 #[doc(hidden)]
 #[must_use]
-pub fn lock_key(schema: &str) -> (i32, i32) {
+pub fn lock_key(schema: &str) -> i64 {
     let mut hash = Sha256::new();
-    hash.update(b"fleet-board workspace lock v1\0");
+    hash.update(KEY_DOMAIN);
     hash.update(schema.as_bytes());
     let digest = hash.finalize();
-    let [a, b, c, d, ..] = digest.as_slice() else {
-        return (KEY_TAG, 0);
+    let Some(bytes) = digest.as_slice().first_chunk::<8>() else {
+        return 0;
     };
-    (KEY_TAG, i32::from_be_bytes([*a, *b, *c, *d]) & 0x7fff_ffff)
+    i64::from_be_bytes(*bytes) & i64::MAX
 }
 
 /// Why the lock was not taken. The text is fixed: it has no part of the
@@ -69,7 +85,8 @@ impl std::error::Error for LockError {}
 /// [`WorkspaceLock::release`], which also waits for the end.
 pub struct WorkspaceLock {
     stop: mpsc::Sender<()>,
-    thread: Option<thread::JoinHandle<()>>,
+    /// The session thread sends on it after the session is closed.
+    closed: oneshot::Receiver<()>,
 }
 
 impl fmt::Debug for WorkspaceLock {
@@ -91,9 +108,7 @@ impl WorkspaceLock {
         let mut config = config.clone();
         crate::connect::with_keepalives(&mut config);
         let mut client = config.connect(connector).map_err(|_| LockError::Database)?;
-        let (first, second) = lock_key(schema);
-        // The key is two numbers: it goes in the text, not
-        // in a bind value.
+        let key = lock_key(schema);
         client
             .batch_execute(&format!("SET statement_timeout = {STATEMENT_TIMEOUT_MS}"))
             .map_err(|_| LockError::Database)?;
@@ -106,33 +121,28 @@ impl WorkspaceLock {
             return Err(LockError::Database);
         }
         let taken: bool = client
-            .query_one(
-                &format!("SELECT pg_catalog.pg_try_advisory_lock({first}, {second})"),
-                &[],
-            )
+            .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
             .and_then(|row| row.try_get(0))
             .map_err(|_| LockError::Database)?;
         if !taken {
             return Err(LockError::Held);
         }
         let (stop, wait) = mpsc::channel();
-        let thread = thread::Builder::new()
+        let (done, closed) = oneshot::channel();
+        thread::Builder::new()
             .name("board-postgres-lock".into())
-            .spawn(move || hold(client, &wait, (first, second)))
+            .spawn(move || run_session(client, &wait, key, done))
             .map_err(|_| LockError::Database)?;
-        Ok(Self {
-            stop,
-            thread: Some(thread),
-        })
+        Ok(Self { stop, closed })
     }
 
-    /// Frees the lock and closes the session. Returns when the session
-    /// thread has ended, without blocking a Tokio worker.
+    /// Frees the lock and closes the session. Returns after the session
+    /// is closed, or after the session thread ended with no signal (a
+    /// panic). It uses no blocking thread of the runtime: a cancelled
+    /// blocking task does not end the wait early.
     pub async fn release(mut self) {
         let _ = self.stop.send(());
-        if let Some(thread) = self.thread.take() {
-            let _ = tokio::task::spawn_blocking(move || thread.join()).await;
-        }
+        let _ = (&mut self.closed).await;
     }
 }
 
@@ -144,11 +154,11 @@ impl Drop for WorkspaceLock {
 }
 
 /// Keeps the session open for a stop message or a closed channel,
-/// then frees the lock. A failed unlock is no error: closing the
-/// session frees it.
-fn hold(mut client: Client, wait: &mpsc::Receiver<()>, (first, second): (i32, i32)) {
+/// frees the lock, closes the session, and then signals `done`. A
+/// failed unlock is no error: closing the session frees the lock.
+fn run_session(mut client: Client, wait: &mpsc::Receiver<()>, key: i64, done: oneshot::Sender<()>) {
     let _ = wait.recv();
-    let _ = client.batch_execute(&format!(
-        "SELECT pg_catalog.pg_advisory_unlock({first}, {second})"
-    ));
+    let _ = client.execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key]);
+    drop(client);
+    let _ = done.send(());
 }

@@ -14,13 +14,17 @@ Use two login roles. The administrator makes them one time.
 - The **runtime** role has data privileges only. The daemon will use it. It
   does not change the schema.
 
-The administrator SQL below is the SQL of the tested fixture
-(`crates/board-store-postgres/tests/it/fixture.rs`). Replace `SCHEMA`, `OWNER`
-and `RUNTIME`. `SCHEMA` is a plain lowercase identifier.
+The administrator SQL below follows the tested fixture
+(`crates/board-store-postgres/tests/it/fixture.rs`) and adds the keepalive
+lines. Replace `SCHEMA`, `OWNER` and `RUNTIME`. `SCHEMA` is a plain
+lowercase identifier.
 
 ```sql
 CREATE ROLE OWNER   LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
 CREATE ROLE RUNTIME LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
+ALTER ROLE OWNER SET tcp_keepalives_idle = 30;
+ALTER ROLE OWNER SET tcp_keepalives_interval = 10;
+ALTER ROLE OWNER SET tcp_keepalives_count = 3;
 ALTER ROLE RUNTIME SET log_parameter_max_length = 0;
 ALTER ROLE RUNTIME SET log_parameter_max_length_on_error = 0;
 ALTER ROLE RUNTIME SET debug_print_plan = off;
@@ -125,18 +129,43 @@ from the schema name enforces this. `boardd migrate` takes the lock. The
 lock is per database, not per role. It never waits: a second holder
 exits 3 immediately.
 
+- **The key:** one 64-bit number for `pg_try_advisory_lock(bigint)`. It
+  is the first 8 bytes of SHA-256 over the text `fleet-board workspace
+  lock v1`, a zero byte and the schema name, read as a big-endian number
+  with the top bit cleared. In `pg_locks` the row has `locktype =
+  'advisory'`, `objsubid = 1`, `classid` = the high 32 bits of the key and
+  `objid` = the low 32 bits. The key of the schema `workspace` is
+  `5190153455420183273`: `classid = 1208426769`, `objid = 2954236649`.
+- **Reserved values:** a program that uses the one-number form of the
+  advisory lock functions in the same database must not use these
+  values. The two-number form is a different key space.
 - **A stopped boardd:** a clean stop and a crash free the lock when the
   server ends the session. After a crash of the host, or a network
-  partition, the server ends the session when its keepalive probes fail.
-  The `ALTER ROLE` lines above make that take about a minute. Exit 3
-  after such a stop is normal: try again after a minute.
+  partition, the server ends the session when its server-side keepalive
+  probes fail. Exit 3 after such a stop is normal: try again after a
+  minute.
+- **Server-side keepalives:** the `ALTER ROLE` lines above for both the
+  `OWNER` and the `RUNTIME` role make the server probe an idle client
+  every 10 seconds after 30 seconds, and end the session after 3 missed
+  probes: about a minute. They free the lock after the host of a client
+  vanished. `boardd migrate` uses the owner role and the daemon will use
+  the runtime role: set both.
+- **Client keepalives:** `boardd` sets these on its own sessions (10
+  seconds idle, 5 seconds between probes, 3 probes). They end the client
+  socket of a session when the server or the network path is dead. They
+  are a separate setting: they do not free the lock on the server, and
+  the writer does not react to them (see "Not a fence").
 - **Not a fence:** the lock does not fence the store's writer. A boardd
   whose session ends (`pg_terminate_backend`, a failover, a restart or a
   partition) keeps its writer to its end, and boardd does not detect the
   end of the session in this version. A second boardd can take the lock
   and write at the same time.
-- **One host:** the lock session uses the same URL as the store. Use one
-  host in the URL. boardd refuses a lock on a read-only server.
+- **One writable server:** the lock session uses the same URL as the
+  migrate session and the store. The URL must send all of these sessions
+  to the same writable server. Not supported: a DNS name or a proxy that
+  spreads sessions over several servers, and a read-only standby. boardd
+  refuses a lock on a read-only server. It does not check that two
+  sessions reach the same server.
 - **Pooling:** do not connect through a proxy in transaction pooling
   mode (for example PgBouncer): it breaks session locks. Connect to the
   server, or use session pooling.

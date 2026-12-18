@@ -5612,13 +5612,18 @@ turns the target `rustls_platform_verifier` off at any `--log`. TLS mode
 `BOARD_DATABASE_*` variable, and the pin helper starts with an empty
 environment. The runbook is [`postgres.md`](postgres.md).
 
-The workspace lock (`lock.rs`) is a session-level advisory lock on two
-integer keys: a fixed tag and 31 bits of a SHA-256 hash of the schema
-name. `Endpoint::lock_workspace` takes it on a dedicated session without
-waiting, and refuses a read-only server. `boardd migrate` takes it. It
-is not a fence: a boardd whose session ends keeps its writer to its end,
-and no code detects that yet (fencing and detection are follow-up
-work).
+The workspace lock (`lock.rs`) is a session-level advisory lock on one
+64-bit key: the first 8 bytes of a SHA-256 hash of a fixed domain text
+and the schema name, with the top bit cleared. The domain text and the
+values of the one-number key form are reserved in the database
+([`postgres.md`](postgres.md)). `Endpoint::lock_workspace` takes it on a
+dedicated session without waiting, and refuses a read-only server.
+`WorkspaceLock::release` returns after the session is closed and the
+lock is free. `boardd migrate` takes it. The URL must send the lock,
+migrate and daemon sessions to the same writable server: no code checks
+this. The lock is not a fence: a boardd whose session ends keeps its
+writer to its end, and no code detects that yet (fencing and detection
+are follow-up work).
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and

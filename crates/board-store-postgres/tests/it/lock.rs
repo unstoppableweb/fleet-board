@@ -56,14 +56,41 @@ fn one_holder_for_each_schema_and_a_release_frees_it() -> TestResult {
     Ok(())
 }
 
+/// `release` ends the session and frees the lock before it returns, and
+/// it does not use the blocking pool of the runtime: here the only
+/// blocking thread is busy.
+#[test]
+fn release_frees_the_lock_before_it_returns() -> TestResult {
+    let workspace = Workspace::new()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()?;
+    let (free, wait) = std::sync::mpsc::channel::<()>();
+    drop(tokio.spawn_blocking(move || {
+        let _ = wait.recv();
+    }));
+    let mut lock = runtime.lock_workspace(&workspace.schema)?;
+    for _ in 0..3 {
+        let released = tokio.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(10), lock.release()).await
+        });
+        assert!(released.is_ok(), "release waited for the blocking pool");
+        // The first try takes the lock: no polling.
+        lock = runtime.lock_workspace(&workspace.schema)?;
+    }
+    drop(free);
+    Ok(())
+}
+
 #[test]
 fn the_lock_key_is_stable_and_positive() {
     // Guards the lock namespace across versions: two boardd
     // versions must compute the same key for one schema name.
-    assert_eq!(lock_key("workspace"), (0x6662_6431, 0x4807_2111));
+    assert_eq!(lock_key("workspace"), 0x4807_2111_b016_12e9);
     assert_ne!(lock_key("workspace"), lock_key("workspace2"));
     for name in ["a", "workspace", "fbt_1_2_3", "zz_99"] {
-        let (first, second) = lock_key(name);
-        assert!(first > 0 && second >= 0, "{name}: both keys are positive");
+        assert!(lock_key(name) >= 0, "{name}: the key is not negative");
     }
 }
