@@ -18,14 +18,18 @@ import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { errorCode } from "../api/client";
 import { cursorSeq, cursorStoreId, type ActivityKind, type ActivityParams, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
+import { agentLabel } from "./agents";
 
 export const ACTIVITY_PAGE = 50;
 export const PROJECT_ACTIVITY_PAGE = 200;
 /** Live events held while the first page loads (more and the page is simply read again). */
 export const MAX_HELD = 1000;
 
-export function actorLabel(event: EventEnvelope): string {
-  return redactText(event.actor_name || "administrator") + (event.via === "local_admin" ? " (as local admin)" : "");
+export function actorLabel(event: EventEnvelope, displayName?: string): string {
+  const name = event.actor && event.actor_name && !displayName
+    ? agentLabel({ name: event.actor_name })
+    : redactText(displayName || event.actor_name || "administrator");
+  return name + (event.via === "local_admin" ? " (as local admin)" : "");
 }
 
 /** The filters the panel offers, with the event kinds each admits live (the daemon's groups). */
@@ -120,6 +124,7 @@ export class ActivityFeed {
   private disposed = false;
   private readonly infos = new Map<string, ItemInfo & { seq: number }>();
   private readonly lookups = new Map<string, "pending" | "missing" | string[]>();
+  private readonly actorNames = new Map<string, string | undefined>();
   private readonly listeners = new Set<() => void>();
   private abort = new AbortController();
   private readonly queued: string[] = [];
@@ -182,6 +187,7 @@ export class ActivityFeed {
     if (!this.disposed) this.abort = new AbortController();
     this.infos.clear();
     this.lookups.clear();
+    this.actorNames.clear();
     this.queued.length = 0;
   }
 
@@ -308,6 +314,20 @@ export class ActivityFeed {
   /** The item an event names (number, title, kind), when known; `resolve` fetches it. */
   item(id: string): ItemInfo | undefined {
     return this.infos.get(id);
+  }
+
+  actorDisplayName(id: string | null): string | undefined {
+    if (id === null || this.disposed) return;
+    if (!this.actorNames.has(id)) {
+      const signal = this.abort.signal;
+      this.actorNames.set(id, undefined);
+      void this.rpc("get_agent", { agent: id }, signal).then(({ agent }) => {
+        if (signal.aborted || !agent.display_name) return;
+        this.actorNames.set(id, agent.display_name);
+        this.notify();
+      }, () => {});
+    }
+    return this.actorNames.get(id);
   }
 
   lookupFailed(id: string): boolean {

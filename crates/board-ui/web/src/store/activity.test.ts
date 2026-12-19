@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
-import { ACTIVITY_PAGE, ActivityFeed, admits } from "./activity";
+import { ACTIVITY_PAGE, ActivityFeed, actorLabel, admits } from "./activity";
 import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
@@ -35,6 +35,17 @@ function page(items: EventEnvelope[], cursorSeq: number, next?: string): Paged<E
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const seqs = (feed: ActivityFeed): number[] => feed.items.map((e) => e.seq);
+
+it("formats activity actors and redacts token-shaped names", () => {
+  const entry = event(1, "item_created");
+  const tokenShape = "bat_" + "a".repeat(52);
+  expect(actorLabel(entry)).toBe(`@${entry.actor_name}`);
+  expect(actorLabel(entry, "Alice Chen")).toBe("Alice Chen");
+  expect(actorLabel({ ...entry, actor_name: tokenShape })).toBe("@bat_…");
+  expect(actorLabel(entry, tokenShape)).toBe("bat_…");
+  expect(actorLabel({ ...entry, actor: null, actor_name: "" })).toBe("administrator");
+  expect(actorLabel({ ...entry, via: "local_admin" }, "Alice Chen")).toBe("Alice Chen (as local admin)");
+});
 
 describe("project task activity", () => {
   it("shows each event once across pages and replaces the list when reopened", async () => {
