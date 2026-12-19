@@ -1,10 +1,14 @@
 import { createSignal, onCleanup, Show, type JSX } from "solid-js";
 import type { ItemId } from "../api/types";
-import { sessionFavorites, type Star } from "../store/favorites";
+import { Favorites, type Star } from "../store/favorites";
 import { Button, IconButton } from "../ui/Button";
 import { StarIcon } from "../ui/icons";
 import { registerShortcut } from "../ui/shortcuts";
 import type { InboxUi } from "./Inbox";
+
+export function sessionFavorites(inbox: InboxUi): Favorites {
+  return inbox.favorites ??= new Favorites(inbox, inbox.rpc, inbox.onUnauthorized);
+}
 
 export default function FavoriteButton(props: {
   item: ItemId;

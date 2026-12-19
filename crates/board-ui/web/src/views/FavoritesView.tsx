@@ -1,7 +1,7 @@
 import { createComputed, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js";
 import type { ItemCard, ItemKind, ItemQuery } from "../api/types";
 import { FavoriteQuery } from "../store/favoriteQuery";
-import { sessionFavorites } from "../store/favorites";
+import { sessionFavorites } from "./FavoriteButton";
 import { categoryOf, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { Button } from "../ui/Button";
 import type { ListGroup } from "./ListView";
