@@ -27,6 +27,7 @@ export function Topbar(props: {
   unavailable?: boolean;
   drawer?: [Accessor<Drawer>, Setter<Drawer>];
   itemExit?: () => string | undefined;
+  pageOpen?: Accessor<boolean>;
 }): JSX.Element {
   const [drawer, setDrawer] = props.drawer ?? createSignal<Drawer>(null);
   const mine = () => drawer() === "mine";
@@ -46,6 +47,7 @@ export function Topbar(props: {
   });
   const nav = useContext(Navigation);
   const account = {
+    pageOpen: props.pageOpen,
     get connection() { return props.connection; },
     get unavailable() { return props.unavailable; },
     get activity() { return enabled() ? mine() : undefined; },

@@ -91,6 +91,33 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(page.getByTestId("nav-open")).toBeFocused();
 });
 
+test("a direct task page takes focus from a drawer opened during loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-loading");
+  const { item } = await createTask(state, board, "Open while loading");
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method === "get_board_view") await held;
+    await route.fallback();
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("nav-open").click();
+  const nav = page.getByTestId("left-nav");
+  await expect(nav.locator(":focus")).toHaveCount(1);
+  release();
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toBeFocused();
+  await expect(nav).toBeHidden();
+  await expect(page.locator(".nav-content[inert], .nav-slot[aria-modal=true]")).toHaveCount(0);
+  await page.keyboard.press("[");
+  await expect(panel).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("nav-open")).toBeVisible();
+});
+
 test("a missing board task link still offers navigation", async ({ page }) => {
   const state = readState();
   await authorize(page, state);

@@ -821,6 +821,7 @@ export function BoardView(props: {
         identity={props.identity}
         drawer={drawer}
         itemExit={itemExit}
+        pageOpen={pageOpen}
         title={redactText(board()?.name ?? props.slug)}
         titleTooltip={redactText(board()?.name ?? props.slug)}
         afterTitle={

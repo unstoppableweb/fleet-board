@@ -18,10 +18,6 @@
   width: var(--rail);
 }
 
-.shell:has(.item-panel[data-layout="page"]:not([hidden])) :is(.nav-slot, [data-testid="nav-open"]) {
-  display: none;
-}
-
 .left-nav {
   display: flex;
   flex-direction: column;

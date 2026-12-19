@@ -16,6 +16,7 @@ import { navWidth, WIDTH_KEY } from "./navWidth";
 const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation");
 
 interface Account {
+  pageOpen?: () => boolean;
   connection: ConnectionState | undefined;
   unavailable?: boolean;
   activity: boolean | undefined;
@@ -49,6 +50,7 @@ export function Shell(props: {
   const [wide, setWide] = createSignal(desktop.matches);
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
+  const pageOpen = () => account()?.pageOpen?.();
   const width = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (props.route.item === null || !!account()?.unavailable)), false);
   const view = () => props.route.view;
@@ -57,7 +59,7 @@ export function Shell(props: {
   let content!: HTMLDivElement;
   const skip = (): void => {
     setDrawer(false);
-    queueMicrotask(() => (content.querySelector<HTMLElement>("h1") ?? content).focus());
+    queueMicrotask(() => (content.querySelector<HTMLElement>(pageOpen() ? "#item-panel" : "h1") ?? content).focus());
   };
   const close = (): void => {
     setDrawer(false);
@@ -94,7 +96,10 @@ export function Shell(props: {
     }
   }, { defer: true }));
   createEffect(() => {
-    if (props.inbox?.open() || account()?.activity) setDrawer(false);
+    if (drawer() && pageOpen()) {
+      if (document.activeElement === document.body || nav.contains(document.activeElement)) skip();
+      else setDrawer(false);
+    } else if (props.inbox?.open() || account()?.activity) setDrawer(false);
   });
   const keyboard = (event: KeyboardEvent): void => {
     if (!drawer() || event.defaultPrevented || event.cancelBubble) return;
@@ -118,11 +123,11 @@ export function Shell(props: {
   return (
     <Navigation.Provider value={{
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
-      opener: () => <Show when={!wide()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
+      opener: () => <Show when={!wide() && !pageOpen()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
     }}>
       <div class="shell" style={{ "--nav-width": `${width[0]()}px` }}>
-        <div class="nav-slot" hidden={!drawer() && (!wide() || !loaded())} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={pageOpen() || (!drawer() && (!wide() || !loaded()))} role={drawer() ? "dialog" : undefined}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={(event) => {
             if (event.target === event.currentTarget && drawer()) close();

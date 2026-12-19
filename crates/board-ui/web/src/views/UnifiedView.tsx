@@ -1001,6 +1001,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         identity={props.identity}
         drawer={drawer}
         itemExit={itemExit}
+        pageOpen={pageOpen}
         title="Unified"
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
         inbox={props.inbox}
