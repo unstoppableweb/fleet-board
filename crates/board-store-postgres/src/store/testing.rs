@@ -3638,3 +3638,53 @@ pub fn hosted_scan_issues_one_token(new: NewFixture<'_>) -> TestResult {
         }).await?
     })
 }
+
+/// An expiry marker whose delivery fails late rolls back to its
+/// savepoint, and the write publishes none of its staged events. The
+/// wait whose notice fails after its inbox event is staged is skipped
+/// as a failed marker; the other wait is marked. The inbox events that
+/// the feed carries equal the rows that the commit made.
+#[rustfmt::skip]
+pub fn expiry_marker_rollback_publishes_nothing(new: NewFixture<'_>) -> TestResult {
+    use super::ops::items::mark_expired_waits;
+    let (workspace, store) = workspace(new)?;
+    let (owner_id, target, items) = run(async {
+        let (owner, reader) = (agent(&store, "marker-owner").await?, agent(&store, "marker-target-x").await?);
+        let (oid, tid) = (owner.actor.id().ok_or("id")?, reader.actor.id().ok_or("id")?);
+        let board_id = store.create_board(&owner, board("marker-a")?).await?.value.board.id;
+        store.add_member(&owner, board_id, board_core::AgentLookup::Id(tid), None).await?;
+        let mut items = Vec::new();
+        for _ in 0..2 {
+            let new = serde_json::json!({ "board": board_id, "kind": "task", "title": "t", "creator_level": "none" });
+            let item = store.create_item(&owner, serde_json::from_value(new)?, None).await?.value.item.id;
+            let wait = serde_json::json!({ "agent": tid, "question": "q" });
+            store.set_waiting(&owner, item, serde_json::from_value(wait)?, board_core::input::Precondition::default()).await?;
+            items.push(item.to_string());
+        }
+        Ok((oid, tid, items))
+    })?;
+    let schema = &workspace.schema;
+    let mut db = workspace.admin.connect(NoTls)?;
+    let rows = |db: &mut postgres::Client| -> Result<i64, Box<dyn Error>> {
+        let sql = format!("SELECT count(*) FROM {schema}.inbox_events WHERE recipient='{owner_id}'");
+        Ok(db.query_one(&sql, &[])?.get(0))
+    };
+    let before = rows(&mut db)?;
+    // The last statement of a stored notice fails for the first item, after
+    // the notice staged its inbox event.
+    db.batch_execute(&format!("CREATE FUNCTION {schema}.late_fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+        RAISE EXCEPTION 'late fault'; END $$; \
+        CREATE TRIGGER late_fault BEFORE UPDATE ON {schema}.messages FOR EACH ROW WHEN (NEW.item = '{}') \
+        EXECUTE FUNCTION {schema}.late_fault()", items[0]))?;
+    let mut feed = store.inbox_feed.subscribe();
+    let marked = run(async { Ok(store.write(&admin(3), target, mark_expired_waits).await?) })?;
+    assert_eq!(marked.value, [0, 0, 1], "one marker fails, one is written");
+    assert_eq!(marked.events.iter().map(|e| e.item.map(|i| i.to_string())).collect::<Vec<_>>(), [Some(items[1].clone())]);
+    let mut published = 0;
+    while let Ok(event) = feed.try_recv() {
+        published += usize::from(event.recipient == owner_id);
+    }
+    assert_eq!(rows(&mut db)? - before, 1, "the commit keeps one notice");
+    assert_eq!(published, 1, "the feed carries the committed notice only");
+    Ok(())
+}

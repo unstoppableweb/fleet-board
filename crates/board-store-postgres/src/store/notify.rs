@@ -829,8 +829,8 @@ fn board_watch_notifications(
         m.c.rows(
             "SELECT w.agent_id FROM @.board_watches w JOIN @.agents a ON a.id=w.agent_id \
              WHERE w.board_id=$1 AND w.level=ANY($2::text[]) AND a.state='active' \
-             ORDER BY w.agent_id",
-            &[&board.id.to_string(), &levels],
+             AND (a.expires_at IS NULL OR a.expires_at>$3) ORDER BY w.agent_id",
+            &[&board.id.to_string(), &levels, &m.now_at_write.0],
         )?
         .iter()
         .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
@@ -1055,6 +1055,13 @@ fn mention_context<'a>(c: &mut Conn<'_, '_>, body: &'a EventBody) -> Result<Ment
 /// Whether a `mentioned` notice to `recipient` is sent, coalesced or
 /// rate-limited; `sent_in_event` counts the notices this event already sends
 /// (they are recorded in `mention_events` only after the event's loop).
+///
+/// The one-minute coalescing window and the one-hour caps read the time
+/// of the caller (`ctx.now`), as the SQLite store does, and never the
+/// write time (`now_at_write`). Each `mention_events` row holds the
+/// time of its event, which is `ctx.now`, so both sides of the compare
+/// use one clock. The contract cases move this window with their own
+/// `ctx.now` values. The write time is for agent expiry only.
 fn mention_notice_status(
     m: &mut Mutation<'_, '_>,
     event: &Event,

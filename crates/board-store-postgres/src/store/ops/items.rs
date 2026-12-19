@@ -588,7 +588,10 @@ fn emit_chunk(
 }
 
 /// Records an event that changes mentions: the activity filter and the
-/// rate limits of the `mentioned` notices read it.
+/// rate limits of the `mentioned` notices read it. The row holds the
+/// time of the event (`ctx.now`), not the write time (`now_at_write`):
+/// the rate windows of the notices compare against `ctx.now` too, as in
+/// the SQLite store.
 fn record_mentions(m: &mut Mutation<'_, '_>, event: &board_core::Event) -> Result<()> {
     let (EventBody::ItemCreated {
         changes: Some(changes),

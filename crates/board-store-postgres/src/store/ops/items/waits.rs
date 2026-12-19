@@ -1090,6 +1090,10 @@ pub(in crate::store) fn mark_expired_waits(
             from: Some(snapshot.clone()), to: Some(snapshot), comment: None, answers: None,
             reactivated: false, target_expired: true, clear_kind: None, forced: false, reason: None,
         };
+        // The emit stages events in the write, beside its rows. A rollback
+        // to the savepoint cuts the staged events back, so a failed
+        // marker publishes nothing when the transaction commits.
+        let staged = m.staged_mark();
         m.c.exec("SAVEPOINT expiry_marker", &[])?;
         let marked = (|| -> Result<()> {
             m.c.exec(
@@ -1105,6 +1109,7 @@ pub(in crate::store) fn mark_expired_waits(
         if marked.is_err() {
             skips[2] += 1;
             m.c.exec("ROLLBACK TO SAVEPOINT expiry_marker", &[])?;
+            m.rollback_staged(staged);
         }
         m.c.exec("RELEASE SAVEPOINT expiry_marker", &[])?;
     }

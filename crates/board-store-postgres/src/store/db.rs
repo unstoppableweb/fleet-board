@@ -728,6 +728,16 @@ pub(crate) struct Mutation<'a, 'c> {
     pub(crate) notices: Vec<(ItemId, EventKind, super::notify::Notice)>,
 }
 
+/// The lengths of the staged event vectors of a write at one point.
+/// A write that rolls back to a savepoint cuts them back to it, so
+/// that nothing staged after the savepoint is published on COMMIT.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StagedMark {
+    events: usize,
+    inbox_events: usize,
+    mention_notices: usize,
+}
+
 /// Boards of the blockers of a task, read from the dependency table.
 pub(crate) fn blocker_boards(c: &mut Conn<'_, '_>, task: TaskId) -> Result<BTreeSet<BoardId>> {
     c.rows(
@@ -741,6 +751,23 @@ pub(crate) fn blocker_boards(c: &mut Conn<'_, '_>, task: TaskId) -> Result<BTree
 }
 
 impl Mutation<'_, '_> {
+    /// Marks the staged event vectors. Call it right before a savepoint.
+    pub(crate) fn staged_mark(&self) -> StagedMark {
+        StagedMark {
+            events: self.events.len(),
+            inbox_events: self.inbox_events.len(),
+            mention_notices: self.mention_notices.len(),
+        }
+    }
+
+    /// Drops what the write staged after `mark`. Call it on every path
+    /// that rolls back to the savepoint that `mark` precedes.
+    pub(crate) fn rollback_staged(&mut self, mark: StagedMark) {
+        self.events.truncate(mark.events);
+        self.inbox_events.truncate(mark.inbox_events);
+        self.mention_notices.truncate(mark.mention_notices);
+    }
+
     /// Adds the boards of the task's current blockers to the write's record.
     pub(crate) fn remember_blocker_boards(&mut self, task: TaskId) -> Result<()> {
         if self.admin_grants_only {

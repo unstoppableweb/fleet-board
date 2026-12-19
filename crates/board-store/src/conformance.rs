@@ -130,8 +130,8 @@ pub use boards_items::{
 mod board_watches;
 pub use board_watches::{
     admin_on_behalf_of_event_and_self_notice_contract, board_watch_create_race_contract,
-    board_watch_deduplication_contract, board_watch_levels_and_membership_contract,
-    board_watch_membership_cleanup_contract,
+    board_watch_deduplication_contract, board_watch_expiry_boundary_contract,
+    board_watch_levels_and_membership_contract, board_watch_membership_cleanup_contract,
 };
 mod agents;
 pub use agents::{
@@ -3955,6 +3955,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::board_watch_create_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_watch_expiry_boundary_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_watch_expiry_boundary_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
