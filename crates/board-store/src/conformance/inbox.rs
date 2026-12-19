@@ -1578,6 +1578,26 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
         }),
         "structured-answer root author must join the participant set"
     );
+    let att_root = store
+        .add_comment(
+            &root_author,
+            other_item.id,
+            CommentBody::parse("Hydration root")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment;
+    super::comment_edits::assert_comment_write_hydration_and_events(
+        store.as_ref(),
+        &root_author,
+        other_item.id,
+        att_root.id,
+        10_000,
+    )
+    .await?;
     store
         .delete_item(&root_author, item.id, false, false, Precondition::default())
         .await?;
