@@ -71,9 +71,6 @@
 }
 
 .palette-status {
-  display: flex;
-  align-items: center;
-  gap: var(--space-tight);
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -86,7 +83,6 @@
     row-gap: 0;
   }
 
-  .palette .ui-menu-label,
   .palette .ui-menu-count {
     flex: 1 0 100%;
     max-width: 100%;

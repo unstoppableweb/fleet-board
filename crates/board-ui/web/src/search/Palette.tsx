@@ -3,7 +3,7 @@
 // once other providers settle. An exact board slug pins first if the highlight
 // is still on the first row. Enter opens the highlighted row now (with no row
 // it does nothing); Esc closes and returns focus to the opener. Lazy chunk.
-import { createEffect, createSignal, on, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
@@ -38,7 +38,7 @@ export function arrange(groups: ReadonlyArray<readonly PaletteResult[]>): Palett
   });
 }
 
-function ItemDetail({ slug, number, status, category, color }: PaletteItemDetail): JSX.Element {
+function ItemDetail({ slug, number, status }: PaletteItemDetail): JSX.Element {
   const board = redactText(slug);
   return (
     <span class="palette-item-detail">
@@ -46,12 +46,7 @@ function ItemDetail({ slug, number, status, category, color }: PaletteItemDetail
         <span class="ref-slug">{board}</span>
         <span class="ref-num">#{number}</span>
       </span>
-      <Show when={status}>
-        <span class="palette-status">
-          <StatusGlyph category={category} color={color && HEX.test(color) ? color : undefined} />
-          <span>{redactText(status)}</span>
-        </span>
-      </Show>
+      {status && <span class="palette-status">{redactText(status)}</span>}
     </span>
   );
 }
@@ -104,7 +99,10 @@ export function Palette(props: PaletteProps): JSX.Element {
       const label = redactText(result.label);
       const detail = result.detail;
       const count = typeof detail === "string" ? redactText(detail) : detail && <ItemDetail {...detail} />;
-      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count, group, groupLabel, title: label, testid: "palette-result" });
+      const icon = typeof detail === "object" && detail.status
+        ? () => <StatusGlyph category={detail.category} color={detail.color && HEX.test(detail.color) ? detail.color : undefined} />
+        : undefined;
+      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, icon, count, group, groupLabel, title: label, testid: "palette-result" });
     };
     let promoted: string | undefined;
     if (allowPin) {

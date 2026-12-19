@@ -88,11 +88,12 @@ export interface KnownCard extends CardDescription {
 
 function itemDetail(card: ItemCard, slug: string, description: CardDescription): PaletteItemDetail {
   const { status, fallbackStatus } = description;
+  const duplicate = status === undefined && card.duplicate_of !== undefined;
   return {
     slug,
     number: card.number,
-    status: status?.name ?? fallbackStatus ?? "",
-    category: status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
+    status: status?.name ?? (duplicate ? "Duplicate" : fallbackStatus ?? ""),
+    category: duplicate || status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
     color: status?.color,
   };
 }
@@ -213,7 +214,7 @@ export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?:
  */
 export function titleSearch(
   id: string,
-  client: ApiClient,
+  client: Pick<ApiClient, "manifest" | "rpc">,
   options: {
     kind: ItemKind;
     preferBoard?: () => string | undefined;
