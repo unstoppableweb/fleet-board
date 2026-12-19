@@ -138,8 +138,8 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
     Box::pin(edits(store, true)).await
 }
 
-/// The edit contract without its inbox, structured answer and delete
-/// checks, for a store that has no inbox yet.
+/// The edit contract without inbox notice, structured answer and delete
+/// checks, for a store that serves edits without inbox fan-out.
 #[doc(hidden)]
 pub async fn comment_edit_without_inbox_contract(store: Arc<dyn Store>) -> CaseResult {
     Box::pin(edits(store, false)).await
@@ -1020,6 +1020,19 @@ async fn reactions(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
             .await,
         Err(StoreError::NotFound { what: "item" })
     ));
+    let phantom = CommentId::new();
+    assert!(matches!(
+        store
+            .list_comment_revisions_for_member(phantom, actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        store
+            .list_comment_revisions_for_member(phantom, author_id)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
     assert_eq!(summary.len(), 1);
     assert_eq!(summary[0].name, ReactionName::PlusOne);
     assert_eq!(summary[0].count, 2);
@@ -1079,10 +1092,10 @@ async fn keyed_reply(
         .await
 }
 
-/// The thread contract without its inbox, attachment, delete and
-/// board-move checks, for a store that serves threads and not those:
-/// who replies, resolves and reopens, how a thread reads and pages, and
-/// how a resolve or a reopen replays or changes nothing.
+/// The thread contract without inbox notice, delete and board-move
+/// checks, for a store that serves threads without those: who replies,
+/// resolves and reopens, how a thread reads, pages and hydrates comment
+/// attachments, and how a resolve or reopen replays or changes nothing.
 #[doc(hidden)]
 pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> CaseResult {
     let root_author = context_as(store.as_ref(), "thread-slice-root", 100).await?;
@@ -1342,6 +1355,70 @@ pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> Ca
             .find(|comment| comment.id == root.id)
             .is_some_and(|comment| comment.resolved_at.is_none())
     );
+
+    // Attachment hydration on edit, resolve and reopen (return values,
+    // emitted events and no-op branches).
+    let attached = store
+        .add_attachment(
+            &at(root_author.clone(), 136),
+            crate::NewAttachment {
+                item: item.id,
+                comment: Some(root.id),
+                blob: super::attachments::fixture_blob_digest("thread-root-att", 6)?,
+                name: board_core::AttachmentName::sanitize("note.txt"),
+                content_type: board_core::ContentType::parse("text/plain")
+                    .map_err(|error| StoreError::Internal(error.to_string()))?,
+                quota_bytes: u64::MAX,
+                total_quota_bytes: u64::MAX,
+                if_owner: None,
+            },
+        )
+        .await?
+        .value;
+    let edited = store
+        .edit_comment(
+            &at(root_author.clone(), 137),
+            root.id,
+            CommentBody::parse("Root edited")?,
+            None,
+        )
+        .await?;
+    assert_eq!(edited.value.comment.attachments, vec![attached.clone()]);
+    assert!(matches!(
+        &edited.events[..],
+        [event] if matches!(&event.body, EventBody::CommentEdited { comment, .. }
+            if comment.attachments == vec![attached.clone()])
+    ));
+    let resolved_att = store
+        .resolve_thread(&at(root_author.clone(), 138), root.id, None)
+        .await?;
+    assert_eq!(resolved_att.value.changed, Some(true));
+    assert_eq!(resolved_att.value.root.attachments, vec![attached.clone()]);
+    assert!(matches!(
+        &resolved_att.events[..],
+        [event] if matches!(&event.body, EventBody::ThreadResolved { root: event_root }
+            if event_root.attachments == vec![attached.clone()])
+    ));
+    let resolved_noop = store
+        .resolve_thread(&at(root_author.clone(), 139), root.id, None)
+        .await?;
+    assert_eq!(resolved_noop.value.changed, Some(false));
+    assert_eq!(resolved_noop.value.root.attachments, vec![attached.clone()]);
+    let reopened_att = store
+        .reopen_thread(&at(root_author.clone(), 140), root.id)
+        .await?;
+    assert_eq!(reopened_att.value.changed, Some(true));
+    assert_eq!(reopened_att.value.root.attachments, vec![attached.clone()]);
+    assert!(matches!(
+        &reopened_att.events[..],
+        [event] if matches!(&event.body, EventBody::ThreadReopened { root: event_root }
+            if event_root.attachments == vec![attached.clone()])
+    ));
+    let reopened_noop = store
+        .reopen_thread(&at(root_author.clone(), 141), root.id)
+        .await?;
+    assert_eq!(reopened_noop.value.changed, Some(false));
+    assert_eq!(reopened_noop.value.root.attachments, vec![attached]);
     Ok(())
 }
 

@@ -1984,6 +1984,10 @@ mod comments {
             let no_react_inner = run(mid, "react", Target::Item(ref_a.clone(), None), store.react(&member, ReactionTarget { item: item_a, comment: Some(phantom) }, ReactionName::Eyes)).await;
             assert!(missing(&inacc_react_inner, "comment"), "{inacc_react_inner:?}");
             assert!(missing(&no_react_inner, "comment"), "{no_react_inner:?}");
+            let inacc_unreact_scoped = run(mid, "unreact", Target::Item(ref_a.clone(), Some(reply_b)), store.unreact(&member, ReactionTarget { item: item_a, comment: Some(reply_b) }, ReactionName::Eyes)).await;
+            let no_unreact_scoped = run(mid, "unreact", Target::Item(ref_a.clone(), Some(phantom)), store.unreact(&member, ReactionTarget { item: item_a, comment: Some(phantom) }, ReactionName::Eyes)).await;
+            assert!(missing(&inacc_unreact_scoped, "item"), "{inacc_unreact_scoped:?}");
+            assert!(missing(&no_unreact_scoped, "item"), "{no_unreact_scoped:?}");
             let inacc_unreact_inner = run(mid, "unreact", Target::Item(ref_a.clone(), None), store.unreact(&member, ReactionTarget { item: item_a, comment: Some(reply_b) }, ReactionName::Eyes)).await;
             let no_unreact_inner = run(mid, "unreact", Target::Item(ref_a.clone(), None), store.unreact(&member, ReactionTarget { item: item_a, comment: Some(phantom) }, ReactionName::Eyes)).await;
             assert!(missing(&inacc_unreact_inner, "comment"), "{inacc_unreact_inner:?}");

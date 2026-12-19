@@ -181,6 +181,8 @@ pub(in crate::store) fn edit_comment(
     if !changes.is_empty() {
         bump(m, &mut item, false)?;
     }
+    // Stored JSON keeps attachments empty; hydrate the result and event.
+    super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut comment))?;
     let changed_subscribers = (added_subscribers, removed_subscribers);
     publish(
         m,

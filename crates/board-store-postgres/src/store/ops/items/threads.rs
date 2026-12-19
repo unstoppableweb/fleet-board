@@ -114,6 +114,7 @@ pub(in crate::store) fn resolve_thread(
         }
     }
     if root.resolved_at.is_some() {
+        super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut root))?;
         return Ok(ThreadChanged {
             root,
             changed: Some(false),
@@ -133,6 +134,8 @@ pub(in crate::store) fn resolve_thread(
             &encode(&root)?,
         ],
     )?;
+    // Stored JSON keeps attachments empty; hydrate the result and event.
+    super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut root))?;
     let body = EventBody::ThreadResolved { root: root.clone() };
     emit(m, board, root.item_id, body)?;
     Ok(ThreadChanged {
@@ -149,6 +152,7 @@ pub(in crate::store) fn reopen_thread(
 ) -> Result<ThreadChanged> {
     let (mut root, board) = checked_root(m, root_id)?;
     if root.resolved_at.is_none() {
+        super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut root))?;
         return Ok(ThreadChanged {
             root,
             changed: Some(false),
@@ -162,6 +166,8 @@ pub(in crate::store) fn reopen_thread(
          data=$2 WHERE id=$1",
         &[&root.id.to_string(), &encode(&root)?],
     )?;
+    // Stored JSON keeps attachments empty; hydrate the result and event.
+    super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut root))?;
     let body = EventBody::ThreadReopened { root: root.clone() };
     emit(m, board, root.item_id, body)?;
     Ok(ThreadChanged {
