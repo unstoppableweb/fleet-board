@@ -43,6 +43,12 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(drawer.getByTestId("settings-toggle")).toBeFocused();
   await drawer.getByTestId("settings-toggle").blur();
   await expect(page.locator("body")).toBeFocused();
+  await page.keyboard.press("c");
+  await expect(page.getByTestId("create-item")).toHaveCount(0);
+  await page.keyboard.press("Tab");
+  await expect(current).toBeFocused();
+  await current.blur();
+  await expect(page.locator("body")).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("nav-open")).toBeFocused();
   await page.getByTestId("nav-open").click();

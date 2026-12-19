@@ -81,10 +81,12 @@ export function Shell(props: {
   };
   desktop.addEventListener("change", resize);
   onCleanup(() => desktop.removeEventListener("change", resize));
+  const overlay = () => [...document.querySelectorAll('[aria-modal=true]:not(.nav-slot), [data-ui-layer]:not([role=tooltip]), [role=menu]')]
+    .some((node) => !node.closest("[inert], [hidden]") && node.getClientRects().length);
   onCleanup(registerShortcut({
     id: "nav.focus", key: "[", scope: "global", label: "Focus navigation",
     when: () => !drawer() && !nav.contains(document.activeElement) && !!(wide() ? nav : opener)?.getClientRects().length &&
-      !document.querySelector('[aria-modal=true], [role=menu], .is-dragging'),
+      !overlay() && !document.querySelector(".is-dragging"),
     run: enter,
   }));
   createEffect(on(() => props.route, () => {
@@ -99,7 +101,7 @@ export function Shell(props: {
   const keyboard = (event: KeyboardEvent): void => {
     if (!drawer() || event.defaultPrevented || event.cancelBubble) return;
     if (event.key !== "Escape" && event.key !== "Tab") return;
-    if (document.querySelector('[aria-modal=true]:not(.nav-slot), [data-ui-layer]:not([role=tooltip])')) return;
+    if (overlay()) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
