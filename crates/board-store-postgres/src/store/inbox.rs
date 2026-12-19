@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use board_core::{
     AgentId, AgentState, BoardId, Cursor, EventBody, EventTag, InboxEvent, InboxEventBody, ItemId,
-    Message, MessageId, MessageKind, PageRequest, PageToken, Seq, StoreId, Topic,
+    Message, MessageId, MessageKind, PageRequest, PageToken, Seq, StoreId, Timestamp, Topic,
 };
 use board_store::{
     ForbiddenReason, HookMessages, InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage,
@@ -214,7 +214,7 @@ pub(super) fn send(m: &mut Mutation<'_, '_>, mut command: SendMessage) -> Result
         check_urgent_sender(&mut m.c, sender)?;
     }
     for &recipient in &command.recipients {
-        require_active_agent(&mut m.c, recipient)?;
+        require_active_agent(&mut m.c, recipient, m.now_at_write)?;
         if regular_unread(&mut m.c, recipient)? >= UNREAD_LIMIT {
             return Err(StoreError::Conflict(
                 board_core::ConflictReason::InboxFull { recipient },
@@ -567,9 +567,9 @@ fn check_urgent_sender(c: &mut Conn<'_, '_>, sender: AgentId) -> Result<()> {
     }
 }
 
-fn require_active_agent(c: &mut Conn<'_, '_>, id: AgentId) -> Result<()> {
+fn require_active_agent(c: &mut Conn<'_, '_>, id: AgentId, now: Timestamp) -> Result<()> {
     let agent: board_core::Agent = c.data("agents", id, "agent")?;
-    if agent.state != AgentState::Active {
+    if agent.state != AgentState::Active || agent.expires_at.is_some_and(|at| at <= now) {
         return Err(StoreError::Invalid(
             "owners, subscribers and waited-on agents must be active".into(),
         ));

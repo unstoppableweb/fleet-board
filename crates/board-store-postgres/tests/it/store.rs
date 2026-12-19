@@ -43,7 +43,7 @@ cases! {
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
     hosted_board_scope_contract, hosted_inbox_board_filter_contract,
-    hosted_inbox_scope_direct_redaction,
+    hosted_inbox_scope_direct_redaction, send_message_refuses_expired_recipient_atomically,
     token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction,

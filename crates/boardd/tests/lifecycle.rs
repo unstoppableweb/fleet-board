@@ -2024,6 +2024,9 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in ["list_attachments", "query_items", "react"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
+        for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
+            assert!(manifest.has_feature(name), "{name}");
+        }
         for name in ["attachments", "inbox.delivery", "comment.reactions"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
         }
@@ -2089,7 +2092,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         )
         .await?;
         assert_eq!(sent["ok"], json!(true), "{sent}");
-        // A gap method answers a typed error and writes nothing.
+        // A gap method answers a typed error.
         let refused = rpc(
             &info.socket,
             json!({"method":"list_attachments","params":{"item":item}}),

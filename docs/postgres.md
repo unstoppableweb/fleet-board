@@ -97,7 +97,12 @@ GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
 ```
 
 Keep `migration_lock`, `board_slug_locks` and `item_key_locks` private to the
-owner. A grant on one of them is refused by the schema check.
+owner. A grant on one of them is refused by the schema check. When
+upgrading an existing workspace to direct inbox support, re-apply the
+runtime `GRANT` statements above so the runtime role receives `INSERT`
+and `UPDATE` on `messages` and `hook_cursors` and `DELETE` on
+`inbox_overflow_topics` and `inbox_overflow_items`. Keep `DELETE` off
+`messages` and `inbox_events` while retention pruning remains deferred.
 
 ## Run `boardd migrate`
 
@@ -294,8 +299,12 @@ that the schema must have (the `store_id:` line of `boardd migrate`).
 Another id is exit 4. Set it: with no pin, a wrong schema name that
 names another workspace starts with no error.
 
-The store has gaps: delivery, the inbox, favorites, queries and search,
-attachments, comment edits, deletes, reactions and threads, wiki pages,
+Direct inbox messaging, reads, marks, counts, private streams, and
+hooks are served on PostgreSQL, while notification fan-out across write
+operations, overflow digest folding, push delivery, and read-message or
+30-day inbox-event retention pruning remain deferred. The store has
+other gaps: delivery, favorites, queries and search, attachments,
+comment edits, deletes, reactions and threads, wiki pages,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
 them, and a call answers `unsupported` and writes nothing. Hosted mode
 is off. Use `pg_dump` for a backup. The first agent registers as on

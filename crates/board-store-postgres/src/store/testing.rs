@@ -438,6 +438,78 @@ pub fn hosted_inbox_scope_direct_redaction(new: NewFixture<'_>) -> TestResult {
     })
 }
 
+/// A multi-recipient `send_message` refuses a delegate whose TTL has
+/// reached `now_at_write` even when its persisted row stays `active`,
+/// leaving every recipient's inbox and cursor unchanged.
+pub fn send_message_refuses_expired_recipient_atomically(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async move {
+        let mut sender = agent(&store, "exp-send").await?;
+        let sender_id = sender.actor.id().ok_or("no sender id")?;
+        let active = agent(&store, "exp-active").await?;
+        let active_id = active.actor.id().ok_or("no active id")?;
+        let expiring = register_queued_delegate(
+            &store,
+            sender_id,
+            "exp-delegate",
+            TokenDigest::new([77; 32]),
+            Timestamp(1),
+        )
+        .await?;
+        let expiry = expiring.expires_at.ok_or("delegate must have expires_at")?;
+        let active_head = store.inbox_head(active_id).await?;
+        let expiring_head = store.inbox_head(expiring.id).await?;
+
+        sender.now = expiry;
+        let refused = store
+            .send_message(
+                &sender,
+                board_store::SendMessage {
+                    recipients: vec![active_id, expiring.id],
+                    subject: Some(board_core::MessageSubject::parse("Atomic send")?),
+                    body: board_core::MessageBody::parse("body")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(StoreError::Invalid(_))),
+            "expected Invalid for expired recipient, got {refused:?}"
+        );
+        assert_eq!(store.unread_count(active_id).await?, 0);
+        assert_eq!(store.unread_count(expiring.id).await?, 0);
+        assert_eq!(store.inbox_head(active_id).await?, active_head);
+        assert_eq!(store.inbox_head(expiring.id).await?, expiring_head);
+        assert_eq!(
+            store
+                .list_inbox(
+                    active_id,
+                    board_store::InboxFilter::default(),
+                    PageRequest::first(),
+                )
+                .await?
+                .items,
+            Vec::new()
+        );
+
+        store
+            .send_message(
+                &sender,
+                board_store::SendMessage {
+                    recipients: vec![active_id],
+                    subject: Some(board_core::MessageSubject::parse("Active only")?),
+                    body: board_core::MessageBody::parse("ok")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        assert_eq!(store.unread_count(active_id).await?, 1);
+        Ok(())
+    })
+}
+
 pub fn token_rotation_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::token_rotation_contract)
 }

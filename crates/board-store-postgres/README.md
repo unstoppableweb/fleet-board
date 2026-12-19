@@ -30,7 +30,12 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. Hosted stores check current board membership.
 The cascade must remove hidden favorites without notifying their owners.
-General inbox operations and scoped item queries remain unavailable.
+Direct messaging, inbox reads, marks, counts, private inbox streams,
+inbox hooks, and store-level hosted inbox filtering and item-reference
+scoping are served on PostgreSQL (with daemon hosted mode off).
+Notification fan-out across write operations, overflow digest folding,
+push delivery, read-message and 30-day inbox-event retention pruning,
+and scoped item queries remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
 does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
@@ -75,7 +80,12 @@ locking on the write-lock row), `messages` and `hook_cursors`; `DELETE`
 on `inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
 `DELETE` on `board_aliases`, `idempotency` and `favorites`; and
 `INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
-`labels` and `statuses`.
+`labels` and `statuses`. When upgrading an existing PostgreSQL workspace
+to a binary with direct inbox support, re-apply the runtime `GRANT`
+statements (adding `INSERT` and `UPDATE` on `messages` and `hook_cursors`,
+and `DELETE` on `inbox_overflow_topics` and `inbox_overflow_items`).
+`messages` and `inbox_events` keep no runtime `DELETE` privilege while
+read-message and event retention pruning remain deferred.
 
 For the runtime role and the migrator role, pin
 `log_parameter_max_length = 0` and `debug_print_plan = off`
