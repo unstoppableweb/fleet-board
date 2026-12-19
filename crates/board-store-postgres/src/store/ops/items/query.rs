@@ -161,7 +161,12 @@ fn after_values(page: &PageRequest, keys: &[Key], tag: Option<&str>) -> Result<O
     let mut bound = Vec::with_capacity(keys.len());
     for (value, key) in rest.iter().zip(keys) {
         bound.push(match (value, key.text) {
-            (serde_json::Value::String(text), true) => Bound::Text(text.clone()),
+            (serde_json::Value::String(text), true) => {
+                if text.contains('\0') {
+                    return Err(invalid_token());
+                }
+                Bound::Text(text.clone())
+            }
             (serde_json::Value::Number(number), false) => {
                 Bound::Int(number.as_i64().ok_or_else(invalid_token)?)
             }
@@ -723,12 +728,12 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
             // Validated here, so a bad criterion is `Invalid`, not a
             // SQL error.
             board_core::TitleQuery::parse(text).map_err(invalid)?;
-            // The text folds in Rust (as `TitleQuery::matches` does).
-            // The title folds with the database's own lowercasing,
-            // which follows its locale for letters beyond ASCII.
+            // Both the stored title and the search text fold with the
+            // database's own lowercasing, so a C-locale database stays
+            // symmetric while UTF-8 locales fold Unicode letters.
             sql.bind(
-                r#"strpos(lower(i.title COLLATE "default"),?)>0"#,
-                text.to_lowercase(),
+                r#"strpos(lower(i.title COLLATE "default"),lower(?::text COLLATE "default"))>0"#,
+                text.clone(),
             );
             Ok(())
         }

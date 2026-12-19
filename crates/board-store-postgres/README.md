@@ -46,9 +46,9 @@ and for one member), `resolve_items`, `filter_catalog`, `query_items`
 (also in a scope), the unified column and `stats` to direct callers.
 A member-scoped catalog read that names an ungranted board gets
 `NotFound`, as for a missing board. A `stats` read takes a query read
-share, with no permit of its own. The title filter lowercases the stored
-title in the database, so letters beyond ASCII follow its locale. Expiry
-records a board event. Private wait notices are deferred with the inbox,
+share, with no permit of its own. The title filter lowercases both the
+stored title and the search text in the database, so letters beyond
+ASCII follow its locale. Expiry records a board event. Private wait
 and the feature list omits `wait.target_expired`.
 
 Comment threads, edits, revision reads and reactions are store

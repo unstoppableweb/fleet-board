@@ -208,11 +208,20 @@ fn walk(
     let Some((lowest, highest)) = event_bounds(c)? else {
         return Ok(None);
     };
-    let from = first_at_or_after(c, start - limits::STATS_SLACK_MS, lowest, highest)?;
+    let Some(from) = first_at_or_after(c, start - limits::STATS_SLACK_MS, lowest, highest)? else {
+        return Ok(None);
+    };
     let until = first_at_or_after(c, end + limits::STATS_SLACK_MS, from, highest)?;
-    let cap = i64::try_from(query.max_events).unwrap_or(i64::MAX);
-    let (until, truncated) = if until - from > cap {
-        (from + cap, true)
+    let cap = i128::from(i64::try_from(query.max_events).unwrap_or(i64::MAX));
+    let span = match until {
+        Some(bound) => i128::from(bound) - i128::from(from),
+        None => i128::from(highest) - i128::from(from) + 1,
+    };
+    let (exclusive_until, truncated) = if span > cap {
+        (
+            Some(from.saturating_add(i64::try_from(cap).unwrap_or(i64::MAX))),
+            true,
+        )
     } else {
         (until, false)
     };
@@ -233,7 +242,11 @@ fn walk(
         start,
     );
     sql.bind(" AND e.seq>=?", from);
-    sql.bind(" AND e.seq<?", until);
+    if let Some(bound) = exclusive_until {
+        sql.bind(" AND e.seq<?", bound);
+    } else {
+        sql.bind(" AND e.seq<=?", highest);
+    }
     sql.bind(" AND e.at>=?", start);
     sql.bind(" AND e.at<?", end);
     sql.push(" AND ");
@@ -249,10 +262,16 @@ fn walk(
     if !truncated {
         return Ok(None);
     }
-    let walked_until = match c.opt(
-        "SELECT at FROM @.events WHERE seq<$1 ORDER BY seq DESC LIMIT 1",
-        &[&until],
-    )? {
+    let walked_until = match exclusive_until
+        .map(|bound| {
+            c.opt(
+                "SELECT at FROM @.events WHERE seq<$1 ORDER BY seq DESC LIMIT 1",
+                &[&bound],
+            )
+        })
+        .transpose()?
+        .flatten()
+    {
         Some(row) => col::<i64>(&row, 0)?,
         None => start,
     };
@@ -279,9 +298,14 @@ fn event_bounds(c: &mut Conn<'_, '_>) -> Result<Option<(i64, i64)>> {
 
 /// The first `seq` in `[low, high]` whose event is at or after `at`,
 /// by a binary search that takes the events as sorted by `at`;
-/// `high + 1` when there is none.
-fn first_at_or_after(c: &mut Conn<'_, '_>, at: i64, mut low: i64, mut high: i64) -> Result<i64> {
-    let mut found = high + 1;
+/// `None` when there is none.
+fn first_at_or_after(
+    c: &mut Conn<'_, '_>,
+    at: i64,
+    mut low: i64,
+    mut high: i64,
+) -> Result<Option<i64>> {
+    let mut found: Option<i64> = None;
     while low <= high {
         let middle = low + (high - low) / 2;
         let Some(row) = c.opt(
@@ -293,10 +317,16 @@ fn first_at_or_after(c: &mut Conn<'_, '_>, at: i64, mut low: i64, mut high: i64)
         };
         let (seq, event_at): (i64, i64) = (col(&row, 0)?, col(&row, 1)?);
         if event_at >= at {
-            found = found.min(seq);
-            high = middle - 1;
+            found = Some(found.map_or(seq, |best| best.min(seq)));
+            match middle.checked_sub(1) {
+                Some(prev) => high = prev,
+                None => break,
+            }
         } else {
-            low = seq + 1;
+            match seq.checked_add(1) {
+                Some(next) => low = next,
+                None => break,
+            }
         }
     }
     Ok(found)

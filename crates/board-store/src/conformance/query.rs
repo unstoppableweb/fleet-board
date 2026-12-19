@@ -2636,39 +2636,41 @@ async fn member_scoped_queries(
             assert_eq!(catalog.boards[0].id, visible_board);
             assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
         }
-        if include_scoped_queries {
-            let resolve_scope = move |catalog: ScopeCatalog, filter| {
-                assert_eq!(catalog.boards.len(), usize::from(granted));
-                assert_eq!(catalog.items.len(), usize::from(granted));
-                if granted {
-                    assert_eq!(catalog.boards[0].id, visible_board);
-                    assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
-                }
-                FilterQuery {
-                    boards: vec![],
-                    kind: ItemKind::Task,
-                    filter,
-                    order: QueryOrder::Unified,
-                    now: Timestamp(0),
-                }
-            };
-            for (text, matches) in [
-                ("", granted),
-                ("is:blocked", false),
-                ("-is:blocked", granted),
-                ("favorite:me", granted),
-                ("favorite:me is:blocked", false),
-            ] {
-                let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
-                let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
-                let query = resolver(filter.clone());
-                let group_query = resolver(filter.clone());
-                let facet_query = resolver(filter);
-                let flat = move |catalog| Ok(query(catalog));
-                let flat = store
-                    .query_items_in_scope(scope.clone(), Box::new(flat), first())
-                    .await
-                    .map_err(internal)?;
+        let resolve_scope = move |catalog: ScopeCatalog, filter| {
+            assert_eq!(catalog.boards.len(), usize::from(granted));
+            assert_eq!(catalog.items.len(), usize::from(granted));
+            if granted {
+                assert_eq!(catalog.boards[0].id, visible_board);
+                assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+            }
+            FilterQuery {
+                boards: vec![],
+                kind: ItemKind::Task,
+                filter,
+                order: QueryOrder::Unified,
+                now: Timestamp(0),
+            }
+        };
+        for (text, matches) in [
+            ("", granted),
+            ("is:blocked", false),
+            ("-is:blocked", granted),
+            ("favorite:me", granted),
+            ("favorite:me is:blocked", false),
+        ] {
+            let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
+            let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
+            let query = resolver(filter.clone());
+            let group_query = resolver(filter.clone());
+            let facet_query = resolver(filter);
+            let flat = move |catalog| Ok(query(catalog));
+            let flat = store
+                .query_items_in_scope(scope.clone(), Box::new(flat), first())
+                .await
+                .map_err(internal)?;
+            assert_eq!(flat.items.len(), usize::from(matches), "{text}");
+            flat.items.iter().for_each(assert_card);
+            if include_scoped_queries {
                 let group = move |catalog| {
                     Ok(GroupQuery {
                         query: group_query(catalog),
@@ -2690,7 +2692,6 @@ async fn member_scoped_queries(
                     .facet_counts_in_scope(scope.clone(), Box::new(facet))
                     .await
                     .map_err(internal)?;
-                assert_eq!(flat.items.len(), usize::from(matches), "{text}");
                 assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
                 assert_eq!(facets.values.len(), usize::from(granted), "{text}");
                 assert_eq!(facets.total, u64::from(matches), "{text}");
@@ -2702,7 +2703,6 @@ async fn member_scoped_queries(
                     assert_eq!(facets.values[0].key, visible_board.to_string());
                     assert_eq!(facets.values[0].count, u64::from(matches));
                 }
-                flat.items.iter().for_each(assert_card);
             }
         }
         if granted {
