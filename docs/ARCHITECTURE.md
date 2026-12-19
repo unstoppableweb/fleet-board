@@ -6475,8 +6475,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     it displays report bytes only as text nodes.
     The network test counts browser requests and arrivals at the local
     listeners, but an IP literal cannot show a DNS lookup.
-    Reports are static. Guest scripts do not run. Chromium sent UDP from
-    the interactive test guest. Script support requires stronger isolation.
+    Both debug and release daemons serve only the static guest. Only the
+    Playwright harness reads `BOARD_REPORT_PROBE=1` for the opt-in test (§9).
     Source, tab changes and close destroy the current
     guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
@@ -7663,8 +7663,23 @@ default is a later step.
     window. Send only attachment text and approval to the shell on that
     channel. The guest gets the document alone. Ignore guest messages.
   - Require zero guest traffic, including API requests and remote HTTP.
-    Do not enable interactive mode until stronger
-    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    The loopback test proxy grants guest `allow-scripts` only for the test
+    page's shell request. Without `Connection-Allowlist: ()`, the control
+    must send a STUN binding request and gather a host candidate. Completed
+    ICE gathering and the final candidate event prove the observer works.
+    With the header, Chromium 158 accepted a local offer, filtered out the
+    ICE server and stayed in `gathering` with zero candidate events for at
+    least 50 seconds. Require gathering to start. Allow only host candidates
+    because the probe sets no remote description, so ICE runs no connectivity
+    checks. Loopback listeners cannot detect local network mDNS traffic.
+    After five seconds, record `gathering` without a final event or
+    `complete` with a final event. Require zero UDP datagrams, TCP connections,
+    remote HTTP requests and guest API calls at the loopback listeners. Require zero
+    other guest traffic, navigation escapes, popups, dialogs and downloads
+    in the browser. Measure through preview close and frame detachment.
+    Before interactive reports ship, the daemon itself must send
+    `Connection-Allowlist: ()`. Production scripts also require separate
+    owner review and reliable refusal on unsupported browsers.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
