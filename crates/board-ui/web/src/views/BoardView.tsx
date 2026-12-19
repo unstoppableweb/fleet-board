@@ -445,7 +445,8 @@ export function BoardView(props: {
       // (including filter on/off transitions).
       filterVersion();
       if (boardFilter !== null && boardFilter.active) {
-        return boardFilter.idsFor(status.id);
+        const filtered = boardFilter.idsFor(status.id);
+        return sortedByActivity() ? sortByActivity(filtered, (id) => store.card(id)) : filtered;
       }
       if (!filtering() && !sortedByActivity()) return store.columnIds(status.id);
       for (const id of store.columnIds(status.id)) view.card(id);
@@ -585,7 +586,7 @@ export function BoardView(props: {
   });
 
   // Forward filter changes to the server-side filter controller (if present).
-  createEffect(() => { void boardFilter?.setFilter(filters(), query(), sortedByActivity() ? "activity" : "rank"); });
+  createEffect(() => { void boardFilter?.setFilter(filters(), query()); });
 
   // Opening an item (a card, a link, an inbox message) closes them all.
   createEffect(() => {

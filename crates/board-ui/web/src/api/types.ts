@@ -1002,9 +1002,10 @@ export interface FacetResult {
 /** `parse_filter` response. */
 export interface ParseFilterResult {
   canonical: string;
-  /** Resolved filter structure; cast to `ResolvedFilter` for `live.ts`. */
   filter: unknown;
   classes: string[];
+  /** Resolved filter structure when a board scope is given; cast to `ResolvedFilter` for `live.ts`. */
+  resolved?: unknown;
 }
 
 export type QueryItemsParams =
@@ -1455,7 +1456,7 @@ export interface Methods {
   /** Per-property counts under the other active filters (manifest feature `query`). */
   facet_counts: { params: { boards?: string[]; all_boards?: boolean; kind: ItemKind; filter?: string; property: string }; result: FacetResult };
   /** Parses and resolves a filter expression; returns its canonical form and resolved structure. */
-  parse_filter: { params: { filter: string; boards?: string[]; kind?: ItemKind; today?: string }; result: ParseFilterResult };
+  parse_filter: { params: { text: string; boards?: string[]; all_boards?: boolean }; result: ParseFilterResult };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };

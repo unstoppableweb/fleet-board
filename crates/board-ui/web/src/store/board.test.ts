@@ -3427,7 +3427,7 @@ describe("filtersToServerText", () => {
   });
 
   it("translates status category", () => {
-    expect(filtersToServerText(f({ category: "active" }), "")).toBe("status_category:active");
+    expect(filtersToServerText(f({ category: "active" }), "")).toBe("status-category:active");
   });
 
   it("translates stale durations", () => {
@@ -3469,8 +3469,12 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     // Both parse_filter and query_items start in parallel.
     expect(fake.calls).toHaveLength(2);
+    expect(fake.calls.find((c) => c.method === "parse_filter")?.params).toEqual({
+      text: "label:lbl_1",
+      boards: [boardId],
+    });
 
-    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: { all: [] }, classes: ["label"] });
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: { all: [] }, resolved: { all: [] }, classes: ["label"] });
     const c1 = card("tsk_f1", todo, "a0");
     fake.resolve("query_items", {
       items: [c1],
@@ -3496,7 +3500,8 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
@@ -3519,7 +3524,8 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
@@ -3538,7 +3544,8 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
@@ -3586,7 +3593,8 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
@@ -3618,7 +3626,8 @@ describe("BoardFilterController", () => {
     // Both parse_filter and query_items are in flight; hold query_items.
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     // Fire three SSE events while query_items is still in flight.
@@ -3639,13 +3648,14 @@ describe("BoardFilterController", () => {
     ctrl.dispose();
   });
 
-  it("skips parse_filter on SSE re-query and order-only change", async () => {
+  it("skips parse_filter on SSE re-query", async () => {
     const { fake, ctrl } = makeEnv();
 
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
@@ -3658,23 +3668,18 @@ describe("BoardFilterController", () => {
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 2) });
     await flush();
 
-    // Order-only change: no parse_filter call.
-    void ctrl.setFilter(f({ label: "lbl_1" }), "", "activity");
-    expect(fake.calls.every((c) => c.method !== "parse_filter")).toBe(true);
-    expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
-
     ctrl.dispose();
   });
 
-  it("forwards order:activity to query_items", async () => {
+  it("sends order:rank to query_items", async () => {
     const { fake, ctrl } = makeEnv();
 
-    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "", "activity");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     expect(fake.calls.some((c) =>
-      c.method === "query_items" && (c.params as { order?: string }).order === "activity",
+      c.method === "query_items" && (c.params as { order?: string }).order === "rank",
     )).toBe(true);
 
-    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, classes: [] });
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
     fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
     await setting;
 
@@ -3687,7 +3692,8 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     // Seed a group before the error so we can see it cleared.
@@ -3713,7 +3719,8 @@ describe("BoardFilterController", () => {
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", {
       canonical: "label:lbl_1",
-      filter: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
       classes: ["label"],
     });
     const c1 = card("tsk_t1", todo, "a0");

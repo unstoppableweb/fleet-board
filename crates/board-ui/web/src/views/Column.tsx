@@ -19,8 +19,9 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   const noun = (): string => (ctx.kind === "project" ? "projects" : "tasks");
   const total = (): number => {
     ctx.view.column(id());
-    return ctx.filterTotal?.(id()) ?? ctx.store.total(id());
+    return ctx.store.total(id());
   };
+  const shown = (): number => ctx.filterTotal?.(id()) ?? length();
   const more = (): boolean => {
     ctx.view.column(id());
     // When a server-side filter is active, suppress board-store paging to
@@ -113,10 +114,10 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
         <span
           class="column-total"
           data-total={total()}
-          data-shown={ctx.filtering() ? length() : undefined}
-          title={ctx.filtering() ? `${length()} loaded ${noun()} match the filters, of ${total()}` : undefined}
+          data-shown={ctx.filtering() ? shown() : undefined}
+          title={ctx.filtering() ? `${shown()} loaded ${noun()} match the filters, of ${total()}` : undefined}
         >
-          {ctx.filtering() ? `${length()}/${total()}` : total()}
+          {ctx.filtering() ? `${shown()}/${total()}` : total()}
         </span>
         {/* No "+" on the Duplicate column: nothing is created as a duplicate. */}
         <Show when={props.status.role !== "duplicate"}>

@@ -28,7 +28,7 @@ export function filtersToServerText(filters: CardFilters, q: string): string {
   else if (filters.project) parts.push(`project:${filters.project}`);
   if (filters.pr?.kind === "pr") parts.push(`pr:${filters.pr.ref.canonical}`);
   else if (filters.pr?.kind === "repo") parts.push(`repo:${filters.pr.repo.canonical}`);
-  if (filters.category) parts.push(`status_category:${filters.category}`);
+  if (filters.category) parts.push(`status-category:${filters.category}`);
   if ((filters.staleMs ?? 0) > 0) {
     const ms = filters.staleMs!;
     if (ms >= 86_400_000) parts.push("stale:1d");
@@ -55,7 +55,6 @@ export class BoardFilterController {
   private groups = new Map<string, GroupState>();
   private resolvedFilter: ResolvedFilter | null = null;
   private currentFilter = "";
-  private currentOrder: "rank" | "activity" = "rank";
   private epoch = 0;
   // Incremented on every query() call. Guards against out-of-order SSE
   // re-queries resolving in a different order than they were sent.
@@ -114,15 +113,13 @@ export class BoardFilterController {
     }
     if (this.resolvedFilter === null) return;
     // parse_filter result is already held; skip it and only re-query items.
-    void this.queryItems(this.currentFilter, this.currentOrder, ++this.querySeq);
+    void this.queryItems(this.currentFilter, ++this.querySeq);
   }
 
-  async setFilter(filters: CardFilters, q: string, order: "rank" | "activity" = "rank"): Promise<void> {
+  async setFilter(filters: CardFilters, q: string): Promise<void> {
     const text = (filtersActive(filters) || q.trim()) ? filtersToServerText(filters, q) : "";
-    if (text === this.currentFilter && order === this.currentOrder) return;
-    const textChanged = text !== this.currentFilter;
+    if (text === this.currentFilter) return;
     this.currentFilter = text;
-    this.currentOrder = order;
     this.epoch++;
     this.stopTick();
 
@@ -136,13 +133,7 @@ export class BoardFilterController {
       return;
     }
 
-    // When only the order changed and we already have a resolved filter,
-    // skip parse_filter and re-query items only.
-    if (!textChanged && this.resolvedFilter !== null) {
-      await this.queryItems(text, order, ++this.querySeq);
-    } else {
-      await this.queryFull(text, order, this.epoch);
-    }
+    await this.queryFull(text, this.epoch);
   }
 
   /** Re-runs the current filter query (called after a snapshot reload). */
@@ -151,9 +142,9 @@ export class BoardFilterController {
     // Reload refreshes the snapshot; re-run the full query so results are
     // consistent with the new data, but skip parse_filter when already held.
     if (this.resolvedFilter !== null) {
-      void this.queryItems(this.currentFilter, this.currentOrder, ++this.querySeq);
+      void this.queryItems(this.currentFilter, ++this.querySeq);
     } else {
-      void this.queryFull(this.currentFilter, this.currentOrder, this.epoch);
+      void this.queryFull(this.currentFilter, this.epoch);
     }
   }
 
@@ -164,31 +155,31 @@ export class BoardFilterController {
     }
   }
 
-  private scheduleTick(filter: ResolvedFilter, text: string, order: "rank" | "activity"): void {
+  private scheduleTick(filter: ResolvedFilter, text: string): void {
     this.stopTick();
     const ms = tickMs(filter);
     if (ms === null) return;
     this.tickTimer = setTimeout(() => {
       this.tickTimer = null;
       if (!this.active || this.abort.signal.aborted) return;
-      void this.queryItems(text, order, ++this.querySeq);
+      void this.queryItems(text, ++this.querySeq);
     }, ms);
   }
 
   // Runs parse_filter and query_items in parallel (new filter text).
-  private async queryFull(text: string, order: "rank" | "activity", myEpoch: number): Promise<void> {
+  private async queryFull(text: string, myEpoch: number): Promise<void> {
     const mySeq = ++this.querySeq;
     this.querying = true;
     try {
       const [parsedResult, queryResult] = await Promise.allSettled([
         this.rpc(
           "parse_filter",
-          { filter: text, boards: [this.boardId()], kind: this.kind },
+          { text, boards: [this.boardId()] },
           this.abort.signal,
         ),
         this.rpc(
           "query_items",
-          { boards: [this.boardId()], kind: this.kind, filter: text, order, group_by: "status", limit: LIMIT },
+          { boards: [this.boardId()], kind: this.kind, filter: text, order: "rank", group_by: "status", limit: LIMIT },
           this.abort.signal,
         ),
       ]);
@@ -196,30 +187,31 @@ export class BoardFilterController {
       if (myEpoch !== this.epoch || mySeq !== this.querySeq) return;
 
       if (parsedResult.status === "fulfilled") {
-        this.resolvedFilter = (parsedResult.value as ParseFilterResult).filter as unknown as ResolvedFilter;
+        const res = parsedResult.value as ParseFilterResult;
+        this.resolvedFilter = (res.resolved ?? null) as unknown as ResolvedFilter | null;
       }
 
-      this.applyQueryResult(queryResult, text, order);
+      this.applyQueryResult(queryResult, text);
     } finally {
       if (mySeq === this.querySeq) {
         this.querying = false;
         if (this.pendingRequery && this.active && !this.abort.signal.aborted) {
           this.pendingRequery = false;
-          void this.queryItems(this.currentFilter, this.currentOrder, ++this.querySeq);
+          void this.queryItems(this.currentFilter, ++this.querySeq);
         }
       }
     }
   }
 
-  // Runs only query_items (resolved filter already held; order change or SSE re-query).
-  private async queryItems(text: string, order: "rank" | "activity", mySeq: number): Promise<void> {
+  // Runs only query_items (resolved filter already held; SSE re-query or tick).
+  private async queryItems(text: string, mySeq: number): Promise<void> {
     this.querying = true;
     try {
       let result: PromiseSettledResult<unknown>;
       try {
         const value = await this.rpc(
           "query_items",
-          { boards: [this.boardId()], kind: this.kind, filter: text, order, group_by: "status", limit: LIMIT },
+          { boards: [this.boardId()], kind: this.kind, filter: text, order: "rank", group_by: "status", limit: LIMIT },
           this.abort.signal,
         );
         result = { status: "fulfilled", value };
@@ -229,13 +221,13 @@ export class BoardFilterController {
 
       if (mySeq !== this.querySeq) return;
 
-      this.applyQueryResult(result, text, order);
+      this.applyQueryResult(result, text);
     } finally {
       if (mySeq === this.querySeq) {
         this.querying = false;
         if (this.pendingRequery && this.active && !this.abort.signal.aborted) {
           this.pendingRequery = false;
-          void this.queryItems(this.currentFilter, this.currentOrder, ++this.querySeq);
+          void this.queryItems(this.currentFilter, ++this.querySeq);
         }
       }
     }
@@ -244,7 +236,6 @@ export class BoardFilterController {
   private applyQueryResult(
     result: PromiseSettledResult<unknown>,
     text: string,
-    order: "rank" | "activity",
   ): void {
     if (result.status === "rejected") {
       this.groups = new Map();
@@ -273,7 +264,7 @@ export class BoardFilterController {
     this.onChange();
 
     if (this.resolvedFilter !== null) {
-      this.scheduleTick(this.resolvedFilter, text, order);
+      this.scheduleTick(this.resolvedFilter, text);
     }
   }
 
