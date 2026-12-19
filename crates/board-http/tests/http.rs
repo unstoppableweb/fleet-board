@@ -1079,7 +1079,7 @@ async fn v4_reads_folder_attachments_and_live_events() -> TestResult {
 }
 
 #[tokio::test]
-async fn legacy_invisible_attachment_has_a_visible_download_header() -> TestResult {
+async fn legacy_attachment_downloads_use_portable_headers() -> TestResult {
     let harness = Harness::start_with_attachments(1024).await?;
     let item = create_item(&harness, "legacy-download").await?;
     let response = harness
@@ -1095,24 +1095,30 @@ async fn legacy_invisible_attachment_has_a_visible_download_header() -> TestResu
     let id = upload["result"]["attachment"]["id"]
         .as_str()
         .ok_or("missing attachment")?;
-    assert_eq!(
-        board_store_sqlite::test_support::Connection::open(harness.temp.path().join("board.db"))?
-            .execute("UPDATE attachments SET name=? WHERE id=?", ["\u{034f}", id])?,
-        1
-    );
-    let download = harness
-        .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
-        .await?;
-    assert_eq!(
-        download.headers()["content-disposition"],
-        "attachment; filename*=UTF-8''attachment",
-        "legacy invisible leaf needs a visible download header"
-    );
-    let (_, metadata) = harness
-        .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
-        .await?;
-    assert_eq!(metadata["result"]["attachment"]["name"], "\u{034f}");
-    drop(download);
+    for name in ["\u{034f}", "\u{0600}", "report／notes.txt", "C:notes.txt"] {
+        let changed = board_store_sqlite::test_support::Connection::open(
+            harness.temp.path().join("board.db"),
+        )?
+        .execute("UPDATE attachments SET name=? WHERE id=?", [name, id])?;
+        assert_eq!(changed, 1);
+        let download = harness
+            .uds(get(&format!("/api/v1/attachments/{id}/content"))?)
+            .await?;
+        assert_eq!(download.status(), StatusCode::OK);
+        assert_eq!(
+            download.headers()["content-disposition"],
+            "attachment; filename*=UTF-8''attachment",
+            "portable download header for {name:?}"
+        );
+        assert_eq!(
+            download.into_body().collect().await?.to_bytes().as_ref(),
+            b"x"
+        );
+        let (_, metadata) = harness
+            .rpc(json!({"method":"get_attachment","params":{"attachment":id}}))
+            .await?;
+        assert_eq!(metadata["result"]["attachment"]["name"], name);
+    }
     harness.finish().await
 }
 
@@ -1123,7 +1129,7 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
     let cases: &[(&str, &str, &[u8])] = &[
         ("page.html", "text/html", b"<html><script>x</script></html>"),
         (
-            "docs%2Freport%22%3B%0A%C3%A9.svg",
+            "docs%2Freport%27%3B%0A%C3%A9.svg",
             "image/svg+xml",
             b"<svg xmlns='http://www.w3.org/2000/svg'></svg>",
         ),
@@ -1181,18 +1187,15 @@ async fn attachment_upload_and_download_headers_are_safe() -> TestResult {
         assert!(!disposition.contains('\n'));
         if name.contains("report") {
             assert_eq!(
-                disposition, "attachment; filename*=UTF-8''report%22%3B%C3%A9.svg",
+                disposition, "attachment; filename*=UTF-8''report%27%3B%C3%A9.svg",
                 "download header must encode only the final segment"
             );
             assert_eq!(
-                result["result"]["attachment"]["name"], "report\";é.svg",
+                result["result"]["attachment"]["name"], "report';é.svg",
                 "v4 header metadata needs a flat name"
             );
-            assert_eq!(
-                result["result"]["attachment"]["path"],
-                "docs/report\";é.svg"
-            );
-            assert!(disposition.contains("%22"));
+            assert_eq!(result["result"]["attachment"]["path"], "docs/report';é.svg");
+            assert!(disposition.contains("%27"));
             assert!(disposition.contains("%C3%A9.svg"));
             assert!(!disposition.contains("é"));
         }
@@ -11110,6 +11113,34 @@ async fn hosted_upload_reserves_a_watch_only_for_valid_names() -> TestResult {
     assert_eq!(accepted.status(), StatusCode::OK);
     let _ = accepted.into_body().collect().await?;
     assert_eq!(write_watch_calls(&h.sqlite), calls + 1);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unauthenticated_upload_rejects_before_checking_name() -> TestResult {
+    use board_store_sqlite::test_support::write_watch_calls;
+
+    let (h, _, _) = start_hosted_guard().await?;
+    let calls = write_watch_calls(&h.sqlite);
+    let name = format!("{}x.txt", guard_token("plain"));
+    let request = upload_request(
+        "granted#1",
+        &name,
+        "text/plain",
+        Some(1),
+        Full::new(Bytes::from_static(b"x")),
+    )?;
+    let response = h.uds_without_auth(request).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        !response
+            .headers()
+            .values()
+            .any(|value| value.to_str().is_ok_and(|value| value.contains(&name)))
+    );
+    let body = response.into_body().collect().await?.to_bytes();
+    assert!(!std::str::from_utf8(&body)?.contains(&name));
+    assert_eq!(write_watch_calls(&h.sqlite), calls);
     h.finish().await
 }
 

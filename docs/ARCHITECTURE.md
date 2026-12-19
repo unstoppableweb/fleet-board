@@ -1226,10 +1226,13 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   If any match remains or the path exceeds 255 bytes, the daemon uses
   `attachment` with no folder. SQLite stores the result in the `name` column;
   no migration is needed. Reads preserve stored names. Stored paths use
-  the general text rule for validation. The download
-  header and the CLI's default terminal file name use only the sanitised
-  last segment (`attachment` if nothing visible remains). The CLI replaces
-  a leading dot with `_` and refuses to overwrite an existing file.
+  the general text rule for validation. The download header and the CLI's
+  default terminal file name use the sanitised last segment. The daemon
+  checks its Unicode compatibility-normalised form for path separators,
+  Windows drive syntax, reserved device names and other characters that
+  Windows disallows. It uses `attachment` if the segment is unsafe or has
+  nothing visible. The CLI replaces a leading dot with `_` and refuses to
+  overwrite an existing file.
 - **Content type** is sniffed from the first bytes (a built-in table: PNG,
   JPEG, GIF, WebP, PDF, ZIP, gzip; UTF-8 text and JSON by content: text is
   JSON only when it parses, or, in a full 512-byte head, is a valid prefix
@@ -6319,7 +6322,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   attachment, and a reset reloads.
   - **Authenticated fetches only.** Downloads and previews use `fetch` with the
     bearer header, never a token in a URL. A download is saved through a
-    temporary `<a download>` on an object URL. The preview
+    temporary `<a download>` on an object URL, using the validated name
+    from `Content-Disposition` with token redaction. The preview
     shows the raster types PNG, JPEG, GIF and WebP as an `<img>` from a
     `blob:` URL, once their header shows a decode within budget
     (at most 25 MP and 16,384 px a side per frame, and
@@ -7641,8 +7645,10 @@ default is a later step.
     rule applies in every decoding and both readings to the raw name,
     each rewritten segment and the full path (§4, Attachments). The
     daemon checks both readings of the raw name on every upload, including
-    keyed retries. Request authentication comes first. Both checks precede
-    any upload store call, visibility watch, or byte written.
+    keyed retries. The HTTP route authenticates the request and checks the
+    raw name before registering a visibility watch. The name rewrite and the
+    checks on the idempotency key and declared content type finish before
+    the upload writes to the store or stages any bytes.
   - **General text** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written
@@ -7836,7 +7842,7 @@ default is a later step.
     directory that holds or would hold it before it returns success.
   - Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
     sandbox; default-src 'none'`, the stored type, and `Content-Disposition:
-    attachment` with the last name segment in RFC 5987 form
+    attachment` with the validated download leaf in RFC 5987 form
     (`filename*=UTF-8''…`). A raw name never goes into a header.
   - Types are sniffed, not trusted: HTML, SVG and XML are never served as their
     own type (§3).
