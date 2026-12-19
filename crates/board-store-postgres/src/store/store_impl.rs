@@ -697,7 +697,7 @@ fn touch_once(
     );
     c.opt(&lock, &[])?
         .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
-    db::same_workspace(&mut c, store_id)?;
+    db::check_meta(&mut c, store_id)?;
     agents::touch_agent(&mut c, agent, now)?;
     let cursor = db::head(&mut c, store_id)?;
     db::commit(tx, fence)?;

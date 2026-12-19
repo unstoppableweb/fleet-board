@@ -88,12 +88,21 @@ restarts. Drain and close all reader and writer pools for the workspace.
 Run the migration with the migrator role. The wait backfill checks the
 logging settings and sets `log_parameter_max_length_on_error` to zero in
 the transaction. On success, start only clients for the new schema version.
-The upgrade from schema 8 to 9 has no enforced writer fence: no released
-`boardd` serves PostgreSQL before this step. `boardd migrate` takes the
-per-schema advisory lock and exits 3 if another session has taken it.
-A daemon from schema 9 on takes this lock; a schema 8 writer never did.
-An open schema 8 writer can resume writes at commit. Do not use a
-rolling upgrade.
+
+Each write transaction reads `meta.postgres_schema` after taking the
+write lock and before any data change. If the recorded version does
+not match `CURRENT_VERSION`, the write is refused with
+`StoreError::Unavailable` and the row state is left unchanged. The
+`meta_lock_update_delete` trigger (added in migration `0005`) ensures
+that a migration's UPDATE to `meta.postgres_schema` waits for any
+writer that holds the write lock before the row changes. After the
+migration commits, every write from a session compiled for a different
+version is refused; the connection stays alive and each attempt
+returns the same error. A session opened with matching code passes
+`open_runtime`'s version check and succeeds.
+
+`boardd migrate` takes the per-schema advisory lock and exits 3 if
+another session has taken it.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a

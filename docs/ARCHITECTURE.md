@@ -5831,10 +5831,6 @@ The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
 traffic and automatic restarts, drain and close all workspace pools, and
 run the migration. Start matching clients only on success. The migration
 holds the `settings.postgres_write_lock` row lock for its transaction.
-The upgrade from schema 8 to 9 has no enforced writer fence: no released
-`boardd` serves PostgreSQL before this step. An open version 8 writer can
-resume writes at commit. The per-schema advisory lock held by
-`boardd migrate` excludes other lock holders, not these writers.
 
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer
@@ -5843,6 +5839,20 @@ The `meta_lock_update_delete` statement trigger uses the same atomic
 insert-or-update before an administrative `UPDATE` or `DELETE` on `meta`.
 If the statement acquires no row, the helper raises retryable SQLSTATE
 `40001`. The runtime role has only `SELECT` on `meta`.
+
+Every write transaction reads `meta.postgres_schema` under the
+write lock and compares it to the version the store was compiled
+for (`CURRENT_VERSION` in `migrate.rs`). A mismatch returns
+`StoreError::Unavailable` and leaves the row state unchanged.
+The `meta_lock_update_delete` trigger ensures the migration's
+UPDATE to `meta.postgres_schema` waits for any writer holding
+the write lock; after the migration commits, every write from a
+session compiled for a different version is refused; the
+connection stays alive and each attempt returns
+`StoreError::Unavailable`. A session opened with matching code
+passes `open_runtime`'s version check and succeeds. This fence
+applies to both regular writes (`write_once`) and telemetry
+writes (`touch_once`).
 
 Wiki path inserts and changes take the workspace write lock before they
 lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the

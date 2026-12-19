@@ -2269,6 +2269,96 @@ pub fn rows_and_workspace_are_checked_in_each_transaction(new: NewFixture<'_>) -
     })
 }
 
+/// Writes are refused when the recorded schema version does not match the
+/// version this store was compiled for. The test uses `CURRENT_VERSION` + 1
+/// to simulate a forward migration, checks both the regular write path
+/// and the telemetry write path, and verifies that reads are not affected.
+pub fn writer_fence_refuses_a_mismatched_schema_version(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let ctx = run(async { agent(&store, "fence-agent").await })?;
+    let ActorRef::Agent { agent: who, .. } = &ctx.actor else {
+        return Err("not an agent actor".into());
+    };
+    let agent_id = who.id;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator.connect(NoTls)?;
+    // A write succeeds before any change.
+    run(async {
+        store.create_board(&ctx, board("fence-baseline")?).await?;
+        Ok::<_, Box<dyn Error>>(())
+    })?;
+    let head_before = run(async {
+        let h = store.head().await?;
+        Ok::<_, Box<dyn Error>>(h)
+    })?;
+    let seen_before = run(async {
+        let a = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?;
+        Ok::<_, Box<dyn Error>>(a.last_seen_at)
+    })?;
+    // Advance the recorded version past CURRENT_VERSION (forward-upgrade path).
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{bumped}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    // Writes are refused while the version does not match.
+    run(async {
+        let write = store.create_board(&ctx, board("fence-refused")?).await;
+        expect!(
+            write,
+            Err(StoreError::Unavailable(text)) if text.contains("schema")
+        );
+        let touch = store.touch_agent(agent_id, Timestamp(999_999)).await;
+        expect!(
+            touch,
+            Err(StoreError::Unavailable(text)) if text.contains("schema")
+        );
+        // No event was written.
+        assert_eq!(
+            store.head().await?,
+            head_before,
+            "a refused write left an event"
+        );
+        Ok(())
+    })?;
+    // A fresh session also fails to open: the schema is at a newer version.
+    let reopen = PgStore::open(&workspace.runtime, NoTls, schema, None);
+    match &reopen {
+        Err(RuntimeOpenError::Newer { found }) => {
+            assert_eq!(*found, bumped, "open reported the wrong version");
+        }
+        other => return Err(format!("expected Newer, got {other:?}").into()),
+    }
+    // Telemetry was not written.
+    let seen_after = run(async {
+        let a = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?;
+        Ok::<_, Box<dyn Error>>(a.last_seen_at)
+    })?;
+    assert_eq!(
+        seen_after, seen_before,
+        "a refused touch updated last_seen_at"
+    );
+    // Reads are not affected.
+    run(async {
+        store.head().await?;
+        Ok(())
+    })?;
+    // Reset the version: writes succeed again.
+    let current = crate::migrate::CURRENT_VERSION;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{current}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    run(async {
+        store.create_board(&ctx, board("fence-matched")?).await?;
+        Ok(())
+    })
+}
+
 /// A write retries a serialization failure: with three failures it commits
 /// once (one ledger row, one `board_created`); with a failure on every try
 /// it ends `Unavailable` and leaves no ledger row and no event.

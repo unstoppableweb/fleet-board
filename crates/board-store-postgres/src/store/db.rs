@@ -31,6 +31,11 @@ use crate::open::{Hidden, Sql};
 /// The `settings` key of the row that serializes writers.
 pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
 
+/// Text of the [`StoreError::Unavailable`] from a write that sees a schema
+/// version other than [`crate::migrate::CURRENT_VERSION`].
+pub(crate) const VERSION_MISMATCH: &str =
+    "the workspace schema version changed; reconnect with matching binaries";
+
 pub(crate) type Params<'p> = &'p [&'p (dyn ToSql + Sync)];
 
 /// Maps a driver error to a store error with no server text: a message or
@@ -363,6 +368,41 @@ pub(crate) fn same_workspace(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<
     }
 }
 
+/// One meta round trip for workspace identity and schema version, used
+/// under the write lock. `store_id` is checked before schema version so
+/// the error priority is deterministic regardless of SQL row order.
+pub(crate) fn check_meta(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<()> {
+    let rows = c.rows(
+        "SELECT key, value FROM @.meta \
+         WHERE key IN ('store_id', 'postgres_schema')",
+        &[],
+    )?;
+    let mut id_ok = false;
+    let mut ver_ok = false;
+    for row in &rows {
+        match col::<String>(row, 0)?.as_str() {
+            "store_id" => {
+                let id: String = col(row, 1)?;
+                id_ok = id == store_id.to_string();
+            }
+            "postgres_schema" => {
+                let v: String = col(row, 1)?;
+                ver_ok = v.parse::<i64>().ok() == Some(crate::migrate::CURRENT_VERSION);
+            }
+            _ => {}
+        }
+    }
+    if !id_ok {
+        return Err(StoreError::Unavailable(
+            "the workspace has another store_id".into(),
+        ));
+    }
+    if !ver_ok {
+        return Err(StoreError::Unavailable(VERSION_MISMATCH.into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_cursor(c: &mut Conn<'_, '_>, store_id: StoreId, cursor: &Cursor) -> Result<()> {
     if cursor.store_id != store_id {
         return Err(StoreError::SnapshotRequired);
@@ -406,7 +446,7 @@ pub(super) fn write_once<T: Serialize>(
     let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR UPDATE");
     c.opt(&lock, &[])?
         .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
-    same_workspace(&mut c, store_id)?;
+    check_meta(&mut c, store_id)?;
     let clock = test_clock().unwrap_or_else(Timestamp::now);
     let now_at_write = authorize_at(&mut c, ctx, clock)?;
     let hosted = match &ctx.actor {
