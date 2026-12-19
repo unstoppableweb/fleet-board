@@ -1433,6 +1433,283 @@ fn event_scope_upgrade_keeps_workspace_and_private_head() -> TestResult {
     check_private_head(9)
 }
 
+#[test]
+fn trgm_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(10)
+}
+
+#[test]
+fn a_version_ten_workspace_upgrades_and_trgm_index_exists() -> TestResult {
+    let workspace = predecessor_workspace(10)?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let before_id: String = migrator
+        .query_one(
+            &format!("SELECT value FROM {schema}.meta WHERE key = 'store_id'"),
+            &[],
+        )
+        .map_err(safe("read store_id before upgrade"))?
+        .try_get(0)
+        .map_err(safe("extract store_id before upgrade"))?;
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+    }
+    let after_id: String = migrator
+        .query_one(
+            &format!("SELECT value FROM {schema}.meta WHERE key = 'store_id'"),
+            &[],
+        )
+        .map_err(safe("read store_id after upgrade"))?
+        .try_get(0)
+        .map_err(safe("extract store_id after upgrade"))?;
+    assert_eq!(before_id, after_id, "upgrade must preserve store_id");
+    let index_exists: bool = migrator
+        .query_one(
+            "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_indexes
+              WHERE schemaname = $1
+                AND tablename = 'items'
+                AND indexname = 'items_title_trgm')",
+            &[&schema],
+        )
+        .map_err(safe("check the trgm index"))?
+        .try_get(0)
+        .map_err(safe("read trgm index check"))?;
+    assert!(index_exists, "migration must create items_title_trgm");
+    Ok(())
+}
+
+#[test]
+fn trgm_verify_schema_detects_wrong_index_expression() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let trgm_ns: String = migrator
+        .query_one(
+            "SELECT n.nspname::text \
+             FROM pg_catalog.pg_extension e \
+             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname = 'pg_trgm'",
+            &[],
+        )
+        .map_err(safe("find pg_trgm namespace"))?
+        .try_get(0)
+        .map_err(safe("read pg_trgm namespace"))?;
+    migrator
+        .batch_execute(&format!(
+            r#"DROP INDEX {schema}.items_title_trgm;
+               CREATE INDEX items_title_trgm ON {schema}.items USING gin
+               (lower(description COLLATE "default") {trgm_ns}.gin_trgm_ops)"#
+        ))
+        .map_err(safe("replace the trgm index"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "verify_schema must detect a wrong trgm index expression"
+    );
+    Ok(())
+}
+
+#[test]
+fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let member = AgentId::new();
+    let member_s = member.to_string();
+    let bpct_id = board_core::BoardId::new().to_string();
+    let bx_id = board_core::BoardId::new().to_string();
+    let spct_id = board_core::StatusId::new().to_string();
+    let sx_id = board_core::StatusId::new().to_string();
+    let mut migrator = workspace.migrator()?;
+    seed_slug_owner(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&insert_agent(schema, &member_s, "Member", 3))
+        .map_err(safe("seed trgm member agent"))?;
+    insert_board(&mut migrator, schema, &bpct_id, "pct-board").map_err(safe("insert pct board"))?;
+    insert_board(&mut migrator, schema, &bx_id, "x-board").map_err(safe("insert x board"))?;
+    for (sid, bid) in [(&spct_id, &bpct_id), (&sx_id, &bx_id)] {
+        migrator
+            .execute(
+                &format!(
+                    "INSERT INTO {schema}.statuses \
+                     (id,board_id,kind,name,category,position,data) \
+                     VALUES ($1,$2,'task','Open','active',1,'{{}}')"
+                ),
+                &[sid, bid],
+            )
+            .map_err(safe("insert trgm status"))?;
+    }
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.board_members \
+                 (board_id,agent_id,joined_at) VALUES ($1,$2,1)"
+            ),
+            &[&bpct_id, &member_s],
+        )
+        .map_err(safe("insert trgm board member"))?;
+    let items: &[(&str, &str, u64, &str)] = &[
+        (&bpct_id, &spct_id, 1, "100% done"),
+        (&bpct_id, &spct_id, 2, "some_thing"),
+        (&bx_id, &sx_id, 1, "100x done"),
+        (&bx_id, &sx_id, 2, "100% saved"),
+    ];
+    let insert_sql = format!(
+        "INSERT INTO {schema}.items \
+         (id,board_id,kind,status_id,number,title,description, \
+          priority,rank,version,comment_count,created_by,created_by_name, \
+          created_at,updated_at,status_changed_at,card,data) \
+         VALUES ($1,$2,'task',$3,$4,$5,'',0,'a0',1,0,$6,'Member', \
+                 1,1,1,$7,$8)"
+    );
+    for (bid, sid, number, title) in items {
+        let tid = board_core::TaskId::new();
+        let iid = tid.to_string();
+        let card = serde_json::to_string(&board_core::ItemCard {
+            id: board_core::ItemId::Task(tid),
+            board_id: bid.parse()?,
+            kind: board_core::ItemKind::Task,
+            duplicate_of: None,
+            number: *number,
+            key: None,
+            title: board_core::ItemTitle::parse(title)?,
+            status_id: sid.parse()?,
+            waiting_on: None,
+            waiting_by: None,
+            waiting_question: None,
+            waiting_questions: None,
+            wait_id: None,
+            waiting_since: None,
+            waits: Vec::new(),
+            status_category: None,
+            rank: board_core::Rank::parse("a0")?,
+            owner: None,
+            subscriber_ids: Vec::new(),
+            subscriber_count: 0,
+            attachment_count: 0,
+            priority: board_core::Priority::None,
+            estimate: None,
+            due: None,
+            labels: Vec::new(),
+            pull_requests: Vec::new(),
+            fields: std::collections::BTreeMap::new(),
+            project_id: None,
+            parent_id: None,
+            version: 1,
+            comment_count: 0,
+            child_count: Some(0),
+            open_child_count: Some(0),
+            open_deps: None,
+            dep_count: None,
+            task_count: None,
+            open_task_count: None,
+            created_by: board_core::AgentRef {
+                id: member,
+                name: board_core::AgentName::parse("Member")?,
+                presence: None,
+            },
+            created_at: board_core::Timestamp(1),
+            updated_at: board_core::Timestamp(1),
+            status_changed_at: board_core::Timestamp(1),
+            claimed_at: None,
+            owner_active_at: None,
+            completed_at: None,
+            deleted: false,
+        })?;
+        let number_i64 = i64::try_from(*number)?;
+        migrator
+            .execute(
+                &insert_sql,
+                &[&iid, bid, sid, &number_i64, title, &member_s, &card, &card],
+            )
+            .map_err(safe("insert trgm item"))?;
+    }
+
+    // (b) EXPLAIN shows the GIN index when seqscan is disabled.
+    let plan = {
+        let mut tx = migrator.transaction().map_err(safe("start EXPLAIN tx"))?;
+        tx.batch_execute("SET LOCAL enable_seqscan = off")
+            .map_err(safe("disable seqscan"))?;
+        let rows = tx
+            .query(
+                &format!(
+                    r#"EXPLAIN (FORMAT TEXT)
+                       SELECT i.id FROM {schema}.items i
+                       WHERE lower(i.title COLLATE "default")
+                             LIKE '%abc%' ESCAPE '\'"#
+                ),
+                &[],
+            )
+            .map_err(safe("run EXPLAIN on trgm LIKE"))?;
+        let text = rows
+            .iter()
+            .map(|r| r.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        tx.rollback().map_err(safe("rollback EXPLAIN tx"))?;
+        text
+    };
+    assert!(
+        plan.contains("items_title_trgm"),
+        "EXPLAIN must reference items_title_trgm, got:\n{plan}"
+    );
+
+    // (a) escape check and (c) member scope via Store.
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let pct_query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        title: Some(board_core::TitleQuery::parse("%")?),
+        ..board_store::ItemSearch::default()
+    });
+    let found_pct =
+        rt.block_on(store.find_items(pct_query.clone(), board_core::PageRequest::first()))?;
+    let pct_titles: Vec<&str> = found_pct.items.iter().map(|c| c.title.as_str()).collect();
+    assert!(
+        pct_titles.contains(&"100% done"),
+        "find_items for % must include 100% done"
+    );
+    assert!(
+        pct_titles.contains(&"100% saved"),
+        "find_items for % must include 100% saved"
+    );
+    assert!(
+        !pct_titles.contains(&"100x done"),
+        "find_items for % must not include 100x done"
+    );
+    let under_query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        title: Some(board_core::TitleQuery::parse("_")?),
+        ..board_store::ItemSearch::default()
+    });
+    let found_under =
+        rt.block_on(store.find_items(under_query, board_core::PageRequest::first()))?;
+    let under_titles: Vec<&str> = found_under.items.iter().map(|c| c.title.as_str()).collect();
+    assert!(
+        under_titles.contains(&"some_thing"),
+        "find_items for _ must include some_thing"
+    );
+    assert!(
+        !under_titles.contains(&"100x done"),
+        "find_items for _ must not include 100x done"
+    );
+    let found_member = rt.block_on(store.find_items_for_member(
+        pct_query,
+        board_core::PageRequest::first(),
+        member,
+    ))?;
+    let member_titles: Vec<&str> = found_member
+        .items
+        .iter()
+        .map(|c| c.title.as_str())
+        .collect();
+    assert_eq!(
+        member_titles,
+        ["100% done"],
+        "member-scoped find must hide ungranted boards"
+    );
+    Ok(())
+}
+
 fn check_private_head(version: i64) -> TestResult {
     let workspace = predecessor_workspace(version)?;
     let schema = &workspace.schema;
@@ -5002,8 +5279,17 @@ fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
                 "create trigger wiki_pages_lock_path_writes before insert or update of board_id path".into(),
             ]);
         }
-        let actual = postgres_facts(&mut admin, &workspace.schema, table, &named)?;
+        if table == "items" {
+            named.insert("items_title_trgm".into());
+        }
+        let mut actual = postgres_facts(&mut admin, &workspace.schema, table, &named)?;
         match table {
+            "items" => {
+                actual
+                    .entry("indexes")
+                    .or_default()
+                    .retain(|index| !index.starts_with("items_title_trgm "));
+            }
             "attachments" => {
                 expected.entry("foreign keys").or_default().push(
                     "blob_key blob_states key NO ACTION NO ACTION deferrable=false initially_deferred=false".into(),

@@ -52,6 +52,16 @@ impl Workspace {
             .map_err(safe("identify the database"))?
             .try_get(0)
             .map_err(safe("read the database name"))?;
+        // pg_trgm is per database; serialize concurrent CREATE EXTENSION
+        // calls across threads and test binaries with a transaction lock.
+        admin
+            .batch_execute(
+                "BEGIN; \
+                 SELECT pg_catalog.pg_advisory_xact_lock(780011); \
+                 CREATE EXTENSION IF NOT EXISTS pg_trgm; \
+                 COMMIT;",
+            )
+            .map_err(safe("install pg_trgm"))?;
         config.dbname(&database);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let next = NEXT.fetch_add(1, Ordering::Relaxed);

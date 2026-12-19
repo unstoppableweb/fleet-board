@@ -57,6 +57,7 @@ ALTER ROLE RUNTIME SET debug_print_plan = off;
 ALTER ROLE RUNTIME SET tcp_keepalives_idle = 30;
 ALTER ROLE RUNTIME SET tcp_keepalives_interval = 10;
 ALTER ROLE RUNTIME SET tcp_keepalives_count = 3;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE SCHEMA SCHEMA AUTHORIZATION OWNER;
 SET ROLE OWNER;
 CREATE TABLE SCHEMA.migration_lock ();
@@ -134,6 +135,17 @@ settings above to existing roles. If `auto_explain` is loaded, pin
 `auto_explain.log_min_duration = -1` for both roles. Keep clients offline
 through the runtime check below.
 
+**Version 11 prerequisite (`pg_trgm`).** Migration `0011` creates a
+GIN trigram index on `lower(title)`. The `pg_trgm` extension must be
+installed in the database before `boardd migrate` runs. Run
+`CREATE EXTENSION IF NOT EXISTS pg_trgm;` with a superuser as a
+single setup step per database. In PostgreSQL 17 `pg_trgm` is a
+_trusted_ extension: a user with `CREATE` on the database can install
+it without superuser rights. The extension lives at database scope,
+not per schema, so one installation covers every workspace schema
+that shares the database. The migration is safe to retry: the index
+creation is guarded by the workspace lock.
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -169,6 +181,10 @@ board index. The runtime role needs `SELECT` to open the workspace and
 ```sql
 GRANT SELECT, INSERT ON SCHEMA.event_scope_boards TO RUNTIME;
 ```
+
+For an upgrade to version 11, install `pg_trgm` first (see the
+prerequisite above). Migration `0011` adds a GIN index only; no
+new table is created and no existing grant changes.
 
 Use the runtime role for the open check. On the `board_store_postgres`
 runtime `Endpoint`, call `open_runtime(schema, Some(store_id))` with the

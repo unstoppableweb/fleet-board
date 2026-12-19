@@ -9,10 +9,12 @@ queued writes (`WriteFence`). A store that is paired with a
 `WorkspaceLock` also checks `pg_catalog.pg_locks` on the write
 connection right before COMMIT. A missing lock row, or a failed
 check, trips the fence and rolls back with no COMMIT sent. A loss
-after the last check can apply: the runbook lists the cases. It requires
-PostgreSQL 17 and a UTF8 database. Version 10 matches the ported tables of
-SQLite schema 49 and adds the hosted blob state. Upgrades preserve the store
-ID and existing rows.
+after the last check can apply: the runbook lists the cases. It
+requires PostgreSQL 17, a UTF8 database, and (from version 11) the
+`pg_trgm` extension. Version 10 matches the ported tables of SQLite
+schema 49 and adds the hosted blob state. Version 11 adds the GIN
+trigram index for title search. Upgrades preserve the store ID and
+existing rows.
 
 | Migration | Schema changes |
 | --- | --- |
@@ -26,6 +28,7 @@ ID and existing rows.
 | `0008_events_actor.sql` | Activity index on `events(actor, seq)` |
 | `0009_item_waits.sql` | Active waits by recipient and item wait history |
 | `0010_event_scope_boards.sql` | Boards of each event (`event_scope_boards`), matching SQLite schema 49. The migrator writes the rows of stored events. |
+| `0011_items_title_trgm.sql` | GIN trigram index on `lower(title)` for fast substring title search. Requires the `pg_trgm` extension (see `docs/postgres.md`). |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -49,7 +52,8 @@ and for one member), `resolve_items`, `filter_catalog`, `query_items`
 A member-scoped catalog read that names an ungranted board gets
 `NotFound`, as for a missing board. A `stats` read takes a query read
 share, with no permit of its own. The title filter lowercases both the
-stored title and the search text in the database, so letters beyond
+stored title and the search text in the database (using a `LIKE` pattern
+against the GIN trigram index from migration `0011`), so letters beyond
 ASCII follow its locale. Expiry records a board event. The store sends
 the private wait notices of a write, and the feature list omits
 `wait.target_expired`.

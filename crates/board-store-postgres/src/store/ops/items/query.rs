@@ -245,6 +245,24 @@ fn unsupported(condition: &ResolvedCondition) -> StoreError {
     ))
 }
 
+/// Wraps `text` in `%...%` and escapes `\`, `%`, and `_` so LIKE treats
+/// them as literals. Matches the GIN index on `lower(title COLLATE "default")`.
+fn like_pattern(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    out.push('%');
+    for ch in text.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 fn strings<T: ToString>(values: &[T]) -> Vec<String> {
     values.iter().map(ToString::to_string).collect()
 }
@@ -725,15 +743,14 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
         }
         (FilterField::Title, ResolvedValues::Text(texts)) if op == FilterOp::Contains => {
             let text = texts.first().ok_or_else(|| unsupported(condition))?;
-            // Validated here, so a bad criterion is `Invalid`, not a
-            // SQL error.
+            // Validated here, so a bad criterion is `Invalid`, not a SQL error.
             board_core::TitleQuery::parse(text).map_err(invalid)?;
-            // Both the stored title and the search text fold with the
-            // database's own lowercasing, so a C-locale database stays
-            // symmetric while UTF-8 locales fold Unicode letters.
+            // LIKE with an escaped pattern lets pg_trgm's GIN index on
+            // lower(title) accelerate the search. The database lowercases
+            // both sides, so UTF-8 locales fold Unicode letters.
             sql.bind(
-                r#"strpos(lower(i.title COLLATE "default"),lower(?::text COLLATE "default"))>0"#,
-                text.clone(),
+                r#"pg_catalog.lower(i.title COLLATE "default") LIKE pg_catalog.lower(?::pg_catalog.text COLLATE "default") ESCAPE '\'"#,
+                like_pattern(text),
             );
             Ok(())
         }

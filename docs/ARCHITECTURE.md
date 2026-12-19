@@ -853,10 +853,13 @@ again by it (maintainer decision 6).
   other criterion, with `kind` (tasks or projects) and with `prefer_board`:
   that board's matches first, then every other board's, each in `(board,
   number)` order (the token names its pass). A title orders by board and
-  number only: `sort: activity` is refused, since its keyset is no index
-  range and a deep page would re-read the rows it skipped. There is no title
-  index: the SQLite and PostgreSQL stores match titles in Rust on rows
-  streamed in `(board, number)` order. In both, a title with no indexed
+  number only: `sort: activity` is refused, since its keyset is no
+  index range and a deep page re-reads the rows it skipped. SQLite
+  matches titles in Rust on rows streamed in `(board, number)` order.
+  PostgreSQL pushes the title predicate into SQL using a `LIKE`
+  pattern against a GIN trigram index on `lower(title)` (migration
+  `0011`, `pg_trgm`). In both,
+  a title with no indexed
   criterion reads every item from the
   unique index, in passes (the preferred board, then the boards before and
   after it) that each resume with one range of that index; `kind` and

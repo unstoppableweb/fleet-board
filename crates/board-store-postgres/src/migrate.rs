@@ -38,12 +38,14 @@ const ITEM_WAITS_SQL: &str = include_str!("../migrations/0009_item_waits.sql");
 const ITEM_WAITS_VERSION: i64 = 9;
 const EVENT_SCOPE_SQL: &str = include_str!("../migrations/0010_event_scope_boards.sql");
 const EVENT_SCOPE_VERSION: i64 = 10;
+const TRGM_SQL: &str = include_str!("../migrations/0011_items_title_trgm.sql");
+const TRGM_VERSION: i64 = 11;
 
 /// Events that one scope backfill step reads.
 const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = EVENT_SCOPE_VERSION;
+pub const CURRENT_VERSION: i64 = TRGM_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1539,6 +1541,42 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     EVENT_SCOPE_FACTS,
 ];
 
+/// Verifies that `items_title_trgm` is a live GIN index backed by
+/// `gin_trgm_ops` from the installed `pg_trgm` extension. Returns one
+/// row with a single boolean; a missing row or `false` means the
+/// structure is wrong.
+const TRGM_INDEX_CHECK: &str = r#"
+SELECT (
+    i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+    AND NOT i.indisunique AND NOT i.indisprimary
+    AND NOT i.indnullsnotdistinct
+    AND i.indpred IS NULL
+    AND i.indnkeyatts OPERATOR(pg_catalog.=) 1::pg_catalog.int2
+    AND i.indnatts OPERATOR(pg_catalog.=) 1::pg_catalog.int2
+    AND i.indkey::pg_catalog.text
+        OPERATOR(pg_catalog.=) '0'::pg_catalog.text
+    AND am.amname OPERATOR(pg_catalog.=) 'gin'::pg_catalog.name
+    AND op.opcname OPERATOR(pg_catalog.=) 'gin_trgm_ops'::pg_catalog.name
+    AND op.opcnamespace OPERATOR(pg_catalog.=) e.extnamespace
+    AND pg_catalog.array_length(i.indclass::pg_catalog.oid[], 1)
+        OPERATOR(pg_catalog.=) 1
+    AND pg_catalog.pg_get_expr(i.indexprs, i.indrelid)
+        OPERATOR(pg_catalog.=) 'lower((title COLLATE "default"))'::pg_catalog.text
+)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class ci ON ci.oid OPERATOR(pg_catalog.=) i.indexrelid
+JOIN pg_catalog.pg_class ct ON ct.oid OPERATOR(pg_catalog.=) i.indrelid
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) ct.relnamespace
+JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) ci.relam
+CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS k(oid)
+JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) k.oid
+JOIN pg_catalog.pg_extension e
+    ON e.extname OPERATOR(pg_catalog.=) 'pg_trgm'::pg_catalog.name
+WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+  AND ct.relname OPERATOR(pg_catalog.=) 'items'::pg_catalog.name
+  AND ci.relname OPERATOR(pg_catalog.=) 'items_title_trgm'::pg_catalog.name
+"#;
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -1903,7 +1941,12 @@ fn migrate_on(
         if version < ITEM_WAITS_VERSION {
             transaction.batch_execute(&workspace_sql(ITEM_WAITS_SQL, schema))?;
         }
-        transaction.batch_execute(&workspace_sql(EVENT_SCOPE_SQL, schema))?;
+        if version < EVENT_SCOPE_VERSION {
+            transaction.batch_execute(&workspace_sql(EVENT_SCOPE_SQL, schema))?;
+        }
+        if version < TRGM_VERSION {
+            transaction.batch_execute(&workspace_sql(TRGM_SQL, schema))?;
+        }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
@@ -2259,7 +2302,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let scope = version == EVENT_SCOPE_VERSION.to_string();
+    let trgm = version == TRGM_VERSION.to_string();
+    let scope = trgm || version == EVENT_SCOPE_VERSION.to_string();
     let waits = scope || version == ITEM_WAITS_VERSION.to_string();
     let favorites = waits || matches!(version, "7" | "8");
     let (query, facts) = match version {
@@ -2318,6 +2362,25 @@ pub(crate) fn verify_schema(
         .iter()
         .map(|row| row.try_get::<_, Vec<String>>(0))
         .collect::<Result<Vec<_>, _>>()?;
+    // The items_title_trgm GIN index contains the pg_trgm extension's
+    // namespace, which varies by installation. Verify it separately and
+    // exclude it from the main string comparison.
+    if trgm {
+        actual.retain(|row| {
+            !(matches!(row.first().map(String::as_str), Some("index" | "index key"))
+                && row.get(1).map(String::as_str) == Some("items")
+                && row.get(2).map(String::as_str) == Some("items_title_trgm"))
+        });
+        let check_rows = transaction.query(TRGM_INDEX_CHECK, &[&schema])?;
+        let valid: bool = check_rows
+            .first()
+            .ok_or(MigrateError::SchemaCorrupt)?
+            .try_get::<_, bool>(0)
+            .map_err(|_| MigrateError::SchemaCorrupt)?;
+        if !valid {
+            return Err(MigrateError::SchemaCorrupt);
+        }
+    }
     let mut expected: Vec<Vec<&str>> = facts
         .iter()
         .flat_map(|facts| facts.trim().lines())
@@ -2342,6 +2405,7 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
+        _ if trgm => "49",
         _ if scope => "49",
         _ if waits || version == "8" => "48",
         "7" => "47",
