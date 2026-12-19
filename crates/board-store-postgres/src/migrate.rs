@@ -1910,7 +1910,7 @@ fn migrate_on(
             if !logging_is_safe(&transaction.query(LOG_SETTINGS, &[])?)? {
                 return Err(MigrateError::ParameterLogging);
             }
-            if version >= 5 && version < ITEM_WAITS_VERSION {
+            if (5..ITEM_WAITS_VERSION).contains(&version) {
                 backfill_item_waits(&mut transaction, schema)?;
             }
             backfill_event_scope(&mut transaction, schema)?;
