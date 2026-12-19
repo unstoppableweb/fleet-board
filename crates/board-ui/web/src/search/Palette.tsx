@@ -63,7 +63,7 @@ export function Palette(props: PaletteProps): JSX.Element {
   onCleanup(() => life.abort());
   const providers = props.providers({
     loadedCards,
-    titleSearch,
+    titleSearch: (id, client, options) => titleSearch(id, client, options, life.signal),
     boards: (providerId, client, signal) => boards(providerId, client, signal ?? life.signal),
   });
   /**

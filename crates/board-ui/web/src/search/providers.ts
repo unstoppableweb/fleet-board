@@ -86,14 +86,12 @@ export interface KnownCard extends CardDescription {
   labelName: (id: string) => string | undefined;
 }
 
-function itemDetail(card: ItemCard, slug: string, description: CardDescription): PaletteItemDetail {
-  const { status, fallbackStatus } = description;
-  const duplicate = status === undefined && card.duplicate_of !== undefined;
+function itemDetail(card: ItemCard, slug: string, status: Status | undefined, fallbackStatus?: string): PaletteItemDetail {
   return {
     slug,
     number: card.number,
-    status: status?.name ?? (duplicate ? "Duplicate" : fallbackStatus ?? ""),
-    category: duplicate || status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
+    status: status?.name ?? fallbackStatus ?? "",
+    category: status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
     color: status?.color,
   };
 }
@@ -199,7 +197,7 @@ export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?:
       for (const known of cards()) {
         const found = matchCard(prepared, cardText(known.card, known.slug, known.labelName));
         if (found === null) continue;
-        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: itemDetail(known.card, known.slug, known), score: found.score, run: known.open });
+        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: itemDetail(known.card, known.slug, known.status, known.fallbackStatus), score: found.score, run: known.open });
       }
       results.sort((a, b) => b.score - a.score);
       return results.slice(0, PROVIDER_LIMIT);
@@ -217,23 +215,24 @@ export function titleSearch(
   client: Pick<ApiClient, "manifest" | "rpc">,
   options: {
     kind: ItemKind;
+    /** The loaded board in a single-board view. */
     preferBoard?: () => string | undefined;
-    /** A board's slug when the view knows it (else it is read once, with `get_board`). */
+    /** A slug from the view. In a single-board view, only ask for its own slug. */
     slugOf: (board: string) => string | undefined;
     describe: (card: ItemCard, slug: string) => CardDescription;
   },
+  sessionSignal?: AbortSignal,
 ): PaletteProvider | null {
   if (!(client.manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false)) return null;
-  // Other boards' slugs, read once per board for the palette's life.
-  const read = new Map<string, Promise<string>>();
-  const slugOf = (board: string): string | Promise<string> => {
-    const known = options.slugOf(board);
-    if (known !== undefined) return known;
+  const catalog = options.kind === "project" ? "project_statuses" : "task_statuses";
+  // Share the board read across queries until the palette closes.
+  const read = new Map<string, Promise<{ slug: string; statuses: Status[] } | undefined>>();
+  const boardInfo = (board: string) => {
     let asked = read.get(board);
     if (asked === undefined) {
-      asked = client.rpc("get_board", { board }).then(
-        (info) => info.board.slug,
-        () => board,
+      asked = client.rpc("get_board", { board }, sessionSignal).then(
+        (info) => ({ slug: info.board.slug, statuses: info[catalog] }),
+        () => undefined,
       );
       read.set(board, asked);
     }
@@ -259,15 +258,18 @@ export function titleSearch(
         if (page.next === undefined) break;
         after = page.next;
       }
-      const slugs = await Promise.all(items.map((card) => slugOf(card.board_id)));
-      return items.map((card, index) => {
-        const slug = slugs[index] ?? card.board_id;
-        const description = options.describe(card, slug);
+      signal?.throwIfAborted();
+      return Promise.all(items.map(async (card, index) => {
+        const boardId = card.board_id;
+        const knownSlug = options.preferBoard === undefined || boardId === board ? options.slugOf(boardId) : undefined;
+        const slug = knownSlug ?? (await boardInfo(boardId))?.slug ?? boardId;
+        const { status, fallbackStatus, open } = options.describe(card, slug);
+        const resolved = status ?? (await boardInfo(boardId))?.statuses?.find((entry) => entry.id === card.status_id);
         // The daemon matched a substring; the fuzzy matcher finds it for the highlight.
         const found = fuzzy(query, card.title);
         // The daemon's order stands (the preferred board's first): the score is the position.
-        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail: itemDetail(card, slug, description), score: items.length - index, run: description.open };
-      });
+        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail: itemDetail(card, slug, resolved, fallbackStatus), score: items.length - index, run: open };
+      }));
     },
   };
 }
