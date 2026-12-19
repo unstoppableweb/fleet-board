@@ -26,7 +26,7 @@ import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, I
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
-import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
+import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
 import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
@@ -2261,11 +2261,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         setFiles([]);
         if (chosen.length === 0 || env === undefined) return;
         // The comment first, then each file on it; the notice names what did not attach.
-        try {
-          reportUpload(env, await p.controller.uploadAttachments(toUploads(chosen), result.comment.id), "Posted the comment. ");
-        } catch (error) {
-          if (!env.handled(error)) env.setNotice(`Posted the comment. Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
-        }
+        await uploadFiles(env, chosen, result.comment.id);
       })
       .then((ok) => {
         // The notes' code loads only when there is something to say.

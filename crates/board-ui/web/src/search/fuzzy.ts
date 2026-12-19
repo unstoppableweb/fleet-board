@@ -18,8 +18,6 @@
 // A query whose words all match scores their mean, and the whole query as
 // one substring of the text lifts it to that tier. Case is ignored, per code
 // point (Unicode lowercase), and the spans index the original text.
-import { foldText, lowerPoint } from "./fold";
-export { foldText } from "./fold";
 
 /** A span `[start, end)` of the original text, in UTF-16 code units. */
 export type Span = readonly [number, number];
@@ -64,6 +62,23 @@ export interface Folded {
 }
 
 const WORD_CHAR = /[\p{L}\p{N}]/u;
+
+/**
+ * One code point lowercased to one code point, the same for a query and a
+ * text: the first point of its lowercase (`İ` is `i`), and the final sigma
+ * as `σ`, so a word folds the same wherever it stands. Spans map back exactly.
+ */
+function lowerPoint(point: string): string {
+  const one = [...point.toLowerCase()][0] ?? point;
+  return one === "ς" ? "σ" : one;
+}
+
+/** A text folded as the matcher compares it (see `lowerPoint`). */
+export function foldText(text: string): string {
+  let folded = "";
+  for (const point of text) folded += lowerPoint(point);
+  return folded;
+}
 
 function fold(text: string): Folded {
   let lowered = "";

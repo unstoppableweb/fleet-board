@@ -1,9 +1,12 @@
 import { attachmentPath, type Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
-import { foldText } from "../search/fold";
 
 export function attachmentSearchLimit(count: number): number {
   return Math.max(0, 1000 - count);
+}
+
+function foldText(text: string): string {
+  return text.toLowerCase().replaceAll("i\u0307", "i").replaceAll("ς", "σ");
 }
 
 export function attachmentIndex(files: readonly Attachment[], paths?: boolean) {

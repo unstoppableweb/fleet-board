@@ -9,8 +9,7 @@
 import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, canRemoveAttachment, formatBytes } from "../store/attachments";
-import type { UploadFile } from "../store/itemController";
-import { download, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
+import { download, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
 import { ago } from "./Inbox";
 import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
@@ -114,20 +113,11 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     track();
     return controller.attachmentsFailed !== null;
   };
-  const upload = (files: UploadFile[]): void => {
-    if (files.length === 0 || uploading() || p.frozen()) return;
+  const upload = (files: FileList | null | undefined): void => {
+    if (!files?.length || uploading() || p.frozen()) return;
     p.env.setNotice(null);
     setUploading(true);
-    controller.uploadAttachments(files).then(
-      (outcome) => {
-        setUploading(false);
-        reportUpload(p.env, outcome);
-      },
-      (error: unknown) => {
-        setUploading(false);
-        if (!p.env.handled(error)) p.env.setNotice(`Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
-      },
-    );
+    void uploadFiles(p.env, files).finally(() => setUploading(false));
   };
   const remove = (a: Attachment): void => {
     if (p.frozen() || removing() !== null) return;
@@ -158,7 +148,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     e.preventDefault();
     e.stopPropagation();
     setOver(false);
-    upload(toUploads(e.dataTransfer?.files ?? []));
+    upload(e.dataTransfer?.files);
   };
   return (
     <section
@@ -184,12 +174,11 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
           hidden
           data-testid="attachment-input"
           onChange={(e) => {
-            const files = toUploads(e.currentTarget.files ?? []);
+            upload(e.currentTarget.files);
             e.currentTarget.value = "";
-            upload(files);
           }}
         />
-        <Button variant="secondary" size="sm" testid="attachment-add" disabled={uploading() || p.frozen()} onClick={() => input?.click()}>
+        <Button size="sm" testid="attachment-add" disabled={uploading() || p.frozen()} onClick={() => input?.click()}>
           {uploading() ? "Uploading…" : "Attach files"}
         </Button>
       </div>
@@ -204,7 +193,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
         when={failed()}
         fallback={
           <Show when={more()}>
-            <Button variant="secondary" size="sm" class="more" testid="attachments-more" disabled={paging() || p.frozen()} onClick={() => void controller.loadMoreAttachments()}>
+            <Button size="sm" class="more" testid="attachments-more" disabled={paging() || p.frozen()} onClick={() => void controller.loadMoreAttachments()}>
               {paging() ? "Loading…" : "More attachments"}
             </Button>
           </Show>
@@ -212,7 +201,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
       >
         <p class="notice error page-error" role="alert" data-testid="attachments-error">
           <span>Could not load the attachments.</span>
-          <Button variant="secondary" size="sm" testid="attachments-error-retry" disabled={paging() || p.frozen()} onClick={() => void controller.loadMoreAttachments()}>
+          <Button size="sm" testid="attachments-error-retry" disabled={paging() || p.frozen()} onClick={() => void controller.loadMoreAttachments()}>
             {paging() ? "Loading…" : "Retry"}
           </Button>
         </p>

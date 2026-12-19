@@ -11,7 +11,7 @@
 import { createSignal, For, Show, type Accessor, type JSX } from "solid-js";
 import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, formatBytes, uploadSummary } from "../store/attachments";
-import type { ItemController, UploadFile, UploadOutcome } from "../store/itemController";
+import type { ItemController, UploadOutcome } from "../store/itemController";
 import { PaperclipIcon } from "./Card";
 import { lazyPanel } from "./lazy";
 import { redactText } from "../safeLinks";
@@ -24,11 +24,7 @@ export const MAX_COMMENT_FILES = 20;
 
 /** Whether a drag carries files (not text or a card). */
 export function dragHasFiles(e: DragEvent): boolean {
-  return Array.from(e.dataTransfer?.types ?? []).includes("Files");
-}
-
-export function toUploads(files: Iterable<File>): UploadFile[] {
-  return Array.from(files, (file) => ({ name: file.name, blob: file }));
+  return e.dataTransfer?.types.includes("Files") ?? false;
 }
 
 /** What the section and the comment form need from the panel. */
@@ -60,6 +56,16 @@ export function reportUpload(env: AttachmentsEnv, outcome: UploadOutcome, prefix
   // A refusal the panel words itself (not a member, signed out) says it once.
   if (outcome.attached.length === 0 && env.handled(first.error)) return;
   env.setNotice(`${prefix}${uploadSummary(outcome)}`);
+}
+
+export async function uploadFiles(env: AttachmentsEnv, files: Iterable<File>, comment?: string): Promise<void> {
+  const prefix = comment === undefined ? "" : "Posted the comment. ";
+  try {
+    const uploads = Array.from(files, file => ({ name: file.name, blob: file }));
+    reportUpload(env, await env.controller.uploadAttachments(uploads, comment), prefix);
+  } catch (error) {
+    if (!env.handled(error)) env.setNotice(`${prefix}Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
+  }
 }
 
 /** Downloads an attachment to a file, reporting a failure on the panel. */
