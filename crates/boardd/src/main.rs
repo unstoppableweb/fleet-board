@@ -499,58 +499,50 @@ impl Opened {
 /// then. No other boardd takes the schema while this process can touch
 /// the store. The monitor starts with the lock and ends with its
 /// release: it covers the start and the stop. When the lock ends, the
-/// monitor fences the store, arms the exit watchdog and sets `stop`.
+/// lock thread trips the fence and arms the watchdog, and the monitor
+/// sets `stop` (and trips the fence if the lock thread panicked).
 struct KeptLock {
     lock: Option<board_store_postgres::WorkspaceLock>,
-    gone: Arc<std::sync::atomic::AtomicBool>,
+    fence: board_store_postgres::WriteFence,
+    discovery_guard: Arc<std::sync::Mutex<()>>,
     stop: tokio::sync::watch::Receiver<bool>,
-    fence: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
     monitor: tokio::task::JoinHandle<()>,
 }
 
 impl KeptLock {
     /// Starts the monitor. Call it inside the runtime.
     fn start(lock: board_store_postgres::WorkspaceLock) -> Self {
-        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let fence: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>> = Arc::default();
+        let fence = lock.fence().clone();
+        let discovery_guard = lock.discovery_guard();
         let (stopped, stop) = tokio::sync::watch::channel(false);
-        let (flag, slot, mut watch) = (Arc::clone(&gone), Arc::clone(&fence), lock.lost());
+        let mut watch = lock.lost();
+        let monitor_fence = fence.clone();
+        let monitor_guard = Arc::clone(&discovery_guard);
         let monitor = tokio::spawn(async move {
-            // The value is true, or the sender is gone (a panic): both
-            // mean that the lock is gone.
+            // Also covers a lock-thread panic (sender closed).
             let _ = watch.wait_for(|ended| *ended).await;
-            flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(fence) = slot.get() {
-                fence.store(true, std::sync::atomic::Ordering::SeqCst);
+            {
+                let _g = monitor_guard
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                monitor_fence.trip();
             }
             arm_exit_failsafe();
-            // The line comes after the fence: it says the store is fenced.
             tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
             let _ = stopped.send(true);
         });
         Self {
             lock: Some(lock),
-            gone,
-            stop,
             fence,
+            discovery_guard,
+            stop,
             monitor,
         }
     }
 
-    /// Tells the monitor which fence to set: the flag of the store,
-    /// which stays valid while the store closes. A loss that came first
-    /// sets it here.
-    fn attach(&self, store: &PgStore) {
-        let handle = store.fence_handle();
-        let _ = self.fence.set(Arc::clone(&handle));
-        if self.gone() {
-            handle.store(true, std::sync::atomic::Ordering::SeqCst);
-        }
-    }
-
-    /// Whether the monitor saw the end of the lock.
+    /// Whether the lock is gone.
     fn gone(&self) -> bool {
-        self.gone.load(std::sync::atomic::Ordering::SeqCst)
+        self.fence.is_tripped()
     }
 
     /// Frees the lock and waits for its session to close. The monitor
@@ -698,13 +690,16 @@ async fn open_backend(
         database::Backend::Postgres(start) => {
             startup.phase("workspace_lock");
             let lock = KeptLock::start(start.lock().await?);
+            if let (Some(arm), Some(wl)) = (WATCHDOG.get(), lock.lock.as_ref()) {
+                wl.attach_arm(arm.clone());
+            }
             startup.phase("store_open");
-            let store = match start.open().await {
+            let fence = lock.fence.clone();
+            let store = match start.open_with_fence(fence).await {
                 // A start that ends with the lock names the lock.
                 Err(_) if lock.gone() => return Err(lock_gone_error()),
                 opened => Arc::new(opened?),
             };
-            lock.attach(&store);
             tracing::info!(
                 backend = "postgres",
                 schema = start.schema(),
@@ -830,11 +825,22 @@ async fn run_owned(
     if lock.as_ref().is_some_and(KeptLock::gone) {
         return Err(lock_gone_error());
     }
-    // Serialize discovery off the runtime, retaining the run-dir owner here.
     let publish_owner = Arc::clone(owner);
     let info_for_publish = info.clone();
-    tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
-    startup.ready();
+    let publish_lock = lock
+        .as_ref()
+        .map(|l| (Arc::clone(&l.discovery_guard), l.fence.clone()));
+    let startup_ready = startup.clone();
+    let gone = tokio::task::spawn_blocking(move || {
+        let staged = publish_owner.stage_publish(&info_for_publish)?;
+        publish_unless_lost(&publish_owner, staged, publish_lock.as_ref(), || {
+            startup_ready.ready();
+        })
+    })
+    .await??;
+    if gone {
+        return Err(lock_gone_error());
+    }
     tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
     let collector = board.start_attachment_collector();
     let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
@@ -1211,5 +1217,114 @@ async fn shutdown_signal(
             _ = terminate.recv() => return "SIGTERM",
             _ = hangup.recv() => tracing::warn!(signal = "SIGHUP", "daemon.signal_ignored"),
         }
+    }
+}
+
+/// Commits staged discovery and marks readiness under `guard` if
+/// `fence` is not tripped. Drops `staged` (removing the temp file)
+/// and returns `Ok(true)` when tripped.
+fn publish_unless_lost(
+    owner: &RunDir,
+    staged: board_daemon::run::Staged,
+    lock: Option<&(Arc<std::sync::Mutex<()>>, board_store_postgres::WriteFence)>,
+    on_commit: impl FnOnce(),
+) -> Result<bool, board_daemon::run::RunError> {
+    let Some((guard, fence)) = lock else {
+        owner.commit_publish(staged)?;
+        on_commit();
+        return Ok(false);
+    };
+    let _g = guard
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if fence.is_tripped() {
+        drop(staged);
+        return Ok(true);
+    }
+    owner.commit_publish(staged)?;
+    on_commit();
+    Ok(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::publish_unless_lost;
+    use board_daemon::run::RunDir;
+    use board_protocol::DaemonInfo;
+    use board_store_postgres::WriteFence;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    fn sample_info(owner: &RunDir) -> DaemonInfo {
+        DaemonInfo {
+            pid: std::process::id(),
+            started_at: board_core::Timestamp(1),
+            version: "0.1.0".into(),
+            build: String::new(),
+            protocol: board_protocol::ProtocolRange {
+                min: board_protocol::PROTOCOL_MIN,
+                max: board_protocol::PROTOCOL_MAX,
+            },
+            store_id: board_core::StoreId::new(),
+            socket: owner.socket(),
+            http_url: None,
+        }
+    }
+
+    #[test]
+    fn publish_unless_lost_aborts_on_concurrent_trip_under_guard()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let owner = Arc::new(RunDir::acquire(dir.path())?);
+        let info = sample_info(&owner);
+        let staged = owner.stage_publish(&info)?;
+        let guard = Arc::new(Mutex::new(()));
+        let fence = WriteFence::new();
+        let ready = Arc::new(AtomicBool::new(false));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let g = guard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let owner_t = Arc::clone(&owner);
+        let pair = (Arc::clone(&guard), fence.clone());
+        let ready_t = Arc::clone(&ready);
+        let handle = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            publish_unless_lost(&owner_t, staged, Some(&pair), || {
+                ready_t.store(true, Ordering::SeqCst);
+            })
+        });
+        entered_rx.recv()?;
+        fence.trip();
+        drop(g);
+        let lost = handle.join().map_err(|_| "publish thread panicked")??;
+        assert!(lost, "tripped fence must abort publish");
+        assert!(!ready.load(Ordering::SeqCst), "ready must not fire");
+        assert!(!owner.home().join("run/daemon.json").exists());
+        assert!(!owner.home().join("run/daemon.json.tmp").exists());
+
+        // Untripped fence commits discovery and runs on_commit under guard.
+        let staged2 = owner.stage_publish(&info)?;
+        let pair2 = (Arc::new(Mutex::new(())), WriteFence::new());
+        let guard2 = Arc::clone(&pair2.0);
+        let owner_check = Arc::clone(&owner);
+        let lost2 = publish_unless_lost(&owner, staged2, Some(&pair2), || {
+            assert!(
+                matches!(guard2.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "discovery guard must stay locked through commit and ready"
+            );
+            assert!(
+                owner_check.home().join("run/daemon.json").exists(),
+                "daemon.json must exist before readiness callback"
+            );
+            ready.store(true, Ordering::SeqCst);
+        })?;
+        assert!(!lost2);
+        assert!(ready.load(Ordering::SeqCst));
+        assert!(owner.home().join("run/daemon.json").exists());
+        Ok(())
     }
 }

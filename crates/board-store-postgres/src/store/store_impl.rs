@@ -304,14 +304,33 @@ impl Store for PgStore {
     /// Telemetry only: the writer takes the workspace write lock and checks
     /// the workspace, then writes one row. No credential check, ledger
     /// retention pass, replay lookup or event.
-    #[rustfmt::skip]
     async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
-        let (schema, store_id, fence) = (Arc::clone(&self.schema), self.store_id, Arc::clone(&self.fence));
-        let work: super::Work = Box::new(move |client| super::retried(&fence, || touch_once(client, (&schema, store_id, &fence), agent, now)));
+        let (schema, store_id, fence) =
+            (Arc::clone(&self.schema), self.store_id, self.fence.clone());
+        let fence_wait = fence.clone();
+        let work: super::Work = Box::new(move |client| {
+            super::retried(&fence, || {
+                touch_once(client, (&schema, store_id, &fence), agent, now)
+            })
+        });
         let (reply, receive) = tokio::sync::oneshot::channel();
-        let sender = self.sender.as_ref().ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
-        sender.send(super::Job { work, reply }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        receive.await.map_err(|e| StoreError::Unavailable(e.to_string()))?.map(|_| ())
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
+        tokio::select! {
+            biased;
+            () = fence_wait.wait() => {
+                return Err(StoreError::Unavailable(super::FENCED.into()));
+            }
+            res = sender.send(super::Job { work, reply }) => {
+                res.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            }
+        }
+        receive
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?
+            .map(|_| ())
     }
     async fn update_agent(
         &self,
@@ -679,7 +698,7 @@ impl Store for PgStore {
 /// One telemetry transaction (see `touch_agent`).
 fn touch_once(
     client: &mut super::client::PgClient,
-    (schema, store_id, fence): (&str, StoreId, &std::sync::atomic::AtomicBool),
+    (schema, store_id, fence): (&str, StoreId, &crate::lock::WriteFence),
     agent: AgentId,
     now: Timestamp,
 ) -> Result<super::Outcome> {

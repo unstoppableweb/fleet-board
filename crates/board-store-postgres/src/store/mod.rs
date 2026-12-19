@@ -23,6 +23,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::lock::WriteFence;
+
 use board_core::{Cursor, Event, StoreId};
 use board_store::{StoreError, WriteCtx, Written};
 use postgres::{
@@ -108,8 +110,8 @@ pub struct PgStore {
     query_permits: Arc<Semaphore>,
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
-    /// Set by [`PgStore::fence`]: the writer runs no more jobs.
-    fence: Arc<AtomicBool>,
+    /// Set on lock loss: the writer runs no more jobs.
+    fence: WriteFence,
     test_clock: Arc<AtomicI64>,
     /// The statements of a test store; `None` for every other store.
     capture: Option<Arc<db::Capture>>,
@@ -148,15 +150,66 @@ fn lost(error: RuntimeOpenError) -> StoreError {
 }
 
 impl PgStore {
-    /// Opens the writer and the readers as the runtime role; each session
-    /// passes [`crate::open_runtime`]'s checks with the same `store_id` (with `expected`, that
-    /// one), also when it opens again after a loss. Blocks: call it off Tokio
-    /// worker threads. Server notices are dropped, never logged.
+    /// Opens with a fresh fence. See [`Self::open_core`].
     pub fn open<T>(
         config: &Config,
         tls: T,
         schema: &str,
         expected: Option<StoreId>,
+    ) -> std::result::Result<Self, RuntimeOpenError>
+    where
+        T: MakeTlsConnect<Socket> + Clone + 'static + Send + Sync,
+        T::TlsConnect: Send,
+        T::Stream: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        Self::open_core(config, tls, schema, expected, WriteFence::new(), 1024)
+    }
+
+    /// Opens with the given fence. Blocks: call off Tokio threads.
+    pub(crate) fn open_with_fence<T>(
+        config: &Config,
+        tls: T,
+        schema: &str,
+        expected: Option<StoreId>,
+        fence: WriteFence,
+    ) -> std::result::Result<Self, RuntimeOpenError>
+    where
+        T: MakeTlsConnect<Socket> + Clone + 'static + Send + Sync,
+        T::TlsConnect: Send,
+        T::Stream: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        Self::open_core(config, tls, schema, expected, fence, 1024)
+    }
+
+    /// Opens with a channel capacity of 1 (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn open_1<T: MakeTlsConnect<Socket> + Clone + 'static + Send + Sync>(
+        config: &Config,
+        tls: T,
+        schema: &str,
+        expected: Option<StoreId>,
+    ) -> std::result::Result<Self, RuntimeOpenError>
+    where
+        T::TlsConnect: Send,
+        T::Stream: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        Self::open_core(config, tls, schema, expected, WriteFence::new(), 1)
+    }
+
+    /// Opens the writer and the readers as the runtime role; each session
+    /// passes [`crate::open_runtime`]'s checks with the same `store_id` (with `expected`, that
+    /// one), also when it opens again after a loss. Blocks: call it off Tokio
+    /// worker threads. Server notices are dropped, never logged.
+    fn open_core<T>(
+        config: &Config,
+        tls: T,
+        schema: &str,
+        expected: Option<StoreId>,
+        fence: WriteFence,
+        capacity: usize,
     ) -> std::result::Result<Self, RuntimeOpenError>
     where
         T: MakeTlsConnect<Socket> + Clone + 'static + Send + Sync,
@@ -230,29 +283,35 @@ impl PgStore {
             .collect::<std::result::Result<VecDeque<_>, _>>()?;
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
-        let (sender, mut receiver) = mpsc::channel::<Job>(1024);
+        let (sender, mut receiver) = mpsc::channel::<Job>(capacity);
         let publisher = feed.clone();
         let private_publisher = inbox_feed.clone();
         let reconnect = Arc::clone(&connect);
-        let fence = Arc::new(AtomicBool::new(false));
-        let fenced = Arc::clone(&fence);
+        let fenced = fence.clone();
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
             .spawn(move || {
                 let mut writer = Some(writer);
                 let mut failed: Option<(Instant, RuntimeOpenError)> = None;
                 while let Some(job) = receiver.blocking_recv() {
-                    if fenced.load(Ordering::SeqCst) {
+                    if fenced.is_tripped() {
                         let _ = job.reply.send(Err(StoreError::Unavailable(FENCED.into())));
                         continue;
                     }
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
                     let open = writer.take().filter(|client| !client.is_closed());
+                    let classify_reconnect = |error: RuntimeOpenError| {
+                        if fenced.is_tripped() {
+                            Err(StoreError::Unavailable(FENCED.into()))
+                        } else {
+                            Err(lost(error))
+                        }
+                    };
                     if let Some((when, error)) = failed
                         && when.elapsed() < WRITER_RECONNECT_PAUSE
                     {
-                        let _ = job.reply.send(Err(lost(error)));
+                        let _ = job.reply.send(classify_reconnect(error));
                         continue;
                     }
                     let mut client = match open {
@@ -264,7 +323,7 @@ impl PgStore {
                             }
                             Err(error) => {
                                 failed = Some((Instant::now(), error));
-                                let _ = job.reply.send(Err(lost(error)));
+                                let _ = job.reply.send(classify_reconnect(error));
                                 continue;
                             }
                         },
@@ -442,7 +501,8 @@ impl PgStore {
         // writer thread runs the job.
         let scope = board_store::write_scope::capture();
         let admin_grants_only = Arc::clone(&self.admin_grants_only);
-        let fence = Arc::clone(&self.fence);
+        let fence = self.fence.clone();
+        let fence_wait = self.fence.clone();
         let clock = Arc::clone(&self.test_clock);
         let capture = self.capture.clone();
         let work: Work = Box::new(move |client| {
@@ -460,12 +520,19 @@ impl PgStore {
             })
         });
         let (reply, receive) = oneshot::channel();
-        self.sender
+        let sender = self
+            .sender
             .as_ref()
-            .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?
-            .send(Job { work, reply })
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
+        tokio::select! {
+            biased;
+            () = fence_wait.wait() => {
+                return Err(StoreError::Unavailable(FENCED.into()));
+            }
+            res = sender.send(Job { work, reply }) => {
+                res.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+            }
+        }
         let outcome = receive
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
@@ -485,7 +552,7 @@ impl PgStore {
 /// deadlock (SQLSTATE 40001 or 40P01), at most [`WRITE_ATTEMPTS`] times.
 /// A fenced store starts no attempt: the first one (the job start, also
 /// after a reconnect) and each retry check the fence.
-fn retried<T>(fence: &AtomicBool, mut once: impl FnMut() -> Result<T>) -> Result<T> {
+fn retried<T>(fence: &WriteFence, mut once: impl FnMut() -> Result<T>) -> Result<T> {
     let mut attempt = 1;
     loop {
         db::unfenced(fence)?;
@@ -825,21 +892,15 @@ impl PgStore {
             .unwrap_or_else(|_| Err(StoreError::Unavailable(CLOSE_TIMEOUT.into())))
     }
 
-    /// The flag of [`PgStore::fence`]. It stays valid after the store
-    /// is moved or closed: set it to fence the writer of a store that
-    /// is closing.
-    #[must_use]
-    pub fn fence_handle(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.fence)
+    /// The fence of this store (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn test_fence(&self) -> WriteFence {
+        self.fence.clone()
     }
 
-    /// Stops all writes: a job that is queued or new gets a fixed
-    /// `Unavailable` error and runs no statement. A transaction that
-    /// did not send its COMMIT is rolled back. A COMMIT that the server
-    /// has already can apply. A close after this call runs no queued
-    /// write. Use it when the workspace lock ends.
-    pub fn fence(&self) {
-        self.fence.store(true, Ordering::SeqCst);
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn writer_capacity(&self) -> usize {
+        self.sender.as_ref().map_or(0, mpsc::Sender::capacity)
     }
 
     /// Takes the writer thread and the reader sessions, and stops new writes.

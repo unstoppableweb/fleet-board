@@ -1832,7 +1832,7 @@ pub fn a_fence_stops_queued_writes_and_a_plain_close_drains(new: NewFixture<'_>)
     let releaser = Arc::clone(&store);
     let release = thread::spawn(move || {
         thread::sleep(Duration::from_millis(150));
-        releaser.fence();
+        releaser.test_fence().trip();
         drop(lock);
     });
     let queued = runtime
@@ -1886,7 +1886,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         tokio::time::timeout(Duration::from_millis(300), store.touch_agent(id, seen)).await
     });
     assert!(waiting.is_err(), "the touch must wait on meta");
-    store.fence();
+    store.test_fence().trip();
     drop(lock);
     // The next job runs after the touch ended.
     let _ = runtime.block_on(agent(&store, "after"));
@@ -1897,7 +1897,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         "the touch committed after the fence"
     );
     let closing = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
-    let handle = closing.fence_handle();
+    let handle = closing.test_fence();
     let lock = stall_read(&workspace, &closing, &runtime, true)?;
     let queued = runtime.block_on(async {
         tokio::time::timeout(Duration::from_millis(100), agent(&closing, "queued")).await
@@ -1907,7 +1907,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
     let early = runtime
         .block_on(async { tokio::time::timeout(Duration::from_millis(300), &mut done).await });
     assert!(early.is_err(), "close ended before the stall");
-    handle.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle.trip();
     drop(lock);
     runtime.block_on(done)?;
     assert_eq!(
@@ -1915,6 +1915,103 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         1,
         "close ran a write after the fence"
     );
+    Ok(())
+}
+
+/// A fenced write pending on a full channel resolves FENCED promptly.
+pub fn fenced_write_on_full_channel(new: NewFixture<'_>) -> TestResult {
+    let (workspace, _) = workspace(new)?;
+    let store = PgStore::open_1(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    let s = Arc::new(store);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &s, &rt, true)?;
+    let (a, b) = (Arc::clone(&s), Arc::clone(&s));
+    let j1 = rt.spawn(async move { agent(&*a, "j1").await.map_err(|e| e.to_string()) });
+    let d = Instant::now() + Duration::from_secs(2);
+    while s.writer_capacity() > 0 {
+        assert!(Instant::now() < d);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+    let j2 = rt.spawn(async move {
+        let mut fut = std::pin::pin!(agent(&*b, "j2"));
+        let mut signalled = false;
+        std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            if poll.is_pending() && !signalled {
+                signalled = true;
+                let _ = sub_tx.send(());
+            }
+            poll
+        })
+        .await
+        .map_err(|e| e.to_string())
+    });
+    sub_rx
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "j2 did not reach Pending on full channel")?;
+    assert!(!j2.is_finished(), "j2 must block on a full channel");
+    s.test_fence().trip();
+    let r2 = rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), j2).await })??;
+    assert!(r2.err().is_some_and(|e| e.contains(FENCED)));
+    drop(lock);
+    let j1_err = rt.block_on(j1)?.err().ok_or("j1 succeeded unexpectedly")?;
+    assert!(j1_err.contains(FENCED));
+    Ok(())
+}
+
+/// A writer reconnect failure after lock loss returns FENCED.
+pub fn reconnect_failure_during_loss_returns_fenced(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let mut blocker_conn = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    // End the writer session and drop it with one failed write.
+    admin.batch_execute(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'"
+    ))?;
+    let _ = rt.block_on(agent(&*store, "drop-dead-writer"));
+    // Block reconnect's open_runtime on meta, then trip the fence.
+    blocker_conn.batch_execute(&format!(
+        "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+        workspace.schema
+    ))?;
+    let blocker_pid: i32 = blocker_conn
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let s2 = Arc::clone(&store);
+    let write_task = rt.spawn(async move {
+        agent(&*s2, "reconnect-fenced")
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    let blocked_pid: i32 = loop {
+        let row = admin.query_opt(
+            "SELECT pid FROM pg_stat_activity WHERE usename = $1 \
+             AND $2 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            &[&role, &blocker_pid],
+        )?;
+        if let Some(r) = row {
+            break r.try_get(0)?;
+        }
+        assert!(Instant::now() < until, "writer reconnect did not block");
+        thread::sleep(Duration::from_millis(10));
+    };
+    store.test_fence().trip();
+    admin.execute("SELECT pg_terminate_backend($1)", &[&blocked_pid])?;
+    let res =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), write_task).await })??;
+    blocker_conn.batch_execute("ROLLBACK")?;
+    let err = res.err().ok_or("write succeeded after fenced reconnect")?;
+    assert!(err.contains(FENCED), "expected FENCED, got {err}");
     Ok(())
 }
 
