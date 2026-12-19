@@ -1504,14 +1504,21 @@ fn agent_list_json_presence_filters_and_board_scope() -> Result<()> {
 #[test]
 fn activity_filters_keep_the_json_and_usage_contract() -> Result<()> {
     let board = Board::new()?;
-    for scope in [
-        vec!["--board", "web", "--project", "web/release"],
-        vec!["--board", "web", "--board", "api"],
-        vec!["--project", "web/release", "--project", "api/release"],
+    for args in [
+        ["activity", "--board", "web", "--project", "web/release"],
+        ["activity", "--board", "web", "--board", "api"],
+        [
+            "activity",
+            "--project",
+            "web/release",
+            "--project",
+            "api/release",
+        ],
+        ["-b", "web", "activity", "--board", "api"],
     ] {
-        let mut args = vec!["--json", "activity"];
-        args.extend(scope);
-        let out = board.output_as("test", &args, 64)?;
+        let mut invocation = vec!["--json"];
+        invocation.extend(args);
+        let out = board.output_as("test", &invocation, 64)?;
         assert_eq!(out.stdout, b"");
         let error: Value = serde_json::from_slice(&out.stderr)?;
         assert_eq!(error["error"]["code"], "invalid_request", "{error}");
@@ -1523,12 +1530,70 @@ fn activity_filters_keep_the_json_and_usage_contract() -> Result<()> {
         );
     }
 
-    board.board()?;
+    let web = board.board()?;
     board.json(&["-b", "web", "task", "create", "Activity fixture"])?;
     let page = board.json(&["activity", "--all-boards", "--board", "web", "--limit", "1"])?;
     assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
     assert!(page["cursor"].is_string(), "{page}");
     assert!(page["next"].is_string(), "{page}");
+
+    let api = board.json(&["board", "create", "api"])?;
+    board.json(&["board", "create", "ops"])?;
+    let page = board.json(&["-b", "web", "activity", "--all-boards", "--board", "api"])?;
+    let boards = page["items"]
+        .as_array()
+        .context("activity items")?
+        .iter()
+        .map(|event| event["board"].as_str().context("event board ID"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    assert_eq!(
+        boards,
+        BTreeSet::from([
+            web["board"]["id"].as_str().context("web board ID")?,
+            api["board"]["id"].as_str().context("api board ID")?,
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn activity_filters_require_the_feature_on_the_request_connection() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    board.json(&["agent", "register", "reviewer"])?;
+    board.json_as("reviewer", &["board", "join", "web"])?;
+
+    let page = board.json(&["-b", "web", "activity", "--source", "reviewer"])?;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(page["items"][0]["actor_name"], "reviewer", "{page}");
+
+    for args in [
+        &["--json", "-b", "web", "activity", "--source", "reviewer"][..],
+        &[
+            "--json",
+            "activity",
+            "--project",
+            "web/release",
+            "--source",
+            "reviewer",
+        ],
+        &["--json", "activity", "--all-boards"],
+    ] {
+        let hellos = Arc::new(AtomicUsize::new(0));
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::NoActivityFilters(Arc::clone(&hellos)),
+        )?;
+        let out = board.output_as("test", args, 1)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported", "{error}");
+        assert_eq!(
+            error["error"]["message"],
+            "activity filters are unavailable"
+        );
+        assert_eq!(hellos.load(Ordering::SeqCst), 2);
+    }
     Ok(())
 }
 
@@ -8012,6 +8077,8 @@ enum ProxyMode {
     NoCommentIfVersion,
     /// Removes the `list.newest_first` feature from the hello.
     NoNewestFirst,
+    /// Removes `activity.filters` from the request connection's hello.
+    NoActivityFilters(Arc<AtomicUsize>),
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -8133,6 +8200,7 @@ impl TestProxy {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
+            ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
@@ -8510,6 +8578,8 @@ fn proxy(
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
+        ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
+            .then_some(board_protocol::feature::ACTIVITY_FILTERS),
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents

@@ -322,16 +322,17 @@ There is one kind of comment. The `comment.threads` feature enables `--reply-to`
 
 Without `--all-boards`, select one board or one project. The CLI exits 64 if
 you combine or repeat these scope flags. `BOARD_SLUG` supplies the default
-board scope. With `--all-boards`, only explicit `-b` or `--board` values
-restrict the boards. Repeat `--project` to restrict the projects. Use project
-IDs or references that include their board. An event must match each filter
+board scope. With `--all-boards`, explicit `-b` or `--board` values on either
+side of `activity` restrict the boards. Repeat `--project` to restrict the
+projects. Use project IDs or references that include their board. An event must match each filter
 you supply. One value in each repeated filter is sufficient. Use `--source me`
 for your events, or give an agent name or ID.
 
 Repeat `--kind` to combine filters. `handoff` includes claims, releases and owner changes; `status`, `edits`, `comments`, `subscribers`, `attachments` and `deps` filter their corresponding event groups; `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`. Board `edits` includes `board_updated` policy values; `subscribers` includes board membership and role changes, and subscription level changes in `item_updated`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change). `fields` remains reserved. Activity is newest-first and uses `--after TOKEN` for keyset paging. `--since` accepts a cursor or Unix timestamp in milliseconds. `--json` returns `items`, `next` and `cursor`.
 A registered agent can read local activity without joining the board.
 Hosted activity requires current board membership.
-Hosted daemons return `unsupported` for `--all-boards` or `--source`.
+The CLI returns `unsupported` (exit 1) for `--all-boards` or `--source` if
+the daemon does not advertise `activity.filters`. Hosted daemons omit this feature.
 Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
 `snapshot_required`, start again without `--after`. A subscriber add or remove is written as two events (a `subscribers_changed` event and an `item_updated` with `subscribers` and `subscription_level` changes); text output shows it once, keeping an existing subscriber's level change made by the same request, while `--json` returns both, so a JSON reader of `--kind edits` should skip an `item_updated` whose only changes are `subscribers` and `subscription_level` entries that add or remove an agent (`from` or `to` null). A comment mention's auto-subscription (at `status`) is written once, as `subscribers_changed`; the `comment_added` event carries only its `mentions` change.

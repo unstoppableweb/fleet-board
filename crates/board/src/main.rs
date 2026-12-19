@@ -63,7 +63,7 @@ use board_protocol::rpc::{
     WatchBoardParams, WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode};
-use clap::{CommandFactory as _, FromArgMatches as _};
+use clap::CommandFactory as _;
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -192,12 +192,7 @@ async fn main() -> ExitCode {
     // Whether -b/--board came from the command line rather than BOARD_SLUG:
     // the inbox filters by board only when asked to, since a default board
     // would hide direct messages and other boards' notifications.
-    let parsed = Cli::command().try_get_matches().and_then(|matches| {
-        let explicit =
-            matches.value_source("board") == Some(clap::parser::ValueSource::CommandLine);
-        Cli::from_arg_matches(&matches).map(|cli| (cli, explicit))
-    });
-    let (cli, board_explicit) = match parsed {
+    let (cli, board_explicit) = match Cli::parse_with_board_source() {
         Ok(parsed) => parsed,
         Err(error)
             if matches!(
@@ -2031,26 +2026,33 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
             } else {
                 None
             };
-            (
-                value::<ActivityMethod>(
-                    client,
-                    ActivityParams {
-                        all_boards: all_boards.then_some(true),
-                        source,
-                        boards: (all_boards && app.board_explicit).then(|| app.boards.clone()),
-                        projects: project_filters,
-                        board,
-                        project,
-                        item: None,
-                        kinds: (!kinds.is_empty()).then_some(kinds),
-                        since,
-                        limit: page.limit,
-                        after: page.after.map(board_core::PageToken),
-                    },
-                )
-                .await?,
-                "activity",
-            )
+            let params = ActivityParams {
+                all_boards: all_boards.then_some(true),
+                source,
+                boards: (all_boards && app.board_explicit).then(|| app.boards.clone()),
+                projects: project_filters,
+                board,
+                project,
+                item: None,
+                kinds: (!kinds.is_empty()).then_some(kinds),
+                since,
+                limit: page.limit,
+                after: page.after.map(board_core::PageToken),
+            };
+            let activity = if all_boards || params.source.is_some() {
+                client
+                    .call_checked::<ActivityMethod>(params, |manifest| {
+                        if manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS) {
+                            Ok(())
+                        } else {
+                            Err(ApiError::unsupported("activity filters are unavailable").into())
+                        }
+                    })
+                    .await?
+            } else {
+                client.call::<ActivityMethod>(params).await?
+            };
+            (serde_json::to_value(activity)?, "activity")
         }
         Command::Daemon { .. }
         | Command::Watch { .. }

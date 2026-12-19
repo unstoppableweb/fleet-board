@@ -413,13 +413,15 @@ History pages are in event sequence order. `--since` accepts a board event curso
 Use `board activity -b BOARD` for one board or `board activity --project PROJECT` for one project.
 Use `board activity --all-boards` for all readable boards.
 With `--all-boards`, repeat `--board` or `--project` to restrict the results.
+You can place `-b` or `--board` before or after `activity`.
 For each project filter, use an ID or include its board in the reference.
 Use `--source me` for your events. Use an agent name or ID for another agent's events.
 
 Repeat `--kind` to combine groups: `handoff`, `status`, `edits`, `comments`, `subscribers`, `attachments` and `deps`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change); `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`; `fields` is reserved. `--since` accepts a cursor or Unix timestamp in milliseconds. Use `--limit` and `--after` for keyset paging; `--json` returns the event page with `items`, `next` and `cursor`.
 A registered agent can read local activity without joining the board.
 Hosted activity requires current board membership.
-Hosted daemons return `unsupported` for `--all-boards` or `--source`.
+The CLI returns `unsupported` for `--all-boards` or `--source` if the daemon does not advertise `activity.filters`.
+Hosted daemons omit this feature.
 Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
 `snapshot_required`, start again without `--after`.

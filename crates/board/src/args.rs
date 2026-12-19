@@ -8,7 +8,11 @@ use board_core::{
     LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
     StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{
+    Arg, ArgAction, ArgGroup, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand,
+    ValueEnum,
+};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -31,6 +35,42 @@ pub(crate) struct Cli {
     pub idempotency_key: Option<IdempotencyKey>,
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub(crate) fn parse_with_board_source() -> Result<(Self, bool), clap::Error> {
+        let matches = Self::command().try_get_matches()?;
+        let explicit = matches.value_source("board") == Some(ValueSource::CommandLine);
+        if matches.subcommand_name() != Some("activity") || !explicit {
+            return Self::from_arg_matches(&matches).map(|cli| (cli, explicit));
+        }
+
+        // Clap keeps only the last scope's values for a global argument.
+        // Parse activity with a separate board option on each side.
+        let matches = Self::command()
+            .mut_arg("board", |arg| arg.global(false))
+            .mut_subcommand("activity", |command| {
+                command.arg(
+                    Arg::new("board")
+                        .short('b')
+                        .long("board")
+                        .action(ArgAction::Append)
+                        .value_parser(clap::value_parser!(BoardRef)),
+                )
+            })
+            .try_get_matches()?;
+        let mut cli = Self::from_arg_matches(&matches)?;
+        if let Some(boards) = matches
+            .subcommand_matches("activity")
+            .and_then(|activity| activity.get_many::<BoardRef>("board"))
+        {
+            if matches.value_source("board") == Some(ValueSource::EnvVariable) {
+                cli.board.clear();
+            }
+            cli.board.extend(boards.cloned());
+        }
+        Ok((cli, explicit))
+    }
 }
 
 /// Finds the command when Clap stops before it can record the subcommand.
