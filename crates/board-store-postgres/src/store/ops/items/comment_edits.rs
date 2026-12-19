@@ -1,9 +1,9 @@
 //! Comment edits, revisions and reactions, as in the SQLite store. An
 //! edit saves the replaced text, indexes the mentions of the new text
 //! again and derives the thread's participants again, in the one write
-//! transaction that holds the workspace lock, so the comment row is the
-//! serialization point of an edit, a reply and a reaction. Inbox
-//! notices of these events come with the inbox.
+//! transaction that holds the workspace lock row as the serialization
+//! point of an edit, a reply and a reaction. Inbox notices of these
+//! events come with the inbox.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -99,8 +99,16 @@ pub(in crate::store) fn edit_comment(
     m: &mut Mutation<'_, '_>,
     (id, body, if_revision): (CommentId, CommentBody, Option<u64>),
 ) -> Result<CommentEdited> {
-    let mut comment: Comment = m.c.data("comments", id, "comment")?;
+    let mut comment: Comment = m.c.data("comments", id, "comment").map_err(|e| match e {
+        StoreError::NotFound { .. } if m.admin_grants_only && !m.ctx.actor.is_local_admin() => {
+            StoreError::NotFound { what: "item" }
+        }
+        e => e,
+    })?;
     let mut item = load(&mut m.c, comment.item_id, "item")?;
+    if !m.ctx.actor.is_local_admin() {
+        member(m, item.card.board_id, "item")?;
+    }
     // Nobody edits words in another author's name: a board admin and
     // the local administrator (also on behalf of the author) are
     // refused.
@@ -108,7 +116,6 @@ pub(in crate::store) fn edit_comment(
         ActorRef::Agent { agent, .. } if agent.id == comment.author.id => agent.id,
         _ => return Err(StoreError::Forbidden(ForbiddenReason::AuthorRequired)),
     };
-    member(m, item.card.board_id, "item")?;
     if comment.is_deleted() {
         return Err(StoreError::Conflict(ConflictReason::CommentDeleted));
     }
@@ -312,6 +319,12 @@ pub(in crate::store) fn react(
     if let Some(id) = target.comment {
         let comment: Comment = m.c.data("comments", id, "comment")?;
         if comment.item_id != target.item {
+            // In hosted mode a comment from an inaccessible board
+            // normalizes to a missing comment.
+            if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+                let comment_item: ItemDetail = m.c.data("items", comment.item_id, "item")?;
+                member(m, comment_item.card.board_id, "comment")?;
+            }
             return Err(invalid(format!(
                 "comment {} belongs to another item",
                 comment.id

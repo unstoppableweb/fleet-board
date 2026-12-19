@@ -7617,7 +7617,11 @@ impl Store for SqliteStore {
         member: AgentId,
     ) -> Result<Snapshot<Vec<board_core::CommentRevision>>> {
         self.read(move |conn, store| {
-            let row: Comment = db::one(conn, "comments", comment, "comment")?;
+            let row: Comment =
+                db::one(conn, "comments", comment, "comment").map_err(|e| match e {
+                    StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
+                    e => e,
+                })?;
             queries::hosted_item(conn, &ItemRef::Id(row.item_id), member)?;
             crate::comment_edits::list_revisions(conn, store, comment)
         })

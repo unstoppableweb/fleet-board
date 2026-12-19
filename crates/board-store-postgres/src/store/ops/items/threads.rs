@@ -65,12 +65,22 @@ pub(in crate::store) fn thread(
 
 /// The root and the board of its item, after the checks that resolve
 /// and reopen share: a root (not a reply) of an item whose board the
-/// actor has joined.
+/// actor has joined. In hosted mode a nonexistent comment normalizes
+/// to the same missing-item error as an inaccessible one, so the two
+/// are indistinguishable to the caller.
 fn checked_root(m: &mut Mutation<'_, '_>, root_id: CommentId) -> Result<(Comment, BoardId)> {
-    let root: Comment = m.c.data("comments", root_id, "comment")?;
-    root_of(&root)?;
+    let root: Comment = m
+        .c
+        .data("comments", root_id, "comment")
+        .map_err(|e| match e {
+            StoreError::NotFound { .. } if m.admin_grants_only && !m.ctx.actor.is_local_admin() => {
+                StoreError::NotFound { what: "item" }
+            }
+            e => e,
+        })?;
     let item: ItemDetail = m.c.data("items", root.item_id, "item")?;
     member(m, item.card.board_id, "item")?;
+    root_of(&root)?;
     Ok((root, item.card.board_id))
 }
 
@@ -83,7 +93,19 @@ pub(in crate::store) fn resolve_thread(
     let (mut root, board) = checked_root(m, root_id)?;
     if let Some(answer) = answer {
         let reply: Comment = m.c.data("comments", answer, "comment")?;
-        if reply.item_id != root.item_id || reply.reply_to != Some(root.id) {
+        if reply.item_id != root.item_id {
+            // In hosted mode a comment from an inaccessible board
+            // normalizes to a missing comment.
+            if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+                let reply_item: ItemDetail = m.c.data("items", reply.item_id, "item")?;
+                member(m, reply_item.card.board_id, "comment")?;
+            }
+            return Err(invalid(format!(
+                "answer comment {answer} is not a reply in thread {}",
+                root.id
+            )));
+        }
+        if reply.reply_to != Some(root.id) {
             return Err(invalid(format!(
                 "answer comment {answer} is not a reply in thread {}",
                 root.id

@@ -330,18 +330,18 @@ async fn edits(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
     assert_eq!(revisions.first().map(|revision| revision.revision), Some(4));
     assert_eq!(revisions.last().map(|revision| revision.revision), Some(23));
 
-    if inbox {
-        structured_answer_edit_contract(store.as_ref(), (board.id, item.id)).await?;
-    }
+    structured_answer_edit_contract(store.as_ref(), (board.id, item.id), inbox).await?;
     Ok(())
 }
 
 /// A structured wait answer cannot be edited, and its author can delete
-/// it: the answer's text leaves every event and notice. Needs the inbox
-/// and the delete.
+/// it: the answer's text leaves every event and notice. The edit
+/// refusal runs for all backends; the inbox and delete assertions run
+/// only when `inbox` is true.
 async fn structured_answer_edit_contract(
     store: &dyn Store,
     (board_id, item_id): (board_core::BoardId, ItemId),
+    inbox: bool,
 ) -> CaseResult {
     // C10: a structured wait answer cannot be edited; its author can delete it.
     let asker = context_as(store, "structured-wait-asker", 300).await?;
@@ -349,10 +349,19 @@ async fn structured_answer_edit_contract(
     for agent in [&asker, &target] {
         store.join_board(agent, board_id).await?;
     }
-    let asker_cursor = store
-        .list_inbox(actor_id(&asker)?, InboxFilter::default(), all()?)
-        .await?
-        .cursor;
+    // Capture the inbox cursor before the answer is created so that
+    // inbox_after can find the answer notice. The cursor is only used
+    // in the inbox assertions below, which are skipped when inbox is false.
+    let asker_cursor = if inbox {
+        Some(
+            store
+                .list_inbox(actor_id(&asker)?, InboxFilter::default(), all()?)
+                .await?
+                .cursor,
+        )
+    } else {
+        None
+    };
     let (questions, rendered) =
         board_core::render_wait_questions(super::inbox::structured_questions())?;
     let wait_id = store
@@ -388,6 +397,9 @@ async fn structured_answer_edit_contract(
         refused,
         Err(StoreError::Forbidden(ForbiddenReason::StructuredAnswer))
     ));
+    let Some(asker_cursor) = asker_cursor else {
+        return Ok(());
+    };
     let freeform = "The existing clients depend on the current shape.";
     // The private event that copies the answer, before the delete.
     let answer_notice = store

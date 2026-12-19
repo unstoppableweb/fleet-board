@@ -49,8 +49,8 @@ mention, reaction): the notices come with the inbox, and
 `comment_reaction_notices` stays unwritten until then. An edit checks
 agent expiry for its mentions at the time of the write. Comment deletes
 and revision purges are deferred: they redact stored text in place, so
-they wait for the delete work. These operations need no grant beyond
-the table below: a resolve or an edit updates `comments`, an edit trims
+they wait for the delete work. These operations need no grant not
+already listed: a resolve or an edit updates `comments`, an edit trims
 `comment_revisions` and derives `comment_thread_participants` and
 `mentions` again with `DELETE` and `INSERT`, and a reaction inserts or
 deletes in `comment_reactions`.

@@ -2033,15 +2033,24 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in [
             "list_thread",
             "resolve_thread",
+            "reopen_thread",
             "edit_comment",
+            "list_comment_revisions",
             "react",
+            "unreact",
             "list_reactions",
         ] {
             assert!(manifest.methods.iter().any(|m| m == name), "{name}");
         }
+        assert!(!manifest.methods.iter().any(|m| m == "purge_comment_revisions"), "purge_comment_revisions");
         for name in ["comment.threads", "comment.edit", "comment.reactions"] {
             assert!(manifest.features.iter().any(|f| f == name), "{name}");
         }
+        let reaction_names: Vec<&str> = manifest.reactions.iter().map(String::as_str).collect();
+        for name in ["+1", "-1", "eyes", "check", "heart", "tada", "rocket", "thinking"] {
+            assert!(reaction_names.contains(&name), "reaction {name}");
+        }
+        assert_eq!(reaction_names.len(), 8, "reaction count");
         assert!(!manifest.has_feature("favorites.v1"));
         assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
         let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});

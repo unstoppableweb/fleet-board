@@ -1608,6 +1608,10 @@ mod comments {
             assert!(missing(&store.list_comment_revisions_for_member(reply, oid).await, "item"));
             assert!(missing(&store.list_thread_for_member(root, PageRequest::first(), oid).await, "comment"));
             assert!(missing(&store.list_reactions_for_member(&reference, Some(reply), oid).await, "item"));
+            // A nonexistent comment id returns the same error as an
+            // inaccessible one for list_comment_revisions_for_member.
+            let phantom = board_core::CommentId::new();
+            assert!(missing(&store.list_comment_revisions_for_member(phantom, oid).await, "item"));
             // Once the grant is gone no keyed result replays and no
             // read shows.
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
@@ -1619,6 +1623,89 @@ mod comments {
             assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
             assert!(missing(&store.list_reactions_for_member(&reference, Some(reply), eid).await, "item"));
             store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Cross-board comment ids in hosted mode are indistinguishable from
+    /// nonexistent ids: an inaccessible root, a cross-board answer, and a
+    /// cross-board reaction comment each return the same error as a phantom id.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_cross_board_comment_ids_are_opaque() -> TestResult {
+        use board_core::{CommentId, ReactionName};
+        use board_store::{ReactionTarget, write_scope::{Target, run}};
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            // Board A: member is a member; board B: member is not.
+            let (owner, member) = (agent(&store, "cb-owner", 140).await?, agent(&store, "cb-member", 141).await?);
+            let mid = member.actor.id().ok_or("id")?;
+            let board_a = store.create_board(&owner, input(json!({ "slug": "cb-board-a", "name": "cb-a" }))?).await?.value.board.id;
+            let board_b = store.create_board(&owner, input(json!({ "slug": "cb-board-b", "name": "cb-b" }))?).await?.value.board.id;
+            store.add_member(&owner, board_a, AgentLookup::Id(mid), None).await?;
+            let new_a = json!({ "board": board_a, "kind": "task", "title": "a", "creator_level": "none" });
+            let new_b = json!({ "board": board_b, "kind": "task", "title": "b", "creator_level": "none" });
+            let item_a = store.create_item(&owner, input(new_a)?, None).await?.value.item.id;
+            let item_b = store.create_item(&owner, input(new_b)?, None).await?.value.item.id;
+            let none = Precondition::default();
+            // A root and reply on board B, inaccessible to member.
+            let root_b = store.add_comment(&owner, item_b, body("root-b")?, CommentKind::Comment, None, none).await?.value.comment.id;
+            let reply_b = store.add_comment(&owner, item_b, body("reply-b")?, CommentKind::Comment, Some(root_b), none).await?.value.comment.id;
+            // A root and reply on board A for the answer and reaction tests.
+            let root_a = store.add_comment(&owner, item_a, body("root-a")?, CommentKind::Comment, None, none).await?.value.comment.id;
+            let reply_a = store.add_comment(&member, item_a, body("reply-a")?, CommentKind::Comment, Some(root_a), none).await?.value.comment.id;
+            store.set_admin_grants_only(true);
+            let phantom: CommentId = CommentId::new();
+            let ref_a = ItemRef::Id(item_a);
+            // (a) Inaccessible root or inaccessible reply as root equals a
+            //     phantom comment id, both under Target::Comment and under
+            //     Target::Global (inner operation check): all return "item".
+            for target_mode in [true, false] {
+                let scope = |id| if target_mode { Target::Comment(id, None) } else { Target::Global };
+                for id in [root_b, reply_b, phantom] {
+                    let r = run(mid, "resolve_thread", scope(id), store.resolve_thread(&member, id, None)).await;
+                    assert!(missing(&r, "item"), "resolve mode={target_mode} {r:?}");
+                    let r = run(mid, "reopen_thread", scope(id), store.reopen_thread(&member, id)).await;
+                    assert!(missing(&r, "item"), "reopen mode={target_mode} {r:?}");
+                    let r = run(mid, "edit_comment", scope(id), store.edit_comment(&member, id, body("edited")?, None)).await;
+                    assert!(missing(&r, "item"), "edit mode={target_mode} {r:?}");
+                }
+            }
+            // (b) Answer from an inaccessible board equals a phantom answer id:
+            //     Target::Comment(root_a, Some(ans)) returns "item" for both;
+            //     inner Target::Comment(root_a, None) returns "comment" for both.
+            let inacc_ans_scoped = run(mid, "resolve_thread", Target::Comment(root_a, Some(reply_b)), store.resolve_thread(&member, root_a, Some(reply_b))).await;
+            let no_ans_scoped = run(mid, "resolve_thread", Target::Comment(root_a, Some(phantom)), store.resolve_thread(&member, root_a, Some(phantom))).await;
+            assert!(missing(&inacc_ans_scoped, "item"), "{inacc_ans_scoped:?}");
+            assert!(missing(&no_ans_scoped, "item"), "{no_ans_scoped:?}");
+            let inacc_ans_inner = run(mid, "resolve_thread", Target::Comment(root_a, None), store.resolve_thread(&member, root_a, Some(reply_b))).await;
+            let no_ans_inner = run(mid, "resolve_thread", Target::Comment(root_a, None), store.resolve_thread(&member, root_a, Some(phantom))).await;
+            assert!(missing(&inacc_ans_inner, "comment"), "{inacc_ans_inner:?}");
+            assert!(missing(&no_ans_inner, "comment"), "{no_ans_inner:?}");
+            // (c) Visible item paired with a cross-board reaction comment equals
+            //     a phantom comment id: Target::Item(_, Some(c)) returns "item",
+            //     inner Target::Item(_, None) returns "comment", and the scoped
+            //     read returns "item" for both.
+            let inacc_react_scoped = run(mid, "react", Target::Item(ref_a.clone(), Some(reply_b)), store.react(&member, ReactionTarget { item: item_a, comment: Some(reply_b) }, ReactionName::Eyes)).await;
+            let no_react_scoped = run(mid, "react", Target::Item(ref_a.clone(), Some(phantom)), store.react(&member, ReactionTarget { item: item_a, comment: Some(phantom) }, ReactionName::Eyes)).await;
+            assert!(missing(&inacc_react_scoped, "item"), "{inacc_react_scoped:?}");
+            assert!(missing(&no_react_scoped, "item"), "{no_react_scoped:?}");
+            let inacc_react_inner = run(mid, "react", Target::Item(ref_a.clone(), None), store.react(&member, ReactionTarget { item: item_a, comment: Some(reply_b) }, ReactionName::Eyes)).await;
+            let no_react_inner = run(mid, "react", Target::Item(ref_a.clone(), None), store.react(&member, ReactionTarget { item: item_a, comment: Some(phantom) }, ReactionName::Eyes)).await;
+            assert!(missing(&inacc_react_inner, "comment"), "{inacc_react_inner:?}");
+            assert!(missing(&no_react_inner, "comment"), "{no_react_inner:?}");
+            let inacc_unreact_inner = run(mid, "unreact", Target::Item(ref_a.clone(), None), store.unreact(&member, ReactionTarget { item: item_a, comment: Some(reply_b) }, ReactionName::Eyes)).await;
+            let no_unreact_inner = run(mid, "unreact", Target::Item(ref_a.clone(), None), store.unreact(&member, ReactionTarget { item: item_a, comment: Some(phantom) }, ReactionName::Eyes)).await;
+            assert!(missing(&inacc_unreact_inner, "comment"), "{inacc_unreact_inner:?}");
+            assert!(missing(&no_unreact_inner, "comment"), "{no_unreact_inner:?}");
+            let inacc_list = store.list_reactions_for_member(&ref_a, Some(reply_b), mid).await;
+            let no_list = store.list_reactions_for_member(&ref_a, Some(phantom), mid).await;
+            assert!(missing(&inacc_list, "item"), "{inacc_list:?}");
+            assert!(missing(&no_list, "item"), "{no_list:?}");
+            store.set_admin_grants_only(false);
+            // Verify board A reactions work after hosted mode off.
+            store.react(&member, ReactionTarget { item: item_a, comment: Some(reply_a) }, ReactionName::Eyes).await?;
             Ok::<_, Box<dyn Error>>(())
         })
     }
