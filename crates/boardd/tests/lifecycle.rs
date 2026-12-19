@@ -2063,9 +2063,6 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(reaction_names.len(), 8, "reaction count");
         assert!(!manifest.has_feature("favorites.v1"));
         assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
-        for method in ["parse_filter", "facet_counts"] {
-            assert!(manifest.has_method(method), "{method}");
-        }
         let unfav = rpc(
             &info.socket,
             json!({"method":"list_favorites","params":{}}),
@@ -2103,6 +2100,8 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         };
         let parsed = send("parse_filter", json!({"text":"priority:high"})).await?;
         assert_eq!(parsed["ok"], true, "{parsed}");
+        let bad_filter = send("parse_filter", json!({"text":"priority:bogus"})).await?;
+        assert_eq!(bad_filter["error"]["code"], "invalid_request", "{bad_filter}");
         let board = send("create_board", json!({"slug":"stars"})).await?;
         assert_eq!(board["ok"], true);
         let task = json!({"board":"stars","kind":"task","title":"Star"});
@@ -2110,6 +2109,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let item = created["result"]["item"]["id"]
             .as_str()
             .ok_or("item id missing")?;
+        let facets = send(
+            "facet_counts",
+            json!({"boards":["stars"],"kind":"task","filter":"","property":"status"}),
+        )
+        .await?;
+        assert_eq!(facets["ok"], true, "{facets}");
+        assert_eq!(facets["result"]["total"], json!(1), "{facets}");
         for method in ["favorite", "unfavorite", "list_favorites"] {
             assert!(!manifest.has_method(method), "{method}");
             let reply = send(method, json!({"item":item})).await?;

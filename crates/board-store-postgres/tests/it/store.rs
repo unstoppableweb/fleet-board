@@ -194,7 +194,8 @@ mod items {
         query_items_filter_with_comment_mentions_contract, query_items_order_contract,
         query_items_small_set_contract, query_items_paging_race_without_delete_contract,
         query_items_scope_snapshot_contract, stats_contract, unified_column_contract,
-        query_groups_contract, facet_counts_contract,
+        query_groups_contract, facet_counts_contract, grouped_paging_change_contract,
+        grouped_scope_snapshot_contract,
     }
 }
 

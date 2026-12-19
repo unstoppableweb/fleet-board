@@ -940,6 +940,24 @@ pub(in crate::store) fn query_items(
 ) -> Result<Page<ItemCard>> {
     query.validate(page)?;
     let boards = scope(c, query)?;
+    let (items, next) = query_cards(c, query, &boards, page, member)?;
+    Ok(Page {
+        items,
+        next,
+        cursor: head(c, store)?,
+    })
+}
+
+/// Runs the card page query in an already-validated board scope without
+/// re-checking `scope` or reading `head`. Used by `query_items` and
+/// `groups::query_groups`.
+pub(super) fn query_cards(
+    c: &mut Conn<'_, '_>,
+    query: &FilterQuery,
+    boards: &[String],
+    page: &PageRequest,
+    member: Option<AgentId>,
+) -> Result<(Vec<ItemCard>, Option<PageToken>)> {
     let keys = keys(query.order);
     let unified = query.order == QueryOrder::Unified;
     let tag = (!unified).then(|| query.order.to_string());
@@ -967,7 +985,7 @@ pub(in crate::store) fn query_items(
     }
     sql.bind(" WHERE i.kind=?", enum_text(&query.kind)?);
     if !boards.is_empty() {
-        sql.bind(" AND i.board_id = ANY(?::text[])", boards);
+        sql.bind(" AND i.board_id = ANY(?::text[])", boards.to_vec());
     }
     if let Some(member) = member {
         sql.bind(
@@ -1002,9 +1020,5 @@ pub(in crate::store) fn query_items(
     if let Some(member) = member {
         relations::redact(c, &mut items, member)?;
     }
-    Ok(Page {
-        items,
-        next,
-        cursor: head(c, store)?,
-    })
+    Ok((items, next))
 }
