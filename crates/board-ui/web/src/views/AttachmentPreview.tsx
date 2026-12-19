@@ -19,7 +19,7 @@ import { CloseIcon, InfoIcon, LinkIcon } from "../ui/icons";
 import { Tooltip } from "../ui/Tooltip";
 import { Popover } from "../ui/Popover";
 import { uid } from "../ui/ids";
-import { PreviewDivider } from "./PreviewDivider";
+import { Divider } from "./Divider";
 import { previewTabs, type PreviewProps, type PreviewTab } from "./previewTabs";
 import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewIcons";
 import { download, type AttachmentsEnv } from "./Attachments";
@@ -414,7 +414,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
 
   return (
     <>
-      <PreviewDivider controls={panel} />
+      <Divider controls={panel} />
       <section id={panel} class="preview" aria-label="Attachment preview" data-testid="attachment-preview" data-id={active()?.id}>
         <header class="preview-head">
           <div class="preview-tabs" ref={strip} role="tablist" aria-label="Open attachments" onScroll={edges} on:wheel={wheel}>

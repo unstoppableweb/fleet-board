@@ -7,17 +7,6 @@
   display: none;
 }
 
-.gear {
-  justify-content: center;
-  width: 28px;
-  padding: 0;
-  text-decoration: none;
-}
-
-.gear[aria-current="page"] {
-  background: var(--chip-bg);
-}
-
 .dialog [aria-disabled="true"] {
   opacity: 0.6;
   cursor: progress;
