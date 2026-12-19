@@ -4718,17 +4718,16 @@ async fn assert_hosted_mcp_idle_wake(arguments: Value) -> TestResult {
 /// after its first withheld window, with a query budget of 100 ms.
 fn deadline_stop_probe() -> board_store_sqlite::test_support::Probe {
     use board_store_sqlite::test_support::Step;
-    use std::cell::Cell;
-    thread_local! {
-        static CHECKS: Cell<usize> = const { Cell::new(0) };
-    }
-    Arc::new(|step, _| match step {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    let checks = AtomicUsize::new(0);
+    Arc::new(move |step, _| match step {
         Step::EventScan => {
-            if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+            if checks.fetch_add(1, SeqCst) == 2 {
+                checks.store(0, SeqCst);
                 std::thread::sleep(Duration::from_millis(110));
             }
         }
-        Step::End => CHECKS.with(|checks| checks.set(0)),
+        Step::End => checks.store(0, SeqCst),
         _ => {}
     })
 }
@@ -5135,7 +5134,16 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
     let settled = match first {
         // The first read of the paused scan is a read of the stream's log
         // watch at the stream's cursor.
-        Ok(first) if first.from == first.after => wake_scan_end(&mut reads).await.map(|_| ()),
+        Ok(first) if first.from == first.after => {
+            use board_http::test_support::McpWakeOutcome;
+            if first.outcome == McpWakeOutcome::End {
+                // Scan completed in a single transaction; End was the first
+                // and only read.  Nothing left to drain.
+                Ok(())
+            } else {
+                wake_scan_end(&mut reads).await.map(|_| ())
+            }
+        }
         Ok(first) => {
             Err(format!("the first wake read is not at the stream's cursor: {first:?}").into())
         }
