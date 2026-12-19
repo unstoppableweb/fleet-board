@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use board_blob::{BlobLock, BlobStore, LocalBlobStore};
+use board_blob::BlobLock;
 use board_core::{Timestamp, WikiLimits, limits};
 use board_daemon::{
     AttachmentLimits, Board, DaemonMeta,
@@ -24,6 +24,7 @@ use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::{FilterExt as _, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
 
+mod blob;
 mod database;
 mod liveness;
 mod log_queue;
@@ -46,7 +47,9 @@ static STARTUP: StartupHandoff = StartupHandoff::new();
 #[command(
     after_help = "Database credentials are read only from BOARD_DATABASE_URL or \
     BOARD_DATABASE_URL_FILE (daemon) and BOARD_DATABASE_OWNER_URL or \
-    BOARD_DATABASE_OWNER_URL_FILE (`boardd migrate`). They are never accepted as arguments."
+    BOARD_DATABASE_OWNER_URL_FILE (`boardd migrate`). They are never accepted as arguments. \
+    Attachment storage takes no credential: `--blob-store gcs` signs requests with the GCP \
+    metadata server, and `--gcs-auth none` is for a loopback emulator only."
 )]
 struct Cli {
     /// Data root (defaults to ~/.fleet-board). With `--store
@@ -77,6 +80,21 @@ struct Cli {
         value_parser = clap::value_parser!(std::ffi::OsString)
     )]
     database_store_id: Option<std::ffi::OsString>,
+    /// Where attachment bytes live. `local` (the default) keeps files under
+    /// the data root. `gcs` keeps one workspace in a Google Cloud Storage
+    /// bucket and needs --gcs-bucket and --gcs-workspace. It is for internal
+    /// use only.
+    #[arg(
+        long = "blob-store",
+        env = "BOARD_BLOB_STORE",
+        hide_env_values = true,
+        value_enum,
+        default_value = "local",
+        value_name = "BACKEND"
+    )]
+    blob_store: blob::BlobStoreArg,
+    #[command(flatten)]
+    blob: blob::BlobArgs,
     /// Loopback HTTP address; port zero selects an available port.
     #[arg(long, env = "BOARD_HTTP_ADDR", default_value = "127.0.0.1:4740")]
     http_addr: SocketAddr,
@@ -392,8 +410,11 @@ async fn run(cli: Cli) -> Result<()> {
     // A PostgreSQL start reads and checks its settings before the run
     // directory is locked: a refusal leaves no file and no lock.
     let backend = database::backend(cli.store, &cli.database, cli.database_store_id)?;
+    // The same holds for the hosted blob backend options.
+    let blobs = blob::backend(cli.blob_store, &cli.blob)?;
     let settings = Settings {
         backend,
+        blobs,
         address: cli.http_addr,
         allow_remote_https: cli.allow_remote_https,
         attachment_limits,
@@ -438,6 +459,7 @@ async fn run(cli: Cli) -> Result<()> {
 /// directory is locked.
 struct Settings {
     backend: database::Backend,
+    blobs: blob::Blobs,
     address: SocketAddr,
     allow_remote_https: bool,
     attachment_limits: AttachmentLimits,
@@ -719,6 +741,7 @@ async fn run_owned(
 ) -> Result<()> {
     let Settings {
         backend,
+        blobs,
         address,
         allow_remote_https,
         attachment_limits,
@@ -752,6 +775,11 @@ async fn run_owned(
         )
     };
     startup.phase("store_ready");
+    // Before the listeners bind and before discovery is published: a bucket
+    // that the backend refuses ends the start with no listener. A store with
+    // the attachments gap has no blob store: no directory, no attachment
+    // collector.
+    let blobs = blob::open(blobs, owner.home(), has_blobs, store_id).await?;
     let listeners = Listeners::bind(&owner.socket(), address).await?;
     startup.phase("listening");
     let meta = DaemonMeta {
@@ -780,11 +808,7 @@ async fn run_owned(
         http_url: meta.http_url.clone(),
     };
     let mut board = Board::with_presence_window(opened.store(), meta, presence_window);
-    // A store with the attachments gap has no blob store: no
-    // directory, no attachment collector.
-    if has_blobs {
-        let blobs: Arc<dyn BlobStore> =
-            Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
+    if let Some(blobs) = blobs {
         board = board.with_attachments(blobs, BlobLock::default(), attachment_limits);
     }
     let board = Arc::new(

@@ -10,11 +10,9 @@ import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
-import { Tooltip } from "../ui/Tooltip";
-import { GearIcon } from "../ui/icons";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
-import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
+import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { bridge } from "./bridge";
@@ -22,8 +20,8 @@ import { Column } from "./Column";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
 import { waitingEntry, type Identity } from "../session";
-import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
-import { FindPr, hasPullRequests } from "./PullRequests";
+import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels, hasTitleSearch } from "../features";
+import { hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
 import { parsePrFilter } from "../pullRequests";
@@ -35,7 +33,6 @@ import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { rowHeight, type BoardCtx } from "./context";
-import { dismissOutside } from "../ui/dismiss";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
@@ -67,57 +64,6 @@ export function InstructionsText(props: { text: string; refs?: TaskRefScope }): 
     <Show when={props.text.trim() !== ""} fallback={<p class="muted">This board has no instructions yet.</p>}>
       <Markdown text={props.text} class="instructions-text" testid="instructions-text" refs={props.refs} />
     </Show>
-  );
-}
-
-/** The header's settings menu: per-viewer preferences (`settings.ts`). */
-function SettingsMenu(props: { settings: Accessor<Settings>; change: (next: Settings) => void }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
-  let root: HTMLDivElement | undefined;
-  let toggle: HTMLButtonElement | undefined;
-  createEffect(() => {
-    if (!open()) return;
-    dismissOutside(root, () => setOpen(false));
-  });
-  return (
-    <div
-      class="settings"
-      ref={root}
-      onKeyDown={(e) => {
-        // Esc closes the menu and focus goes back to its toggle.
-        if (e.key === "Escape" && open()) {
-          e.preventDefault();
-          e.stopPropagation();
-          setOpen(false);
-          toggle?.focus();
-        }
-      }}
-    >
-      <button
-        ref={toggle}
-        type="button"
-        class="tool"
-        data-testid="settings-toggle"
-        aria-expanded={open()}
-        aria-controls="settings-menu"
-        onClick={() => setOpen(!open())}
-      >
-        Preferences
-      </button>
-      <Show when={open()}>
-        <div class="settings-menu" id="settings-menu" role="group" aria-label="Preferences" data-testid="settings-menu">
-          <label class="setting">
-            <input
-              type="checkbox"
-              data-testid="setting-drop-message"
-              checked={props.settings().dropMessage}
-              onChange={(e) => props.change({ ...props.settings(), dropMessage: e.currentTarget.checked })}
-            />
-            <span>Ask for a message when I move a card to another column</span>
-          </label>
-        </div>
-      </Show>
-    </div>
   );
 }
 
@@ -191,13 +137,14 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
 
 export function BoardView(props: {
   slug: string;
+  boardId?: string;
   kind: ItemKind;
   /** The number of the item whose detail panel the route opens, if any. */
   item: Accessor<number | null>;
   /** The settings section the route opens instead of the columns ("" for the first), null for none. */
   settings?: Accessor<string | null>;
   /** The board's slug differs from the route's (a rename, or an old slug resolved by its alias): App keeps this view's key for it. */
-  onSlug?: (slug: string) => void;
+  onSlug?: (slug: string, id: string) => void;
   client: ApiClient;
   /** Who the session is signed in as (`session.ts`). */
   identity: Identity;
@@ -216,12 +163,13 @@ export function BoardView(props: {
   const presence = props.presence ?? null;
   const section = (): string | null => props.settings?.() ?? null;
   const settingsOpen = (): boolean => section() !== null;
-  const controller = new BoardController(props.client.rpc, props.slug, {
+  const controller = new BoardController(props.client.rpc, props.boardId ?? props.slug, {
     kind,
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
     onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
+      props.client.onBoardsChanged?.();
       closeStream();
       setError(null);
       setUnavailable(true);
@@ -267,7 +215,6 @@ export function BoardView(props: {
       }
     : undefined;
   const [joining, setJoining] = createSignal(false);
-  const [settings, setSettings] = createSignal<Settings>(readSettings());
   const [pendingDrop, setPendingDrop] = createSignal<PendingDrop | null>(null);
   /** The open create form, and the column whose "+" opened it. */
   const [creating, setCreating] = createSignal<{ preset?: StatusId } | null>(null);
@@ -345,6 +292,7 @@ export function BoardView(props: {
     allEmpty: () => noMatches(),
     sortedByActivity,
     ids: (status) => columnIds().find((c) => c.id === status)?.ids() ?? rawIds(status),
+    titleSearch: hasTitleSearch(props.client.manifest),
   };
 
   const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
@@ -383,13 +331,17 @@ export function BoardView(props: {
           props.client.onStreamConnected?.();
         },
         event: (envelope) => {
+          props.client.onBoardsChanged?.(envelope);
           controller.applyEvent(envelope);
           props.waiting?.applyBoardEvent(envelope);
           for (const tap of taps) {
             try { tap(envelope); } catch { /* A panel cannot interrupt the board's stream. */ }
           }
         },
-        reset: () => void controller.reset().catch(fail),
+        reset: () => {
+          props.client.onBoardsChanged?.();
+          void controller.reset().catch(fail);
+        },
         state: setConn,
         unauthorized: props.onUnauthorized,
       },
@@ -542,9 +494,10 @@ export function BoardView(props: {
   // bar's slug current without re-routing (replaceState fires no hashchange).
   const slugsSeen = new Set([props.slug]);
   createEffect(() => {
-    const slug = board()?.slug;
+    const current = board();
     const item = props.item();
-    if (deleted() || slug === undefined) return;
+    if (deleted() || !current) return;
+    const { slug, id } = current;
     const open = section();
     // An attachment previewed over the item (`…/a/<att_…>`) stays in the address,
     // and so does the search (`?q=`), so a filtered board is linkable.
@@ -568,7 +521,7 @@ export function BoardView(props: {
     }
     // The address names the board's slug now (a rename, or an old slug that
     // resolved to it): routing to it keeps this view mounted.
-    if (slug !== props.slug) props.onSlug?.(slug);
+    props.onSlug?.(slug, id);
   });
 
   // A filter naming a deleted label or project falls back to showing everything.
@@ -589,13 +542,6 @@ export function BoardView(props: {
     props.inbox?.setOpen(false);
     setDrawer(null);
   });
-  const changeSettings = (next: Settings): void => {
-    setSettings(next);
-    // Unavailable storage keeps the choice for this view only.
-    // Only this view's key: the Sub-tasks block owns hideDoneSubtasks.
-    writeSettings({ dropMessage: next.dropMessage });
-  };
-
   // The pickers' agents: read once, when a detail panel first opens.
   const [agentsWanted, setAgentsWanted] = createSignal(false);
   createEffect(() => {
@@ -644,24 +590,21 @@ export function BoardView(props: {
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !openerBusy(), run: () => setPaletteOpen(true) }));
   /** What quick open lists: this board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
   const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
-    const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
-      const cardSlug = slug ?? boardSlug(card.board_id) ?? card.board_id;
-      const status = card.board_id === store.board()?.id ? store.status(card.status_id)?.name : undefined;
-      const where = status ?? (card.status_category === undefined ? "" : CATEGORY_NAME[card.status_category as keyof typeof CATEGORY_NAME] ?? "");
-      return {
-        detail: where === "" ? `${cardSlug}#${card.number}` : `${cardSlug}#${card.number} · ${where}`,
-        open: () => {
-          if (card.board_id === store.board()?.id) openItem(card.number);
-          else setHash(itemHash(cardSlug, kind, card.number));
-        },
-      };
-    };
+    const describe = (card: ItemCard, slug: string) => ({
+      status: card.board_id === store.board()?.id ? store.status(card.status_id) : undefined,
+      fallbackStatus: CATEGORY_NAME[card.status_category ?? ""],
+      open: () => {
+        if (card.board_id === store.board()?.id) openItem(card.number);
+        else setHash(itemHash(slug, kind, card.number));
+      },
+    });
     const known = function* (): Iterable<KnownCard> {
       for (const status of store.statuses()) {
         for (const id of store.heldIds(status.id)) {
           const card = store.card(id);
           if (card === undefined) continue;
-          yield { card, slug: boardSlugNow(), labelName, ...describe(card) };
+          const slug = boardSlugNow();
+          yield { card, slug, labelName, ...describe(card, slug) };
         }
       }
     };
@@ -746,7 +689,7 @@ export function BoardView(props: {
       position = before ? { before } : after ? { after } : "top";
     }
     // A change of column may carry a message, when the viewer asked for the prompt.
-    if (settings().dropMessage && card !== undefined && card.status_id !== status) {
+    if (askForDropMessage() && card !== undefined && card.status_id !== status) {
       setPendingDrop({ task, status, position, label, to: store.status(status)?.name ?? "another column" });
       return;
     }
@@ -857,7 +800,6 @@ export function BoardView(props: {
       {label}
     </button>
   );
-  /** The ⋯ menu's rows (below 1100 px): the inline actions, then the viewer's setting. */
   const moreItems = (): MenuItem[] => {
     const b = board();
     const rows: MenuItem[] = [];
@@ -865,18 +807,11 @@ export function BoardView(props: {
       rows.push({ id: "instructions", label: `Instructions v${b.instructions_version}`, testid: "more-instructions" });
       if (activityFeature) rows.push({ id: "activity", label: "Activity", testid: "more-activity" });
       rows.push({ id: "members", label: "Members", testid: "more-members" });
-      rows.push({ id: "board-settings", label: "Board settings", testid: "more-board-settings" });
     }
-    rows.push({ id: "drop-message", label: "Ask for a message when I move a card", kind: "checkbox", checked: settings().dropMessage, group: "viewer", title: "Ask for a message when I move a card to another column", testid: "more-drop-message" });
     return rows;
   };
   const moreSelect = (item: MenuItem): void | "keep" => {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
-    else if (item.id === "board-settings") setHash(settingsHash(slug()));
-    else if (item.id === "drop-message") {
-      changeSettings({ ...settings(), dropMessage: !settings().dropMessage });
-      return "keep";
-    }
   };
 
   return (
@@ -886,6 +821,7 @@ export function BoardView(props: {
         identity={props.identity}
         drawer={drawer}
         itemExit={itemExit}
+        pageOpen={pageOpen}
         title={redactText(board()?.name ?? props.slug)}
         titleTooltip={redactText(board()?.name ?? props.slug)}
         afterTitle={
@@ -905,29 +841,14 @@ export function BoardView(props: {
                 {drawerButton("instructions", <>Instructions <span class="version">v{board()?.instructions_version}</span></>)}
                 {activityFeature && drawerButton("activity", "Activity")}
                 {drawerButton("members", "Members")}
-                <Tooltip label="Board settings">
-                  <a
-                    class="tool gear"
-                    href={settingsHash(slug())}
-                    data-testid="board-settings-open"
-                    aria-label="Board settings"
-                    aria-current={settingsOpen() ? "page" : undefined}
-                  >
-                    <GearIcon />
-                  </a>
-                </Tooltip>
               </Show>
-              <SettingsMenu settings={settings} change={changeSettings} />
             </div>
             <TopbarMore items={moreItems} onSelect={moreSelect} />
-            <Show when={prFeature}>
-              <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-            </Show>
           </>
         }
-        waiting={props.waiting}
         inbox={props.inbox}
         connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
+        unavailable={unavailable() || deleted() || error() !== null || outOfSync()}
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>
@@ -1240,6 +1161,7 @@ export function BoardView(props: {
             relations={relationsFeature}
             boardSlug={boardSlug}
             features={props.client.manifest?.features}
+            titleSearch={hasTitleSearch(props.client.manifest)}
             attachmentQuota={props.client.manifest?.limits?.attachment_board_quota_bytes}
             relocate={(to, number, toSlug) => followItem(itemHash(toSlug ?? boardSlug(to) ?? to, "task", number))}
             onMoved={(fn) => controller.onMoved(fn)}

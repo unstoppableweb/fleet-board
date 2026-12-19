@@ -3,8 +3,8 @@ import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type Link
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
-import { parseRoute, parseRouteKey, parseUnifiedRoute, routeKey, type BoardRoute } from "./route";
-import { BoardPicker } from "./views/BoardPicker";
+import { parseRoute, parseUnifiedRoute, routeKey, type BoardRoute } from "./route";
+import { Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
 import { createPresence } from "./views/Presence";
@@ -17,6 +17,7 @@ import { pushAddress, replaceAddress } from "./egress";
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
 const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
+const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");
 
@@ -44,13 +45,18 @@ const WAITING = "waiting" as const;
 
 type Route = ReturnType<typeof route>;
 
-/** Whether two routes show the same thing (the view, its item, its settings section, the unified item). */
-function sameRoute(a: Route, b: Route): boolean {
-  return a.view === b.view && a.item === b.item && a.settings === b.settings && a.unifiedItem?.slug === b.unifiedItem?.slug && a.unifiedItem?.number === b.unifiedItem?.number;
+function sameItem(left: Route["unifiedItem"], right: Route["unifiedItem"]): boolean {
+  return left?.slug === right?.slug && left?.number === right?.number;
 }
 
-function route(hash: string): {
+/** Whether two routes show the same thing (the view, its item, its settings section, the unified item). */
+function sameRoute(a: Route, b: Route): boolean {
+  return a.view === b.view && a.item === b.item && a.settings === b.settings && sameItem(a.unifiedItem, b.unifiedItem);
+}
+
+function route(hash: string, boardId?: string): {
   view: string | null;
+  board?: Pick<BoardRoute, "slug" | "kind"> & { id?: string };
   item: number | null;
   settings: string | null;
   unifiedItem: { slug: string; number: number } | null;
@@ -59,7 +65,8 @@ function route(hash: string): {
   const listed = parseUnifiedRoute(hash, view);
   if (listed !== null) return { view, item: null, settings: null, unifiedItem: listed.item ?? null };
   const parsed = parseRoute(hash);
-  return { view: routeKey(parsed), item: parsed?.item ?? null, settings: parsed?.settings ?? null, unifiedItem: null };
+  const board = parsed ? { slug: parsed.slug, kind: parsed.kind, id: boardId } : undefined;
+  return { view: routeKey(parsed), board, item: parsed?.item ?? null, settings: parsed?.settings ?? null, unifiedItem: null };
 }
 
 export function Unauthorized(): JSX.Element {
@@ -175,9 +182,7 @@ export function App(): JSX.Element {
   const item = createMemo(() => current().item);
   // The board settings page shares the task view's key: opening it keeps the view mounted.
   const settings = createMemo(() => current().settings);
-  const unifiedItem = createMemo(() => current().unifiedItem, null, {
-    equals: (a, b) => a === b || (a !== null && b !== null && a.slug === b.slug && a.number === b.number),
-  });
+  const unifiedItem = createMemo(() => current().unifiedItem, null, { equals: sameItem });
   /** The 403 toast's text, null when hidden. */
   const [forbidden, setForbidden] = createSignal<string | null>(null);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */
@@ -329,25 +334,28 @@ export function App(): JSX.Element {
    * one, so no entry is added, none is duplicated and the page it was on
    * stays in the history.
    */
-  const show = (to: string): void => {
+  const show = (to: string, boardId?: string): void => {
     if (location.hash !== to) {
       latest += 1;
       position = latest;
       pushAddress(indexedState(null, latest), location.search + to);
       arrival = { at: latest, url: location.href, link: null, pushed: true, done: true };
     }
-    moveTo(to);
+    moveTo(to, boardId);
   };
   /**
    * The view moves to `to`: a navigation went through, so a leave the
    * unsaved-changes question still holds is moot, and is dropped rather than
    * carried out late by a prompt that loads after it (PR #93 review run 2).
    */
-  const moveTo = (to: string): void =>
+  const moveTo = (to: string, boardId?: string): void =>
     batch(() => {
       queued = null;
       setLeaving(null);
-      setCurrent(follow(route(to)));
+      const next = boardId ? route(to, boardId) : resolveRoute(to);
+      if (boardId || next.view !== current().view) setRenamed(undefined);
+      else next.board = current().board;
+      setCurrent(next);
     });
   /**
    * Adopts a link's token: its session is vetted (above) and the token is
@@ -432,17 +440,18 @@ export function App(): JSX.Element {
    * snapshot. Dropped once another view is routed to, so a later visit
    * resolves the slug afresh.
    */
-  let renamed: { from: string; to: string } | null = null;
-  const follow = (next: ReturnType<typeof route>): ReturnType<typeof route> => {
-    if (renamed !== null && next.view === renamed.from) return { ...next, view: renamed.to };
-    if (next.view !== current().view) renamed = null;
+  const [renamed, setRenamed] = createSignal<string>();
+  const resolveRoute = (hash: string): Route => {
+    const next = route(hash);
+    if (next.view === renamed()) next.view = current().view;
     return next;
   };
-  /** The board view mounted under `key` now shows the board under `slug`. */
-  const onRenamed = (key: string, kind: BoardRoute["kind"], slug: string): void => {
-    if (current().view !== key) return;
-    const from = routeKey({ kind, slug });
-    renamed = from === null || from === key ? null : { from, to: key };
+  const isCurrent = (hash: string) => sameRoute(resolveRoute(hash), current());
+  const onRenamed = (board: NonNullable<Route["board"]>, slug: string, id: string): void => {
+    if (current().board !== board) return;
+    board.id = id;
+    const from = routeKey({ kind: board.kind, slug });
+    setRenamed(from && from !== current().view ? from : undefined);
   };
 
   /**
@@ -498,7 +507,7 @@ export function App(): JSX.Element {
     // The address names the view already shown (an entry with the same
     // address, which gets no hashchange, or another spelling of it): nothing
     // to route or ask.
-    if (found === null && sameRoute(route(location.hash), current())) {
+    if (found === null && isCurrent(location.hash)) {
       arrivedAt(location.hash);
       position = at;
       now.done = true;
@@ -560,7 +569,7 @@ export function App(): JSX.Element {
     };
     if (link === null) {
       // The address names the view already shown: nothing to route or ask.
-      if (sameRoute(route(to), current())) {
+      if (isCurrent(to)) {
         entered();
         return;
       }
@@ -626,16 +635,20 @@ export function App(): JSX.Element {
   onCleanup(setRelocator(relocateTo));
   /** In-app links (a settings section, a card, Back to the board): asked here, before the address changes, so a refused click adds no history entry. */
   const onLinkClick = (e: MouseEvent): void => {
-    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || unsavedPlaces().length === 0) return;
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
     const anchor = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>("a[href^='#']") : null;
     if (anchor === null || anchor.target === "_blank") return;
     // As `location.hash` will read it (percent-encoded), which the guard's
     // confirmed address is compared with.
-    const to = new URL(anchor.getAttribute("href") ?? "", location.href).hash;
-    if (to === location.hash) return;
+    const to = anchor.hash;
+    const id = anchor.dataset.navBoard;
+    const proceed = id && id !== current().board?.id ? () => show(to, id) : undefined;
+    const dirty = unsavedPlaces().length;
+    if (!proceed && (!dirty || to === location.hash)) return;
     e.preventDefault();
     e.stopPropagation();
-    askLeave({ to });
+    if (dirty) askLeave({ to, proceed });
+    else proceed?.();
   };
   document.addEventListener("click", onLinkClick, true);
   onCleanup(() => document.removeEventListener("click", onLinkClick, true));
@@ -682,9 +695,10 @@ export function App(): JSX.Element {
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
           return (
-            <>
+            <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
+              isCurrent={isCurrent} onUnauthorized={unauthorized}>
               {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
-              <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />}>
+              <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} onUnauthorized={unauthorized} />}>
                 <Match when={current().view === UNIFIED}>
                   <UnifiedView client={c} identity={identity} item={unifiedItem} replaceItem={(hash) => {
                     replaceAddress(history.state, location.search + hash);
@@ -694,15 +708,12 @@ export function App(): JSX.Element {
                 <Match when={current().view === WAITING && waiting?.ordered && waiting}>
                   {(w) => <WaitingView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={w()} onUnauthorized={unauthorized} />}
                 </Match>
-                <Match when={current().view !== WAITING && current().view} keyed>
-                  {(view) => {
-                    const { kind, slug } = parseRouteKey(view);
-                    return <BoardView slug={slug} kind={kind} item={item} settings={settings} onSlug={(next) => onRenamed(view, kind, next)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />;
-                  }}
+                <Match when={current().board} keyed>
+                  {(board) => <BoardView slug={board.slug} boardId={board.id} kind={board.kind} item={item} settings={settings} onSlug={(slug, id) => onRenamed(board, slug, id)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />}
                 </Match>
               </Switch>
               <Show when={inbox}>{(i) => <Show when={i().open()}><InboxPanel inbox={i()} presence={presence} /></Show>}</Show>
-            </>
+            </Shell>
           );
         }}
       </Match>

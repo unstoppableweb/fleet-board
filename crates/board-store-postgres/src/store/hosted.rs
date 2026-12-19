@@ -93,6 +93,13 @@ fn hidden(error: StoreError) -> StoreError {
 /// a missing item. A failed membership check (an aborted transaction too)
 /// hides the board as well.
 pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) -> StoreError {
+    // The usage of all boards is not the member's to read.
+    if let StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) = &error {
+        return StoreError::Conflict(ConflictReason::StorageFull {
+            used: None,
+            limit: *limit,
+        });
+    }
     let board = match &error {
         StoreError::Conflict(
             ConflictReason::SlugReserved { board }

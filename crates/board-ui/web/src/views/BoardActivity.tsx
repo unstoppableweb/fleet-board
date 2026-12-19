@@ -258,7 +258,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
       boardId={boardId} slug={slug} now={now} board={mine ? () => boards().get(boardId) : undefined} />;
   };
   const trigger = (): HTMLElement | undefined => {
-    return (mine ? ["signed-in"] : ["activity-toggle", "topbar-more"])
+    return (mine ? ["signed-in", "nav-open"] : ["activity-toggle", "topbar-more"])
       .map((id) => document.querySelector<HTMLElement>(`[data-testid=${id}]`))
       .find((el) => el?.getClientRects().length) ?? undefined;
   };

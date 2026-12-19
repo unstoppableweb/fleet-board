@@ -1704,6 +1704,108 @@ async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_wait_event_does_not_block_delivery_claims() -> TestResult {
+    for (data, serde_valid) in [(r#"{"item":"\ud800"}"#, false), (r#"{"item":[]}"#, true)] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data).is_ok(),
+            serde_valid
+        );
+        claim_after_malformed_wait_event(data).await?;
+    }
+    Ok(())
+}
+
+async fn claim_after_malformed_wait_event(data: &str) -> TestResult {
+    use board_core::{EventBody, SetWaiting, Topic, WaitingQuestion};
+    use board_store::{ChannelExclusion, DeliveryOutcome};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wait-delivery.db");
+    let store = SqliteStore::open(&path)?;
+    let asker = WriteCtx {
+        actor: named_actor(&store, "wait-asker", 81).await?,
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let answerer = queued_agent_with(&store, "wait-answerer", 82, 0).await?;
+    let board = store
+        .create_board(
+            &asker,
+            NewBoard {
+                slug: BoardSlug::parse("wait-delivery")?,
+                name: "Wait delivery".to_owned(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let item = store
+        .create_item(&asker, marker_new_item(board.id, "Confirm the plan")?, None)
+        .await?
+        .value
+        .item;
+    let waiting = store
+        .set_waiting(
+            &asker,
+            item.id,
+            SetWaiting {
+                agent: answerer,
+                question: WaitingQuestion::parse("Can we ship?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let event = waiting
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+        .ok_or("wait event missing")?;
+    let healthy = queued_agent(&store, "healthy-channel", 83).await?;
+    let conn = Connection::open(&path)?;
+    assert!(conn.query_row("SELECT json_valid(?)", [data], |row| row.get::<_, bool>(0))?);
+    assert_eq!(
+        conn.execute(
+            "UPDATE events SET data=? WHERE seq=?",
+            params![data, i64::try_from(event.seq.0)?],
+        )?,
+        1
+    );
+
+    let excluded = ChannelExclusion::new();
+    let first = store
+        .claim_delivery(Timestamp(10), &excluded)
+        .await
+        .map_err(|_| "malformed wait event aborted the claim")?
+        .ok_or("wait delivery missing")?;
+    assert_eq!(first.agent.id, answerer);
+    let notice = first
+        .payload
+        .messages
+        .iter()
+        .find(|message| message.topic == Some(Topic::WaitingOn))
+        .ok_or("wait notice missing")?;
+    assert_eq!(notice.wait_target, None);
+    assert_eq!(notice.item_title.as_deref(), Some("Confirm the plan"));
+    store
+        .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(11))
+        .await?;
+    let second = store
+        .claim_delivery(Timestamp(12), &excluded)
+        .await?
+        .ok_or("healthy delivery missing")?;
+    assert_eq!(second.agent.id, healthy);
+    store.close().await?;
+    Ok(())
+}
+
 /// A failure of the store is not a damaged record: the claim fails, and no
 /// channel is skipped for it.
 #[tokio::test(flavor = "multi_thread")]
@@ -3828,6 +3930,147 @@ async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
     test_support::set_scope_budget(&store, std::time::Duration::from_secs(60));
     let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
     assert_eq!(scoped, std::slice::from_ref(&row), "within the budget");
+    Ok(())
+}
+
+/// `scope_inbox_items` uses its own 1-permit pool, separate from
+/// `query_items`:
+/// 1. With all query permits held, a scoping read completes under a
+///    bounded watchdog.
+/// 2. With the inbox scope permit held and a positive budget, a competing
+///    scoping read blocks on the dedicated semaphore (observed via
+///    `inbox_scope_permit_users == 2`) and completes after release.
+/// 3. With a positive budget (150 ms) and the inbox scope permit held,
+///    a competing read times out as `QueryBusy`, whereas the same budget
+///    succeeds after the permit is released.
+#[tokio::test]
+async fn scope_inbox_items_has_its_own_permit_pool() -> TestResult {
+    use board_store::{SendMessage, Store};
+    use board_store_sqlite::test_support;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "scope-pool-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "scope-pool-board").await?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Pool test task")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store
+        .send_message(
+            &admin,
+            SendMessage {
+                recipients: vec![reader],
+                subject: Some(board_core::MessageSubject::parse("pool test")?),
+                body: board_core::MessageBody::parse("body")?,
+                reference: Some(board_core::MessageRef {
+                    board: Some(board),
+                    item: Some(item),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let page = store
+        .list_inbox(
+            reader,
+            board_store::InboxFilter::default(),
+            board_core::PageRequest::first(),
+        )
+        .await?;
+    let row: board_core::MessageSummary = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .find(|r| r.kind == board_core::MessageKind::Direct)
+        .ok_or("missing direct message")?;
+
+    // 1. Holding all query permits does not block scope_inbox_items.
+    let held_query = test_support::hold_query_permits(&store).await?;
+    let scoped = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "scope_inbox_items timed out with query permits held")??;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scope_inbox_items completes with all query permits held"
+    );
+    drop(held_query);
+
+    // 2. Two-sync-point handshake on the dedicated semaphore with a
+    //    positive budget: observe the waiter, verify it stays blocked,
+    //    then release and observe completion.
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 1);
+    let store_task = Arc::clone(&store);
+    let row_task = row.clone();
+    let waiter =
+        tokio::spawn(async move { store_task.scope_inbox_items(reader, vec![row_task]).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while test_support::inbox_scope_permit_users(&store) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "scoping read never reached inbox_scope_permits wait")?;
+    assert!(
+        !waiter.is_finished(),
+        "scoping read must wait while inbox_scope_permits is saturated"
+    );
+    drop(held_inbox);
+    let scoped = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .map_err(|_| "scoping read timed out after permit release")???;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scoping read succeeds after dedicated permit release"
+    );
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 0);
+
+    // 3. Positive-budget saturation returns QueryBusy; releasing the
+    //    permit lets the same positive budget succeed.
+    test_support::set_scope_budget(&store, Duration::from_millis(150));
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    let busy = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "saturated scope_inbox_items hung past watchdog")?;
+    assert!(
+        matches!(busy, Err(StoreError::QueryBusy(_))),
+        "positive-budget saturation: {busy:?}"
+    );
+    drop(held_inbox);
+    let scoped = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "scope_inbox_items hung after permit release")??;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "same positive budget succeeds after permit release"
+    );
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 0);
     Ok(())
 }
 
@@ -15854,6 +16097,86 @@ fn runbook_48_to_47() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 48 → 47: drop the event actor index.")
 }
 
+fn runbook_49_to_48() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 49 → 48: drop the event board index.")
+}
+
+/// The board rows of the index, for each event with a scope.
+fn scope_rows(path: &std::path::Path) -> TestResult<std::collections::BTreeMap<i64, Vec<String>>> {
+    let connection = Connection::open(path)?;
+    let mut statement =
+        connection.prepare("SELECT seq,board_id FROM event_scope_boards ORDER BY seq,board_id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut found = std::collections::BTreeMap::<i64, Vec<String>>::new();
+    for row in rows {
+        let (seq, board) = row?;
+        found.entry(seq).or_default().push(board);
+    }
+    Ok(found)
+}
+
+/// Rows that `Event::board_scope` names. An empty scope has none.
+fn expected_scope_rows(
+    events: &[Arc<board_core::Event>],
+) -> TestResult<std::collections::BTreeMap<i64, Vec<String>>> {
+    let mut expected = std::collections::BTreeMap::new();
+    for event in events {
+        let mut boards: Vec<String> = event
+            .board_scope()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        boards.sort();
+        boards.dedup();
+        if !boards.is_empty() {
+            expected.insert(i64::try_from(event.seq.0)?, boards);
+        }
+    }
+    Ok(expected)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_scope_index_matches_each_event_and_upgrade_rebuilds_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("scope.db");
+    let store = Arc::new(SqliteStore::open(&path)?);
+    let events = board_store::conformance::event_scope_scenario(store.clone()).await?;
+    let store = Arc::try_unwrap(store).map_err(|_| "the scenario kept the store")?;
+    store.close().await?;
+    let expected = expected_scope_rows(&events)?;
+    assert!(
+        events.iter().any(|event| event.board_scope().is_empty()),
+        "an event with an empty scope has no rows"
+    );
+    assert!(events.iter().any(|event| event.board_scope().len() > 2));
+    assert_eq!(scope_rows(&path)?, expected);
+
+    let step = runbook_49_to_48()?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 49", 48)?;
+    let present = |path: &std::path::Path| -> TestResult<bool> {
+        Ok(Connection::open(path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='event_scope_boards')",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert!(!present(&path)?);
+    let upgraded = SqliteStore::open(&path)?;
+    upgraded.close().await?;
+    assert!(present(&path)?);
+    assert_eq!(scope_rows(&path)?, expected);
+
+    Connection::open(&path)?.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION) + 1)?;
+    let refused = SqliteStore::open(&path)
+        .err()
+        .ok_or("opened a newer schema")?;
+    assert!(matches!(refused, StoreError::Unavailable(_)), "{refused:?}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -15863,6 +16186,7 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     let head = store.head().await?;
     store.close().await?;
 
+    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
     let step = runbook_48_to_47()?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, "this step needs user_version 48", 47)?;
@@ -15884,6 +16208,7 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
 }
 
 fn downgrade_to_waits(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_49_to_48()?)?;
     run_in_sqlite3_shell(path, &runbook_48_to_47()?)?;
     run_in_sqlite3_shell(path, &favorites_downgrade()?)
 }
@@ -15907,6 +16232,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
     let private = store.inbox_head(agent).await?;
     store.close().await?;
     let step = favorites_downgrade()?;
+    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
     run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let version = 47_i64;
     let conn = Connection::open(&path)?;
@@ -15948,6 +16274,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
         .favorite(&keyed, board_core::ItemRef::Id(task.id))
         .await?;
     store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
     run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let conn = Connection::open(&path)?;
     conn.execute("DELETE FROM favorites", [])?;
@@ -18539,6 +18866,7 @@ const RENUMBERABLE_TABLES: &[&str] = &[
     "comment_reactions",
     "comments",
     "delivery_channels",
+    "event_scope_boards",
     "hook_cursors",
     "idempotency",
     "inbox_events",
