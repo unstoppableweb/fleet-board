@@ -2039,20 +2039,33 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 limit: page.limit,
                 after: page.after.map(board_core::PageToken),
             };
-            let activity = if all_boards || params.source.is_some() {
-                client
+            let uses_filters = params.all_boards.is_some()
+                || params.source.is_some()
+                || params.boards.is_some()
+                || params.projects.is_some();
+            let activity = if uses_filters {
+                let unsupported = || ApiError::unsupported("activity filters are unavailable");
+                let mut supports_filters = false;
+                let page = client
                     .call_checked::<ActivityMethod>(params, |manifest| {
-                        // Hosted daemons return their own refusal for these filters.
-                        if manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS)
+                        supports_filters =
+                            manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS);
+                        // Hosted daemons can return their own refusal.
+                        if supports_filters
                             || manifest
                                 .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT)
                         {
                             Ok(())
                         } else {
-                            Err(ApiError::unsupported("activity filters are unavailable").into())
+                            Err(unsupported().into())
                         }
                     })
-                    .await?
+                    .await?;
+                // An older hosted daemon can ignore the filters and return a page.
+                if !supports_filters {
+                    return Err(unsupported().into());
+                }
+                page
             } else {
                 client.call::<ActivityMethod>(params).await?
             };

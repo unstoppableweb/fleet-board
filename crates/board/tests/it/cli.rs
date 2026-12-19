@@ -1610,19 +1610,51 @@ fn activity_filters_require_the_feature_on_the_request_connection() -> Result<()
         assert_eq!(hellos.load(Ordering::SeqCst), 2);
     }
 
-    let _proxy = TestProxy::start(board.home.path(), ProxyMode::HostedActivity)?;
-    let out = board.output_as(
-        "test",
-        &["--json", "activity", "-b", "web", "--source", "me"],
-        1,
+    let source_me = ["--json", "activity", "-b", "web", "--source", "me"];
+    {
+        let _proxy = TestProxy::start(board.home.path(), ProxyMode::HostedActivity(None))?;
+        let out = board.output_as("test", &source_me, 1)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported", "{error}");
+        assert_eq!(
+            error["error"]["message"],
+            "this hosted server refuses activity filters"
+        );
+    }
+
+    // The older hosted daemon can return a valid page with another agent's events.
+    let unfiltered = board.json(&["-b", "web", "activity"])?;
+    let _proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::HostedActivity(Some(Arc::new(unfiltered))),
     )?;
-    assert_eq!(out.stdout, b"");
-    let error: Value = serde_json::from_slice(&out.stderr)?;
-    assert_eq!(error["error"]["code"], "unsupported", "{error}");
-    assert_eq!(
-        error["error"]["message"],
-        "this hosted server refuses activity filters"
-    );
+    for args in [
+        source_me.as_slice(),
+        &["--json", "activity", "--all-boards"],
+        &[
+            "--json",
+            "activity",
+            "--all-boards",
+            "--board",
+            "web",
+            "--board",
+            "api",
+            "--project",
+            "web/release",
+            "--project",
+            "api/release",
+        ],
+    ] {
+        let out = board.output_as("test", args, 1)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported", "{error}");
+        assert_eq!(
+            error["error"]["message"],
+            "activity filters are unavailable"
+        );
+    }
     Ok(())
 }
 
@@ -8108,8 +8140,9 @@ enum ProxyMode {
     NoNewestFirst,
     /// Removes `activity.filters` from the request connection's hello.
     NoActivityFilters(Arc<AtomicUsize>),
-    /// Advertises hosted board grants and refuses a filtered activity request.
-    HostedActivity,
+    /// Advertises hosted board grants without activity filters. Returns a
+    /// page if supplied and a refusal otherwise.
+    HostedActivity(Option<Arc<Value>>),
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -8232,7 +8265,7 @@ impl TestProxy {
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
-            ProxyMode::HostedActivity => "run/hosted-activity.sock",
+            ProxyMode::HostedActivity(_) => "run/hosted-activity.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
@@ -8612,7 +8645,7 @@ fn proxy(
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
             .then_some(board_protocol::feature::ACTIVITY_FILTERS),
-        ProxyMode::HostedActivity => Some(board_protocol::feature::ACTIVITY_FILTERS),
+        ProxyMode::HostedActivity(_) => Some(board_protocol::feature::ACTIVITY_FILTERS),
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents
@@ -8628,12 +8661,12 @@ fn proxy(
         (removed, welcome["manifest"]["features"].as_array_mut())
     {
         features.retain(|feature| feature != removed);
-        if matches!(mode, ProxyMode::HostedActivity) {
+        if matches!(mode, ProxyMode::HostedActivity(_)) {
             features.push(json!(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT));
         }
     }
-    if matches!(mode, ProxyMode::HostedActivity) {
-        return hosted_activity(client, &welcome);
+    if let ProxyMode::HostedActivity(page) = mode {
+        return hosted_activity(client, &welcome, page.as_deref());
     }
     reply_with(&mut client, status, &serde_json::to_vec(&welcome)?)
 }
@@ -8642,6 +8675,7 @@ fn proxy(
 fn hosted_activity(
     mut client: std::os::unix::net::UnixStream,
     welcome: &Value,
+    page: Option<&Value>,
 ) -> std::io::Result<()> {
     reply_with(
         &mut client,
@@ -8654,8 +8688,17 @@ fn hosted_activity(
         return Ok(());
     };
     let request: Value = serde_json::from_slice(&body)?;
-    if request["method"] != "activity" || request["params"]["source"] != "me" {
-        return Err(std::io::Error::other("expected activity with source me"));
+    if request["method"] != "activity"
+        || (request["params"]["source"] != "me" && request["params"]["all_boards"] != true)
+    {
+        return Err(std::io::Error::other("expected filtered activity"));
+    }
+    if let Some(page) = page {
+        return reply_with(
+            &mut client,
+            b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+            &serde_json::to_vec(&json!({"ok": true, "result": page}))?,
+        );
     }
     let refusal =
         board_protocol::ApiError::unsupported("this hosted server refuses activity filters");
