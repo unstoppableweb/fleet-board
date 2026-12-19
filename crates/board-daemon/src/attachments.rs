@@ -276,7 +276,7 @@ impl AttachmentService {
     }
 
     /// Closes request-triggered erase admission, waits for every tracked erase,
-    /// and waits for any in-flight guarded blob unlink or erasure update.
+    /// and waits for any in-flight backup, guarded blob unlink or erasure update.
     pub async fn drain(&self) {
         self.active_erases.send_modify(|state| state.closed = true);
         let mut active = self.active_erases.subscribe();
@@ -1053,7 +1053,7 @@ impl AttachmentService {
     }
 
     /// Writes a database-and-blob snapshot to a new or empty destination.
-    pub async fn backup(&self, dir: &Path) -> Result<BackupResult, ApiError> {
+    pub async fn backup(self: &Arc<Self>, dir: &Path) -> Result<BackupResult, ApiError> {
         if !dir.is_absolute() {
             return Err(ApiError::invalid_request(
                 "backup directory must be an absolute path",
@@ -1070,7 +1070,22 @@ impl AttachmentService {
         let partial = partial_path(&destination).ok_or_else(|| {
             ApiError::invalid_request("backup directory must name a directory, not `/` or `..`")
         })?;
-        let _guard = self.lock.shared().await;
+        let guard = self.lock.shared().await;
+        let service = Arc::clone(self);
+        // Keep the backup and its lock alive after a client disconnects.
+        tokio::spawn(async move {
+            let _guard = guard;
+            service.write_backup(destination, partial).await
+        })
+        .await
+        .map_err(|_| ApiError::internal("backup task failed"))?
+    }
+
+    async fn write_backup(
+        &self,
+        destination: PathBuf,
+        partial: PathBuf,
+    ) -> Result<BackupResult, ApiError> {
         let partial_for_create = partial.clone();
         let destination_for_check = destination.clone();
         tokio::task::spawn_blocking(move || {

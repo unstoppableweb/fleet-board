@@ -879,8 +879,8 @@ async fn run_owned(
     let heartbeat_result = heartbeat.await;
     signals.abort();
     let _ = signals.await;
-    // Wait for any detached guarded unlink or erasure update before checking
-    // store ownership or releasing the daemon home lock (`RunDir`).
+    // Wait for any detached backup, guarded unlink or erasure update before
+    // checking store ownership or releasing the daemon home lock (`RunDir`).
     if let Some(attachments) = board.attachments() {
         attachments.drain().await;
     }

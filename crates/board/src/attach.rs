@@ -3,12 +3,15 @@
 use std::fmt::Write as _;
 use std::io::{IsTerminal as _, Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
 use anyhow::{Context as _, Result, anyhow, bail};
-use board_client::{AttachmentDownload, AttachmentUploaded, Client, ClientError, UploadAttachment};
+use board_client::{
+    AttachmentDownload, AttachmentUploaded, Client, ClientError, Credential, UploadAttachment,
+};
 use board_core::{AttachmentId, AttachmentName, CommentBody, CommentId, IdempotencyKey, ItemRef};
 use board_protocol::rpc::{
     AddCommentParams, BackupMethod, BackupParams, DeleteAttachmentMethod, DeleteAttachmentParams,
@@ -25,6 +28,7 @@ use crate::args::{Admin, Attach, Command, Comment};
 use crate::{App, OwnerGuard};
 
 const UNKNOWN_UPLOAD_OUTCOME: &str = "upload timed out and its outcome is unknown; rerun the same command with the same --idempotency-key to replay completed calls and finish the remaining files";
+const BACKUP_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
 pub(crate) fn validate_command(command: &Command) -> Result<()> {
     match command {
@@ -909,7 +913,9 @@ pub(crate) async fn admin(app: &App, command: Admin) -> Result<u8> {
                 ApiError::invalid_request("backup directory path must be valid UTF-8")
             })?;
             let dir_text = dir_text.to_owned();
-            let client = app.connect(true).await?;
+            let mut options = app.options(true, Credential::LocalAdmin);
+            options.request_timeout = app.request_timeout.unwrap_or(BACKUP_REQUEST_TIMEOUT);
+            let client = Client::connect(options).await?;
             let value = crate::value::<BackupMethod>(
                 &client,
                 BackupParams {

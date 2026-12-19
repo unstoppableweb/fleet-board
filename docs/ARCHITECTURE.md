@@ -5600,6 +5600,8 @@ under the lock.
      which verifies each copy's SHA-256 against its key, and check each size;
   4. rename `<dir>.partial` to `<dir>` only on success; on failure, remove
      `<dir>.partial`.
+  After the backup acquires the blob lock, it continues if the client
+  disconnects. Graceful shutdown waits for that lock.
   The result is `{ dir, attachments, bytes }`. The snapshot `board.db` is
   written 0600. The local backend hard-links blobs into the backup when both
   are on one filesystem: the copies share inodes with the live store (blobs
@@ -6027,6 +6029,7 @@ board admin backup <dir>                                # local administrator: a
     default, at most 24 h: `board mcp` retries a keyed change once after a
     lost or stalled reply, and the whole call must stay inside the 7-day
     idempotency key retention, so the retry replays; longer is exit 64).
+    `board admin backup` defaults to 5 minutes for each request.
     `board mcp` also records when a change's first attempt started, and
     does not retry a change that may have applied once 6 days (the
     retention less a margin of the 24 h cap, the longest the retry itself
