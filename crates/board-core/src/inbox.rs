@@ -1411,7 +1411,18 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         item_recipients(&change, Some(target.agent.id), SubscriptionFloor::Status);
                     let reference =
                         wait_reference(change.board.id, item.id, None, change.seq, target.wait_id);
-                    let waiting_for = format!("Waiting on @{}", target.agent.name);
+                    let (answerer_suffix, observer_suffix) =
+                        if crate::holds_token(target.agent.name.as_str()) {
+                            (
+                                "Waiting on you".to_owned(),
+                                "Waiting for an answer".to_owned(),
+                            )
+                        } else {
+                            (
+                                format!("Waiting on you (@{})", target.agent.name),
+                                format!("Waiting on @{}", target.agent.name),
+                            )
+                        };
                     if !(*reactivated && change.actor == Some(target.agent.id)) {
                         push_notifications(
                             &mut out,
@@ -1426,7 +1437,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                 Roles::All(RecipientRole::WaitedOn),
                             ),
                             Topic::WaitingOn,
-                            &wait_answerer_subject(&change.board.slug, item, &target.agent.name),
+                            &bounded_wait_subject(&change.board.slug, item, &answerer_suffix),
                             &target.question,
                             &reference,
                         );
@@ -1447,7 +1458,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                             Roles::Item(&[]),
                         ),
                         Topic::WaitingOn,
-                        &item_subject(&change.board.slug, item, &waiting_for),
+                        &bounded_wait_subject(&change.board.slug, item, &observer_suffix),
                         &target.question,
                         &reference,
                     );
@@ -2263,21 +2274,18 @@ fn item_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
     format!("{board}#{} {}: {suffix}", item.number, item.title)
 }
 
-fn wait_answerer_subject(board: &BoardSlug, item: &ItemCard, target: &AgentName) -> String {
-    if crate::holds_token(target.as_str()) {
-        return item_subject(board, item, "Waiting on you");
-    }
+fn bounded_wait_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
     let prefix = format!("{board}#{} ", item.number);
-    let suffix = format!(": Waiting on you (@{target})");
-    let title_chars = limits::MAX_MESSAGE_SUBJECT_CHARS - prefix.len() - suffix.len();
-    let title_bytes = crate::delivery::SUMMARY_SUBJECT_MAX_BYTES - prefix.len() - suffix.len();
+    let reserved = prefix.len() + ": ".len() + suffix.len();
+    let title_chars = limits::MAX_MESSAGE_SUBJECT_CHARS - reserved;
+    let title_bytes = crate::delivery::SUMMARY_SUBJECT_MAX_BYTES - reserved;
     let title = item.title.as_str();
     let end = title
         .char_indices()
         .nth(title_chars)
         .map_or(title.len(), |(end, _)| end);
     let title = title[..title.floor_char_boundary(end.min(title_bytes))].trim_end();
-    format!("{prefix}{title}{suffix}")
+    format!("{prefix}{title}: {suffix}")
 }
 
 fn item_reference(
@@ -2904,6 +2912,69 @@ mod tests {
             .collect();
         assert_eq!(for_waited.len(), 1);
         assert_eq!(for_waited[0].role, RecipientRole::WaitedOn);
+    }
+
+    #[test]
+    fn long_wait_subjects_keep_the_full_answerer_handle() {
+        let board = board();
+        let target = agent("answerer");
+        let observer = agent("observer");
+        let handle = format!("@{}", target.name);
+        let mut active = [target.id, observer.id];
+        active.sort_unstable();
+        for character in ["x", "界"] {
+            let mut item_state = state(Some(observer.clone()), vec![], "Queued");
+            item_state.item.board_id = board.id;
+            item_state.item.title = ItemTitle::parse(&character.repeat(250)).unwrap();
+            let event = EventBody::ItemUpdated {
+                item: item_state.item.clone(),
+                fields: vec!["waiting_on".to_owned()],
+                changes: Some(vec![ItemChange::WaitingOn {
+                    from: None,
+                    to: Some(crate::event::WaitingSnapshot {
+                        agent: target.clone(),
+                        asker: None,
+                        question: "Can we ship?".to_owned(),
+                        questions: None,
+                        wait_id: None,
+                    }),
+                    comment: None,
+                    answers: None,
+                    reactivated: false,
+                    target_expired: false,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
+                }]),
+                dependency_recount_boards: Vec::new(),
+            };
+            let notices = notifications(change(
+                &event,
+                &board,
+                None,
+                Some(&item_state),
+                (&[], &active),
+                None,
+                false,
+            ));
+            assert_eq!(notices.len(), 2);
+            for (recipient, suffix) in [
+                (target.id, format!(": Waiting on you ({handle})")),
+                (observer.id, format!(": Waiting on {handle}")),
+            ] {
+                let notice = notices
+                    .iter()
+                    .find(|notice| notice.recipient == recipient)
+                    .unwrap();
+                let subject = notice.subject.as_str();
+                assert!(subject.chars().count() <= limits::MAX_MESSAGE_SUBJECT_CHARS);
+                assert!(subject.len() <= crate::delivery::SUMMARY_SUBJECT_MAX_BYTES);
+                assert!(
+                    subject.ends_with(&suffix),
+                    "wait subject omits the full suffix"
+                );
+            }
+        }
     }
 
     #[test]

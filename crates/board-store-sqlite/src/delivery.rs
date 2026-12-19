@@ -244,23 +244,21 @@ pub(crate) fn report(
     })
 }
 
-fn event_body(conn: &Connection, seq: Seq) -> Result<Option<EventBody>> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT kind,data FROM events WHERE seq=?",
-            [db::integer(seq.0)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(db::error)?;
-    let Some((kind, data)) = row else {
-        return Ok(None);
-    };
-    EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)
+fn event_row(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
+    conn.query_row(
+        "SELECT kind,data FROM events WHERE seq=?",
+        [db::integer(seq.0)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(db::error)
 }
 
 fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
-    let Some(body) = event_body(conn, seq)? else {
+    let Some((kind, data)) = event_row(conn, seq)? else {
+        return Ok(None);
+    };
+    let Some(body) = EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)? else {
         return Ok(None);
     };
     let (changes, status_ids) = match &body {
@@ -341,11 +339,14 @@ fn resolve_wait_target(conn: &Connection, notice: &Message) -> Result<Option<Age
     if !board_exists {
         return Ok(None);
     }
-    let Some(EventBody::ItemUpdated {
+    let Some((kind, data)) = event_row(conn, seq)? else {
+        return Ok(None);
+    };
+    let Ok(Some(EventBody::ItemUpdated {
         item,
         changes: Some(changes),
         ..
-    }) = event_body(conn, seq)?
+    })) = EventBody::decode(&kind, db::decode(&data)?)
     else {
         return Ok(None);
     };
@@ -402,7 +403,7 @@ fn hides_item_title_checked(
     let found: Option<Option<bool>> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(e.data) THEN EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
-             WHERE json_extract(c.value,'$.target_expired')=1) ELSE NULL END \
+             WHERE CASE WHEN c.type='object' THEN json_extract(c.value,'$.target_expired')=1 END) ELSE NULL END \
              FROM events e WHERE e.seq=?1 AND e.kind='item_updated'",
             [seq],
             |row| row.get(0),
