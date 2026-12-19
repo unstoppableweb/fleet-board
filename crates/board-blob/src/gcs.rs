@@ -55,14 +55,33 @@ use tokio_util::io::StreamReader;
 use url::{Host, Url};
 
 use crate::{
-    BlobError, BlobKey, BlobObject, BlobRef, BlobStat, BlobStore, DeleteOutcome, Generation,
-    PublishOutcome, Staged, WorkspaceId, model::lower_hex,
+    BlobError, BlobKey, BlobObject, BlobPage, BlobRef, BlobStat, BlobStore, DeleteOutcome,
+    Generation, Marker, PinnedBlobRoot, PublishOutcome, Staged, WorkspaceId, model::lower_hex,
 };
+use board_core::StoreId;
+
+struct GcsCore {
+    client: Client,
+    config: GcsConfig,
+}
 
 /// A [`BlobStore`] for one workspace in a Google Cloud Storage bucket.
 pub struct GcsBlobStore {
-    client: Client,
-    config: GcsConfig,
+    core: Arc<GcsCore>,
+}
+
+struct GcsPinnedRoot {
+    core: Arc<GcsCore>,
+}
+
+impl fmt::Debug for GcsPinnedRoot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GcsPinnedRoot")
+            .field("bucket", &self.core.config.bucket)
+            .field("workspace", &self.core.config.workspace)
+            .finish_non_exhaustive()
+    }
 }
 
 type StagingCleanup = std::sync::Mutex<Vec<PathBuf>>;
@@ -71,9 +90,13 @@ type StagingUnlink = Option<fn(&Path) -> io::Result<()>>;
 
 impl Drop for GcsBlobStore {
     fn drop(&mut self) {
-        sweep_staging(&self.config.cleanup);
+        sweep_staging(&self.core.config.cleanup);
     }
 }
+
+/// The public Cloud Storage service root, the default endpoint of a hosted
+/// deployment.
+pub const DEFAULT_GCS_ENDPOINT: &str = "https://storage.googleapis.com";
 
 /// Configuration for one workspace in a Cloud Storage bucket.
 #[must_use]
@@ -101,6 +124,31 @@ impl GcsConfig {
             #[cfg(feature = "conformance")]
             unlink: None,
         }
+    }
+
+    /// Parses `endpoint` and builds an unsigned configuration for it, so a
+    /// caller needs no URL type. The endpoint must pass the checks of
+    /// [`GcsBlobStore::open`]: an HTTPS service root or loopback HTTP, with no
+    /// credentials, query or fragment.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Internal` with fixed text for an endpoint that does not parse
+    /// or does not pass those checks. The text never holds the endpoint.
+    pub fn from_endpoint_str(
+        endpoint: &str,
+        bucket: impl Into<String>,
+        workspace: WorkspaceId,
+    ) -> Result<Self, BlobError> {
+        let endpoint = Url::parse(endpoint).map_err(|_| invalid_endpoint())?;
+        validate_endpoint(&endpoint)?;
+        Ok(Self::without_auth(endpoint, bucket, workspace))
+    }
+
+    /// Whether the endpoint uses plain HTTP to a loopback host.
+    #[must_use]
+    pub fn is_loopback_http(&self) -> bool {
+        self.endpoint.scheme() == "http" && loopback_host(&self.endpoint)
     }
 
     /// Uses the provider to authorize requests to this endpoint.
@@ -753,9 +801,276 @@ impl GcsBlobStore {
                 .read_timeout(Duration::from_secs(60))
         })
         .await?;
-        let store = Self { client, config };
-        store.check_permanent_erasure().await?;
-        Ok(store)
+        let core = Arc::new(GcsCore { client, config });
+        core.check_permanent_erasure().await?;
+        Ok(Self { core })
+    }
+}
+
+const STORE_ID_MAX_BYTES: usize = 128;
+
+impl GcsCore {
+    fn marker_name(&self) -> String {
+        format!("{}/store_id", self.config.workspace)
+    }
+
+    async fn read_marker(&self) -> Result<Marker, BlobError> {
+        let name = self.marker_name();
+        let mut url = self.url(&["storage", "v1", "b", &self.config.bucket, "o", &name]);
+        url.query_pairs_mut().append_pair("alt", "media");
+        let mut response = self.send(Method::GET, url).await?;
+        match response.status() {
+            StatusCode::NOT_FOUND => return Ok(Marker::Absent),
+            StatusCode::OK => {}
+            status => return Err(retryable(status_error(status))),
+        }
+        let mut bytes = Vec::with_capacity(STORE_ID_MAX_BYTES + 1);
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| unavailable("blob storage store_id read failed"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > STORE_ID_MAX_BYTES {
+                return Err(BlobError::TooLarge {
+                    limit: STORE_ID_MAX_BYTES as u64,
+                });
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        let Some(id) = crate::local::read_marker_contents(bytes.as_slice())? else {
+            return Err(BlobError::Corrupt("store_id is empty".to_owned()));
+        };
+        Ok(Marker::Present(id))
+    }
+
+    async fn install_marker(&self, id: StoreId) -> Result<(), BlobError> {
+        let name = self.marker_name();
+        let payload = id.to_string().into_bytes();
+        let size = payload.len() as u64;
+        let crc32c = crc32c_base64(!crc32c_update(!0_u32, &payload));
+        let mut url = self.url(&["upload", "storage", "v1", "b", &self.config.bucket, "o"]);
+        url.query_pairs_mut()
+            .append_pair("uploadType", "media")
+            .append_pair("name", &name)
+            .append_pair("ifGenerationMatch", "0")
+            .append_pair("fields", "name,generation,size,crc32c");
+        let (response, ()) = self
+            .send_with(|| {
+                let (url, payload, crc32c) = (url.clone(), payload.clone(), crc32c.clone());
+                async move {
+                    self.check_permanent_erasure().await.map_err(retryable)?;
+                    let request = self
+                        .client
+                        .post(url)
+                        .header(CONTENT_TYPE, "text/plain")
+                        .header(CONTENT_LENGTH, size)
+                        .header("x-goog-hash", format!("crc32c={crc32c}"))
+                        .body(payload);
+                    Ok((request, ()))
+                }
+            })
+            .await?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::PRECONDITION_FAILED => return Ok(()),
+            status => return Err(retryable(status_error(status))),
+        }
+        let reply: UploadReply = parse(response).await?;
+        if reply.name != name || reply.size != size || reply.crc32c != crc32c {
+            return Err(unavailable(
+                "the store_id upload reply does not match the marker bytes",
+            ));
+        }
+        self.check_permanent_erasure().await.map_err(retryable)?;
+        Ok(())
+    }
+
+    async fn read_store_id_inner(&self) -> Result<Option<StoreId>, BlobError> {
+        match self.read_marker().await? {
+            Marker::Absent => Ok(None),
+            Marker::Present(id) => Ok(Some(id)),
+            Marker::Empty { .. } => Err(BlobError::Corrupt("store_id is empty".to_owned())),
+        }
+    }
+
+    async fn write_store_id_inner(&self, id: StoreId) -> Result<(), BlobError> {
+        self.install_marker(id).await?;
+        match self.read_marker().await? {
+            Marker::Present(found) if found == id => Ok(()),
+            Marker::Present(_) => Err(BlobError::Corrupt(
+                "blob store belongs to another store".to_owned(),
+            )),
+            _ => Err(unavailable("blob storage store_id could not be confirmed")),
+        }
+    }
+
+    async fn publish_new_inner(&self, staged: Staged) -> Result<PublishOutcome, BlobError> {
+        let (size, sha256, staged) = staged.into_backend::<GcsStaged>()?;
+        let GcsStaged {
+            endpoint,
+            bucket,
+            workspace,
+            file,
+        } = *staged;
+        // The staged bytes belong to one endpoint, bucket and workspace.
+        if endpoint != self.config.endpoint
+            || bucket != self.config.bucket
+            || workspace != self.config.workspace
+        {
+            return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
+        }
+        let blob = BlobRef {
+            key: BlobKey::from_sha256_hex(&sha256)?,
+            size,
+            sha256,
+        };
+        let name = self.object_name(&blob.key);
+        let mut url = self.url(&["upload", "storage", "v1", "b", &self.config.bucket, "o"]);
+        url.query_pairs_mut()
+            .append_pair("uploadType", "media")
+            .append_pair("name", &name)
+            .append_pair("ifGenerationMatch", "0")
+            .append_pair("fields", "name,generation,size,crc32c");
+        let (response, (yielded, crc32c)) = self
+            .send_with(|| {
+                let (file, blob, url) = (Arc::clone(&file), &blob, url.clone());
+                async move {
+                    let crc32c = verify_stage(Arc::clone(&file), blob).await?;
+                    self.check_permanent_erasure().await.map_err(retryable)?;
+                    let yielded = Arc::new(AtomicU64::new(0));
+                    let chunks = staged_chunks(file, size).inspect_ok({
+                        let yielded = Arc::clone(&yielded);
+                        move |chunk| {
+                            yielded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
+                    });
+                    let request = self
+                        .client
+                        .post(url)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_LENGTH, size)
+                        .header("x-goog-hash", format!("crc32c={crc32c}"))
+                        .body(reqwest::Body::wrap_stream(chunks));
+                    Ok((request, (yielded, crc32c)))
+                }
+            })
+            .await?;
+        // An upload has no bucket-settings precondition, so each path checks
+        // the settings again after the request. A failure leaves the object
+        // for the store's reconciliation: another caller may already use it.
+        match response.status() {
+            StatusCode::OK => {}
+            // The object exists: reuse it only if its bytes match.
+            StatusCode::PRECONDITION_FAILED => {
+                let generation = self.verify_existing(&blob).await?;
+                self.check_permanent_erasure().await.map_err(retryable)?;
+                return Ok(PublishOutcome::Existed { blob, generation });
+            }
+            status => return Err(retryable(status_error(status))),
+        }
+        if yielded.load(Ordering::Relaxed) != size {
+            return Err(unavailable(
+                "the upload stream did not yield the staged size",
+            ));
+        }
+        let reply: UploadReply = parse(response).await?;
+        if reply.name != name || reply.size != size || reply.crc32c != crc32c {
+            return Err(unavailable(
+                "the upload reply does not match the staged bytes",
+            ));
+        }
+        self.check_permanent_erasure().await.map_err(retryable)?;
+        Ok(PublishOutcome::Created {
+            blob,
+            generation: reply.generation,
+        })
+    }
+
+    async fn stat_generation_inner(
+        &self,
+        key: &BlobKey,
+    ) -> Result<(BlobStat, Generation), BlobError> {
+        let mut url = self.object_url(key);
+        url.query_pairs_mut()
+            .append_pair("fields", "name,generation,size,updated");
+        let response = self.send(Method::GET, url).await?;
+        match response.status() {
+            StatusCode::OK => {}
+            StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
+            status => return Err(retryable(status_error(status))),
+        }
+        let reply: ObjectMeta = parse(response).await?;
+        if reply.name != self.object_name(key) {
+            return Err(unavailable("blob storage sent invalid object metadata"));
+        }
+        let stat = BlobStat {
+            size: reply.size,
+            modified: Some(reply.updated),
+        };
+        Ok((stat, reply.generation))
+    }
+
+    async fn delete_many_inner(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        // A key listed twice is erased once: a second pass would delete a
+        // replacement made after the first.
+        let mut seen = HashSet::new();
+        let mut removed = 0_u64;
+        for key in keys.iter().filter(|key| seen.insert(*key)) {
+            if self.erase(key).await? == DeleteOutcome::Deleted {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    async fn list_page_inner(
+        &self,
+        after: Option<&BlobKey>,
+        limit: u32,
+    ) -> Result<BlobPage, BlobError> {
+        let workspace_prefix = format!("{}/", self.config.workspace);
+        let prefix = format!("{workspace_prefix}sha256/");
+        let start = after.map(|key| self.object_name(key));
+        let mut keys: Vec<BlobKey> = Vec::new();
+        let mut unexpected = 0_u64;
+        let (mut pages, mut page_token) = (Pages::default(), None::<String>);
+        let max_results = limit.saturating_add(1).to_string();
+        let mut query = vec![
+            ("prefix", prefix.as_str()),
+            ("maxResults", max_results.as_str()),
+            ("fields", "nextPageToken,items(name,updated)"),
+        ];
+        if let Some(start) = &start {
+            query.push(("startOffset", start.as_str()));
+        }
+        // The service may return a short page before the end; follow its token.
+        while keys.len() < limit as usize {
+            let (items, next) = self
+                .list_page::<ListedObject>(&query, page_token.as_deref())
+                .await?;
+            // `startOffset` is inclusive; unexpected names are counted and skipped.
+            for item in &items {
+                match item
+                    .name
+                    .strip_prefix(&workspace_prefix)
+                    .and_then(|rest| rest.parse::<BlobKey>().ok())
+                {
+                    Some(key) if after.is_none_or(|after| &key > after) => keys.push(key),
+                    Some(_) => {}
+                    None => unexpected = unexpected.saturating_add(1),
+                }
+            }
+            page_token = pages.follow(next)?;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        keys.truncate(limit as usize);
+        Ok(BlobPage {
+            keys,
+            skipped: false,
+            unexpected,
+        })
     }
 
     /// Reads the bucket settings and refuses a bucket that keeps or holds
@@ -944,11 +1259,38 @@ impl GcsBlobStore {
         }
     }
 
+    async fn delete_if_generation_inner(
+        &self,
+        key: &BlobKey,
+        generation: Generation,
+    ) -> Result<DeleteOutcome, BlobError> {
+        // No delete goes out for a generation that no object can have.
+        if generation.get() == 0 {
+            return Err(BlobError::Internal(
+                "blob generation 0 is invalid".to_owned(),
+            ));
+        }
+        let mut url = self.object_url(key);
+        url.query_pairs_mut()
+            .append_pair("ifGenerationMatch", &generation.to_string());
+        let response = self.send(Method::DELETE, url).await?;
+        let outcome = match response.status() {
+            StatusCode::NO_CONTENT => DeleteOutcome::Deleted,
+            StatusCode::NOT_FOUND => DeleteOutcome::Gone,
+            // A newer generation is live; the requested one must still be gone.
+            StatusCode::PRECONDITION_FAILED => DeleteOutcome::GenerationChanged,
+            // A hold, a retention lock or an auth failure keeps the record.
+            status => return Err(retryable(status_error(status))),
+        };
+        self.check_erased(key, Some(generation)).await?;
+        Ok(outcome)
+    }
+
     /// Deletes the live generation of `key` with a fence, then proves
     /// erasure; a missing key is proven erased too.
     async fn erase(&self, key: &BlobKey) -> Result<DeleteOutcome, BlobError> {
-        match self.stat_generation(key).await {
-            Ok((_, generation)) => match self.delete_if_generation(key, generation).await? {
+        match self.stat_generation_inner(key).await {
+            Ok((_, generation)) => match self.delete_if_generation_inner(key, generation).await? {
                 DeleteOutcome::GenerationChanged => {
                     Err(unavailable("blob generation changed during delete"))
                 }
@@ -980,7 +1322,7 @@ impl GcsBlobStore {
             _ => None,
         }
         .ok_or_else(|| unavailable("blob storage did not report one generation"))?;
-        let (stat, current) = self.stat_generation(key).await?;
+        let (stat, current) = self.stat_generation_inner(key).await?;
         if current != generation
             || response.headers().contains_key(CONTENT_RANGE)
             || response
@@ -1023,25 +1365,75 @@ impl fmt::Debug for GcsBlobStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("GcsBlobStore")
-            .field("bucket", &self.config.bucket)
-            .field("workspace", &self.config.workspace)
+            .field("bucket", &self.core.config.bucket)
+            .field("workspace", &self.core.config.workspace)
             .finish_non_exhaustive()
     }
 }
 
 #[async_trait]
+impl PinnedBlobRoot for GcsPinnedRoot {
+    async fn confirm_marker(&self, _expected: StoreId) -> Result<Marker, BlobError> {
+        self.core.read_marker().await
+    }
+
+    async fn install_marker(&self, id: StoreId) -> Result<(), BlobError> {
+        self.core.install_marker(id).await
+    }
+
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
+        self.core.read_store_id_inner().await
+    }
+
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
+        self.core.write_store_id_inner(id).await
+    }
+
+    async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
+        self.core.erase(key).await.map(|_| ())
+    }
+
+    async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
+        self.core.delete_many_inner(keys).await
+    }
+
+    async fn list_page(&self, after: Option<&BlobKey>, limit: u32) -> Result<BlobPage, BlobError> {
+        self.core.list_page_inner(after, limit).await
+    }
+
+    async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
+        self.core
+            .stat_generation_inner(key)
+            .await
+            .map(|(stat, _)| stat)
+    }
+
+    async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
+        match self.core.publish_new_inner(staged).await? {
+            PublishOutcome::Created { blob, .. } | PublishOutcome::Existed { blob, .. } => Ok(blob),
+        }
+    }
+}
+
+#[async_trait]
 impl BlobStore for GcsBlobStore {
+    async fn pin_root(&self) -> Result<Arc<dyn PinnedBlobRoot>, BlobError> {
+        Ok(Arc::new(GcsPinnedRoot {
+            core: Arc::clone(&self.core),
+        }))
+    }
+
     async fn stage(
         &self,
         body: &mut (dyn AsyncRead + Send + Unpin),
         max_bytes: u64,
     ) -> Result<Staged, BlobError> {
-        let directory = self.config.staging_dir.clone();
+        let directory = self.core.config.staging_dir.clone();
         #[cfg(feature = "conformance")]
-        let unlink = self.config.unlink;
+        let unlink = self.core.config.unlink;
         #[cfg(not(feature = "conformance"))]
         let unlink = None;
-        let cleanup = Arc::clone(&self.config.cleanup);
+        let cleanup = Arc::clone(&self.core.config.cleanup);
         let file = tokio::task::spawn_blocking(move || {
             sweep_staging(&cleanup);
             let directory = directory.unwrap_or_else(tempfile::env::temp_dir);
@@ -1086,100 +1478,22 @@ impl BlobStore for GcsBlobStore {
             .map_err(|_| unavailable("blob staging write failed"))?;
         let sha256 = lower_hex(&hasher.finalize());
         let staged = GcsStaged {
-            endpoint: self.config.endpoint.clone(),
-            bucket: self.config.bucket.clone(),
-            workspace: self.config.workspace.clone(),
+            endpoint: self.core.config.endpoint.clone(),
+            bucket: self.core.config.bucket.clone(),
+            workspace: self.core.config.workspace.clone(),
             file: Arc::new(file.into_std().await),
         };
         Ok(Staged::new(size, sha256, head, staged))
     }
 
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
-        match self.publish_new(staged).await? {
+        match self.core.publish_new_inner(staged).await? {
             PublishOutcome::Created { blob, .. } | PublishOutcome::Existed { blob, .. } => Ok(blob),
         }
     }
 
     async fn publish_new(&self, staged: Staged) -> Result<PublishOutcome, BlobError> {
-        let (size, sha256, staged) = staged.into_backend::<GcsStaged>()?;
-        let GcsStaged {
-            endpoint,
-            bucket,
-            workspace,
-            file,
-        } = *staged;
-        // The staged bytes belong to one endpoint, bucket and workspace.
-        if endpoint != self.config.endpoint
-            || bucket != self.config.bucket
-            || workspace != self.config.workspace
-        {
-            return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
-        }
-        let blob = BlobRef {
-            key: BlobKey::from_sha256_hex(&sha256)?,
-            size,
-            sha256,
-        };
-        let name = self.object_name(&blob.key);
-        let mut url = self.url(&["upload", "storage", "v1", "b", &self.config.bucket, "o"]);
-        url.query_pairs_mut()
-            .append_pair("uploadType", "media")
-            .append_pair("name", &name)
-            .append_pair("ifGenerationMatch", "0")
-            .append_pair("fields", "name,generation,size,crc32c");
-        let (response, (yielded, crc32c)) = self
-            .send_with(|| {
-                let (file, blob, url) = (Arc::clone(&file), &blob, url.clone());
-                async move {
-                    let crc32c = verify_stage(Arc::clone(&file), blob).await?;
-                    self.check_permanent_erasure().await.map_err(retryable)?;
-                    let yielded = Arc::new(AtomicU64::new(0));
-                    let chunks = staged_chunks(file, size).inspect_ok({
-                        let yielded = Arc::clone(&yielded);
-                        move |chunk| {
-                            yielded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
-                        }
-                    });
-                    let request = self
-                        .client
-                        .post(url)
-                        .header(CONTENT_TYPE, "application/octet-stream")
-                        .header(CONTENT_LENGTH, size)
-                        .header("x-goog-hash", format!("crc32c={crc32c}"))
-                        .body(reqwest::Body::wrap_stream(chunks));
-                    Ok((request, (yielded, crc32c)))
-                }
-            })
-            .await?;
-        // An upload has no bucket-settings precondition, so each path checks
-        // the settings again after the request. A failure leaves the object
-        // for the store's reconciliation: another caller may already use it.
-        match response.status() {
-            StatusCode::OK => {}
-            // The object exists: reuse it only if its bytes match.
-            StatusCode::PRECONDITION_FAILED => {
-                let generation = self.verify_existing(&blob).await?;
-                self.check_permanent_erasure().await.map_err(retryable)?;
-                return Ok(PublishOutcome::Existed { blob, generation });
-            }
-            status => return Err(retryable(status_error(status))),
-        }
-        if yielded.load(Ordering::Relaxed) != size {
-            return Err(unavailable(
-                "the upload stream did not yield the staged size",
-            ));
-        }
-        let reply: UploadReply = parse(response).await?;
-        if reply.name != name || reply.size != size || reply.crc32c != crc32c {
-            return Err(unavailable(
-                "the upload reply does not match the staged bytes",
-            ));
-        }
-        self.check_permanent_erasure().await.map_err(retryable)?;
-        Ok(PublishOutcome::Created {
-            blob,
-            generation: reply.generation,
-        })
+        self.core.publish_new_inner(staged).await
     }
 
     async fn discard(&self, staged: Staged) {
@@ -1187,7 +1501,7 @@ impl BlobStore for GcsBlobStore {
     }
 
     async fn get(&self, key: &BlobKey) -> Result<BlobObject, BlobError> {
-        let (response, size, _) = self.media(key).await?;
+        let (response, size, _) = self.core.media(key).await?;
         // A body shorter or longer than `size` ends the read with an error.
         let chunks = stream::unfold(
             (Some(response), 0_u64),
@@ -1220,32 +1534,18 @@ impl BlobStore for GcsBlobStore {
     }
 
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError> {
-        self.stat_generation(key).await.map(|(stat, _)| stat)
+        self.core
+            .stat_generation_inner(key)
+            .await
+            .map(|(stat, _)| stat)
     }
 
     async fn stat_generation(&self, key: &BlobKey) -> Result<(BlobStat, Generation), BlobError> {
-        let mut url = self.object_url(key);
-        url.query_pairs_mut()
-            .append_pair("fields", "name,generation,size,updated");
-        let response = self.send(Method::GET, url).await?;
-        match response.status() {
-            StatusCode::OK => {}
-            StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
-            status => return Err(retryable(status_error(status))),
-        }
-        let reply: ObjectMeta = parse(response).await?;
-        if reply.name != self.object_name(key) {
-            return Err(unavailable("blob storage sent invalid object metadata"));
-        }
-        let stat = BlobStat {
-            size: reply.size,
-            modified: Some(reply.updated),
-        };
-        Ok((stat, reply.generation))
+        self.core.stat_generation_inner(key).await
     }
 
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError> {
-        self.erase(key).await.map(|_| ())
+        self.core.erase(key).await.map(|_| ())
     }
 
     async fn delete_if_generation(
@@ -1253,80 +1553,26 @@ impl BlobStore for GcsBlobStore {
         key: &BlobKey,
         generation: Generation,
     ) -> Result<DeleteOutcome, BlobError> {
-        // No delete goes out for a generation that no object can have.
-        if generation.get() == 0 {
-            return Err(BlobError::Internal(
-                "blob generation 0 is invalid".to_owned(),
-            ));
-        }
-        let mut url = self.object_url(key);
-        url.query_pairs_mut()
-            .append_pair("ifGenerationMatch", &generation.to_string());
-        let response = self.send(Method::DELETE, url).await?;
-        let outcome = match response.status() {
-            StatusCode::NO_CONTENT => DeleteOutcome::Deleted,
-            StatusCode::NOT_FOUND => DeleteOutcome::Gone,
-            // A newer generation is live; the requested one must still be gone.
-            StatusCode::PRECONDITION_FAILED => DeleteOutcome::GenerationChanged,
-            // A hold, a retention lock or an auth failure keeps the record.
-            status => return Err(retryable(status_error(status))),
-        };
-        self.check_erased(key, Some(generation)).await?;
-        Ok(outcome)
+        self.core.delete_if_generation_inner(key, generation).await
     }
 
     async fn delete_many(&self, keys: &[BlobKey]) -> Result<u64, BlobError> {
-        // A key listed twice is erased once: a second pass would delete a
-        // replacement made after the first.
-        let mut seen = HashSet::new();
-        let mut removed = 0_u64;
-        for key in keys.iter().filter(|key| seen.insert(*key)) {
-            if self.erase(key).await? == DeleteOutcome::Deleted {
-                removed += 1;
-            }
-        }
-        Ok(removed)
+        self.core.delete_many_inner(keys).await
     }
 
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
-        let workspace_prefix = format!("{}/", self.config.workspace);
-        let prefix = format!("{workspace_prefix}sha256/");
-        let start = after.map(|key| self.object_name(key));
-        let mut keys: Vec<BlobKey> = Vec::new();
-        let (mut pages, mut page_token) = (Pages::default(), None::<String>);
-        let max_results = limit.saturating_add(1).to_string();
-        let mut query = vec![
-            ("prefix", prefix.as_str()),
-            ("maxResults", max_results.as_str()),
-            ("fields", "nextPageToken,items(name,updated)"),
-        ];
-        if let Some(start) = &start {
-            query.push(("startOffset", start.as_str()));
-        }
-        // The service may return a short page before the end; follow its token.
-        while keys.len() < limit as usize {
-            let (items, next) = self
-                .list_page::<ListedObject>(&query, page_token.as_deref())
-                .await?;
-            // `startOffset` is inclusive; unexpected names are skipped.
-            keys.extend(
-                items
-                    .iter()
-                    .filter_map(|item| {
-                        item.name
-                            .strip_prefix(&workspace_prefix)?
-                            .parse::<BlobKey>()
-                            .ok()
-                    })
-                    .filter(|key| after.is_none_or(|after| key > after)),
-            );
-            page_token = pages.follow(next)?;
-            if page_token.is_none() {
-                break;
-            }
-        }
-        keys.truncate(limit as usize);
-        Ok(keys)
+        self.core
+            .list_page_inner(after, limit)
+            .await
+            .map(|page| page.keys)
+    }
+
+    async fn read_store_id(&self) -> Result<Option<StoreId>, BlobError> {
+        self.core.read_store_id_inner().await
+    }
+
+    async fn write_store_id(&self, id: StoreId) -> Result<(), BlobError> {
+        self.core.write_store_id_inner(id).await
     }
 
     async fn presign_get(&self, _key: &BlobKey, _ttl: Duration) -> Result<Option<Url>, BlobError> {
@@ -1397,11 +1643,14 @@ fn validate_endpoint(endpoint: &Url) -> Result<(), BlobError> {
         || !endpoint.username().is_empty()
         || endpoint.password().is_some()
     {
-        return Err(BlobError::Internal(
-            "blob storage endpoint must be an HTTPS service root".to_owned(),
-        ));
+        return Err(invalid_endpoint());
     }
     Ok(())
+}
+
+/// The refusal of an endpoint. Its text never holds the endpoint.
+fn invalid_endpoint() -> BlobError {
+    BlobError::Internal("blob storage endpoint must be an HTTPS service root".to_owned())
 }
 
 /// Reads an optional field that may be omitted but is never `null`.
@@ -1912,12 +2161,14 @@ mod tests {
         use tokio::io::AsyncWriteExt;
 
         let store = super::GcsBlobStore {
-            client: reqwest::Client::new(),
-            config: super::GcsConfig::without_auth(
-                "https://example.invalid/".parse().expect("endpoint"),
-                "fixture-bucket",
-                "workspace".parse().expect("workspace"),
-            ),
+            core: std::sync::Arc::new(super::GcsCore {
+                client: reqwest::Client::new(),
+                config: super::GcsConfig::without_auth(
+                    "https://example.invalid/".parse().expect("endpoint"),
+                    "fixture-bucket",
+                    "workspace".parse().expect("workspace"),
+                ),
+            }),
         };
         let (mut writer, mut reader) = tokio::io::duplex(16);
         STAGING_INODE.scope(Cell::new(None), async {
