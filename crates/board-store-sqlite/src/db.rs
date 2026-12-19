@@ -69,8 +69,11 @@ pub(crate) const FAVORITES_SCHEMA_VERSION: u32 = 47;
 
 const EVENTS_ACTOR_SCHEMA_VERSION: u32 = 48;
 
+/// Migration 0049 adds `event_scope_boards`, the boards of each event.
+pub(crate) const EVENT_SCOPE_BOARDS_SCHEMA_VERSION: u32 = 49;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = EVENTS_ACTOR_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = EVENT_SCOPE_BOARDS_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1057,6 +1060,13 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.execute_batch(include_str!("../migrations/0048_events_actor.sql"))
             .map_err(error)?;
         conn.pragma_update(None, "user_version", EVENTS_ACTOR_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < EVENT_SCOPE_BOARDS_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0049_event_scope_boards.sql"))
+            .map_err(error)?;
+        crate::event_scope::backfill(conn)?;
+        conn.pragma_update(None, "user_version", EVENT_SCOPE_BOARDS_SCHEMA_VERSION)
             .map_err(error)?;
     }
     Ok(())
@@ -2216,6 +2226,7 @@ impl Mutation<'_> {
             client_session: client_session.map(str::to_owned),
             redacted: false,
         };
+        crate::event_scope::record(self.conn, integer(event.seq.0)?, event.board_scope())?;
         let mentions_changed = match &event.body {
             EventBody::ItemCreated {
                 changes: Some(changes),

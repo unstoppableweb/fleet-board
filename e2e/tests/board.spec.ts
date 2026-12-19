@@ -63,7 +63,9 @@ test("tabs share event streams and receive board and inbox updates", async ({ pa
     await ready(tab);
   }
 
-  for (const tab of tabs) {
+  const fullPage = (index: number) => index >= 3 && index % 2 !== 0;
+  for (const [index, tab] of tabs.entries()) {
+    if (fullPage(index)) continue;
     await inbox(tab).click();
     await expect(tab.getByTestId("inbox-panel")).toBeVisible();
   }
@@ -75,7 +77,7 @@ test("tabs share event streams and receive board and inbox updates", async ({ pa
     await expect(card(tab, reference)).toHaveText(/After update/);
     if (index >= 3 && index % 2 !== 0) await expect(tab.getByTestId("item-title")).toHaveText("After update");
     await expect(inbox(tab)).toHaveAttribute("data-unread", String(unread + 1));
-    await expect(tab.getByTestId("inbox-panel").getByText("Shared streams", { exact: true })).toBeVisible();
+    if (!fullPage(index)) await expect(tab.getByTestId("inbox-panel").getByText("Shared streams", { exact: true })).toBeVisible();
   }));
 
   const isBoardStream = (url: URL) => url.pathname === "/api/v1/events";
@@ -92,15 +94,24 @@ test("tabs share event streams and receive board and inbox updates", async ({ pa
   // No short read and no snapshot reload on this tab: only the observed stream can show the update.
   await replacement.route("**/api/v1/rpc", (route) => route.abort());
   await rpc(state, "send_message", { recipients: [reader.agent.name], subject: "After slot reuse", body: "Another inbox event." }, sender);
-  await Promise.all(tabs.filter((tab) => tab !== page).map((tab) =>
-    expect(tab.getByTestId("inbox-panel").getByText("After slot reuse", { exact: true })).toBeVisible(),
-  ));
+  await Promise.all(tabs.map(async (tab, index) => {
+    if (tab === page) return;
+    await expect(inbox(tab)).toHaveAttribute("data-unread", String(unread + 2));
+    if (!fullPage(index)) await expect(tab.getByTestId("inbox-panel").getByText("After slot reuse", { exact: true })).toBeVisible();
+  }));
   await replacement.unroute("**/api/v1/rpc");
   await rpc(state, "update_item", { item: reference, title: "After slot reuse" });
   await Promise.all(tabs.map(async (tab, index) => {
     if (tab === page) return;
     await expect(card(tab, reference)).toHaveText(/After slot reuse/);
-    if (index >= 3 && index % 2 !== 0) await expect(tab.getByTestId("item-title")).toHaveText("After slot reuse");
+    if (fullPage(index)) {
+      await expect(tab.getByTestId("item-title")).toHaveText("After slot reuse");
+      await tab.getByTestId("item-close").click();
+      await inbox(tab).click();
+      for (const subject of ["Shared streams", "After slot reuse"]) {
+        await expect(tab.getByTestId("inbox-panel").getByText(subject, { exact: true })).toBeVisible();
+      }
+    }
   }));
 });
 
@@ -628,7 +639,7 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   const unified = page.locator('[data-testid="unified"]');
   await expect(unified).toBeVisible();
   await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
-  const findPr = page.locator("header.topbar").getByTestId("find-pr-toggle");
+  const findPr = page.getByTestId("left-nav").getByTestId("find-pr-toggle");
   await findPr.click();
   await expect(page.getByTestId("find-pr-input")).toBeVisible();
   await page.keyboard.press("Escape");
@@ -855,6 +866,7 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
 
   // Every visible top-bar child: inside the viewport, and no two overlapping.
   const fits = async (where: string, width: number): Promise<void> => {
+    await expect(width >= 900 ? page.getByTestId("left-nav") : page.getByTestId("nav-open")).toBeVisible();
     const report = await page.evaluate(() => {
       const bar = document.querySelector("header.topbar");
       const boxes = [...(bar?.children ?? [])]
@@ -893,16 +905,17 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
     expect(box!.x, `${what} at ${width} px: left edge`).toBeGreaterThanOrEqual(0);
     expect(box!.x + box!.width, `${what} at ${width} px: right edge`).toBeLessThanOrEqual(width);
   };
-  for (const width of [1280, 1100, 1024, 768, 390, 360]) {
+  for (const width of [1340, 1280, 1100, 1024, 900, 899, 768, 390, 360]) {
     await page.setViewportSize({ width, height: 800 });
     await openBoard(page, state, slug, viewer);
     await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAttribute("data-count", "8");
     await fits("board view", width);
-    // Below 768 px the identity is its initials: a 24 px circle, never squeezed.
-    if (width < 768) {
-      const badge = await page.locator(".signed-in-initials").boundingBox();
-      expect(badge!.width, `initials at ${width} px`).toBeGreaterThanOrEqual(23.5);
-    }
+    if (width < 900) await page.getByTestId("nav-open").click();
+    const rail = page.getByTestId("left-nav");
+    for (const id of ["settings-toggle", "board-settings-open", "find-pr-toggle"]) await expect(rail.getByTestId(id)).toBeVisible();
+    expect(await rail.evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(0);
+    const badge = await rail.locator(".signed-in-initials").boundingBox();
+    expect(badge!.width, `initials at ${width} px`).toBeGreaterThanOrEqual(23.5);
     // The compact markers keep a visible hint (their title).
     for (const id of ["waiting-toggle", "inbox-toggle", "find-pr-toggle"]) await expect(page.getByTestId(id)).toHaveAttribute("title", /\S/);
     // Find PR and Waiting on you open inside the viewport.
@@ -911,23 +924,29 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
     await page.locator('[data-testid="waiting-toggle"]').click();
     await expect(page.locator('[data-testid="waiting-panel"]')).toHaveCount(0);
     const findPr = page.locator('[data-testid="find-pr-toggle"]');
-    if (await findPr.isVisible()) {
-      await findPr.click();
-      await inside("Find PR", page.locator('[data-testid="find-pr"]'), width);
-      await findPr.click();
-      await expect(page.locator('[data-testid="find-pr"]')).toHaveCount(0);
-    }
+    await findPr.click();
+    await inside("Find PR", page.locator('[data-testid="find-pr"]'), width);
+    await findPr.click();
+    await expect(page.getByTestId("find-pr")).toHaveCount(0);
+    // Compact markers keep their names (D5).
+    await expect(page.locator('[data-testid="waiting-link"]')).toHaveAccessibleName("Waiting on me, 8");
+    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Quick view: Waiting on me, 8");
+    await expect(page.locator('[data-testid="inbox-toggle"]')).toHaveAccessibleName(/^Inbox, \d+ unread$/);
+    await expect(page.locator('[data-testid="connection"]')).toContainText("Live");
+    await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${viewer.agent.name}`));
+
+    if (width < 900) await page.getByRole("button", { name: "Close navigation" }).click();
     // The board's actions: inline when there is room, else behind ⋯ (a Menu, keyboard first).
-    if (width >= 1100) {
+    if (width >= 572) {
       await expect(more).toBeHidden();
-      for (const id of ["instructions-toggle", "activity-toggle", "members-toggle", "board-settings-open", "settings-toggle"]) await expect(page.getByTestId(id)).toBeVisible();
+      for (const id of ["instructions-toggle", "activity-toggle", "members-toggle"]) await expect(page.getByTestId(id)).toBeVisible();
     } else {
-      for (const id of ["instructions-toggle", "members-toggle", "board-settings-open", "settings-toggle"]) await expect(page.getByTestId(id)).toBeHidden();
+      for (const id of ["instructions-toggle", "members-toggle"]) await expect(page.getByTestId(id)).toBeHidden();
       await more.focus();
       await page.keyboard.press("Enter");
       await expect(menu).toBeVisible();
       await expect(menu.getByTestId("more-instructions")).toBeFocused();
-      for (const id of ["more-activity", "more-members", "more-board-settings", "more-drop-message"]) await expect(menu.getByTestId(id)).toBeVisible();
+      for (const id of ["more-activity", "more-members"]) await expect(menu.getByTestId(id)).toBeVisible();
       await page.keyboard.press("Escape");
       await expect(menu).toHaveCount(0);
       await expect(more).toBeFocused();
@@ -937,13 +956,6 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
       await expect(page.locator('[data-testid="members-panel"]')).toBeVisible();
       await fits("board view with the members panel", width);
     }
-    // Compact markers keep their names (D5).
-    await expect(page.locator('[data-testid="waiting-link"]')).toHaveAccessibleName("Waiting on you, 8");
-    await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveAccessibleName("Quick view: Waiting on you, 8");
-    await expect(page.locator('[data-testid="inbox-toggle"]')).toHaveAccessibleName(/^Inbox, \d+ unread$/);
-    await expect(page.locator('[data-testid="connection"]')).toContainText("Live");
-    await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${viewer.agent.name}`));
-
     await page.goto(`${state.httpUrl}/#/unified`);
     await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
     await fits("unified view", width);
@@ -963,6 +975,7 @@ test("the top bar fits from 1280 down to 360 px: no page scroll, no overlap, eve
   // A short screen (a phone in landscape): the dropdown stays on screen and scrolls inside.
   await page.setViewportSize({ width: 740, height: 360 });
   await openBoard(page, state, slug, viewer);
+  await page.getByTestId("nav-open").click();
   await page.locator('[data-testid="waiting-toggle"]').click();
   const panel = page.locator('[data-testid="waiting-panel"]');
   // Opening reads the list again: wait for it to settle.
@@ -1014,7 +1027,7 @@ test("lazy panels load their code and stylesheet on demand, styled, with Retry o
   await page.locator('[data-testid="inbox-toggle"]').click();
   await expect(page.getByTestId("inbox-panel")).toHaveCount(0);
 
-  // Find PR: the toggle is in the entry; Esc closes the menu while its chunk
+  // Find PR: Esc closes the menu while its chunk
   // loads; the menu then loads on open and keeps its text while closed.
   await page.locator('[data-testid="find-pr-toggle"]').click();
   await expect(page.getByTestId("find-pr").getByTestId("lazy-loading")).toBeVisible();

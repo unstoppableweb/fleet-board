@@ -2674,8 +2674,8 @@ async fn events(
     if hosted && selectors.contains(&EventSelector::Malformed("board")) {
         return api_error(ApiError::malformed_request(Some("board")));
     }
-    let mut hosted_stream = match state.hosted_sse(&authentication) {
-        Ok(stream) => stream,
+    let hosted_slot = match state.hosted_sse(&authentication) {
+        Ok(slot) => slot,
         Err(error) => return api_error(error),
     };
     let presence_opt_in = !hosted
@@ -2752,9 +2752,7 @@ async fn events(
         Ok(filter) => filter,
         Err(error) => return api_error(error),
     };
-    if let Some(stream) = &mut hosted_stream {
-        stream.selected.clone_from(&filter.boards);
-    }
+    let hosted_stream = hosted_slot.map(|slot| slot.for_boards(filter.boards.clone()));
     let subscription = state.board.hub().subscribe_tagged(filter, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -2881,24 +2879,31 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let mut hosted_stream = match state.hosted_sse(&auth) {
-        Ok(stream) => stream,
+    let hosted_slot = match state.hosted_sse(&auth) {
+        Ok(slot) => slot,
         Err(error) => return api_error(error),
     };
-    // The watch comes before every scoping read of the stream.
-    if let Some(stream) = &mut hosted_stream {
-        let by = release_deadline();
-        let actor = auth.actor();
-        let watch = watch_hosted(&state.board, &actor, false, None);
-        stream.visibility = match tokio::time::timeout_at(by, watch).await {
-            Ok(Ok(watch)) if tokio::time::Instant::now() < by => watch,
-            Ok(Err(error)) => return api_error(stream_start_error(error)),
-            _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
-        };
-    }
-    let visibility = hosted_stream
-        .as_ref()
-        .and_then(|stream| stream.visibility.clone());
+    // The watch comes before every scoping read of the stream. A hosted
+    // inbox stream without a watch does not start.
+    let (hosted_stream, visibility) = match hosted_slot {
+        Some(slot) => {
+            let by = release_deadline();
+            let actor = auth.actor();
+            let watch = watch_hosted(&state.board, &actor, false, None);
+            match tokio::time::timeout_at(by, watch).await {
+                Ok(Ok(Some(watch))) if tokio::time::Instant::now() < by => {
+                    (Some(slot.for_inbox(Arc::clone(&watch))), Some(watch))
+                }
+                Ok(Err(error)) => return api_error(stream_start_error(error)),
+                Ok(Ok(None)) => {
+                    let error = ApiError::unavailable("the stream could not start", true);
+                    return api_error(error);
+                }
+                _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
+            }
+        }
+        None => (None, None),
+    };
     let subscription = state.board.inbox_stream_tagged(auth.agent.id, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -3091,12 +3096,44 @@ struct HostedEvent {
     reconcile: Option<BoardId>,
 }
 
+/// A hosted stream's permit, before its kind is known.
+struct HostedSlot {
+    auth: Authenticated,
+    permit: HostedStreamPermit,
+}
+
+/// What the egress check of a hosted stream reads. Each stream kind has
+/// one variant, and no variant falls back to another kind's check.
+enum HostedScope {
+    /// A board stream: the boards it selected, and each event's boards.
+    Boards(Vec<BoardId>),
+    /// An inbox stream: the agent's grants and item moves, watched for
+    /// the whole stream.
+    Inbox(Arc<board_store::ReadWatch>),
+}
+
 struct HostedSse {
     auth: Authenticated,
-    selected: Vec<BoardId>,
-    /// The agent's grants and item moves, watched for the whole stream.
-    visibility: Option<Arc<board_store::ReadWatch>>,
+    scope: HostedScope,
     _permit: HostedStreamPermit,
+}
+
+impl HostedSlot {
+    fn for_boards(self, selected: Vec<BoardId>) -> HostedSse {
+        self.with_scope(HostedScope::Boards(selected))
+    }
+
+    fn for_inbox(self, watch: Arc<board_store::ReadWatch>) -> HostedSse {
+        self.with_scope(HostedScope::Inbox(watch))
+    }
+
+    fn with_scope(self, scope: HostedScope) -> HostedSse {
+        HostedSse {
+            auth: self.auth,
+            scope,
+            _permit: self.permit,
+        }
+    }
 }
 
 const MAX_HOSTED_SSE_STREAMS_PER_AGENT: usize = 16;
@@ -3120,7 +3157,7 @@ impl Drop for HostedStreamPermit {
 }
 
 impl HttpState {
-    fn hosted_sse(&self, auth: &Authenticated) -> Result<Option<HostedSse>, ApiError> {
+    fn hosted_sse(&self, auth: &Authenticated) -> Result<Option<HostedSlot>, ApiError> {
         let Some(agent) = self.board.hosted_read_member(&auth.actor()) else {
             return Ok(None);
         };
@@ -3133,11 +3170,9 @@ impl HttpState {
             return Err(ApiError::rate_limited("too many hosted event streams"));
         }
         *count += 1;
-        Ok(Some(HostedSse {
+        Ok(Some(HostedSlot {
             auth: auth.clone(),
-            selected: Vec::new(),
-            visibility: None,
-            _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
+            permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
         }))
     }
 }
@@ -3148,20 +3183,22 @@ async fn hosted_egress(
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
-    if hosted.visibility.is_some() {
-        hosted_inbox_egress(store, hosted, chunk, gate).await
-    } else {
-        hosted_board_egress(store, hosted, chunk, gate).await
+    match &hosted.scope {
+        HostedScope::Inbox(watch) => hosted_inbox_egress(store, hosted, watch, chunk, gate).await,
+        HostedScope::Boards(selected) => {
+            hosted_board_egress(store, hosted, selected, chunk, gate).await
+        }
     }
 }
 
-/// The final check of an inbox stream chunk, a heartbeat too: one check with
-/// the stream watch, and a pending end of the access is waited for, within
-/// the deadline. Any answer but release ends the stream; the client resumes
-/// from its last cursor.
+/// The final check of an inbox stream chunk, a heartbeat too. It makes
+/// one check with the stream watch, and waits for a pending end of the
+/// access within the deadline. Any answer but release ends the stream.
+/// The client resumes from its last cursor.
 async fn hosted_inbox_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
+    watch: &board_store::ReadWatch,
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
@@ -3170,8 +3207,7 @@ async fn hosted_inbox_egress(
     if let Some(gate) = gate {
         gate.row_held().await;
     }
-    let watches: Vec<&board_store::ReadWatch> =
-        hosted.visibility.iter().map(AsRef::as_ref).collect();
+    let watches = [watch];
     let release = verify_before_release(
         store,
         (&watches, None),
@@ -3191,6 +3227,7 @@ async fn hosted_inbox_egress(
 async fn hosted_board_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
+    selected: &[BoardId],
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
@@ -3202,7 +3239,7 @@ async fn hosted_board_egress(
     let mut required = Vec::new();
     if !chunk.end {
         required.extend_from_slice(boards);
-        required.extend_from_slice(&hosted.selected);
+        required.extend_from_slice(selected);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
@@ -3226,7 +3263,7 @@ async fn hosted_board_egress(
             if let Some(gate) = gate {
                 gate.row_held().await;
             }
-            if !hosted.selected.iter().all(|board| granted.contains(board)) {
+            if !selected.iter().all(|board| granted.contains(board)) {
                 Some(store.head().await.map_err(|_| ())?)
             } else if !boards.iter().all(|board| granted.contains(board)) {
                 if !chunk
@@ -3279,9 +3316,10 @@ async fn hosted_board_egress(
 
 /// The body of an SSE response: the chunks of the egress queue, in order,
 /// until a chunk's payload may be stale. A slow client lets up to
-/// 256 chunks wait in the queue, and the producer holds up to 100 more: the
+/// 256 chunks wait in the queue. The producer keeps up to 100 more: the
 /// formatted chunks of one page of a hosted inbox stream (one chunk on any
-/// other stream), all in boardd's memory. When a
+/// other stream). It also keeps one hub item in the held slot, the item
+/// that ended the page. All of them are in boardd's memory. When a
 /// comment delete or purge began after the hub checked a queued payload,
 /// `redaction_generation().started` no longer equals the chunk's tag: the
 /// stream ends there and drops the queue, so no copy read before the delete
@@ -3730,6 +3768,9 @@ pub mod test_support {
         /// A pause of the next hosted `/mcp` stream's scoping read, after its
         /// watch registration.
         stream_scope: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next registration of a hosted `/mcp` stream's
+        /// watch, before the store registers it.
+        stream_watch: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted inbox event stream's scoping read.
         inbox_scope: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted `/mcp` stream's inbox head read, after
@@ -3742,6 +3783,8 @@ pub mod test_support {
         /// Hears each `/mcp` stream frame that starts to wait at the
         /// credential lock: `true` for a frame that ends the stream.
         at_lock: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+        /// Hears each `/mcp` stream frame that waits on a pending end.
+        at_pending: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<()>>>,
         /// A pause of the next `/mcp` wake scan before its head read and its
         /// first read.
         wake_scan: std::sync::Mutex<Option<ReplyHold>>,
@@ -3796,11 +3839,13 @@ pub mod test_support {
                     wait_watch: std::sync::Mutex::new(None),
                     stream_read: std::sync::Mutex::new(None),
                     stream_scope: std::sync::Mutex::new(None),
+                    stream_watch: std::sync::Mutex::new(None),
                     inbox_scope: std::sync::Mutex::new(None),
                     inbox_head_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
+                    at_pending: std::sync::Mutex::new(None),
                     wake_scan: std::sync::Mutex::new(None),
                     wake_reads: std::sync::Mutex::new(None),
                     wake_grants: std::sync::Mutex::new(None),
@@ -3882,6 +3927,30 @@ pub mod test_support {
                 .as_ref()
             {
                 let _ = sender.send(ends);
+            }
+        }
+
+        /// Reports each `/mcp` stream frame that finds a pending grant
+        /// end at its last check, in order. The report comes as the
+        /// frame starts to wait for the outcome of that end.
+        #[must_use]
+        pub fn watch_pending_end(&self) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *self
+                .at_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+            receiver
+        }
+
+        pub(crate) fn waits_at_pending_end(&self) {
+            if let Some(sender) = self
+                .at_pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = sender.send(());
             }
         }
 
@@ -4205,6 +4274,23 @@ pub mod test_support {
             Self::held(&self.stream_scope).await;
         }
 
+        /// Pauses the next registration of a hosted `/mcp` stream's
+        /// watch, one time, before the store registers it. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_stream_watch(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.stream_watch)
+        }
+
+        pub(crate) async fn at_stream_watch(&self) {
+            Self::held(&self.stream_watch).await;
+        }
+
         /// Holds the next hosted inbox event stream's scoping read, one time,
         /// inside the read that ends with the stream. As
         /// [`Self::hold_next_reply`].
@@ -4428,6 +4514,10 @@ mod test_support {
             match *self {}
         }
 
+        pub(crate) fn at_stream_watch(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
         pub(crate) fn at_inbox_head_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
@@ -4445,6 +4535,10 @@ mod test_support {
         }
 
         pub(crate) fn waits_at_lock(&self, _: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn waits_at_pending_end(&self) {
             match *self {}
         }
 

@@ -114,6 +114,26 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   expect(await limits.jsonValue()).toEqual([true, true]);
 });
 
+test("uses the download header for the saved attachment name", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "download-names");
+  await createTask(state, board, "Download files");
+  // Chromium adds .txt to an extensionless suggestion for text/plain.
+  const cases = [["Résumé.txt", "Résumé.txt"], ["\u2800", "attachment.txt"], ["C:notes.txt", "attachment.txt"]] as const;
+  for (const [name] of cases) {
+    await upload(state, { item: `${board}#1`, name, type: "text/plain" }, Buffer.from("Notes"));
+  }
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const rows = section(page).getByTestId("attachment");
+  await expect(rows.getByTestId("attachment-open")).toHaveText(cases.map(([name]) => name));
+  for (const [index, [, expected]] of cases.entries()) {
+    const [download] = await Promise.all([page.waitForEvent("download"), rows.nth(index).getByTestId("attachment-download").click()]);
+    expect(download.suggestedFilename()).toBe(expected);
+    expect(readFileSync(await download.path(), "utf8")).toBe("Notes");
+  }
+});
+
 test("uploads, previews, downloads and removes attachments, live across actors", async ({ page }) => {
   const state = readState();
   const errors: string[] = [];

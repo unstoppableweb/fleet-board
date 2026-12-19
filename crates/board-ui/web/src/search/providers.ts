@@ -6,7 +6,8 @@
 // commands and places. This module is the shell's contract and the card
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
 import type { ApiClient } from "../api/client";
-import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } from "../api/types";
+import type { ItemCard, ItemKind, PageToken, Status, StatusCategory } from "../api/types";
+import { hasTitleSearch } from "../features";
 import { setHash } from "../egress";
 import { boardHash, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
@@ -20,14 +21,21 @@ export interface PaletteResult {
   label: string;
   /** The label's matched spans, highlighted. */
   spans?: Span[];
-  /** Trailing detail: `web#12 · In Progress`. */
-  detail?: string;
+  detail?: string | PaletteItemDetail;
   /** Higher first within the provider's group. */
   score: number;
   /** Promotes this row to the top while the highlight has not moved (exact board slug). */
   pinFirst?: boolean;
   /** What Enter or a click does; the palette closes first. */
   run: () => void;
+}
+
+export interface PaletteItemDetail {
+  slug: string;
+  number: number;
+  status: string;
+  category: StatusCategory | "duplicate";
+  color?: string;
 }
 
 export interface PaletteProvider {
@@ -37,8 +45,9 @@ export interface PaletteProvider {
   /**
    * Asked with the query (never blank); a promise for the daemon's answers.
    * The signal aborts when the query changes or the palette closes.
+   * A provider can publish revised metadata after its first answer.
    */
-  search: (query: string, signal?: AbortSignal) => readonly PaletteResult[] | Promise<readonly PaletteResult[]>;
+  search: (query: string, signal?: AbortSignal, update?: (rows: PaletteResult[]) => void) => readonly PaletteResult[] | Promise<readonly PaletteResult[]>;
   /**
    * Asked only once the user pauses this long (a request to the daemon); the
    * others answer at once, and this group joins the list when it answers.
@@ -65,15 +74,33 @@ export const PROVIDER_LIMIT = 30;
  */
 export const TITLE_SEARCH_PAGES = 5;
 
+interface CardDescription {
+  status?: Status;
+  fallbackStatus?: string;
+  open: () => void;
+}
+
 /** A card the views know, with what the palette shows for it. */
-export interface KnownCard {
+export interface KnownCard extends CardDescription {
   card: ItemCard;
   /** The card's board's slug, and its label names, for matching. */
   slug: string;
   labelName: (id: string) => string | undefined;
-  /** `web#12 · In Progress`. */
-  detail: string;
-  open: () => void;
+}
+
+function currentStatus(card: ItemCard, status?: Status): Status | undefined {
+  return status !== undefined && (card.status_category === undefined || status.category === card.status_category) ? status : undefined;
+}
+
+function itemDetail(card: ItemCard, slug: string, status: Status | undefined, fallbackStatus?: string): PaletteItemDetail {
+  status = currentStatus(card, status);
+  return {
+    slug,
+    number: card.number,
+    status: status?.name ?? fallbackStatus ?? "",
+    category: status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
+    color: status?.color,
+  };
 }
 
 /** Matches a prepared query against a board's redacted name and slug. */
@@ -177,13 +204,39 @@ export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?:
       for (const known of cards()) {
         const found = matchCard(prepared, cardText(known.card, known.slug, known.labelName));
         if (found === null) continue;
-        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: known.detail, score: found.score, run: known.open });
+        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: itemDetail(known.card, known.slug, known.status, known.fallbackStatus), score: found.score, run: known.open });
       }
       results.sort((a, b) => b.score - a.score);
       return results.slice(0, PROVIDER_LIMIT);
     },
   };
 }
+
+/** Bound the query's wait and leave the shared lookup running. */
+function waitForBoard<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const finish = (value?: T) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      resolve(value);
+    };
+    const stop = () => finish();
+    const timer = setTimeout(stop, 150);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+    void pending.then(finish, stop);
+  });
+}
+
+const MAX_CONCURRENT_BOARD_READS = 3;
+const CATALOG_TTL_MS = 15_000;
+type BoardCatalog = { slug: string; statuses: Status[]; fetchedAt: number };
+type BoardRead = {
+  info?: BoardCatalog;
+  previous?: BoardCatalog;
+  promise: Promise<BoardCatalog | undefined>;
+  join: (signal?: AbortSignal) => void;
+};
 
 /**
  * The daemon's title search (`find_items { title }`, manifest feature
@@ -192,36 +245,95 @@ export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?:
  */
 export function titleSearch(
   id: string,
-  client: ApiClient,
+  client: Pick<ApiClient, "manifest" | "rpc">,
   options: {
     kind: ItemKind;
+    /** The loaded board in a single-board view. */
     preferBoard?: () => string | undefined;
-    /** A board's slug when the view knows it (else it is read once, with `get_board`). */
+    /** A slug from the view. In a single-board view, only ask for its own slug. */
     slugOf: (board: string) => string | undefined;
-    describe: (card: ItemCard, slug: string) => { detail: string; open: () => void };
+    describe: (card: ItemCard, slug: string) => CardDescription;
   },
+  sessionSignal?: AbortSignal,
 ): PaletteProvider | null {
-  if (!(client.manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false)) return null;
-  // Other boards' slugs, read once per board for the palette's life.
-  const read = new Map<string, Promise<string>>();
-  const slugOf = (board: string): string | Promise<string> => {
-    const known = options.slugOf(board);
-    if (known !== undefined) return known;
-    let asked = read.get(board);
-    if (asked === undefined) {
-      asked = client.rpc("get_board", { board }).then(
-        (info) => info.board.slug,
-        () => board,
-      );
-      read.set(board, asked);
+  if (!hasTitleSearch(client.manifest)) return null;
+  const catalog = options.kind === "project" ? "project_statuses" : "task_statuses";
+  // A board shares one queued or active read across all queries that need it.
+  const read = new Map<string, BoardRead>();
+  const knownSlugs = new Map<string, string>();
+  const queued = new Set<() => Promise<void>>();
+  let running = 0;
+  const pump = () => {
+    for (const start of queued) {
+      if (running >= MAX_CONCURRENT_BOARD_READS || sessionSignal?.aborted) break;
+      queued.delete(start);
+      void start();
     }
-    return asked;
   };
+  const boardInfo = (board: string, signal?: AbortSignal, previous?: BoardCatalog): BoardRead => {
+    const existing = read.get(board);
+    if (existing !== undefined) {
+      if (existing.info === undefined) existing.join(signal);
+      return existing;
+    }
+    const transport = new AbortController();
+    const waiters = new Set<AbortSignal | undefined>();
+    let resolve!: (info?: BoardCatalog) => void;
+    const entry: BoardRead = {
+      previous,
+      promise: new Promise((done) => { resolve = done; }),
+      join: (query) => {
+        if (waiters.has(query)) return;
+        waiters.add(query);
+        query?.addEventListener("abort", leave, { once: true });
+      },
+    };
+    const leave = (event: Event) => {
+      waiters.delete(event.target as AbortSignal);
+      if (waiters.size === 0) cancel();
+    };
+    const finish = (info?: BoardCatalog) => {
+      sessionSignal?.removeEventListener("abort", cancel);
+      for (const query of waiters) query?.removeEventListener("abort", leave);
+      waiters.clear();
+      entry.info = info;
+      entry.previous = undefined;
+      if (info !== undefined) knownSlugs.set(board, info.slug);
+      else if (read.get(board) === entry) read.delete(board);
+      resolve(info);
+    };
+    const cancel = () => {
+      queued.delete(start);
+      finish();
+      transport.abort();
+    };
+    const start = async () => {
+      running += 1;
+      let info: BoardCatalog | undefined;
+      try {
+        const result = await client.rpc("get_board", { board }, transport.signal);
+        info = { slug: result.board.slug, statuses: result[catalog], fetchedAt: Date.now() };
+      } catch {
+        // Drop the failed lookup so a later query can retry.
+      }
+      if (!transport.signal.aborted) finish(info);
+      running -= 1;
+      pump();
+    };
+    read.set(board, entry);
+    entry.join(signal);
+    sessionSignal?.addEventListener("abort", cancel, { once: true });
+    queued.add(start);
+    pump();
+    return entry;
+  };
+  const catalogStatus = (card: ItemCard, info?: BoardCatalog) =>
+    currentStatus(card, info?.statuses?.find((status) => status.id === card.status_id));
   return {
     id,
     label: options.kind === "project" ? "Other projects" : "Other tasks",
     debounceMs: 150,
-    search: async (query, signal) => {
+    search: async (query, signal, update) => {
       const title = query.trim().slice(0, 256);
       if (title === "") return [];
       const board = options.preferBoard?.();
@@ -237,14 +349,51 @@ export function titleSearch(
         if (page.next === undefined) break;
         after = page.next;
       }
-      const slugs = await Promise.all(items.map((card) => slugOf(card.board_id)));
-      return items.map((card, index) => {
-        const { detail, open } = options.describe(card, slugs[index] ?? card.board_id);
+      signal?.throwIfAborted();
+      sessionSignal?.throwIfAborted();
+      const now = Date.now();
+      const refreshes = new Map<string, BoardRead>();
+      const late = new Map<BoardRead, Array<(rows: PaletteResult[], info: BoardCatalog) => void>>();
+      const rows = await Promise.all(items.map(async (card, index) => {
+        const boardId = card.board_id;
+        const knownSlug = options.preferBoard === undefined || boardId === board ? options.slugOf(boardId) : undefined;
+        const known = knownSlug === undefined ? undefined : options.describe(card, knownSlug);
+        let asked = currentStatus(card, known?.status) === undefined ? boardInfo(boardId, signal) : undefined;
+        const settled = asked?.info;
+        if (settled !== undefined && (now - settled.fetchedAt >= CATALOG_TTL_MS || catalogStatus(card, settled) === undefined)) {
+          if (read.get(boardId) === asked) read.delete(boardId);
+          asked = refreshes.get(boardId) ?? boardInfo(boardId, signal, settled);
+          refreshes.set(boardId, asked);
+        }
+        const previous = asked?.previous;
+        const info = asked?.info ?? (asked === undefined ? undefined : await waitForBoard(asked.promise, signal));
+        signal?.throwIfAborted();
+        sessionSignal?.throwIfAborted();
         // The daemon matched a substring; the fuzzy matcher finds it for the highlight.
-        const found = fuzzy(query, card.title);
-        // The daemon's order stands (the preferred board's first): the score is the position.
-        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail, score: items.length - index, run: open };
-      });
+        const spans = fuzzy(query, card.title)?.spans ?? [];
+        const row = (resolved?: BoardCatalog): PaletteResult => {
+          const slug = knownSlug ?? resolved?.slug ?? previous?.slug ?? knownSlugs.get(boardId) ?? boardId;
+          const { status, fallbackStatus, open } = known ?? options.describe(card, slug);
+          const cached = catalogStatus(card, resolved ?? previous);
+          if (resolved !== undefined && cached === undefined && read.get(boardId) === asked) read.delete(boardId);
+          return { id: card.id, label: card.title, spans, detail: itemDetail(card, slug, currentStatus(card, status) ?? cached, fallbackStatus), score: items.length - index, run: open };
+        };
+        if (info === undefined && asked !== undefined && update !== undefined) {
+          const revise = late.get(asked) ?? [];
+          revise.push((current, resolved) => { current[index] = row(resolved); });
+          late.set(asked, revise);
+        }
+        return row(info);
+      }));
+      const current = [...rows];
+      for (const [entry, revisions] of late) {
+        void entry.promise.then((info) => {
+          if (info === undefined || signal?.aborted || sessionSignal?.aborted) return;
+          for (const revise of revisions) revise(current, info);
+          update?.([...current]);
+        });
+      }
+      return rows;
     },
   };
 }

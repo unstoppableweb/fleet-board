@@ -3,15 +3,16 @@
 //! holds a grant on when the store reads them.
 use super::{CaseResult, board_input, context_as, item_input};
 use crate::{
-    InboxFilter,
+    ChannelExclusion, DeliveryBatch, DeliveryOutcome, InboxFilter,
     ItemVisibility::{AllItemMoves, Items, PeerLeftSharedBoard},
     MarkDuplicate, SendMessage, Store, StoreError, VisibilityScope, WriteCtx,
     write_scope::{Target, run},
 };
 use board_core::{
-    ActorRef, AgentId, AgentLookup, AgentPatch, AttachmentId, BoardId, BoardRef, BoardSlug,
-    DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody, MessageRef,
-    MessageSubject, PageRequest, Position, Precondition, TaskId, Timestamp, Topic,
+    ActorRef, AgentId, AgentLookup, AgentName, AgentPatch, AttachmentId, BoardId, BoardRef,
+    BoardSlug, DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody,
+    MessageRef, MessageSubject, PageRequest, Position, Precondition, SetWaiting, TaskId, Timestamp,
+    Topic, WaitingQuestion,
 };
 use std::sync::Arc;
 
@@ -122,6 +123,199 @@ async fn claim(s: &dyn Store, now: i64) -> CaseResult<crate::DeliveryBatch> {
     s.claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
         .await?
         .ok_or_else(|| StoreError::Internal("no queued batch".into()))
+}
+
+async fn queue_wait(
+    store: &dyn Store,
+    owner: &WriteCtx,
+    board: BoardId,
+    answerer: AgentId,
+    observer: AgentId,
+) -> CaseResult<ItemId> {
+    let item = task(store, owner, board, "Confirm the plan", vec![observer]).await?;
+    store
+        .set_waiting(
+            owner,
+            item,
+            SetWaiting {
+                agent: answerer,
+                question: WaitingQuestion::parse("Can we ship?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    Ok(item)
+}
+
+fn wait_notice(batch: &DeliveryBatch, item: ItemId) -> CaseResult<&board_core::DeliveryMessage> {
+    batch
+        .payload
+        .messages
+        .iter()
+        .find(|message| {
+            message.topic == Some(Topic::WaitingOn)
+                && message.reference.as_ref().and_then(|r| r.item) == Some(item)
+        })
+        .ok_or_else(|| StoreError::Internal("wait notice missing from delivery batch".into()))
+}
+
+/// Deleting a wait's source board removes the answerer from both pending
+/// and frozen deliveries for tasks that moved to another board.
+pub async fn wait_delivery_source_deletion_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "wait-owner", 1).await?;
+    let answerer = id_of(&context_as(s, "wait-answerer", 1).await?)?;
+    let observer = context_as(s, "wait-observer", 1).await?;
+    let observer_id = id_of(&observer)?;
+    set_channel(s, observer_id, DeliveryContent::Notice).await?;
+    for (hosted, source_slug, destination_slug, now) in [
+        (false, "wait-local-source", "wait-local-destination", 10),
+        (true, "wait-hosted-source", "wait-hosted-destination", 40),
+    ] {
+        let source = board(s, &owner, source_slug).await?;
+        let destination = board(s, &owner, destination_slug).await?;
+        for (board, agent) in [
+            (source, answerer),
+            (source, observer_id),
+            (destination, answerer),
+            (destination, observer_id),
+        ] {
+            grant(s, board, agent).await?;
+        }
+        s.mark_read(&observer, None).await?;
+        let frozen = queue_wait(s, &owner, source, answerer, observer_id).await?;
+        let first = claim(s, now).await?;
+        assert_eq!(
+            wait_notice(&first, frozen)?
+                .wait_target
+                .as_ref()
+                .map(AgentName::as_str),
+            Some("wait-answerer")
+        );
+        s.finish_delivery(
+            &first,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(now + 10),
+            },
+            Timestamp(now + 1),
+        )
+        .await?;
+        let pending = queue_wait(s, &owner, source, answerer, observer_id).await?;
+        s.set_admin_grants_only(hosted);
+        move_to(s, frozen, destination).await?;
+        move_to(s, pending, destination).await?;
+        assert_eq!(s.delete_board(&admin(), source).await?.value, 0);
+
+        let retry = claim(s, now + 10).await?;
+        assert_eq!(retry.key, first.key);
+        assert_eq!(wait_notice(&retry, frozen)?.wait_target, None);
+        s.finish_delivery(&retry, DeliveryOutcome::Delivered, Timestamp(now + 10))
+            .await?;
+
+        let next = claim(s, now + 11).await?;
+        let notice = wait_notice(&next, pending)?;
+        assert_eq!(
+            notice.reference.as_ref().and_then(|r| r.board),
+            Some(source)
+        );
+        assert_eq!(
+            notice.wait_target, None,
+            "pending wait names a deleted source"
+        );
+        s.finish_delivery(&next, DeliveryOutcome::Delivered, Timestamp(now + 11))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Both recipients get the answerer's name. A hosted retry shows it again
+/// after the observer regains access to the source board.
+pub async fn hosted_wait_delivery_retry_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "wait-owner", 1).await?;
+    let answerer = context_as(s, "wait-answerer", 1).await?;
+    let answerer_id = id_of(&answerer)?;
+    let observer = context_as(s, "wait-observer", 1).await?;
+    let observer_id = id_of(&observer)?;
+    let source = board(s, &owner, "wait-source").await?;
+    let destination = board(s, &owner, "wait-destination").await?;
+    for (board, agent) in [
+        (source, answerer_id),
+        (source, observer_id),
+        (destination, answerer_id),
+        (destination, observer_id),
+    ] {
+        grant(s, board, agent).await?;
+    }
+    for (ctx, id) in [(&answerer, answerer_id), (&observer, observer_id)] {
+        set_channel(s, id, DeliveryContent::Notice).await?;
+        s.mark_read(ctx, None).await?;
+    }
+    let item = queue_wait(s, &owner, source, answerer_id, observer_id).await?;
+    s.set_admin_grants_only(true);
+
+    let first = claim(s, 10).await?;
+    let excluded = ChannelExclusion::from([first.channel.id.clone()]);
+    let second = s
+        .claim_delivery(Timestamp(10), &excluded)
+        .await?
+        .ok_or_else(|| StoreError::Internal("second wait delivery batch missing".into()))?;
+    let (answerer_batch, observer_batch) = if first.agent.id == answerer_id {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(answerer_batch.agent.id, answerer_id);
+    assert_eq!(observer_batch.agent.id, observer_id);
+    for batch in [&answerer_batch, &observer_batch] {
+        let notice = wait_notice(batch, item)?;
+        assert_eq!(
+            notice.wait_target.as_ref().map(AgentName::as_str),
+            Some("wait-answerer")
+        );
+    }
+    s.finish_delivery(&answerer_batch, DeliveryOutcome::Delivered, Timestamp(11))
+        .await?;
+    s.finish_delivery(
+        &observer_batch,
+        DeliveryOutcome::Retry {
+            next_at: Timestamp(20),
+        },
+        Timestamp(11),
+    )
+    .await?;
+    move_to(s, item, destination).await?;
+    let mark_read = s.mark_read(&answerer, None);
+    run(answerer_id, "mark_read", Target::Global, mark_read).await?;
+    s.remove_member(&admin(), source, AgentLookup::Id(observer_id), false)
+        .await?;
+
+    let hidden = claim(s, 20).await?;
+    assert_eq!(hidden.key, observer_batch.key);
+    let notice = wait_notice(&hidden, item)?;
+    assert_eq!(notice.item_title.as_deref(), Some("Confirm the plan"));
+    assert_eq!(notice.wait_target, None);
+    s.finish_delivery(
+        &hidden,
+        DeliveryOutcome::Retry {
+            next_at: Timestamp(30),
+        },
+        Timestamp(21),
+    )
+    .await?;
+    grant(s, source, observer_id).await?;
+    let restored = claim(s, 30).await?;
+    assert_eq!(restored.key, observer_batch.key);
+    assert_eq!(
+        wait_notice(&restored, item)?
+            .wait_target
+            .as_ref()
+            .map(AgentName::as_str),
+        Some("wait-answerer"),
+        "retry omits the answerer after the source grant returns"
+    );
+    Ok(())
 }
 
 type Named = Option<(Option<String>, Option<String>)>;

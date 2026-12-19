@@ -8,6 +8,7 @@ use board_core::{
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::{
+    borrow::Cow,
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -243,7 +244,7 @@ impl ExecChannel {
         if let Some(cwd) = cwd {
             command.current_dir(cwd);
         }
-        let Ok(input) = serde_json::to_vec(payload) else {
+        let Ok(input) = serde_json::to_vec(json_payload(payload).as_ref()) else {
             return Ok(Attempt::refused());
         };
         let current = || check.is_current();
@@ -366,15 +367,33 @@ pub(super) fn signature(secret: &[u8], timestamp: i64, body: &[u8]) -> Result<St
     ))
 }
 
+/// The wait answerer is stored for the Fleet text prompt only.
+fn json_payload(payload: &DeliveryPayload) -> Cow<'_, DeliveryPayload> {
+    if payload
+        .messages
+        .iter()
+        .all(|message| message.wait_target.is_none())
+    {
+        return Cow::Borrowed(payload);
+    }
+    let mut payload = payload.clone();
+    for message in &mut payload.messages {
+        message.wait_target = None;
+    }
+    Cow::Owned(payload)
+}
+
 /// `OpenCode` 1.x accepts text parts at the registered `prompt_async` URL.
 pub(super) fn webhook_body(
     format: WebhookFormat,
     payload: &DeliveryPayload,
 ) -> Result<Vec<u8>, ()> {
     match format {
-        WebhookFormat::BoardV1 => serde_json::to_vec(payload).map_err(|_| ()),
+        WebhookFormat::BoardV1 => {
+            serde_json::to_vec(json_payload(payload).as_ref()).map_err(|_| ())
+        }
         WebhookFormat::OpencodeV1 => {
-            let text = serde_json::to_string(payload).map_err(|_| ())?;
+            let text = serde_json::to_string(json_payload(payload).as_ref()).map_err(|_| ())?;
             serde_json::to_vec(&serde_json::json!({"parts":[{"type":"text", "text":text}]}))
                 .map_err(|_| ())
         }
@@ -932,7 +951,7 @@ fn fleet_predicate(wake: &[FleetSessionState], allow_running: bool) -> (String, 
 }
 
 fn fleet_json_envelope(payload: &DeliveryPayload) -> Result<Vec<u8>, ()> {
-    let mut value = serde_json::to_value(payload).map_err(|_| ())?;
+    let mut value = serde_json::to_value(json_payload(payload).as_ref()).map_err(|_| ())?;
     if let Some(messages) = value
         .get_mut("messages")
         .and_then(serde_json::Value::as_array_mut)

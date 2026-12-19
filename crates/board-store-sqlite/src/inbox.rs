@@ -259,7 +259,7 @@ pub(crate) fn send(m: &mut Mutation<'_>, mut command: SendMessage) -> Result<Mes
         check_urgent_sender(m.conn, sender)?;
     }
     for &recipient in &command.recipients {
-        db::active_agent(m.conn, recipient)?;
+        db::active_agent_at(m.conn, recipient, m.ctx.now)?;
         if regular_unread(m.conn, recipient)? >= UNREAD_LIMIT {
             return Err(StoreError::Conflict(
                 board_core::ConflictReason::InboxFull { recipient },
@@ -1469,11 +1469,14 @@ fn board_watch_notifications(
             "SELECT w.agent_id FROM board_watches w \
              JOIN agents a ON a.id=w.agent_id \
              WHERE w.board_id=? AND w.level IN {levels} AND a.state='active' \
+             AND (a.expires_at IS NULL OR a.expires_at>?) \
              ORDER BY w.agent_id"
         ))
         .map_err(db::error)?;
     let rows = statement
-        .query_map([board.id.to_string()], |row| row.get::<_, String>(0))
+        .query_map(params![board.id.to_string(), m.now_at_write.0], |row| {
+            row.get::<_, String>(0)
+        })
         .map_err(db::error)?;
     let recipients = rows
         .map(|row| row.map_err(db::error)?.parse().map_err(db::invalid))

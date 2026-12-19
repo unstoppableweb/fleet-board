@@ -81,11 +81,6 @@ a.pr-chip:focus-visible {
 
 .find-pr-menu {
   width: 420px;
-  max-width: calc(100vw - 32px);
-  display: grid;
-  /* One track that can shrink: a long result truncates instead of widening the menu past the Find button. */
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--space-inline);
 }
 
 /* A ref in a header dropdown's rows (Find PR's results, what waits on you). */
@@ -93,10 +88,6 @@ a.pr-chip:focus-visible {
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--fg-secondary);
-}
-
-.find-pr-menu > p {
-  margin: 0;
 }
 
 /* Dependencies: the card's "blocked by N" and the panel's list. */

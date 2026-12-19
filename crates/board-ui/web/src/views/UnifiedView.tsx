@@ -28,7 +28,7 @@ import { createComputed, createEffect, createMemo, createResource, createSignal,
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
+import { allowsBoardSelfJoin, boardMembershipGuidance, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
@@ -44,11 +44,11 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
-import { allBoards } from "./BoardPicker";
+import { boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { DropMessage, type PendingDrop } from "./BoardView";
-import { readPreference, readSettings, writePreference } from "../settings";
+import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
 import { Card } from "./Card";
@@ -60,7 +60,7 @@ import type { GroupedListHandle, ListGroup } from "./ListView";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, readScopedBoard } from "./multiBoard";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import type { PresenceUi } from "./Presence";
-import { FindPr, hasPullRequests } from "./PullRequests";
+import { hasPullRequests } from "./PullRequests";
 import { createToast, Topbar, type Drawer } from "./Topbar";
 import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
@@ -165,17 +165,16 @@ export interface UnifiedViewProps {
 
 /** Loads the board list, then shows the view over it. */
 export function UnifiedView(props: UnifiedViewProps): JSX.Element {
-  const [boards] = createResource(async () => {
-    try {
-      return await allBoards(props.client);
-    } catch (e) {
-      if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-      throw e;
-    }
-  });
+  const { boards } = boardResource(props);
+  const initial = createMemo((list: BoardSummary[] | undefined) => list ?? (boards.error ? undefined : boards()));
   return (
-    <Show when={!boards.error} fallback={<p class="notice error">Could not load boards.</p>}>
-      <Show when={boards()} keyed fallback={<p class="muted unified-loading">Loading…</p>}>
+    <Show when={initial() || !boards.error} fallback={
+      <div class="app">
+        <Topbar client={props.client} identity={props.identity} title="Unified" inbox={props.inbox} />
+        <p class="notice error">Could not load boards.</p>
+      </div>
+    }>
+      <Show when={initial()} keyed fallback={<p class="muted unified-loading">Loading…</p>}>
         {/* Props passed one by one: a spread would pull Solid's mergeProps into the entry. */}
         {(list) => (
           <Unified
@@ -264,6 +263,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const controller = new BoardController(props.client.rpc, summary.id, {
       kind: "task", self: props.client.agent?.id ?? null, roles,
       onUnavailable: selfJoinAllowed ? undefined : () => {
+        props.client.onBoardsChanged?.();
         stream.queueRestart();
         queueServerReset();
         queuePrune();
@@ -315,6 +315,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         view.board();
         return statusNote(controller.store, card);
       },
+      titleSearch: hasTitleSearch(manifest),
     };
     return entry;
   };
@@ -656,7 +657,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       return;
     }
     // The board view's "ask for a message" setting applies here too.
-    if (readSettings().dropMessage) {
+    if (askForDropMessage()) {
       setPendingDrop({ entry, drop: { task, status: target.id, position: "bottom", label, to: target.name } });
       return;
     }
@@ -726,18 +727,17 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   /** What quick open lists: every shown board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
   const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
     const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug();
-    const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
+    const describe = (card: ItemCard, slug: string) => {
       const entry = byId.get(card.board_id);
-      const cardSlug = slug ?? slugOf(card.board_id) ?? card.board_id;
-      const status = entry?.store.status(card.status_id)?.name ?? (card.status_category === undefined ? "" : (CATEGORY_LABEL[card.status_category as keyof typeof CATEGORY_LABEL] ?? ""));
       return {
-        detail: status === "" ? `${cardSlug}#${card.number}` : `${cardSlug}#${card.number} · ${status}`,
+        status: entry?.store.status(card.status_id),
+        fallbackStatus: CATEGORY_LABEL[card.status_category as keyof typeof CATEGORY_LABEL],
         // A board this view has (shown or not) opens the item's page here, through the
         // opener (also when it is open as the peek); another (created since the view
         // loaded) opens it on its own board.
         open: () => {
           if (entry !== undefined) openItem(entry, card.number);
-          else setHash(itemHash(cardSlug, "task", card.number));
+          else setHash(itemHash(slug, "task", card.number));
         },
       };
     };
@@ -747,7 +747,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
           for (const id of entry.store.heldIds(status.id)) {
             const card = entry.store.card(id);
             if (card === undefined) continue;
-            yield { card, slug: slugOfBoard(entry), labelName: labelNameOn(entry), ...describe(card) };
+          const slug = slugOfBoard(entry);
+          yield { card, slug, labelName: labelNameOn(entry), ...describe(card, slug) };
           }
         }
       }
@@ -994,10 +995,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         identity={props.identity}
         drawer={drawer}
         itemExit={itemExit}
+        pageOpen={pageOpen}
         title="Unified"
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
-        actions={prFeature && <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />}
-        waiting={props.waiting}
         inbox={props.inbox}
         connection={conn()}
       />

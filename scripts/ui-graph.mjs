@@ -15,7 +15,7 @@
 import { readFileSync } from "node:fs";
 import { gzipSync } from "node:zlib";
 
-const [dist, panel, manifestPath = `${dist}/.vite/manifest.json`] = process.argv.slice(2);
+const [dist, panel, manifestPath = `${dist}/.vite/manifest.json`, ...preloads] = process.argv.slice(2);
 if (dist === undefined || panel === undefined) {
   console.error("usage: node scripts/ui-graph.mjs <dist> <panel source>");
   process.exit(2);
@@ -58,9 +58,17 @@ function files(keys) {
 }
 
 const first = closure(["index.html"], false);
+const navigation = "src/views/LeftNav.tsx";
+if (!manifest[navigation]) {
+  console.error(`ui-graph: ${navigation} is not in the manifest`);
+  process.exit(1);
+}
+const docked = files(closure([navigation], false, first));
+for (const file of preloads) if (!docked.has(file)) docked.set(file, gz(file));
 const open = files(closure([panel], false, first));
 const reach = files(closure([panel], true, first));
 const total = (map) => [...map.values()].reduce((sum, size) => sum + size, 0);
 console.log(`open ${total(open)} ${open.size}`);
+console.log(`docked ${total(docked)} ${docked.size}`);
 console.log(`reach ${total(reach)} ${reach.size}`);
 for (const [file, size] of [...open].sort()) console.log(`file ${size} ${file}`);
