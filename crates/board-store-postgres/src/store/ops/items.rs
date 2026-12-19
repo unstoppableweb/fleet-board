@@ -9,6 +9,7 @@ mod comment_edits;
 mod comments;
 mod deps;
 mod find;
+mod groups;
 mod history;
 mod owners;
 mod query;
@@ -31,6 +32,7 @@ pub(in crate::store) use attachments::{
 pub(in crate::store) use board_move::move_item_board;
 pub(in crate::store) use deps::counts as dependency_counts;
 pub(in crate::store) use find::find_items;
+pub(in crate::store) use groups::{facet_counts, query_groups};
 pub(in crate::store) use query::query_items;
 pub(in crate::store) use relations::{mark_duplicate, relate_items, related_item, unrelate_items};
 pub(in crate::store) use stats::stats;

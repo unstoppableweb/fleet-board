@@ -848,6 +848,86 @@ fn scope(c: &mut Conn<'_, '_>, query: &FilterQuery) -> Result<Vec<String>> {
     Ok(ids)
 }
 
+/// Exposes the board scope check for sibling modules.
+pub(super) fn board_scope(c: &mut Conn<'_, '_>, query: &FilterQuery) -> Result<Vec<String>> {
+    scope(c, query)
+}
+
+/// Compiles one status-level condition (`status`, `status-category`, or
+/// `board`) against `statuses s`.
+fn status_condition_sql(condition: &ResolvedCondition, sql: &mut Query) -> Result<()> {
+    match (condition.field, &condition.values) {
+        (FilterField::Status, ResolvedValues::Statuses(ids)) => {
+            single("s.id", "text", condition.op, strings(ids), condition, sql)
+        }
+        (FilterField::StatusCategory, ResolvedValues::Categories(categories)) => single(
+            "s.category",
+            "text",
+            condition.op,
+            enum_texts(categories)?,
+            condition,
+            sql,
+        ),
+        (FilterField::Board, ResolvedValues::Boards(ids)) => single(
+            "s.board_id",
+            "text",
+            condition.op,
+            strings(ids),
+            condition,
+            sql,
+        ),
+        _ => Err(unsupported(condition)),
+    }
+}
+
+/// Appends status-level filter terms (`status`, `status-category`, `board`)
+/// onto a query over `statuses s JOIN boards b`.
+pub(super) fn apply_status_terms(filter: &[ResolvedTerm], sql: &mut Query) -> Result<()> {
+    let on_status = |c: &ResolvedCondition| {
+        matches!(
+            c.field,
+            FilterField::Status | FilterField::StatusCategory | FilterField::Board
+        )
+    };
+    for term in filter {
+        match term {
+            ResolvedTerm::Condition(condition) if on_status(condition) => {
+                sql.push(" AND (");
+                status_condition_sql(condition, sql)?;
+                sql.push(")");
+            }
+            ResolvedTerm::Any { any } if any.iter().all(on_status) => {
+                sql.push(" AND (");
+                if any.is_empty() {
+                    sql.push("FALSE");
+                } else {
+                    for (at, condition) in any.iter().enumerate() {
+                        if at > 0 {
+                            sql.push(" OR ");
+                        }
+                        sql.push("(");
+                        status_condition_sql(condition, sql)?;
+                        sql.push(")");
+                    }
+                }
+                sql.push(")");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Exposes the filter terms compiler for sibling modules.
+pub(super) fn apply_terms(
+    filter: &[board_core::filter::ResolvedTerm],
+    now: i64,
+    member: Option<AgentId>,
+    sql: &mut super::Query,
+) -> Result<()> {
+    terms(filter, Ctx { now, member }, sql)
+}
+
 /// Lists the cards a [`FilterQuery`] matches (`query_items`) in one
 /// read transaction. With a `member`, the page reads only the boards
 /// that the member has joined and redacts the links of its cards.

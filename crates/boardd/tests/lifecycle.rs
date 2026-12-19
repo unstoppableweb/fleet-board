@@ -2022,10 +2022,10 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
         assert!(manifest.methods.iter().any(|name| name == "send_message"));
         assert!(manifest.methods.iter().any(|name| name == "list_attachments"));
-        for name in ["query_items", "stats", "get_unified_column"] {
+        for name in ["query_items", "stats", "get_unified_column", "parse_filter", "facet_counts"] {
             assert!(manifest.methods.iter().any(|m| m == name), "{name}");
         }
-        for name in ["stats", "board.unified_column"] {
+        for name in ["stats", "board.unified_column", "query", "query.due", "query.waiting_order"] {
             assert!(manifest.has_feature(name), "{name}");
         }
         for name in ["delete_board", "delete_comment"] {
@@ -2063,18 +2063,16 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(reaction_names.len(), 8, "reaction count");
         assert!(!manifest.has_feature("favorites.v1"));
         assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
-        let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});
-        let mut facets = query.clone();
-        facets["property"] = json!("board");
-        for (method, params) in [
-            ("parse_filter", json!({"text":"favorite:me"})),
-            ("facet_counts", facets),
-        ] {
-            assert!(!manifest.has_method(method), "{method}");
-            let reply = rpc(&info.socket, json!({"method":method,"params":params})).await?;
-            assert_eq!(reply["error"]["code"], "unsupported");
-            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
+        for method in ["parse_filter", "facet_counts"] {
+            assert!(manifest.has_method(method), "{method}");
         }
+        let unfav = rpc(
+            &info.socket,
+            json!({"method":"list_favorites","params":{}}),
+        )
+        .await?;
+        assert_eq!(unfav["error"]["code"], "unsupported");
+        assert_eq!(unfav["error"]["details"]["reason"], "store_unsupported");
         assert!(!home.path().join("board.db").exists());
         // The daemon opens the local blob directory for attachments.
         assert!(home.path().join("attachments").exists());
@@ -2103,6 +2101,8 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             )
             .await
         };
+        let parsed = send("parse_filter", json!({"text":"priority:high"})).await?;
+        assert_eq!(parsed["ok"], true, "{parsed}");
         let board = send("create_board", json!({"slug":"stars"})).await?;
         assert_eq!(board["ok"], true);
         let task = json!({"board":"stars","kind":"task","title":"Star"});

@@ -528,18 +528,32 @@ const OPS: [FilterOp; 18] = [
 ///   owner state) selects the expected tasks.
 /// - Together the cases use every field and every operator.
 pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
-    filter_cases(store, true).await
+    filter_cases(store, true, false).await
+}
+
+/// The full filter contract including groups and facets, seeding the
+/// mention fixture via a comment when item-description mentions are
+/// deferred.
+#[doc(hidden)]
+pub async fn query_items_filter_with_comment_mentions_contract(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    filter_cases(store, true, true).await
 }
 
 /// The filter cases without the `query_groups` and `facet_counts`
 /// assertions, for a store that serves `query_items` before them.
 #[doc(hidden)]
 pub async fn query_items_filter_without_groups_contract(store: Arc<dyn Store>) -> CaseResult {
-    filter_cases(store, false).await
+    filter_cases(store, false, true).await
 }
 
-async fn filter_cases(store: Arc<dyn Store>, include_groups: bool) -> CaseResult {
-    let fx = Box::pin(filter_fixture(store, !include_groups)).await?;
+async fn filter_cases(
+    store: Arc<dyn Store>,
+    include_groups: bool,
+    comment_mention_fallback: bool,
+) -> CaseResult {
+    let fx = Box::pin(filter_fixture(store, comment_mention_fallback)).await?;
     let task_ref = |title: &str| -> CaseResult<String> {
         fx.tasks
             .get(title)
