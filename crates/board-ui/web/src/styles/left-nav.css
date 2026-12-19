@@ -82,6 +82,12 @@
   color: var(--fg-warning-strong);
 }
 
+.left-nav .settings-menu:is(#settings-menu, .sign-in-menu) {
+  top: auto;
+  bottom: 100px;
+  max-height: calc(100dvh - 116px);
+}
+
 .sign-in-menu {
   width: 340px;
 }

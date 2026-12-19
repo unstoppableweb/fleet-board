@@ -86,51 +86,6 @@
   gap: 0 var(--space-inline);
 }
 
-/* The unified view (`UnifiedView.tsx`). */
-.board-chip {
-  /* A long board slug truncates within its space; the
-     full name is the chip's title. */
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 0 var(--space-tight);
-  border-radius: var(--radius-sm);
-  background: var(--chip-bg);
-  color: var(--chip-fg);
-  font-weight: var(--font-weight-bold);
-}
-
-.status-note {
-  flex: 0 1 auto;
-  min-width: 0;
-  max-width: 5rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: var(--text-2xs);
-  color: var(--fg-secondary);
-}
-
-.column-head:has(.column-partial) {
-  flex-wrap: wrap;
-}
-
-.column-partial {
-  flex-basis: 100%;
-  font-size: var(--text-2xs);
-}
-
-.column.no-drop {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
-
-.board-filter {
-  position: relative;
-}
-
 .column-new {
   border: 0;
   background: none;
