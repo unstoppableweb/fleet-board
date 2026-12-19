@@ -70,6 +70,14 @@
   font-variant-numeric: tabular-nums;
 }
 
+[data-testid="board-filter-menu"] .ui-menu-count {
+  max-width: 45%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-family: var(--font-mono);
+}
+
 .ui-menu-shortcut {
   flex: none;
   font-family: var(--font-sans);

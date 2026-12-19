@@ -2597,15 +2597,20 @@ test("the Waiting on you view hides sensitive text in row labels", async ({ page
   expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
 });
 
-test("unified list row links redact a token-shaped search query", async ({ browser }) => {
+test("unified board names and list row links redact token-shaped text", async ({ browser }) => {
   const state = readState();
-  const slug = await createBoard(state, "ul-egress");
+  const prefix = ["b", "a", "t", "_"].join("");
+  const body = seededBody(0x4601, 52);
+  const synthetic = `${prefix}${body}`;
+  const shown = new Shown();
+  const slug = await createBoard(state, "ul-egress", { name: `Unified ${shown.seed(synthetic)}` });
   const task = await createTask(state, slug, "Unified list row link task", { status: "Queued" });
 
   const context = await browser.newContext();
   const hits = await installBackstop(context);
   try {
     const page = await context.newPage();
+    await shown.install(page);
     await authorize(page, state);
     // Abort the fuzzy filter chunk so rows stay mounted while the search field holds the token.
     await page.route("**/assets/filter-*.js", (route) => route.abort());
@@ -2616,12 +2621,13 @@ test("unified list row links redact a token-shaped search query", async ({ brows
 
     await page.getByTestId("board-filter-toggle").click();
     const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
-    await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+    const board = menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`);
+    const redacted = `Unified ${prefix}…`;
+    await expect.poll(async () => (await board.locator(".ui-menu-label").textContent()) === redacted).toBe(true);
+    await expect.poll(async () => (await board.getAttribute("title")) === `${redacted} (${slug})`).toBe(true);
+    await board.click();
     await page.keyboard.press("Escape");
 
-    const prefix = ["b", "a", "t", "_"].join("");
-    const body = seededBody(0x4601, 52);
-    const synthetic = `${prefix}${body}`;
     const piece = body.slice(0, 20);
     await page.getByTestId("board-search").fill(synthetic);
     await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();

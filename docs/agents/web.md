@@ -159,16 +159,18 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 336,541 B** (about 328.7 KB) covers all JS and CSS in
+- **Total at most 336,919 B** (about 329 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's CI-measured total after the description editor font
-  change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
-  plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The cap
+  uses the Unified view build's measured total (336,819 B) on the current
+  base and 100 B of room. An earlier cap (312,816 B)
+  used main's CI-measured total after the description editor font change
+  (311,610 B), plus 1,106 B for the board view changes and 100 B of room.
+  The cap before that (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
   Jump to newest slot, plus 100 B of room. The one before that (311,631 B) was
   main's
