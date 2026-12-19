@@ -130,6 +130,8 @@ pub(in crate::store) fn edit_comment(
         }));
     }
     if comment.body == body {
+        // Stored JSON keeps attachments empty; hydrate the no-op return.
+        super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut comment))?;
         return Ok(CommentEdited {
             comment,
             mentions: MentionOutcome::default(),

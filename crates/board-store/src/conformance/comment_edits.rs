@@ -1356,14 +1356,28 @@ pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> Ca
             .is_some_and(|comment| comment.resolved_at.is_none())
     );
 
-    // Attachment hydration on edit, resolve and reopen (return values,
-    // emitted events and no-op branches).
+    assert_comment_write_hydration_and_events(store.as_ref(), &root_author, item.id, root.id, 136)
+        .await
+}
+
+/// Shared contract helper called by both SQLite (`comment_threads_contract`)
+/// and PostgreSQL (`comment_threads_without_inbox_contract`): verifies
+/// attachment hydration and emitted events across edit (changed + same-text),
+/// resolve (changed + no-op), reopen (changed + no-op), react/unreact
+/// (changed + no-op), and `list_thread`.
+pub(super) async fn assert_comment_write_hydration_and_events(
+    store: &dyn Store,
+    author: &WriteCtx,
+    item: ItemId,
+    root: CommentId,
+    base_ts: i64,
+) -> CaseResult {
     let attached = store
         .add_attachment(
-            &at(root_author.clone(), 136),
+            &at(author.clone(), base_ts),
             crate::NewAttachment {
-                item: item.id,
-                comment: Some(root.id),
+                item,
+                comment: Some(root),
                 blob: super::attachments::fixture_blob_digest("thread-root-att", 6)?,
                 name: board_core::AttachmentName::sanitize("note.txt"),
                 content_type: board_core::ContentType::parse("text/plain")
@@ -1375,10 +1389,12 @@ pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> Ca
         )
         .await?
         .value;
+
+    // Changed edit: return value and emitted event both carry attachments.
     let edited = store
         .edit_comment(
-            &at(root_author.clone(), 137),
-            root.id,
+            &at(author.clone(), base_ts + 1),
+            root,
             CommentBody::parse("Root edited")?,
             None,
         )
@@ -1389,8 +1405,28 @@ pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> Ca
         [event] if matches!(&event.body, EventBody::CommentEdited { comment, .. }
             if comment.attachments == vec![attached.clone()])
     ));
+
+    // Same-text no-op edit: hydrated attachments, unchanged revision and
+    // cursor, and zero emitted events.
+    let same_edit = store
+        .edit_comment(
+            &at(author.clone(), base_ts + 2),
+            root,
+            CommentBody::parse("Root edited")?,
+            Some(edited.value.comment.revision),
+        )
+        .await?;
+    assert_eq!(same_edit.value.comment.attachments, vec![attached.clone()]);
+    assert_eq!(
+        same_edit.value.comment.revision,
+        edited.value.comment.revision
+    );
+    assert_eq!(same_edit.cursor, edited.cursor);
+    assert_eq!(same_edit.events, Vec::new());
+
+    // Resolve changed + already-resolved no-op.
     let resolved_att = store
-        .resolve_thread(&at(root_author.clone(), 138), root.id, None)
+        .resolve_thread(&at(author.clone(), base_ts + 3), root, None)
         .await?;
     assert_eq!(resolved_att.value.changed, Some(true));
     assert_eq!(resolved_att.value.root.attachments, vec![attached.clone()]);
@@ -1400,12 +1436,15 @@ pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> Ca
             if event_root.attachments == vec![attached.clone()])
     ));
     let resolved_noop = store
-        .resolve_thread(&at(root_author.clone(), 139), root.id, None)
+        .resolve_thread(&at(author.clone(), base_ts + 4), root, None)
         .await?;
     assert_eq!(resolved_noop.value.changed, Some(false));
     assert_eq!(resolved_noop.value.root.attachments, vec![attached.clone()]);
+    assert_eq!(resolved_noop.events, Vec::new());
+
+    // Reopen changed + already-open no-op.
     let reopened_att = store
-        .reopen_thread(&at(root_author.clone(), 140), root.id)
+        .reopen_thread(&at(author.clone(), base_ts + 5), root)
         .await?;
     assert_eq!(reopened_att.value.changed, Some(true));
     assert_eq!(reopened_att.value.root.attachments, vec![attached.clone()]);
@@ -1415,10 +1454,52 @@ pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> Ca
             if event_root.attachments == vec![attached.clone()])
     ));
     let reopened_noop = store
-        .reopen_thread(&at(root_author.clone(), 141), root.id)
+        .reopen_thread(&at(author.clone(), base_ts + 6), root)
         .await?;
     assert_eq!(reopened_noop.value.changed, Some(false));
-    assert_eq!(reopened_noop.value.root.attachments, vec![attached]);
+    assert_eq!(reopened_noop.value.root.attachments, vec![attached.clone()]);
+    assert_eq!(reopened_noop.events, Vec::new());
+
+    // React / unreact changed + idempotent no-op event parity.
+    let target = ReactionTarget {
+        item,
+        comment: Some(root),
+    };
+    let reacted = store
+        .react(&at(author.clone(), base_ts + 7), target, ReactionName::Eyes)
+        .await?;
+    assert!(matches!(
+        &reacted.events[..],
+        [event] if matches!(&event.body, EventBody::ReactionAdded { comment_id: Some(id), .. } if *id == root)
+    ));
+    let reacted_noop = store
+        .react(&at(author.clone(), base_ts + 8), target, ReactionName::Eyes)
+        .await?;
+    assert_eq!(reacted_noop.events, Vec::new());
+    let unreacted = store
+        .unreact(&at(author.clone(), base_ts + 9), target, ReactionName::Eyes)
+        .await?;
+    assert!(matches!(
+        &unreacted.events[..],
+        [event] if matches!(&event.body, EventBody::ReactionRemoved { comment_id: Some(id), .. } if *id == root)
+    ));
+    let unreacted_noop = store
+        .unreact(
+            &at(author.clone(), base_ts + 10),
+            target,
+            ReactionName::Eyes,
+        )
+        .await?;
+    assert_eq!(unreacted_noop.events, Vec::new());
+
+    let comments = store.list_comments(item, all()?).await?;
+    assert!(
+        comments
+            .items
+            .iter()
+            .find(|comment| comment.id == root)
+            .is_some_and(|comment| comment.attachments == vec![attached])
+    );
     Ok(())
 }
 
