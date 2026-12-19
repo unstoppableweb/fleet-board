@@ -59,9 +59,9 @@ const QUERY_READERS: usize = 2;
 /// `query_items` capacity as it is.
 const STATS_READERS: usize = 1;
 
-/// The read connections that inbox scoping reads (`scope_inbox_items`) can
-/// hold at one time. They never take a [`QUERY_READERS`] permit, so a slow
-/// `query_items` page never delays a scoping read.
+/// Admission permits for inbox scoping reads (`scope_inbox_items`).
+/// Separate from [`QUERY_READERS`], so query permits do not block
+/// scoping; both draw from the shared [`READERS`] connection pool.
 const INBOX_SCOPE_READERS: usize = 1;
 
 /// The time budget of a hosted inbox scoping read (`scope_inbox_items`).
@@ -2638,15 +2638,19 @@ pub mod test_support {
         Arc::strong_count(&store.query_permits) - 1
     }
 
-    /// Takes every query permit, so a budgeted page waits for one until its
-    /// deadline. Drop the result to give the permits back.
+    /// Takes every query permit, bounded by a 5 s timeout so a leaked
+    /// permit fails cleanly. Drop the result to give the permits back.
     pub async fn hold_query_permits(
         store: &crate::SqliteStore,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
-        Arc::clone(&store.query_permits)
-            .acquire_many_owned(u32::try_from(crate::QUERY_READERS).unwrap_or(u32::MAX))
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Arc::clone(&store.query_permits)
+                .acquire_many_owned(u32::try_from(crate::QUERY_READERS).unwrap_or(u32::MAX)),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable("timed out waiting for query permits".into()))?
+        .map_err(|e| StoreError::Unavailable(e.to_string()))
     }
 
     /// The holders of the inbox scope permits' semaphore other than the store.
@@ -2654,14 +2658,19 @@ pub mod test_support {
         Arc::strong_count(&store.inbox_scope_permits) - 1
     }
 
-    /// Takes every inbox scope permit. Drop the result to give the permits back.
+    /// Takes every inbox scope permit, bounded by a 5 s timeout so a
+    /// leaked permit fails cleanly. Drop the result to give them back.
     pub async fn hold_inbox_scope_permits(
         store: &crate::SqliteStore,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
-        Arc::clone(&store.inbox_scope_permits)
-            .acquire_many_owned(u32::try_from(crate::INBOX_SCOPE_READERS).unwrap_or(u32::MAX))
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Arc::clone(&store.inbox_scope_permits)
+                .acquire_many_owned(u32::try_from(crate::INBOX_SCOPE_READERS).unwrap_or(u32::MAX)),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable("timed out waiting for inbox scope permits".into()))?
+        .map_err(|e| StoreError::Unavailable(e.to_string()))
     }
 
     /// Runs `f` on every pooled read connection, with every read permit
