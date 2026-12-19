@@ -85,7 +85,7 @@ function ActivityEntry(p: {
       </div>
       <div class="history-line">
         <Show when={!described().actorless}>
-          <span class="history-actor">{actorLabel(p.event)}</span>{" "}
+          <span class="history-actor">{(p.track(), actorLabel(p.event, p.feed.actorDisplayName(p.event.actor)))}</span>{" "}
         </Show>
         <span class="history-text">
           <Row parts={described().rows[0] ?? []} ctx={p.ctx} />

@@ -173,6 +173,7 @@ test("the board activity panel filters by kind, pages older entries and stays li
   const state = readState();
   const board = await createBoard(state, "activity");
   const builder = await newAgent(state, "act-builder");
+  await rpc(state, "update_agent", { display_name: "Build Agent" }, builder);
   await joinBoard(state, board, builder);
   // More than one page (50) of activity, a few hand-offs among them.
   for (let start = 1; start <= 54; start += 9) {
@@ -197,6 +198,7 @@ test("the board activity panel filters by kind, pages older entries and stays li
   expect([...seqs].sort((a, b) => b - a)).toEqual(seqs);
   await expect(entries.first()).toHaveAttribute("data-kind", "item_moved");
   await expect(entries.first().locator('[data-testid="activity-item"]')).toHaveText(`#${handed.item.number} Handed over`);
+  await expect(entries.first().locator(".history-actor")).toHaveText(`@${state.agent.name}`);
   // The claim moved it to In Progress; the move's own status snapshots name both sides.
   await expect(entries.first()).toContainText("In Progress → In Review");
   await expect(entries.first().locator('[data-testid="history-message"]')).toHaveText("Up for review.");
@@ -234,6 +236,7 @@ test("the board activity panel filters by kind, pages older entries and stays li
   await rpc(state, "add_comment", { item: handedRef, body: "A comment for the feed" }, builder);
   const commented = entries.first();
   await expect(commented).toHaveAttribute("data-kind", "comment_added");
+  await expect(commented.locator(".history-actor")).toHaveText("Build Agent");
   await expect(commented.locator('[data-testid="activity-comment"]')).toHaveText("A comment for the feed");
   await expect(commented.locator('[data-testid="activity-item"]')).toHaveText(`#${handed.item.number} Handed over`);
 
