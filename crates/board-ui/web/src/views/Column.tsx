@@ -19,10 +19,13 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   const noun = (): string => (ctx.kind === "project" ? "projects" : "tasks");
   const total = (): number => {
     ctx.view.column(id());
-    return ctx.store.total(id());
+    return ctx.filterTotal?.(id()) ?? ctx.store.total(id());
   };
   const more = (): boolean => {
     ctx.view.column(id());
+    // When a server-side filter is active, suppress board-store paging to
+    // prevent an unbounded load loop (the filter result set is bounded).
+    if (ctx.filterHasMore !== undefined && ctx.filterHasMore(id()) !== undefined) return false;
     return ctx.store.hasMore(id());
   };
   const failed = (): boolean => {

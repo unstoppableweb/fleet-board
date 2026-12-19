@@ -20,7 +20,7 @@ import { Column } from "./Column";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
 import { waitingEntry, type Identity } from "../session";
-import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels, hasTitleSearch } from "../features";
+import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasQueryFeature, hasSubscriptionLevels, hasTitleSearch } from "../features";
 import { hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
@@ -33,6 +33,7 @@ import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { rowHeight, type BoardCtx } from "./context";
+import { BoardFilterController } from "../store/boardFilter";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
@@ -203,6 +204,20 @@ export function BoardView(props: {
   const [staleFilter, setStaleFilter] = createSignal(0);
   const [sortMode, setSortMode] = createSignal<"rank" | "activity">("rank");
   const sortedByActivity = (): boolean => ownerActivity && sortMode() === "activity";
+  // Bumped by BoardFilterController.onChange so SolidJS memos re-read results.
+  const [filterVersion, setFilterVersion] = createSignal(0);
+  const boardFilter = hasQueryFeature(props.client.manifest)
+    ? new BoardFilterController(
+        props.client.rpc,
+        // Use a getter: props.boardId is undefined on initial mount when opened
+        // by slug; store.board()?.id resolves once the first snapshot loads.
+        () => store.board()?.id ?? props.boardId ?? props.slug,
+        kind,
+        (cards) => store.seedCards(cards),
+        () => setFilterVersion((v) => v + 1),
+        (err) => fail(err),
+      )
+    : null;
   const drawer = createSignal<Drawer>(null);
   const [openDrawer, setDrawer] = drawer;
   /** The board activity panel (manifest feature `activity`). */
@@ -293,6 +308,20 @@ export function BoardView(props: {
     sortedByActivity,
     ids: (status) => columnIds().find((c) => c.id === status)?.ids() ?? rawIds(status),
     titleSearch: hasTitleSearch(props.client.manifest),
+    filterHasMore: boardFilter !== null ? (status: StatusId): boolean | undefined => {
+      filterVersion();
+      if (!boardFilter.active) return undefined;
+      return boardFilter.hasMore(status);
+    } : undefined,
+    filterTotal: boardFilter !== null ? (status: StatusId): number | undefined => {
+      filterVersion();
+      if (!boardFilter.active || boardFilter.loading) return undefined;
+      return boardFilter.total(status);
+    } : undefined,
+    filterLoading: boardFilter !== null ? (): boolean => {
+      filterVersion();
+      return boardFilter.loading;
+    } : undefined,
   };
 
   const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
@@ -333,6 +362,7 @@ export function BoardView(props: {
         event: (envelope) => {
           props.client.onBoardsChanged?.(envelope);
           controller.applyEvent(envelope);
+          boardFilter?.applyEvent(envelope);
           props.waiting?.applyBoardEvent(envelope);
           for (const tap of taps) {
             try { tap(envelope); } catch { /* A panel cannot interrupt the board's stream. */ }
@@ -371,6 +401,8 @@ export function BoardView(props: {
       for (const reload of reloads) reload();
       void props.waiting?.feed.load();
     }
+    // Re-run the filter query so results match the new snapshot.
+    boardFilter?.refresh();
   });
   void controller.load().catch(fail);
   const retryUnavailable = (): void => {
@@ -385,6 +417,7 @@ export function BoardView(props: {
     offMoved();
     offReloaded();
     controller.dispose();
+    boardFilter?.dispose();
     disposeToast();
   });
 
@@ -408,11 +441,26 @@ export function BoardView(props: {
   const columnIds = mapArray(shownStatuses, (status) => {
     const ids = createMemo((): readonly string[] => {
       view.column(status.id);
+      // Always read filterVersion so this memo re-runs on filter-result changes
+      // (including filter on/off transitions).
+      filterVersion();
+      if (boardFilter !== null && boardFilter.active) {
+        return boardFilter.idsFor(status.id);
+      }
       if (!filtering() && !sortedByActivity()) return store.columnIds(status.id);
       for (const id of store.columnIds(status.id)) view.card(id);
       return rawIds(status.id);
     }, undefined, { equals: false });
-    const empty = createMemo(() => ids().length === 0 && !store.hasMore(status.id) && !store.isStale(status.id));
+    const empty = createMemo(() => {
+      if (boardFilter !== null && boardFilter.active) {
+        // Suppress the empty state while the first query for this filter is
+        // still in flight to avoid a false "No matches" flash.
+        filterVersion();
+        if (boardFilter.loading) return false;
+        return ids().length === 0;
+      }
+      return ids().length === 0 && !store.hasMore(status.id) && !store.isStale(status.id);
+    });
     return { id: status.id, ids, empty };
   });
   const board = createMemo(() => {
@@ -535,6 +583,9 @@ export function BoardView(props: {
     view.projects();
     if (project !== "" && project !== "none" && store.projectGone(project)) setProjectFilter("");
   });
+
+  // Forward filter changes to the server-side filter controller (if present).
+  createEffect(() => { void boardFilter?.setFilter(filters(), query(), sortedByActivity() ? "activity" : "rank"); });
 
   // Opening an item (a card, a link, an inbox message) closes them all.
   createEffect(() => {

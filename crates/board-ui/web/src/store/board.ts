@@ -524,6 +524,23 @@ export class BoardStore {
   card(id: ItemId): ItemCard | undefined { return this.cards.get(id); }
   isPending(id: ItemId): boolean { return this.pendingByTask.has(id); }
 
+  /**
+   * Puts cards from an external query into the card map so Column.tsx can
+   * render them. Cards already held at a newer version are kept as-is.
+   */
+  seedCards(cards: readonly ItemCard[]): void {
+    if (cards.length === 0) return;
+    this.batch(() => {
+      for (const item of cards) {
+        if (this.tombstones.has(item.id)) continue;
+        const held = this.cards.get(item.id);
+        if (held !== undefined && held.version >= item.version) continue;
+        this.cards.set(item.id, item);
+        this.changedCards.add(item.id);
+      }
+    });
+  }
+
   /** @internal */
   /**
    * The timeline the store's seqs belong to: bumped by a snapshot from another
