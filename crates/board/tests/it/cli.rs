@@ -1779,6 +1779,481 @@ fn board_crud_membership_and_instructions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn board_update_instruction_replacement_guard() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    let original = "Café rules. ".repeat(14);
+    fs::write(&path, &original)?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    let cli = board.cli();
+    let replace = ["--json", "board", "update", "web", "--instructions", file];
+    for input in ["", " \t\r\n\u{2003}"] {
+        fs::write(&path, input)?;
+        let refused = cli.run(&replace)?;
+        assert_eq!(
+            refused.status.code(),
+            Some(64),
+            "empty --instructions must be refused: {input:?}"
+        );
+        assert_eq!(refused.stdout, b"");
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .context("message")?
+                .contains("--allow-empty")
+        );
+        let current = board.json(&["board", "show", "web"])?;
+        assert_eq!(current["board"]["instructions"], original);
+    }
+
+    let refused = board.output(&["--json", "board", "update", "web", "--allow-empty"], 64)?;
+    assert_eq!(refused.stdout, b"");
+    let error: Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .context("message")?
+            .contains("--instructions")
+    );
+
+    fs::write(&path, "Read this.\n")?;
+    let shrunk = board.output(&replace, 0)?;
+    let updated: Value = serde_json::from_slice(&shrunk.stdout)?;
+    assert_eq!(updated["board"]["instructions"], "Read this.\n");
+    let warning = String::from_utf8(shrunk.stderr)?;
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.contains("from 167 to 10 characters"), "{warning}");
+    assert!(warning.contains("rollback"), "{warning}");
+
+    fs::write(&path, "")?;
+    let allow_empty = [
+        "board",
+        "update",
+        "web",
+        "--instructions",
+        file,
+        "--allow-empty",
+    ];
+    let cleared = board.json(&allow_empty)?;
+    assert_eq!(cleared["board"]["instructions"], "");
+    assert_eq!(
+        board.json(&["board", "show", "web"])?["board"]["instructions"],
+        ""
+    );
+
+    let whitespace = " \t\n";
+    let allowed = board.json_with_stdin(
+        &[
+            "board",
+            "update",
+            "web",
+            "--instructions",
+            "-",
+            "--allow-empty",
+        ],
+        whitespace.as_bytes(),
+    )?;
+    assert_eq!(allowed["board"]["instructions"], whitespace);
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_blank_bom_is_refused() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    let original = format!("\u{feff}{}", "Review workflow.\n".repeat(10));
+    fs::write(&path, &original)?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    let cli = board.cli();
+    let replace = ["--json", "board", "update", "web", "--instructions", file];
+    let blank = "\u{feff} \t\r\n";
+    for input in ["\u{feff}", blank] {
+        fs::write(&path, input)?;
+        let refused = cli.run(&replace)?;
+        assert_eq!(
+            refused.status.code(),
+            Some(64),
+            "blank instructions with a BOM must be refused: {input:?}"
+        );
+        assert_eq!(refused.stdout, b"");
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert_eq!(
+            board.json(&["board", "show", "web"])?["board"]["instructions"],
+            original
+        );
+    }
+
+    let mut args = replace.to_vec();
+    args.push("--allow-empty");
+    let allowed = board.output(&args, 0)?;
+    let updated: Value = serde_json::from_slice(&allowed.stdout)?;
+    assert_eq!(updated["board"]["instructions"], blank);
+    let warning = String::from_utf8(allowed.stderr)?;
+    assert!(
+        warning.contains("shrank from 169 to 0 characters"),
+        "{warning}"
+    );
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_success_survives_closed_stderr() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    fs::write(&path, "Review workflow.\n".repeat(10))?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    let replacement = "Read this.\n";
+    fs::write(&path, replacement)?;
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let out = board
+        .cli()
+        .command()
+        .args(["--json", "board", "update", "web", "--instructions", file])
+        .stderr(writer)
+        .output()?;
+    assert_eq!(
+        board.json(&["board", "show", "web"])?["board"]["instructions"],
+        replacement
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "committed update must succeed with closed stderr"
+    );
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["instructions"], replacement);
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_replay_after_alias_release() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    fs::write(&path, "Read this.\n")?;
+    let args = [
+        "--json",
+        "--idempotency-key",
+        "replace-instructions",
+        "board",
+        "update",
+        "web",
+        "--instructions",
+        path.to_str().context("instructions path")?,
+    ];
+    let first: Value = serde_json::from_slice(&board.output(&args, 0)?.stdout)?;
+    assert_eq!(first["replayed"], false);
+
+    board.json(&["board", "update", "web", "--slug", "site"])?;
+    board.json(&["board", "alias", "release", "web", "-b", "site", "--yes"])?;
+    board.output(&["board", "show", "web"], 5)?;
+    let replay = board.cli().run(&args)?;
+    assert_eq!(
+        replay.status.code(),
+        Some(0),
+        "retained instructions replay must succeed after alias release: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(replay.stderr, b"");
+    let mut expected = first;
+    expected["replayed"] = json!(true);
+    assert_eq!(serde_json::from_slice::<Value>(&replay.stdout)?, expected);
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_refused_shrink_is_json() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    let original = "Read the team rules before taking a task.\n".repeat(4);
+    fs::write(&path, &original)?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+    board.json(&["agent", "register", "member"])?;
+    board.json_as("member", &["board", "join", "web"])?;
+
+    fs::write(&path, "Read this.\n")?;
+    let denied = board.output_as(
+        "member",
+        &["--json", "board", "update", "web", "--instructions", file],
+        7,
+    )?;
+    assert_eq!(denied.stdout, b"");
+    let error: Value = serde_json::from_slice(&denied.stderr).with_context(|| {
+        format!(
+            "refused shrink must emit only JSON: {}",
+            String::from_utf8_lossy(&denied.stderr)
+        )
+    })?;
+    assert_eq!(error["error"]["code"], "forbidden");
+    assert_eq!(error["error"]["details"]["reason"], "admin_required");
+    assert_eq!(
+        board.json(&["board", "show", "web"])?["board"]["instructions"],
+        original
+    );
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_blank_is_refused_before_auth() -> Result<()> {
+    let board = Board::new()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    for input in ["", " \t\n"] {
+        fs::write(&path, input)?;
+        let refused = board.cli().with_identity(
+            &["--json", "board", "update", "web", "--instructions", file],
+            None,
+            None,
+            64,
+        )?;
+        assert_eq!(refused.stdout, b"");
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .context("message")?
+                .contains("--allow-empty")
+        );
+        assert!(!board.home.path().join("run/daemon.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_clear_warns() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    fs::write(&path, "Review workflow.\n".repeat(10))?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    fs::write(&path, "")?;
+    let cleared = board.output(
+        &[
+            "--json",
+            "board",
+            "update",
+            "web",
+            "--instructions",
+            file,
+            "--allow-empty",
+        ],
+        0,
+    )?;
+    let updated: Value = serde_json::from_slice(&cleared.stdout)?;
+    assert_eq!(updated["board"]["instructions"], "");
+    let warning = String::from_utf8(cleared.stderr)?;
+    assert!(
+        warning.contains("shrank from 169 to 0 characters"),
+        "clearing long instructions must warn: {warning}"
+    );
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    Ok(())
+}
+
+fn prepare_instruction_edit(board: &Board) -> Result<Value> {
+    board.board()?;
+    board.json_with_stdin(
+        &["board", "update", "web", "--instructions", "-"],
+        "Review workflow.\n".repeat(10).as_bytes(),
+    )
+}
+
+fn instruction_edit_rpc(board: &str, instructions: &str) -> String {
+    json!({"method":"update_board", "params":{"board":board, "instructions":instructions}})
+        .to_string()
+}
+
+fn replace_instructions_during_edit(
+    board: &Board,
+    replacement: &str,
+    side_updates: Vec<Vec<String>>,
+    extra_args: &[&str],
+    exit_code: i32,
+) -> Result<Output> {
+    let path = board.home.path().join("instructions.md");
+    fs::write(&path, replacement)?;
+    let _proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::ChangeInstructions(Arc::new(side_updates), Arc::new(AtomicUsize::new(0))),
+    )?;
+    let mut args = vec![
+        "--json",
+        "board",
+        "update",
+        "web",
+        "--instructions",
+        path.to_str().context("instructions path")?,
+    ];
+    args.extend_from_slice(extra_args);
+    board.output(&args, exit_code)
+}
+
+#[test]
+fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
+    let board = Board::new()?;
+    let before = prepare_instruction_edit(&board)?;
+    let version = before["board"]["instructions_version"]
+        .as_u64()
+        .context("initial version")?;
+    let replacement = "Read this checklist.\n";
+    let out = replace_instructions_during_edit(
+        &board,
+        replacement,
+        vec![vec![instruction_edit_rpc("web", "Read first.\n")]],
+        &[],
+        0,
+    )?;
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["instructions"], replacement);
+    assert_eq!(updated["board"]["instructions_version"], version + 2);
+    let warning = String::from_utf8(out.stderr)?;
+    assert!(
+        warning.contains("changed concurrently"),
+        "concurrent edit must warn instead of a stale shrink: {warning}"
+    );
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.contains("rollback"), "{warning}");
+    assert!(!warning.contains("shrank"), "{warning}");
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_concurrent_identical_edit_does_not_warn() -> Result<()> {
+    let options: [&[&str]; 2] = [&[], &["--idempotency-key", "replace-instructions"]];
+    for extra_args in options {
+        let board = Board::new()?;
+        let before = prepare_instruction_edit(&board)?;
+        let version = before["board"]["instructions_version"]
+            .as_u64()
+            .context("initial version")?;
+        let replacement = "Read this checklist.\n";
+        let out = replace_instructions_during_edit(
+            &board,
+            replacement,
+            vec![vec![instruction_edit_rpc("web", replacement)]],
+            extra_args,
+            0,
+        )?;
+        let updated: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(updated["replayed"], false);
+        assert_eq!(updated["board"]["instructions"], replacement);
+        assert_eq!(updated["board"]["instructions_version"], version + 1);
+        assert_eq!(
+            out.stderr,
+            b"",
+            "an identical concurrent edit must not warn ({extra_args:?}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_retry_preserves_second_edit() -> Result<()> {
+    let board = Board::new()?;
+    let before = prepare_instruction_edit(&board)?;
+    let version = before["board"]["instructions_version"]
+        .as_u64()
+        .context("initial version")?;
+    let second = "Second edit.\n";
+    let out = replace_instructions_during_edit(
+        &board,
+        "Replacement.\n",
+        vec![
+            vec![instruction_edit_rpc("web", "First edit.\n")],
+            vec![instruction_edit_rpc("web", second)],
+        ],
+        &[],
+        4,
+    )?;
+    assert_eq!(out.stdout, b"");
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["error"]["code"], "conflict");
+    assert_eq!(
+        error["error"]["details"]["reason"],
+        "instructions_version_mismatch"
+    );
+    assert_eq!(error["error"]["details"]["current_version"], version + 2);
+    let current = board.json(&["board", "show", "web"])?;
+    assert_eq!(current["board"]["instructions"], second);
+    assert_eq!(current["board"]["instructions_version"], version + 2);
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_retry_stays_on_original_board() -> Result<()> {
+    let board = Board::new()?;
+    let original = prepare_instruction_edit(&board)?;
+    board.json(&["board", "update", "web", "--slug", "original"])?;
+    board.json(&["board", "create", "other"])?;
+    for text in ["Other first edit.\n", "Other instructions.\n"] {
+        board.json_with_stdin(
+            &["board", "update", "other", "--instructions", "-"],
+            text.as_bytes(),
+        )?;
+    }
+    let other = board.json(&["board", "show", "other"])?;
+    // The reassigned slug would pass the refreshed version check on the wrong board.
+    let version = original["board"]["instructions_version"]
+        .as_u64()
+        .context("initial version")?;
+    assert_eq!(other["board"]["instructions_version"], version + 1);
+    let replacement = "Replacement.\n";
+    let out = replace_instructions_during_edit(
+        &board,
+        replacement,
+        vec![
+            vec![instruction_edit_rpc("original", "First edit.\n")],
+            vec![
+                json!({"method":"release_board_alias", "params":{"board":"original", "alias":"web"}}).to_string(),
+                json!({"method":"update_board", "params":{"board":"other", "slug":"web"}}).to_string(),
+            ],
+        ],
+        &[],
+        0,
+    )?;
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["id"], original["board"]["id"]);
+    assert_eq!(updated["board"]["instructions"], replacement);
+    let current_original = board.json(&["board", "show", "original"])?;
+    assert_eq!(current_original["board"]["instructions"], replacement);
+    assert_eq!(
+        current_original["board"]["instructions_version"],
+        version + 2
+    );
+    let current = board.json(&["board", "show", "web"])?;
+    assert_eq!(current["board"]["id"], other["board"]["id"]);
+    assert_eq!(
+        current["board"]["instructions"],
+        other["board"]["instructions"]
+    );
+    assert_eq!(
+        current["board"]["instructions_version"],
+        other["board"]["instructions_version"]
+    );
+    Ok(())
+}
+
 /// `--estimate-scale`, `--estimate`, their `--json`
 /// output and exit codes, and the text labels: `est M` while the scale is
 /// on, the points for a value off the scale, nothing while it is off.
@@ -8196,6 +8671,8 @@ enum ProxyMode {
     /// the first continuation page of `list_labels` after that query. The
     /// counter holds the state (0, 1 after the first, 2 after the second).
     ChangeLabelsMidScan(Arc<Vec<String>>, Arc<AtomicUsize>),
+    /// Runs each batch of side RPCs before forwarding the corresponding `update_board`.
+    ChangeInstructions(Arc<Vec<Vec<String>>>, Arc<AtomicUsize>),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -8294,6 +8771,7 @@ impl TestProxy {
             ProxyMode::LoseUpload => "run/lose-upload.sock",
             ProxyMode::ChangeCatalog(..) => "run/change-catalog.sock",
             ProxyMode::ChangeLabelsMidScan(..) => "run/change-labels-mid-scan.sock",
+            ProxyMode::ChangeInstructions(..) => "run/change-instructions.sock",
         });
         // A proxy of the same mode may have run in this home before.
         let _ = fs::remove_file(&socket);
@@ -8450,9 +8928,8 @@ fn lose_upload(mut client: std::net::TcpStream, uploaded: &AtomicUsize) -> std::
     Ok(())
 }
 
-/// One RPC of `ProxyMode::ChangeCatalog`: `body` goes to the daemon on its own
-/// connection with the headers of the request in `head` (so with the caller's
-/// credential), and the reply must be a success.
+/// Sends `body` on a separate connection with the caller's request headers
+/// and requires a successful reply.
 fn side_rpc(upstream: &std::path::Path, head: &[u8], body: &str) -> std::io::Result<()> {
     use std::os::unix::net::UnixStream;
     let mut request = String::new();
@@ -8478,7 +8955,7 @@ fn side_rpc(upstream: &std::path::Path, head: &[u8], body: &str) -> std::io::Res
     if String::from_utf8_lossy(&reply).contains("\"ok\":true") {
         Ok(())
     } else {
-        Err(std::io::Error::other("the catalog change was refused"))
+        Err(std::io::Error::other("the side RPC was refused"))
     }
 }
 
@@ -8598,9 +9075,13 @@ fn proxy(
                 );
             }
         }
-        if let ProxyMode::ChangeCatalog(rpcs, seen) | ProxyMode::ChangeLabelsMidScan(rpcs, seen) =
-            mode
-            && head.starts_with(b"POST ")
+        if head.starts_with(b"POST ")
+            && matches!(
+                mode,
+                ProxyMode::ChangeCatalog(..)
+                    | ProxyMode::ChangeLabelsMidScan(..)
+                    | ProxyMode::ChangeInstructions(..)
+            )
         {
             let length = request_line
                 .lines()
@@ -8615,21 +9096,33 @@ fn proxy(
             body.resize(length, 0);
             client.read_exact(&mut body)?;
             let request: Value = serde_json::from_slice(&body)?;
-            if matches!(mode, ProxyMode::ChangeLabelsMidScan(..)) {
-                let state = seen.load(Ordering::SeqCst);
-                let continuation =
-                    request["method"] == "list_labels" && request["params"]["after"].is_string();
-                if (state == 0 && request["method"] == "query_items")
-                    || (state == 1 && continuation)
-                {
-                    seen.store(state + 1, Ordering::SeqCst);
-                    side_rpc(upstream, &head, &rpcs[state])?;
+            let method = request["method"].as_str();
+            match mode {
+                ProxyMode::ChangeLabelsMidScan(rpcs, seen) => {
+                    let state = seen.load(Ordering::SeqCst);
+                    let continuation =
+                        method == Some("list_labels") && request["params"]["after"].is_string();
+                    if (state == 0 && method == Some("query_items")) || (state == 1 && continuation)
+                    {
+                        seen.store(state + 1, Ordering::SeqCst);
+                        side_rpc(upstream, &head, &rpcs[state])?;
+                    }
                 }
-            } else if request["method"] == "query_items" {
-                let at = seen.fetch_add(1, Ordering::SeqCst);
-                if let Some(rpc) = rpcs.get(at) {
-                    side_rpc(upstream, &head, rpc)?;
+                ProxyMode::ChangeCatalog(rpcs, seen) if method == Some("query_items") => {
+                    let at = seen.fetch_add(1, Ordering::SeqCst);
+                    if let Some(rpc) = rpcs.get(at) {
+                        side_rpc(upstream, &head, rpc)?;
+                    }
                 }
+                ProxyMode::ChangeInstructions(batches, seen) if method == Some("update_board") => {
+                    let at = seen.fetch_add(1, Ordering::SeqCst);
+                    if let Some(batch) = batches.get(at) {
+                        for rpc in batch {
+                            side_rpc(upstream, &head, rpc)?;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         server.write_all(&head)?;
@@ -8671,6 +9164,7 @@ fn proxy(
         | ProxyMode::RefuseAttachments
         | ProxyMode::ChangeCatalog(..)
         | ProxyMode::ChangeLabelsMidScan(..)
+        | ProxyMode::ChangeInstructions(..)
         | ProxyMode::LoseUpload => None,
     };
     if let (Some(removed), Some(features)) =
