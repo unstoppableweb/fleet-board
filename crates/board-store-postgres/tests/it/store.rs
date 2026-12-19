@@ -42,12 +42,21 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
-    hosted_board_scope_contract, token_rotation_contract, sole_admin_departure_contract,
+    hosted_board_scope_contract, hosted_inbox_board_filter_contract,
+    hosted_inbox_scope_direct_redaction, send_message_refuses_expired_recipient_atomically,
+    token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
-    rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
+    rows_and_workspace_are_checked_in_each_transaction,
+    writer_fence_refuses_a_mismatched_schema_version,
+    lock_ordering_between_writer_and_migrator,
+    writes_retry_serialization_failures,
     sessions_close_after_the_store, close_waits_for_dropped_reads, close_gives_up_on_a_stalled_read,
     close_gives_up_on_a_stalled_writer, a_fence_stops_queued_writes_and_a_plain_close_drains,
-    a_fence_covers_telemetry_and_a_close_in_progress,
+    a_fence_covers_telemetry_and_a_close_in_progress, fenced_write_on_full_channel,
+    reconnect_failure_during_loss_returns_fenced,
+    lock_loss_at_commit_trips_fence_and_rolls_back,
+    lock_check_error_trips_fence_and_refuses_next_write,
+    fence_trip_after_lock_check_sends_no_commit,
     close_ends_after_a_panicking_reconnect, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
     hosted_results_refuse_plain_readers, hosted_scans_resume_past_hidden_events,
@@ -144,6 +153,20 @@ mod items {
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
+        // Direct inbox: send, list, read, mark, hook, ack, pagination,
+        // idempotency replay and settings patch.
+        inbox_direct_contract,
+        inbox_keyed_replay_and_settings_patch_contract,
+        delivery_hook_contract,
+        delivery_hook_ack_race_contract,
+        // Attachments. Not here: the usage, quota, blob erasure and
+        // hosted delete replay cases (they delete comments, items or
+        // boards) and the quota race case (it needs a backup).
+        attachment_comment_limit_contract, attachment_crud_contract,
+        attachment_idempotency_contract, attachment_key_contract,
+        attachment_owner_activity_contract, attachment_permissions_contract,
+        attachment_storage_full_contract, attachment_total_usage_contract,
+        idempotency_method_contract, move_board_dependencies_and_quota_contract,
     }
 }
 
@@ -294,6 +317,284 @@ mod rerank {
             rank.len() <= 3 && rank == detail && rank == raw,
             "{rank} {detail} {raw}"
         );
+        Ok(())
+    }
+}
+
+/// An erasure record holds the generation of its digest. A new
+/// reference to the digest moves the generation on, and an
+/// acknowledgement for an older generation keeps the record, also when
+/// no attachment uses the key. The shared erasure cases need comment,
+/// item and board deletes, which this backend does not have yet.
+mod erasure {
+    use std::error::Error;
+
+    use board_core::{AttachmentId, AttachmentName, ConflictReason, ContentType, ItemId, ItemRef};
+    use board_store::{
+        BlobErasure, NewAttachment, Store, StoreError, WriteCtx,
+        conformance::fixture_blob_digest,
+        write_scope::{Target, run},
+    };
+    use board_store_postgres::conformance_store;
+
+    use super::{
+        fixtures::agent,
+        graph::{board, task},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    type Res<T> = Result<T, Box<dyn Error>>;
+
+    fn upload(item: ItemId, label: &str) -> Res<NewAttachment> {
+        let content_type = ContentType::parse("application/octet-stream");
+        Ok(NewAttachment {
+            item,
+            comment: None,
+            blob: fixture_blob_digest(label, 3)?,
+            name: AttachmentName::sanitize("fence.bin"),
+            content_type: content_type.map_err(|error| error.to_string())?,
+            quota_bytes: 100,
+            total_quota_bytes: 1000,
+            if_owner: None,
+        })
+    }
+
+    /// The generations of the state row and of the record of `key`.
+    fn generations(
+        admin: &mut postgres::Client,
+        schema: &str,
+        key: &str,
+    ) -> Res<[Option<String>; 2]> {
+        let sql = format!(
+            "SELECT (SELECT generation::text FROM {schema}.blob_states WHERE key=$1), \
+             (SELECT generation::text FROM {schema}.blob_erasures WHERE key=$1)"
+        );
+        let row = admin.query_one(&sql, &[&key])?;
+        Ok([row.get(0), row.get(1)])
+    }
+
+    type Pg = std::sync::Arc<dyn Store>;
+
+    /// The attachments that use `key` and the source rows of its record.
+    fn rows(admin: &mut postgres::Client, schema: &str, key: &str) -> Res<(i64, i64)> {
+        let sql = format!(
+            "SELECT (SELECT count(*) FROM {schema}.attachments WHERE blob_key=$1), \
+             (SELECT count(*) FROM {schema}.blob_erasure_sources WHERE key=$1)"
+        );
+        let row = admin.query_one(&sql, &[&key])?;
+        Ok((row.get(0), row.get(1)))
+    }
+
+    fn add(
+        rt: &tokio::runtime::Runtime,
+        store: &Pg,
+        owner: &WriteCtx,
+        item: ItemId,
+        label: &str,
+    ) -> Res<AttachmentId> {
+        Ok(rt
+            .block_on(store.add_attachment(owner, upload(item, label)?))?
+            .value
+            .id)
+    }
+
+    fn remove(
+        rt: &tokio::runtime::Runtime,
+        store: &Pg,
+        owner: &WriteCtx,
+        id: AttachmentId,
+    ) -> Res<()> {
+        rt.block_on(store.delete_attachment(owner, id, None))?;
+        Ok(())
+    }
+
+    /// Two attachments of one digest come and go with no live
+    /// attachment left at the acknowledgement. Only the generation tells
+    /// the old acknowledgement from the current one.
+    #[test]
+    #[rustfmt::skip]
+    fn a_stale_acknowledgement_keeps_the_record_of_a_newer_generation() -> TestResult {
+        let workspace = workspace()?;
+        let schema = workspace.schema.clone();
+        let store: Pg = conformance_store(&workspace.runtime_config(), &schema, None)?;
+        let (rt, mut admin) = (runtime()?, workspace.admin()?);
+        let (owner, item) = rt.block_on(async {
+            let owner = agent(&store, "turn-owner", 203).await?;
+            let home = board(&store, &owner, "turn").await?;
+            let item = task(&store, &owner, home, "turn").await?;
+            Ok::<_, Box<dyn Error>>((owner, item))
+        })?;
+        let key = fixture_blob_digest("fence", 3)?.key;
+        let at = |generation: &str, record: &str| [Some(generation.to_owned()), Some(record.to_owned())];
+        let checked = || -> Res<Vec<(String, bool, Option<i64>)>> { Ok(rt.block_on(store.checked_blob_erasures_with_generation())?) };
+        let finish = |erasure| -> Res<()> { Ok(rt.block_on(store.finish_blob_erasures(vec![erasure]))?) };
+
+        // The first publication: the record is at generation 1.
+        let first = add(&rt, &store, &owner, item, "fence")?;
+        remove(&rt, &store, &owner, first)?;
+        assert_eq!(checked()?, vec![(key.clone(), false, Some(1))]);
+        // The second publication: the record moves to generation 2, and
+        // no attachment uses the key.
+        let second = add(&rt, &store, &owner, item, "fence")?;
+        remove(&rt, &store, &owner, second)?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", "2"));
+        assert_eq!(checked()?, vec![(key.clone(), false, Some(2))]);
+        let (live, sources) = rows(&mut admin, &schema, &key)?;
+        assert!(live == 0 && sources > 0, "{live} {sources}");
+
+        // The acknowledgement of generation 1 keeps the record and its
+        // sources, with no attachment to keep them.
+        finish(BlobErasure::ErasedAt { key: key.clone(), generation: 1 })?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", "2"));
+        assert_eq!(rows(&mut admin, &schema, &key)?, (0, sources));
+        // `InUse` keeps the record of a key that no attachment uses.
+        finish(BlobErasure::InUse(key.clone()))?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", "2"));
+        assert_eq!(rows(&mut admin, &schema, &key)?, (0, sources));
+        // The acknowledgement of generation 2 removes the record and its sources.
+        finish(BlobErasure::ErasedAt { key: key.clone(), generation: 2 })?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, [Some("2".to_owned()), None]);
+        assert_eq!(rows(&mut admin, &schema, &key)?, (0, 0));
+        assert_eq!(checked()?, vec![]);
+        Ok(())
+    }
+
+    /// A stale acknowledgement of generation 1 races a new reference to
+    /// the key, and then the delete of that reference, on two pools.
+    /// A live attachment is never lost, and the record of the newer
+    /// generation stays until its own acknowledgement.
+    #[test]
+    #[rustfmt::skip]
+    fn concurrent_publish_and_stale_erasure_ack_keep_integrity() -> TestResult {
+        let workspace = workspace()?;
+        let (schema, config) = (workspace.schema.clone(), workspace.runtime_config());
+        let left: Pg = conformance_store(&config, &schema, None)?;
+        let right: Pg = conformance_store(&config, &schema, Some(left.store_id()))?;
+        let (rt, mut admin) = (runtime()?, workspace.admin()?);
+        let (owner, item) = rt.block_on(async {
+            let owner = agent(&left, "race-owner", 204).await?;
+            let home = board(&left, &owner, "erase-race").await?;
+            let item = task(&left, &owner, home, "erase-race").await?;
+            Ok::<_, Box<dyn Error>>((owner, item))
+        })?;
+        for round in 0..6 {
+            let label = format!("race{round}");
+            let key = fixture_blob_digest(&label, 3)?.key;
+            let stale = BlobErasure::ErasedAt { key: key.clone(), generation: 1 };
+            // The key lost its last reference at generation 1.
+            let first = add(&rt, &left, &owner, item, &label)?;
+            remove(&rt, &left, &owner, first)?;
+            assert_eq!(rt.block_on(left.checked_blob_erasures_with_generation())?, vec![(key.clone(), false, Some(1))]);
+
+            // A new reference races the stale acknowledgement.
+            let new = upload(item, &label)?;
+            let (added, acked) = rt.block_on(async { tokio::join!(right.add_attachment(&owner, new), left.finish_blob_erasures(vec![stale.clone()])) });
+            let second = added?.value.id;
+            acked?;
+            let [state, record] = generations(&mut admin, &schema, &key)?;
+            assert_eq!(state.as_deref(), Some("2"), "round {round}");
+            assert!(matches!(record.as_deref(), None | Some("1")), "round {round}: {record:?}");
+            assert_eq!(rows(&mut admin, &schema, &key)?.0, 1, "round {round}");
+
+            // The delete of the new reference races the stale acknowledgement.
+            let (deleted, acked) = rt.block_on(async { tokio::join!(right.delete_attachment(&owner, second, None), left.finish_blob_erasures(vec![stale.clone()])) });
+            deleted?;
+            acked?;
+            let (live, sources) = rows(&mut admin, &schema, &key)?;
+            assert_eq!(generations(&mut admin, &schema, &key)?, [Some("2".to_owned()), Some("2".to_owned())], "round {round}");
+            assert!(live == 0 && sources > 0, "round {round}: {live} {sources}");
+            assert_eq!(rt.block_on(right.checked_blob_erasures_with_generation())?, vec![(key.clone(), false, Some(2))]);
+
+            // Its own acknowledgement removes the record.
+            rt.block_on(left.finish_blob_erasures(vec![BlobErasure::ErasedAt { key: key.clone(), generation: 2 }]))?;
+            assert_eq!(rows(&mut admin, &schema, &key)?, (0, 0), "round {round}");
+        }
+        Ok(())
+    }
+
+    /// A hosted member who the workspace total refuses does not read the
+    /// bytes that all boards use. A local caller does.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_storage_full_hides_the_usage() -> TestResult {
+        let workspace = workspace()?;
+        let store: Pg = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let rt = runtime()?;
+        let (owner, item) = rt.block_on(async {
+            let owner = agent(&store, "full-owner", 205).await?;
+            let home = board(&store, &owner, "full").await?;
+            let item = task(&store, &owner, home, "full").await?;
+            Ok::<_, Box<dyn Error>>((owner, item))
+        })?;
+        let member = owner.actor.id().ok_or("id")?;
+        let small = || -> Res<NewAttachment> { Ok(NewAttachment { total_quota_bytes: 2, ..upload(item, "full")? }) };
+        store.set_admin_grants_only(true);
+        let target = Target::Item(ItemRef::Id(item), None);
+        let refused = rt.block_on(run(member, "add_attachment", target, store.add_attachment(&owner, small()?)));
+        assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::StorageFull { used: None, limit: 2 }))), "{refused:?}");
+        store.set_admin_grants_only(false);
+        let refused = rt.block_on(store.add_attachment(&owner, small()?));
+        assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::StorageFull { used: Some(0), limit: 2 }))), "{refused:?}");
+        Ok(())
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn erasure_records_follow_the_generation_of_the_digest() -> TestResult {
+        let workspace = workspace()?;
+        let schema = workspace.schema.clone();
+        let store = conformance_store(&workspace.runtime_config(), &schema, None)?;
+        let (rt, mut admin) = (runtime()?, workspace.admin()?);
+        let (owner, item) = rt.block_on(async {
+            let owner = agent(&store, "erase-owner", 201).await?;
+            let home = board(&store, &owner, "erase").await?;
+            let item = task(&store, &owner, home, "erase").await?;
+            Ok::<_, Box<dyn Error>>((owner, item))
+        })?;
+        let key = fixture_blob_digest("fence", 3)?.key;
+        let at = |generation: &str, record: Option<&str>| [Some(generation.to_owned()), record.map(str::to_owned)];
+        let add = || -> Res<_> { Ok(rt.block_on(store.add_attachment(&owner, upload(item, "fence")?))?.value.id) };
+        let delete = |id| -> Res<()> { rt.block_on(store.delete_attachment(&owner, id, None))?; Ok(()) };
+        let pending = || -> Res<Vec<String>> { Ok(rt.block_on(store.pending_blob_erasures())?) };
+        let checked = || -> Res<Vec<(String, bool)>> { Ok(rt.block_on(store.checked_blob_erasures())?) };
+        let finish = |erasure| -> Res<()> { Ok(rt.block_on(store.finish_blob_erasures(vec![erasure]))?) };
+
+        // A first reference starts generation 1; a second one keeps it.
+        let (first, second) = (add()?, add()?);
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("1", None));
+        // The key stays in use until its last attachment goes.
+        delete(first)?;
+        assert_eq!((generations(&mut admin, &schema, &key)?, pending()?), (at("1", None), vec![]));
+        delete(second)?;
+        assert_eq!((generations(&mut admin, &schema, &key)?, pending()?), (at("1", Some("1")), vec![key.clone()]));
+        assert_eq!(checked()?, vec![(key.clone(), false)]);
+        let with_generation = rt.block_on(store.checked_blob_erasures_with_generation())?;
+        assert_eq!(with_generation, vec![(key.clone(), false, Some(1))]);
+
+        // A reuse moves the generation on and leaves the record behind.
+        let third = add()?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", Some("1")));
+        assert_eq!(checked()?, vec![(key.clone(), true)]);
+        // An acknowledgement for the older generation keeps the record.
+        finish(BlobErasure::Erased(key.clone()))?;
+        assert_eq!(pending()?, vec![key.clone()]);
+        // The next last delete moves the record to the new generation.
+        delete(third)?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", Some("2")));
+        assert_eq!(checked()?, vec![(key.clone(), false)]);
+        finish(BlobErasure::Erased(key.clone()))?;
+        assert_eq!((generations(&mut admin, &schema, &key)?, pending()?), (at("2", None), vec![]));
+
+        // A key in use keeps its record under `Erased` and loses it
+        // under `InUse`.
+        add()?;
+        rt.block_on(store.record_blob_erasure(key.clone()))?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("3", Some("3")));
+        finish(BlobErasure::Erased(key.clone()))?;
+        assert_eq!(pending()?, vec![key.clone()]);
+        finish(BlobErasure::InUse(key.clone()))?;
+        assert_eq!(pending()?, Vec::<String>::new());
         Ok(())
     }
 }
@@ -2859,6 +3160,124 @@ mod graph {
             Ok::<_, Box<dyn Error>>(())
         })?;
         assert_eq!(state()?, (3, 12, b.to_string(), a.to_string(), before.4 + 1, 1));
+        Ok(())
+    }
+
+    /// Runs the shared wait-context attachment move assertions against
+    /// PostgreSQL with SQL-seeded attachments, verifying attachment rows
+    /// stay intact on refusal and track the moved task on success.
+    #[test]
+    #[rustfmt::skip]
+    fn move_blocked_by_wait_context_sibling_attachment() -> TestResult {
+        type AttRows = Vec<(String, String, String)>;
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, waiter, (src, tgt), [task_own, task_cleared, sibling_id]) = rt.block_on(async {
+            let owner = agent(&store, "tc-owner", 191).await?;
+            let waiter = id(&agent(&store, "tc-waiter", 192).await?)?;
+            let (src, tgt) = (board(&store, &owner, "tc-src").await?, board(&store, &owner, "tc-tgt").await?);
+            let tasks = [
+                task(&store, &owner, src, "mover").await?,
+                task(&store, &owner, src, "mover2").await?,
+                task(&store, &owner, src, "sibling").await?,
+            ];
+            Ok::<_, Box<dyn Error>>((owner, waiter, (src, tgt), tasks))
+        })?;
+        let sib_att = board_core::AttachmentId::new();
+        let own_att = board_core::AttachmentId::new();
+        let sha = "0".repeat(64);
+        admin.batch_execute(&format!(
+            "INSERT INTO {schema}.blob_states(key,generation) VALUES('sha256/{sha}',1)"
+        ))?;
+        let insert_att = format!(
+            "INSERT INTO {schema}.attachments(id,board_id,item_id,blob_key,name,\
+             size,content_type,sha256,uploader,uploader_name,created_at) \
+             SELECT $1,$2,$3,'sha256/{sha}','f',1,'text/plain','{sha}',\
+             created_by,created_by_name,0 FROM {schema}.items WHERE id=$3"
+        );
+        admin.execute(&insert_att, &[&sib_att.to_string(), &src.to_string(), &sibling_id.to_string()])?;
+        admin.execute(&insert_att, &[&own_att.to_string(), &src.to_string(), &task_own.to_string()])?;
+        admin.execute(
+            &format!("UPDATE {schema}.boards SET attachment_bytes=attachment_bytes+2 WHERE id=$1"),
+            &[&src.to_string()],
+        )?;
+        let snapshot_atts = |admin: &mut postgres::Client| -> Result<AttRows, Box<dyn Error>> {
+            Ok(admin
+                .query(&format!("SELECT id,board_id,item_id FROM {schema}.attachments ORDER BY id"), &[])?
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
+        };
+        let atts_before = snapshot_atts(&mut admin)?;
+        let fixture = board_store::conformance::WaitContextMoveFixture {
+            waiter,
+            source: src,
+            target: tgt,
+            task_own,
+            task_cleared,
+            sibling_attachment: sib_att,
+            own_attachment: own_att,
+        };
+        rt.block_on(board_store::conformance::assert_wait_context_sibling_refusal(
+            store.as_ref(),
+            &owner,
+            &fixture,
+        ))?;
+        assert_eq!(snapshot_atts(&mut admin)?, atts_before, "attachments unchanged on refusal");
+        rt.block_on(board_store::conformance::assert_wait_context_attachment_positives(
+            store.as_ref(),
+            &owner,
+            &fixture,
+        ))?;
+        let board_of = |admin: &mut postgres::Client, att: board_core::AttachmentId| -> Result<String, Box<dyn Error>> {
+            Ok(admin.query_one(&format!("SELECT board_id FROM {schema}.attachments WHERE id=$1"), &[&att.to_string()])?.get(0))
+        };
+        assert_eq!(board_of(&mut admin, own_att)?, tgt.to_string(), "own attachment moved to target");
+        assert_eq!(board_of(&mut admin, sib_att)?, src.to_string(), "sibling attachment stayed on source");
+        Ok(())
+    }
+
+    /// Runs the shared orphaned Duplicate-role move assertions against
+    /// PostgreSQL after SQL-simulating canonical deletion.
+    #[test]
+    #[rustfmt::skip]
+    fn move_duplicate_status_no_relation_maps_to_done() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, tgt, [task_id, explicit_id]) = rt.block_on(async {
+            let owner = agent(&store, "td-owner", 193).await?;
+            let src = board(&store, &owner, "td-src").await?;
+            let tgt = board(&store, &owner, "td-tgt").await?;
+            let t = task(&store, &owner, src, "td-task").await?;
+            let e = task(&store, &owner, src, "td-explicit").await?;
+            let c = task(&store, &owner, src, "td-canon").await?;
+            store.mark_duplicate(&owner, t, c, mark()).await?;
+            store.mark_duplicate(&owner, e, c, mark()).await?;
+            Ok::<_, Box<dyn Error>>((owner, tgt, [t, e]))
+        })?;
+        // Simulate deletion of the canonical: remove the relation rows and
+        // strip duplicate_of from the JSON blobs.
+        for tid in [task_id, explicit_id] {
+            admin.execute(
+                &format!("DELETE FROM {schema}.item_relations \
+                    WHERE kind='duplicates' AND a=$1"),
+                &[&tid.to_string()],
+            )?;
+            admin.execute(
+                &format!("UPDATE {schema}.items \
+                    SET data=(data::jsonb-'duplicate_of')::text WHERE id=$1"),
+                &[&tid.to_string()],
+            )?;
+        }
+        rt.block_on(board_store::conformance::assert_orphaned_duplicate_move_contract(
+            store.as_ref(),
+            &owner,
+            tgt,
+            task_id,
+            explicit_id,
+        ))?;
         Ok(())
     }
 

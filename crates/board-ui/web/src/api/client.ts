@@ -1,5 +1,5 @@
 // HTTP/JSON client for boardd (ARCHITECTURE §4, §9). Framework-agnostic.
-import { PATH_ATTACHMENTS, type Agent, type AttachmentWritten, type ErrorBody, type ErrorCode, type Manifest, type MethodName, type ParamsOf, type RequestMeta, type ResultOf, type Rpc, type UploadMeta, type Welcome } from "./types";
+import { PATH_ATTACHMENTS, type Agent, type AttachmentWritten, type ErrorBody, type ErrorCode, type EventEnvelope, type Manifest, type MethodName, type ParamsOf, type RequestMeta, type ResultOf, type Rpc, type UploadMeta, type Welcome } from "./types";
 import { scanTokens } from "../linkToken";
 import { here } from "../address";
 import { replaceAddress } from "../egress";
@@ -268,6 +268,7 @@ export class ApiClient {
   onForbidden: ((reason: string | undefined) => void) | null = null;
   /** Called whenever one of this token's event streams connects (the first time and on each reconnect). */
   onStreamConnected: (() => void) | null = null;
+  onBoardsChanged?: (event?: EventEnvelope) => void;
   /** What the daemon offers, once `hello` has answered. */
   manifest: Manifest | null = null;
   /**

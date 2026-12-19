@@ -10,6 +10,7 @@ use std::time::Instant;
 pub(crate) const FILE: &str = "starting";
 
 /// The progress record of one starting boardd.
+#[derive(Clone)]
 pub(crate) struct Startup {
     path: PathBuf,
     began: Instant,

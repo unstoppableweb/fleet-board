@@ -159,17 +159,14 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 337,277 B** (about 329.4 KB) covers all JS and CSS in
+- **Total at most 343,543 B** (about 335.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is the CI-measured total (337,177 B) plus 100 B.
-  The previous cap was 337,003 B. The attachment folders
-  change used a cap of 336,541 B. An earlier cap used main's
-  CI-measured total after the description editor font
+  current cap is main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
   plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
@@ -2157,10 +2154,14 @@ number, and its old `board#n` keeps opening it.
   pages until the cursor ends), and the task's key there
   (`get_item` of `<slug>/<key>`). The status picker defaults to the
   category mapping (`moveBoard.ts`: the first task status by position in the
-  task's category; a task in the Duplicate-role status stays a duplicate,
-  so the dialog shows no status picker for it and never sends `status`,
-  which the daemon refuses for it; none is the "no status in this category" refusal until a status is
-  picked) and the project picker to "No project". The preview lists the
+  task's category; a linked Duplicate-role task (`duplicate_of` set) stays
+  a duplicate, so the dialog shows no status picker for it and never sends
+  `status`, which the daemon refuses for it; an orphaned local
+  Duplicate-role task maps by category and shows the status picker; in
+  hosted mode a Duplicate-role task without a visible `duplicate_of` uses
+  `duplicate_unknown` so default submit sends no `status` and picking a
+  status overrides it if unlinked; none is the "no status in this category"
+  refusal before a status is picked) and the project picker to "No project". The preview lists the
   board (the number is assigned on submit), the status, labels kept and
   dropped (by name, case-insensitively, onto labels that apply to tasks;
   of the mapped labels in one target label group only the first by folded

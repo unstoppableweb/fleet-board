@@ -170,10 +170,13 @@ pub use races::{
 };
 mod move_board;
 pub use move_board::{
+    WaitContextMoveFixture, assert_orphaned_duplicate_move_contract,
+    assert_wait_context_attachment_positives, assert_wait_context_sibling_refusal,
     move_board_dependencies_and_quota_contract, move_board_duplicate_cards_contract,
     move_board_hosted_enrollment_contract, move_board_identity_aliases_history_contract,
     move_board_member_limit_contract, move_board_people_notifications_contract,
     move_board_permissions_contract, move_board_status_associations_contract,
+    move_board_wait_context_attachment_contract,
 };
 mod pull_requests;
 pub use pull_requests::{
@@ -4915,6 +4918,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_hosted_enrollment_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_wait_context_attachment_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_wait_context_attachment_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

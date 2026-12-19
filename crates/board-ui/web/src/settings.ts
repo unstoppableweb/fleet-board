@@ -44,3 +44,13 @@ export function writeSettings(patch: Partial<Settings>): boolean {
   const { dropMessage, hideDoneSubtasks } = { ...readSettings(), ...patch };
   return writePreference(KEY, { dropMessage, hideDoneSubtasks });
 }
+
+let localDrop: boolean | undefined;
+
+export function askForDropMessage(): boolean {
+  return localDrop ?? readSettings().dropMessage;
+}
+
+export function setDropMessage(dropMessage: boolean): void {
+  localDrop = writeSettings({ dropMessage }) ? undefined : dropMessage;
+}

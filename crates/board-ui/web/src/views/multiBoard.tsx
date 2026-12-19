@@ -226,6 +226,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.opts.client.onStreamConnected?.();
         },
         event: (envelope) => {
+          this.opts.client.onBoardsChanged?.(envelope);
           const id = envelope.board;
           const entry = id === undefined ? undefined : this.opts.entries.get(id);
           const self = this.opts.client.agent?.id;
@@ -250,6 +251,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.stream = null;
           this.position = null;
           this.fresh.clear();
+          this.opts.client.onBoardsChanged?.();
           for (const entry of this.opts.entries.values()) {
             if (!entry.controller.store.boardUnavailable || this.awaiting.has(entry)) this.refresh(entry, true);
           }
@@ -294,7 +296,10 @@ export class MultiBoardStream<E extends BoardEntry> {
       const lost = [...previous].some((id) => !inventory.has(id));
       const changed = lost || inventory.size !== previous.size;
       if (changed || this.inventory === undefined) this.inventory = inventory;
-      if (changed) this.opts.onBoards?.(boards);
+      if (changed) {
+        this.opts.client.onBoardsChanged?.();
+        this.opts.onBoards?.(boards);
+      }
       for (const entry of entries) {
         if (entry.controller.isDisposed) continue;
         const unavailable = entry.controller.store.boardUnavailable;
