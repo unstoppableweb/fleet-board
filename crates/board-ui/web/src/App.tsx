@@ -704,7 +704,7 @@ export function App(): JSX.Element {
                   if (favorites && !(c.agent && hasFavoritesView(c.manifest))) return picker();
                   const View = favorites ? FavoritesView : UnifiedView;
                   return View({
-                    ...shared, mine, kind: view === "favorites/projects" ? "project" : "task",
+                    ...shared, scope: mine ? "mine" : "unified", kind: view === "favorites/projects" ? "project" : "task",
                     replaceItem(hash) {
                       replaceAddress(history.state, location.search + hash);
                       setCurrent(route(hash));

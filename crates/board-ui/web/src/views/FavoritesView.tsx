@@ -1,0 +1,142 @@
+import { createComputed, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js";
+import type { ItemCard, ItemKind, ItemQuery } from "../api/types";
+import { FavoriteQuery } from "../store/favoriteQuery";
+import { sessionFavorites } from "../store/favorites";
+import { categoryOf, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
+import { Button } from "../ui/Button";
+import type { ListGroup } from "./ListView";
+import UnifiedView, { type Entry, type UnifiedViewProps } from "./UnifiedView";
+
+export default function FavoritesView(props: UnifiedViewProps & { kind: ItemKind }): JSX.Element {
+  return <UnifiedView {...props} scope="favorites" source={createFavoriteSource} />;
+}
+
+export function createFavoriteSource(props: UnifiedViewProps, context: {
+  list: () => boolean;
+  chosen: () => readonly string[];
+  included: () => readonly Entry[];
+  loading: () => number;
+  matches: (board: UnifiedBoard, card: ItemCard) => boolean;
+  filtering: () => boolean;
+  clear: () => void;
+}) {
+  const kind = props.kind ?? "task";
+  const [order, setOrder] = createSignal("unified");
+  const [byBoard, setByBoard] = createSignal(false);
+  const grouped = createMemo(() => context.list() && byBoard());
+  const [tick, changed] = createSignal(0, { equals: false });
+  const boards = createMemo(() => new Map(context.included().map((entry) => [entry.id, entry])));
+  const pages = new FavoriteQuery(props.client.rpc, (cards, cursor) => {
+    const accepted = new Set<string>();
+    const batches = new Map<Entry, ItemCard[]>();
+    for (const card of cards) {
+      const entry = boards().get(card.board_id);
+      if (!entry || card.kind !== kind) continue;
+      let batch = batches.get(entry);
+      if (!batch) batches.set(entry, batch = []);
+      batch.push(card);
+    }
+    for (const [entry, batch] of batches) {
+      if (!entry.controller.applyForeignCards(batch, cursor)) continue;
+      for (const card of batch) {
+        const held = entry.store.card(card.id);
+        if (held && held.board_id === entry.id && held.version >= card.version) accepted.add(card.id);
+      }
+    }
+    return accepted;
+  }, () => changed(0), props.onUnauthorized);
+  onCleanup(() => pages.dispose());
+  if (props.inbox) {
+    const stars = sessionFavorites(props.inbox);
+    onCleanup(stars.observe((ready) => pages.invalidate(ready)));
+  }
+  createComputed(() => {
+    if (context.loading()) return pages.load();
+    const ids = [...boards().keys()];
+    const chosen = context.chosen();
+    const scope = chosen.length ? { boards: chosen.length > 200 ? [...chosen] : ids } : { all_boards: true as const };
+    const params: ItemQuery = {
+      ...scope, kind, filter: "favorite:me", limit: 50, order: order(), group_by: grouped() ? "board" : "status_category",
+    };
+    untrack(() => pages.load(params));
+  });
+
+  const entryOf = (id: string) => {
+    tick();
+    const board = pages.locations.get(id);
+    return board ? boards().get(board) : undefined;
+  };
+  const group = (key: string) => (tick(), pages.groups.get(key));
+  const rows = createMemo(() => {
+    tick();
+    const result = new Map<string, UnifiedEntry[]>();
+    for (const { key, rows } of pages.groups.values()) {
+      const shown: UnifiedEntry[] = [];
+      for (const { board, id } of rows) {
+        const entry = boards().get(board);
+        if (!entry) continue;
+        entry.view.board();
+        entry.view.labels();
+        entry.view.card(id);
+        const card = entry.store.card(id);
+        if (!card || (grouped() ? board : categoryOf(entry.store, card)) !== key || !context.matches(entry, card)) continue;
+        shown.push({ id, board: entry });
+      }
+      result.set(key, shown);
+    }
+    return result;
+  });
+  const boardGroups = createMemo((): ListGroup[] | undefined => {
+    if (!grouped()) return;
+    const list: ListGroup[] = [];
+    for (const [id, entries] of rows()) {
+      const entry = boards().get(id);
+      if (!entry) continue;
+      const order = { rows: entries.map((row) => row.id) };
+      list.push({ id, category: "unknown", name: entry.ctx.slug(), rows: order.rows, rowOrder: () => order,
+        count: `${order.rows.length}/${group(id)?.total ?? 0}` });
+    }
+    return list;
+  });
+  const controls = () => (
+    <>
+      <nav class="kind-toggle" aria-label="Item kind" data-testid="kind-toggle">
+        <a href="#/favorites" aria-current={kind === "task" ? "page" : undefined} data-kind="task">Tasks</a>
+        <a href="#/favorites/projects" aria-current={kind === "project" ? "page" : undefined} data-kind="project">Projects</a>
+      </nav>
+      <label class="filter">
+        <span>Order</span>
+        <select value={order()} onChange={(event) => setOrder(event.currentTarget.value)}>
+          <option value="unified">Priority</option>
+          <option value="updated_desc">Recent activity</option>
+        </select>
+      </label>
+      <Show when={context.list()}>
+        <label class="filter">
+          <span>Group by</span>
+          <select value={byBoard() ? "board" : "status_category"} onChange={(event) => setByBoard(event.currentTarget.value === "board")}>
+            <option value="status_category">Status category</option>
+            <option value="board">Board</option>
+          </select>
+        </label>
+      </Show>
+    </>
+  );
+  const feedback = () => (
+    <Switch>
+      <Match when={(tick(), pages.failed)}>
+        <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.invalidate()}>Retry</Button></p>
+      </Match>
+      <Match when={(tick(), pages.loading)}><p class="muted unified-loading" role="status">Loading…</p></Match>
+      <Match when={(tick(), pages.truncated)}><p class="notice" role="status">Some groups are not shown. Select fewer boards.</p></Match>
+      <Match when={![...rows().values()].some((group) => group.length)}>
+        <p class="notice" role="status">
+          <Show when={context.filtering() || context.chosen().length} fallback="No favorites yet.">
+            No matches. <Button variant="link" onClick={context.clear}>Clear filters</Button>
+          </Show>
+        </p>
+      </Match>
+    </Switch>
+  );
+  return { pages, entryOf, group, rows, grouped, boardGroups, controls, feedback };
+}
