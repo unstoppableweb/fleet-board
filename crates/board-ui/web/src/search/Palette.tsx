@@ -89,7 +89,7 @@ export function Palette(props: PaletteProps): JSX.Element {
     const active = list?.activeId();
     return active === undefined || active === `${list?.listId}-${encodeURIComponent(first.id)}`;
   };
-  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>, allowPin: boolean): void => {
+  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>, allowPin: boolean, keepPin = false): void => {
     const arranged = arrange(groups);
     const next: MenuItem[] = [];
     const push = (result: PaletteResult, group: string, groupLabel?: string): void => {
@@ -105,11 +105,13 @@ export function Palette(props: PaletteProps): JSX.Element {
       next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, icon, count, group, groupLabel, title: label, testid: "palette-result" });
     };
     let promoted: string | undefined;
-    if (allowPin) {
+    const first = keepPin ? rows()[0] : undefined;
+    const pinned = first?.group === "pinned" ? first.id : undefined;
+    if (allowPin || pinned !== undefined) {
       let hasEarlier = false;
       for (let index = 0; index < arranged.length; index += 1) {
         const group = arranged[index] ?? [];
-        const hit = group.find((result) => result.pinFirst === true);
+        const hit = group.find((result) => pinned === undefined ? result.pinFirst === true : result.id === pinned);
         if (hit !== undefined) {
           if (hasEarlier) {
             promoted = hit.id;
@@ -128,7 +130,7 @@ export function Palette(props: PaletteProps): JSX.Element {
       }
     });
     setRows(next);
-    if (promoted !== undefined) api()?.first();
+    if (allowPin && promoted !== undefined) api()?.first();
   };
   // Each query: synchronous and debounced primary providers run first; trailing
   // providers (boards and Unified) join once every other provider has settled.
@@ -155,18 +157,24 @@ export function Palette(props: PaletteProps): JSX.Element {
       let primaryLeft = 0;
       const ask = (index: number, provider: PaletteProvider, onDone: () => void): boolean => {
         try {
-          const answer = provider.search(q, abort.signal);
+          let updated = false;
+          const answer = provider.search(q, abort.signal, (next) => {
+            if (mine !== generation || abort.signal.aborted) return;
+            updated = true;
+            groups[index] = next;
+            publish(groups, false, true);
+          });
           if (answer instanceof Promise) {
             answer
               .then((list) => {
-                if (mine === generation) groups[index] = [...list];
+                if (mine === generation && !updated) groups[index] = [...list];
               }, () => undefined)
               .finally(() => {
                 if (mine === generation) onDone();
               });
             return true;
           }
-          groups[index] = [...answer];
+          if (!updated) groups[index] = [...answer];
         } catch {
           groups[index] = [];
         }
