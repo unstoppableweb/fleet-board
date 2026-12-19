@@ -11,7 +11,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "favorite", "unfavorite", "list_favorites",
         "repoint_fleet_channel", "resolve_items", "find_items",
         "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
-        "list_attachments", "get_attachment", "delete_attachment", "backup", "list_thread",
+        "backup", "list_thread",
         "resolve_thread", "reopen_thread", "edit_comment", "list_comment_revisions",
         "delete_comment", "purge_comment_revisions", "react", "unreact", "list_reactions",
     ],
@@ -19,8 +19,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status",
         "query", "query.due", "query.waiting_order", "stats",
-        "favorites.v1", "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
-        "attachment.paths",
+        "favorites.v1", "item.resolve_refs", "item.title_search", "board.unified_column",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
         "wiki.read", "wait.target_expired",
     ],
@@ -89,16 +88,10 @@ mod tests {
                 "item.title_search", "board.unified_column",
             ],
         },
-        Group { // attachments and backup
-            store_fns: &[
-                "checked_blob_erasures", "recorded_blob_erasures", "add_attachment",
-                "delete_attachment", "list_attachments", "get_attachment", "attachment_blob",
-                "attachment_keys_referenced", "attachment_parent_deleted",
-                "attachment_admission", "attachment_bytes_total", "backup",
-                "list_attachments_for_member", "attachment_blob_for_member",
-            ],
-            methods: &["list_attachments", "get_attachment", "delete_attachment", "backup"],
-            features: &["attachments", "attachment.paths"],
+        Group { // backup
+            store_fns: &["backup"],
+            methods: &["backup"],
+            features: &[],
         },
         Group { // comment threads, edits, deletes and reactions
             store_fns: &[

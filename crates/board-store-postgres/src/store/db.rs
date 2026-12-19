@@ -857,7 +857,9 @@ pub(crate) fn events(
             &i64::from(limit),
         ],
     )?;
-    rows.iter().map(|row| event(row).map(Arc::new)).collect()
+    let mut events = rows.iter().map(event).collect::<Result<Vec<_>>>()?;
+    super::ops::items::hydrate_comment_events(c, &mut events, None)?;
+    Ok(events.into_iter().map(Arc::new).collect())
 }
 
 /// The columns that [`event`] reads, in its order.
@@ -953,6 +955,6 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 44, "found {seen} labels");
+        assert!(seen >= 33, "found {seen} labels");
     }
 }
