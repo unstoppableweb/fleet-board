@@ -8,8 +8,10 @@ import { Portal } from "solid-js/web";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
 import { SearchIcon } from "../ui/icons";
+import { StatusGlyph } from "../ui/StatusGlyph";
+import { HEX } from "../views/context";
 import { prepare } from "./fuzzy";
-import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
+import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteItemDetail, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
 import { redactText } from "../safeLinks";
 import "../ui/field.css";
 import "../ui/dialog.css";
@@ -36,6 +38,19 @@ export function arrange(groups: ReadonlyArray<readonly PaletteResult[]>): Palett
   });
 }
 
+function ItemDetail({ slug, number, status }: PaletteItemDetail): JSX.Element {
+  const board = redactText(slug);
+  return (
+    <span class="palette-item-detail">
+      <span class="card-ref" title={`${board}#${number}`}>
+        <span class="ref-slug">{board}</span>
+        <span class="ref-num">#{number}</span>
+      </span>
+      {status && <span class="palette-status">{redactText(status)}</span>}
+    </span>
+  );
+}
+
 export function Palette(props: PaletteProps): JSX.Element {
   const id = uid("palette");
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
@@ -48,7 +63,7 @@ export function Palette(props: PaletteProps): JSX.Element {
   onCleanup(() => life.abort());
   const providers = props.providers({
     loadedCards,
-    titleSearch,
+    titleSearch: (id, client, options) => titleSearch(id, client, options, life.signal),
     boards: (providerId, client, signal) => boards(providerId, client, signal ?? life.signal),
   });
   /**
@@ -74,7 +89,7 @@ export function Palette(props: PaletteProps): JSX.Element {
     const active = list?.activeId();
     return active === undefined || active === `${list?.listId}-${encodeURIComponent(first.id)}`;
   };
-  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>, allowPin: boolean): void => {
+  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>, allowPin: boolean, keepPin = false): void => {
     const arranged = arrange(groups);
     const next: MenuItem[] = [];
     const push = (result: PaletteResult, group: string, groupLabel?: string): void => {
@@ -82,14 +97,21 @@ export function Palette(props: PaletteProps): JSX.Element {
       // Titles are agent-written: shown with no sign-in token. The matched
       // spans index the title as written, so a redacted one shows none.
       const label = redactText(result.label);
-      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group, groupLabel, title: label, testid: "palette-result" });
+      const detail = result.detail;
+      const count = typeof detail === "string" ? redactText(detail) : detail && <ItemDetail {...detail} />;
+      const icon = typeof detail === "object" && detail.status
+        ? () => <StatusGlyph category={detail.category} color={detail.color && HEX.test(detail.color) ? detail.color : undefined} />
+        : undefined;
+      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, icon, count, group, groupLabel, title: label, testid: "palette-result" });
     };
     let promoted: string | undefined;
-    if (allowPin) {
+    const first = keepPin ? rows()[0] : undefined;
+    const pinned = first?.group === "pinned" ? first.id : undefined;
+    if (allowPin || pinned !== undefined) {
       let hasEarlier = false;
       for (let index = 0; index < arranged.length; index += 1) {
         const group = arranged[index] ?? [];
-        const hit = group.find((result) => result.pinFirst === true);
+        const hit = group.find((result) => pinned === undefined ? result.pinFirst === true : result.id === pinned);
         if (hit !== undefined) {
           if (hasEarlier) {
             promoted = hit.id;
@@ -108,7 +130,7 @@ export function Palette(props: PaletteProps): JSX.Element {
       }
     });
     setRows(next);
-    if (promoted !== undefined) api()?.first();
+    if (allowPin && promoted !== undefined) api()?.first();
   };
   // Each query: synchronous and debounced primary providers run first; trailing
   // providers (boards and Unified) join once every other provider has settled.
@@ -135,18 +157,24 @@ export function Palette(props: PaletteProps): JSX.Element {
       let primaryLeft = 0;
       const ask = (index: number, provider: PaletteProvider, onDone: () => void): boolean => {
         try {
-          const answer = provider.search(q, abort.signal);
+          let updated = false;
+          const answer = provider.search(q, abort.signal, (next) => {
+            if (mine !== generation || abort.signal.aborted) return;
+            updated = true;
+            groups[index] = next;
+            publish(groups, false, true);
+          });
           if (answer instanceof Promise) {
             answer
               .then((list) => {
-                if (mine === generation) groups[index] = [...list];
+                if (mine === generation && !updated) groups[index] = [...list];
               }, () => undefined)
               .finally(() => {
                 if (mine === generation) onDone();
               });
             return true;
           }
-          groups[index] = [...answer];
+          if (!updated) groups[index] = [...answer];
         } catch {
           groups[index] = [];
         }
