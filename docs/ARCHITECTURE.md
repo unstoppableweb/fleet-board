@@ -313,18 +313,26 @@ messages and enforces ownership.
   A hosted overflow digest keeps its
   topic counts and has no per-item entries. The
   `board` and `about` filters and the page keys read the stored message, and
-  a page keeps every row it matched. The SQLite scoping read has its own
-  5 s time budget, not the `query_items` page budget, and an exhausted budget
-  is the retryable `unavailable` (`details.reason` `query_budget`). It takes
-  a `query_items` permit, so behind slow pages it can wait and then fail with
-  `details.reason` `query_busy`. A matched
+  a page keeps every row it matched. On SQLite, the scoping read has its
+  own 5 s time budget, not the `query_items` page budget, and an exhausted
+  budget is the retryable `unavailable` (`details.reason` `query_budget`);
+  it takes a `query_items` permit, so behind slow pages it can wait and
+  then fail with `details.reason` `query_busy`. On PostgreSQL,
+  `scope_inbox_items` and `list_inbox_for_member` run as read-only
+  transactions bounded by PostgreSQL statement and lock timeouts, with no
+  separate query-permit pool. A matched
   inbox wait scopes its message within the reply deadline. The inbox event
   stream scopes a page of ready events (at most 100, one generation) in one
   read. That read ends with the stream (client close, revoked credential,
   shutdown, end of the stream watch) and with the 5 s release deadline;
   the client resumes from its last `Last-Event-ID`. A local daemon
-  gives messages as stored. The PostgreSQL store refuses a hosted inbox
-  read. A hosted delivery names an item, and a fleet mention
+  gives messages as stored. PostgreSQL serves direct messaging, inbox
+  reads, marks, counts, private inbox streams, inbox hooks, and store-level
+  hosted inbox filtering and item-reference scoping, while PostgreSQL
+  daemon hosted mode stays off; notification fan-out across write
+  operations, overflow digest folding, push delivery, and read-message or
+  30-day inbox-event retention pruning are deferred to follow-on work. A
+  hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on

@@ -2020,8 +2020,12 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(welcome.store_id.to_string(), store_id);
         let manifest = &welcome.manifest;
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
-        for name in ["send_message", "query_items", "react"] {
+        assert!(manifest.methods.iter().any(|name| name == "send_message"));
+        for name in ["list_attachments", "query_items", "react"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
+            assert!(manifest.has_feature(name), "{name}");
         }
         for name in ["attachments", "inbox.delivery", "comment.reactions"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
@@ -2081,10 +2085,17 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert_eq!(reply["error"]["code"], "unsupported", "{method}");
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
-        // A gap method answers a typed error and writes nothing.
+        // Direct inbox sends succeed over PostgreSQL.
+        let sent = send(
+            "send_message",
+            json!({"recipients":["first"],"body":"hello"}),
+        )
+        .await?;
+        assert_eq!(sent["ok"], json!(true), "{sent}");
+        // A gap method answers a typed error.
         let refused = rpc(
             &info.socket,
-            json!({"method":"send_message","params":{"recipients":["first"],"body":"hello"}}),
+            json!({"method":"list_attachments","params":{"item":item}}),
         )
         .await?;
         assert_eq!(refused["error"]["code"], json!("unsupported"), "{refused}");
@@ -2151,10 +2162,15 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     ] {
         assert!(!daemon_output.contains(part), "the log has a URL part");
     }
-    for table in ["messages", "favorites", "inbox_events"] {
+    for (table, expected) in [
+        ("messages", 1),
+        ("inbox_events", 1),
+        ("favorites", 0),
+        ("attachments", 0),
+    ] {
         let sql = format!("SELECT count(*) FROM {}.{table}", workspace.schema);
         let rows: i64 = workspace.admin.query_one(&sql, &[])?.get(0);
-        assert_eq!(rows, 0, "{table}");
+        assert_eq!(rows, expected, "{table}");
     }
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
