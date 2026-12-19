@@ -333,10 +333,10 @@ wait writes, overflow digest folding, reads, marks, counts, private
 streams, and hooks are served on PostgreSQL, while push delivery (the
 store writes no outbox row) and read-message or 30-day inbox-event
 retention pruning remain deferred. The store has other gaps: delivery,
-favorites, queries and search, comment edits, deletes, reactions and
-threads, wiki pages, `delete_item`, `delete_board` and `backup`. The
-manifest does not list them, and a call answers `unsupported` and writes
-nothing. Hosted mode is off. Use `pg_dump` for the database, and back up
+favorites, queries and search, comment deletes, wiki pages,
+`delete_item`, `delete_board` and `backup`. The manifest does not list
+them, and a call answers `unsupported` and writes nothing. Hosted mode
+is off. Use `pg_dump` for the database, and back up
 `$BOARD_HOME/attachments` from the same recovery point. The first agent
 registers as on SQLite, over the socket with no token, and without
 delivery channels.
@@ -348,6 +348,11 @@ Object storage is not wired into `boardd`. A `pg_dump` does not
 include those bytes. Attachment deletes record the freed digest;
 comment, item and board deletes are gaps and do not record erasures.
 The `backup` method is a gap too.
+
+Comment threads, edits, revision reads and reactions are served and
+write their events; comment deletes and revision purges stay deferred
+with in-place redaction. The runtime role needs no new grant for these
+operations.
 
 | Exit | Meaning |
 |---|---|

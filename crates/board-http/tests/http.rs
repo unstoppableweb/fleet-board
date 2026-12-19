@@ -1338,10 +1338,13 @@ async fn attachment_authentication_and_size_limits_cover_both_transports() -> Te
 async fn fixed_report_shell() -> TestResult {
     const PATH: &str = "/attachment-viewer/v1";
     const SHELL: &[u8] = include_bytes!("../src/attachment-viewer.html");
+    const POLICY: &str = "connection-allowlist";
     let harness = Harness::start().await?;
     let direct = harness.tcp(PATH, &[]).await?;
     assert_eq!(direct.status(), StatusCode::OK);
     let headers = direct.headers();
+    assert_eq!(headers["content-length"], SHELL.len().to_string());
+    assert!(!headers.contains_key(POLICY));
     assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
     assert_eq!(headers["content-type"], "text/html; charset=utf-8");
     assert_eq!(headers["cache-control"], "no-store");
@@ -1377,6 +1380,7 @@ async fn fixed_report_shell() -> TestResult {
             .header("If-None-Match", "*")
             .body(Full::new(Bytes::new()))?;
         let reply = send(TcpStream::connect(harness.address).await?, request).await?;
+        assert!(!reply.headers().contains_key(POLICY));
         for (name, value) in headers {
             if name != "date" && name != "content-length" {
                 assert_eq!(&reply.headers()[name], value);
@@ -1406,10 +1410,12 @@ async fn fixed_report_shell() -> TestResult {
     let refused = send(TcpStream::connect(harness.address).await?, bad).await?;
     assert_eq!(refused.status(), StatusCode::MISDIRECTED_REQUEST);
     let near = harness.tcp("/attachment-viewer/v1/extra", &[]).await?;
+    assert!(!near.headers().contains_key(POLICY));
     assert_eq!(near.headers()["x-frame-options"], "DENY");
     let body = direct.into_body().collect().await?.to_bytes();
     assert_eq!(body.as_ref(), SHELL);
     let shell = std::str::from_utf8(&body)?;
+    assert!(shell.contains(r#"guest.setAttribute("sandbox", "");"#));
     assert!(shell.contains("\"complex\""));
     assert!(shell.contains("\"limit\""));
     harness.finish().await
@@ -9206,7 +9212,27 @@ async fn hosted_inbox_sse_replay_of_n_messages_scopes_in_one_store_read() -> Tes
     let reads = board_daemon::test_support::scope_inbox_reads(&h.board);
     let mut body = open_inbox_stream(&h, &token, Some(&before)).await?;
     let frames = inbox_frames(&mut body, &mut SseParser::new(), 5).await?;
+    // The stream is idle after the fifth frame: no sixth, no read.
+    let more = tokio::time::timeout(Duration::from_millis(500), body.frame()).await;
+    assert!(more.is_err(), "a frame came after the fifth message");
     let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - reads;
+    // Each frame is the message at its place in the stored inbox order.
+    let list = json!({"method":"list_inbox","params":{}});
+    let page = h.rpc_as(true, Some(&token), list).await?.1;
+    let mut stored: Vec<&Value> = page["result"]["items"]
+        .as_array()
+        .ok_or("inbox items")?
+        .iter()
+        .map(|row| &row["id"])
+        .collect();
+    stored.reverse();
+    let first = stored.iter().position(|id| **id == frames[0].1["id"]);
+    let expected = stored
+        .get(first.ok_or("first message in the inbox")?..)
+        .and_then(|rest| rest.get(..5))
+        .ok_or("five messages in the inbox")?;
+    let got: Vec<&Value> = frames.iter().map(|(_, row)| &row["id"]).collect();
+    assert_eq!(got.as_slice(), expected, "{frames:?}");
     let subjects: Vec<&Value> = frames.iter().map(|(_, row)| &row["subject"]).collect();
     assert_eq!(frames[0].1["kind"], "notification", "{frames:?}");
     assert_eq!(frames[0].1["topic"], "subscribe", "{frames:?}");
@@ -9234,6 +9260,10 @@ enum ScopingEnd {
     Moved,
     /// The grant on the task's board ends.
     Grant,
+    /// The agent's token rotates, which revokes the old token.
+    Revoked,
+    /// The daemon shuts down.
+    Shutdown,
 }
 
 /// A hosted inbox with a direct message about a new task that has no
@@ -9260,7 +9290,9 @@ async fn scoping_read_ends_with_the_stream(end: ScopingEnd) -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let (item, before) = match end {
         ScopingEnd::Moved => hosted_inbox_about_unsubscribed_task(&h, &token).await?,
-        ScopingEnd::Client | ScopingEnd::Grant => hosted_inbox_about_task(&h, &token).await?,
+        ScopingEnd::Client | ScopingEnd::Grant | ScopingEnd::Revoked | ScopingEnd::Shutdown => {
+            hosted_inbox_about_task(&h, &token).await?
+        }
     };
     let (held, mut release) = gate.hold_next_inbox_scope();
     let opened = open_inbox_stream(&h, &token, Some(&before));
@@ -9278,6 +9310,13 @@ async fn scoping_read_ends_with_the_stream(end: ScopingEnd) -> TestResult {
             let ended = end_hosted_inbox_access(&h, &item, false);
             within_12s("end the grant", ended).await?;
         }
+        ScopingEnd::Revoked => {
+            let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+            let rotated = async { Ok(h.rpc_as(false, None, rotate).await?.0) };
+            let status = within_12s("rotate the token", rotated).await?;
+            assert_eq!(status, StatusCode::OK, "the rotation");
+        }
+        ScopingEnd::Shutdown => h.board.request_shutdown(),
     }
     let ended = tokio::time::timeout(Duration::from_secs(2), release.closed()).await;
     assert!(ended.is_ok(), "{end:?}: the producer waits for the read");
@@ -9310,6 +9349,18 @@ async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_task_moves(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_grant_ends() -> TestResult {
     scoping_read_ends_with_the_stream(ScopingEnd::Grant).await
+}
+
+/// A held scoping read ends when the agent's token is revoked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_on_revocation() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Revoked).await
+}
+
+/// A held scoping read ends when the daemon shuts down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_on_shutdown() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Shutdown).await
 }
 
 /// A scoping read that outlasts the release deadline ends the stream with no
@@ -9577,9 +9628,9 @@ async fn within<T>(body: impl std::future::Future<Output = TestResult<T>>) -> Te
 
 /// A replayed message about a task that the caller reads, no subscriber:
 /// the harness, the item, the stream with its first frame held, and the
-/// release of that frame, and the registrations before the stream opens.
-/// With `fail`, the first registration of the stream
-/// watch fails.
+/// release of that frame, the registrations before the stream opens,
+/// and the egress gate. With `fail`, the first registration of the
+/// stream watch fails.
 async fn mcp_inbox_replay_held(
     mode: McpMode,
     fail: bool,
@@ -9589,6 +9640,7 @@ async fn mcp_inbox_replay_held(
     SseStream,
     tokio::sync::oneshot::Sender<()>,
     usize,
+    Arc<board_http::test_support::EgressGate>,
 )> {
     let (h, gate, queued, token) = start_hosted_mcp_inbox(mode).await?;
     let (item, cursor) = hosted_mcp_inbox_task(&h, &token, false).await?;
@@ -9601,7 +9653,7 @@ async fn mcp_inbox_replay_held(
     let before = board_store_sqlite::test_support::move_watch_calls(&h.sqlite);
     let at = (&h, &*gate, queued);
     let (stream, release) = mcp_inbox_frame_held(at, &token, (&item, &cursor)).await?;
-    Ok((h, item, stream, release, before))
+    Ok((h, item, stream, release, before, gate))
 }
 
 /// A registration of the stream watch that fails answers the retryable
@@ -9619,7 +9671,7 @@ async fn hosted_mcp_inbox_event_stream_registration_failure_is_retried_and_then_
             },
             ..board_http::test_support::McpTuning::default()
         };
-        let (h, item, mut stream, release, before) =
+        let (h, item, mut stream, release, before, _) =
             mcp_inbox_replay_held(McpMode::EventsTuned(tuning), true).await?;
         let calls = board_store_sqlite::test_support::move_watch_calls(&h.sqlite) - before;
         assert_eq!(calls, 2, "one failed and one retried registration");
@@ -9654,8 +9706,9 @@ async fn hosted_mcp_inbox_event_stream_registration_failure_is_retried_and_then_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_inbox_event_stream_frame_goes_out_after_a_rolled_back_move() -> TestResult {
     within(async {
-        let (h, item, mut stream, release, _) =
+        let (h, item, mut stream, release, _, gate) =
             mcp_inbox_replay_held(McpMode::Events, false).await?;
+        let mut waiting = gate.watch_pending_end();
         board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
         let (at_hold, writer) =
             board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
@@ -9663,7 +9716,10 @@ async fn hosted_mcp_inbox_event_stream_frame_goes_out_after_a_rolled_back_move()
         let steps = async {
             tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
             let _ = release.send(());
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            // The frame waits on the pending move before the rollback.
+            tokio::time::timeout(handoff, waiting.recv())
+                .await?
+                .ok_or("the frame did not wait on the move")?;
             writer.send(())?;
             TestResult::Ok(())
         };
@@ -9680,6 +9736,130 @@ async fn hosted_mcp_inbox_event_stream_frame_goes_out_after_a_rolled_back_move()
         h.finish().await
     })
     .await
+}
+
+/// A registration of the stream watch that outlasts its budget is
+/// cancelled and leaves the cell empty. The stream sends the retryable
+/// error, the retry registers, and a move of the task then ends the
+/// stream with no frame. The cancelled registration never reaches the
+/// store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_cancelled_registration_is_retried_and_then_watches()
+-> TestResult {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let tuning = board_http::test_support::McpTuning {
+            stream_timing: board_mcp::StreamTiming {
+                heartbeat: Duration::from_millis(200),
+                ..board_mcp::StreamTiming::default()
+            },
+            ..board_http::test_support::McpTuning::default()
+        };
+        let (h, gate, queued, token) = start_hosted_mcp_inbox(McpMode::EventsTuned(tuning)).await?;
+        let (item, cursor) = hosted_mcp_inbox_task(&h, &token, false).await?;
+        let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", direct).await?;
+        let calls = board_store_sqlite::test_support::move_watch_calls;
+        let before = calls(&h.sqlite);
+        // The sender stays open: the first registration waits for it.
+        let (stalled, _stall) = gate.hold_next_stream_watch();
+        let at = (&h, &*gate, queued);
+        let (mut stream, release) = mcp_inbox_frame_held(at, &token, (&item, &cursor)).await?;
+        tokio::time::timeout(Duration::from_secs(10), stalled).await??;
+        assert_eq!(calls(&h.sqlite) - before, 1, "only the retry registers");
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        let _ = release.send(());
+        let mut error = None;
+        while let Some(message) = stream.next(Duration::from_secs(5)).await? {
+            match notification(&message) {
+                "notifications/events/event" => return Err("a frame came after the move".into()),
+                "notifications/events/error" => error = Some(message),
+                _ => {}
+            }
+        }
+        let error = error.ok_or("no error frame for the cancelled registration")?;
+        let text = error["params"]["error"]["message"].to_string();
+        assert!(text.contains("ran out of time"), "{error}");
+        assert_eq!(
+            error["params"]["error"]["data"]["retryable"], true,
+            "{error}"
+        );
+        drop(stream);
+        h.finish().await
+    })
+    .await?
+}
+
+/// A heartbeat that meets a pending move of a task at its last check
+/// waits for the outcome. After a rollback the stream stays open and
+/// goes on with heartbeats. After a commit, or when the wait outlasts
+/// the frame's budget, the stream ends with no event frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_heartbeat_waits_for_a_pending_move() -> TestResult {
+    let is_heartbeat = |message: &Value| notification(message) == "notifications/events/heartbeat";
+    for outcome in ["rollback", "commit", "past the budget"] {
+        within(async {
+            let tuning = board_http::test_support::McpTuning {
+                credential_wait: Duration::from_secs(1),
+                stream_timing: board_mcp::StreamTiming {
+                    heartbeat: Duration::from_millis(200),
+                    ..board_mcp::StreamTiming::default()
+                },
+                ..board_http::test_support::McpTuning::default()
+            };
+            let mode = McpMode::EventsTuned(tuning);
+            let (h, gate, _queued, token) = start_hosted_mcp_inbox(mode).await?;
+            gate.open();
+            let (item, _) = hosted_mcp_inbox_task(&h, &token, false).await?;
+            let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+            let mut stream = h.open_stream(&token, &params).await?;
+            stream
+                .next_where(|message| notification(message) == "notifications/events/active")
+                .await?;
+            let mut waiting = gate.watch_pending_end();
+            if outcome != "commit" {
+                board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+            }
+            let (at_hold, writer) =
+                board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+            let handoff = Duration::from_secs(10);
+            let steps = async {
+                tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+                // The next heartbeat finds the move pending and waits.
+                tokio::time::timeout(handoff, waiting.recv())
+                    .await?
+                    .ok_or("no frame waited on the move")?;
+                if outcome == "past the budget" {
+                    // The budget ends the stream before the move ends.
+                    assert_mcp_stream_ends_with_no_event(&mut stream, outcome).await?;
+                }
+                writer.send(())?;
+                TestResult::Ok(())
+            };
+            let to_board = json!({"item":item,"to_board":"hidden"});
+            let moved = json!({"method":"move_item_board","params":to_board});
+            let (moved, stepped) = tokio::join!(h.rpc(moved), steps);
+            stepped?;
+            let status = moved?.0;
+            if outcome == "commit" {
+                assert_eq!(status, StatusCode::OK, "{outcome}");
+                assert_mcp_stream_ends_with_no_event(&mut stream, outcome).await?;
+            } else {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{outcome}");
+            }
+            if outcome == "rollback" {
+                // More heartbeats than the stream sent before the move.
+                for _ in 0..6 {
+                    stream.next_where(is_heartbeat).await?;
+                }
+            }
+            drop(stream);
+            h.finish().await
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// The stream watch is registered before the first scoping read: a move that
@@ -9721,6 +9901,8 @@ async fn hosted_mcp_inbox_event_stream_ends_when_access_ends_during_the_opening_
             gate.open();
             let (item, _) = hosted_mcp_inbox_task(&h, &token, false).await?;
             let (reached, release) = gate.hold_next_inbox_head_read();
+            let calls = board_store_sqlite::test_support::move_watch_calls;
+            let before = calls(&h.sqlite);
             let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
             // The stream answers only after its opening read.
             let (stream, ended) = tokio::join!(h.open_stream(&token, &params), async {
@@ -9734,7 +9916,8 @@ async fn hosted_mcp_inbox_event_stream_ends_when_access_ends_during_the_opening_
             ended?;
             let mut stream = stream?;
             let mut frames = Vec::new();
-            while let Some(message) = stream.next(Duration::from_secs(3)).await.unwrap_or(None) {
+            // A read that times out is an error, not the end.
+            while let Some(message) = stream.next(Duration::from_secs(3)).await? {
                 let method = notification(&message).to_owned();
                 if method.starts_with("notifications/events/") && method.ends_with("event") {
                     frames.push(method);
@@ -9747,6 +9930,20 @@ async fn hosted_mcp_inbox_event_stream_ends_when_access_ends_during_the_opening_
             }
             if end.is_none() {
                 assert_eq!(frames.len(), 1, "no end: the stream opens");
+                // A message about the task is scoped on the open
+                // stream. The head read and this read share one
+                // registration. Dispatch directly so the send registers
+                // no HTTP watch of its own.
+                let actor = h.board.authenticate(&h.token).await?.actor();
+                let live = json!({"method":"send_message","params":{"recipients":["event-reader"],
+                    "subject":"Live","body":"x","about":item}});
+                h.board
+                    .dispatch(serde_json::from_value(live)?, &actor)
+                    .await?;
+                stream
+                    .next_where(|message| notification(message) == "notifications/events/event")
+                    .await?;
+                assert_eq!(calls(&h.sqlite) - before, 1, "one registration");
             } else {
                 assert!(frames.is_empty(), "end {end:?}: a frame came: {frames:?}");
             }

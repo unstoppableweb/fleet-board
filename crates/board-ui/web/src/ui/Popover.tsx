@@ -13,7 +13,7 @@
 import { createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { uid } from "./ids";
-import { HiddenDialog, LayerContext, parents, within } from "./layers";
+import { FOCUSABLE, HiddenDialog, LayerContext, parents, within, wrapTab } from "./layers";
 import { place, type Placement, type Rect } from "./place";
 import "./popover.css";
 
@@ -56,25 +56,7 @@ const toRect = (anchor: Element | Rect): Rect => {
   return { top: r.top, left: r.left, width: r.width, height: r.height };
 };
 
-/** What can take the focus in a dialog or a popover. */
-export const FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex='-1'])";
-
-/** Keeps Tab and Shift+Tab inside `dialog`: past the last element to the first, and back. */
-export function wrapTab(e: KeyboardEvent, dialog: HTMLElement, selector = FOCUSABLE): void {
-  const focusable = [...dialog.querySelectorAll<HTMLElement>(selector)];
-  const first = focusable[0];
-  const last = focusable[focusable.length - 1];
-  if (first === undefined || last === undefined) return;
-  if (e.shiftKey && document.activeElement === first) {
-    e.preventDefault();
-    last.focus();
-  } else if (!e.shiftKey && document.activeElement === last) {
-    e.preventDefault();
-    first.focus();
-  }
-}
-
-export { HiddenDialog } from "./layers";
+export { FOCUSABLE, HiddenDialog, wrapTab } from "./layers";
 
 export function Popover(props: PopoverProps): JSX.Element {
   const hidden = useContext(HiddenDialog);
@@ -182,22 +164,7 @@ function Layer(props: PopoverProps): JSX.Element {
     // A dialog panel is portaled to the end of the page, so Tab out of it would land in the
     // browser's own UI while it stays open: it keeps Tab inside unless told otherwise.
     if (e.key === "Tab" && (props.trapFocus ?? props.role === "dialog") && el !== undefined) {
-      // Tab stops only: a roving item (tabindex -1, as in a grid) is not one.
-      const focusable = [...el.querySelectorAll<HTMLElement>(FOCUSABLE)].filter((n) => n.tabIndex >= 0);
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      // Nothing to focus yet (a lazy panel still loading): Tab stays on the panel.
-      if (first === undefined || last === undefined) {
-        e.preventDefault();
-        return;
-      }
-      if (e.shiftKey && (document.activeElement === first || document.activeElement === el)) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && document.activeElement === last) {
-        e.preventDefault();
-        first.focus();
-      }
+      wrapTab(e, el);
     }
   };
 

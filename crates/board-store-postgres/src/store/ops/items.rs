@@ -5,6 +5,7 @@
 
 mod attachments;
 mod board_move;
+mod comment_edits;
 mod comments;
 mod deps;
 mod find;
@@ -12,6 +13,7 @@ mod history;
 mod owners;
 mod read;
 mod relations;
+mod threads;
 mod waits;
 mod write;
 
@@ -34,6 +36,9 @@ pub(in crate::store) use waits::{
 };
 pub(in crate::store) use write::remove_label;
 
+pub(in crate::store) use comment_edits::{
+    comment_revisions, edit_comment, hydrate_reactions, list_reactions, react,
+};
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
 };
@@ -43,6 +48,7 @@ pub(in crate::store) use history::{Progress, Scan, Scans, activity, history, men
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };
+pub(in crate::store) use threads::{reopen_thread, resolve_thread, thread};
 
 pub(in crate::store) use read::{
     board_view, description_revision, item_snapshot, list_items, member_board_view, member_item,
