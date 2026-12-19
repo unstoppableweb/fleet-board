@@ -214,6 +214,46 @@ pub async fn title_search_contract(store: Arc<dyn Store>) -> CaseResult {
         )
     );
     assert_eq!(read_all(&store, &active_login, 50).await?.len(), 1);
+    // A selective kind or owner state with no other criterion is checked on
+    // each row read. A page can be short, and the walk to the end gives the
+    // same cards at every page size and preferred board.
+    let expected_tasks = ordered(
+        matching(&|c| c.kind == ItemKind::Task && has(c, "login")),
+        None,
+    );
+    for limit in [1, 2, 50] {
+        assert_eq!(
+            ids(&read_all(
+                &store,
+                &title_query("login", Some(ItemKind::Task), None)?,
+                limit
+            )
+            .await?),
+            expected_tasks,
+            "kind task, limit {limit}"
+        );
+    }
+    for prefer in [
+        None,
+        Some(first.board.id),
+        Some(second.board.id),
+        Some(third.board.id),
+    ] {
+        active_login.prefer_board = prefer;
+        let expected = ordered(
+            matching(&|c| c.kind == ItemKind::Project && has(c, "login") && c.owner.is_some()),
+            prefer,
+        );
+        assert_eq!(expected.len(), 1);
+        for limit in [1, 3, 50] {
+            assert_eq!(
+                ids(&read_all(&store, &active_login, limit).await?),
+                expected,
+                "owned project, {prefer:?}, limit {limit}"
+            );
+        }
+    }
+    active_login.prefer_board = None;
     let mut owned_login = title_query("login", None, None)?;
     owned_login.search.owner = Some(owner_id);
     assert_eq!(

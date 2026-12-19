@@ -1,5 +1,5 @@
 use board_core::{AgentId, BoardId, ItemCard, ItemSort, Page, PageRequest, PageToken, StoreId};
-use board_store::{FindItemsQuery, FindItemsSelector};
+use board_store::{FindItemsQuery, FindItemsSelector, ItemSearch};
 use serde::{Deserialize, Serialize};
 
 use super::{Query, cards, relations};
@@ -16,11 +16,19 @@ enum Pass {
     After,
 }
 
-fn filter(sql: &mut Query, query: &FindItemsQuery, member: Option<AgentId>) -> Result<()> {
+/// Binds the criteria of a search as `WHERE` clauses. With `defer`, `kind`
+/// and `owner_state` are left out: the caller reads them as a column and
+/// checks them per row (see [`bare_title`]).
+fn filter(
+    sql: &mut Query,
+    query: &FindItemsQuery,
+    member: Option<AgentId>,
+    defer: bool,
+) -> Result<()> {
     if let Some(member) = member {
         sql.bind(" AND EXISTS(SELECT 1 FROM @.board_members bm WHERE bm.board_id=i.board_id AND bm.agent_id=?)", member.to_string());
     }
-    if let Some(kind) = query.kind {
+    if let Some(kind) = query.kind.filter(|_| !defer) {
         sql.bind(" AND i.kind=?", enum_text(&kind)?);
     }
     if let Some(cutoff) = query.active_before {
@@ -29,7 +37,7 @@ fn filter(sql: &mut Query, query: &FindItemsQuery, member: Option<AgentId>) -> R
             cutoff.0,
         );
     }
-    if let Some(state) = query.owner_state {
+    if let Some(state) = query.owner_state.filter(|_| !defer) {
         sql.bind(
             " AND EXISTS(SELECT 1 FROM @.agents a WHERE a.id=i.owner AND a.state=?)",
             enum_text(&state)?,
@@ -88,6 +96,21 @@ fn filter(sql: &mut Query, query: &FindItemsQuery, member: Option<AgentId>) -> R
     Ok(())
 }
 
+/// Whether a search is a title with no indexed criterion. Such a search
+/// reads every item in `(board, number)` order. Like the SQLite store, it
+/// checks `kind` and `owner_state` per row instead of in `WHERE`, so every
+/// row read counts against the title budget.
+fn bare_title(query: &FindItemsQuery) -> bool {
+    let indexed = ItemSearch {
+        title: None,
+        ..query.search.clone()
+    };
+    query.search.title.is_some()
+        && query.active_before.is_none()
+        && query.selector.is_none()
+        && indexed.is_empty()
+}
+
 fn source(
     query: &FindItemsQuery,
     member: Option<AgentId>,
@@ -108,7 +131,7 @@ fn source(
         sql.bind(" FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
             WHERE EXISTS(SELECT 1 FROM @.item_waits w WHERE w.item_id=i.id AND w.agent_id=? AND w.state='active')", recipient.to_string());
     }
-    filter(&mut sql, query, member)?;
+    filter(&mut sql, query, member, false)?;
     Ok(sql)
 }
 
@@ -118,6 +141,11 @@ fn ordered(
     request: &PageRequest,
     mut sql: Query,
 ) -> Result<(Vec<ItemCard>, Option<PageToken>)> {
+    if query.search.title.is_some() {
+        return Err(invalid(
+            "title orders by board and number; it does not combine with sort activity",
+        ));
+    }
     let waiting = query.sort == ItemSort::Waiting;
     if waiting {
         if let Some((since, id)) = token::<(i64, String)>(request)? {
@@ -158,26 +186,43 @@ fn ordered(
 }
 
 /// Source query for non-waiting searches: items joined to their status.
-fn general_source(query: &FindItemsQuery, member: Option<AgentId>) -> Result<Query> {
-    let mut sql = Query::new(
-        "SELECT i.card,s.category FROM @.items i \
-         JOIN @.statuses s ON s.id=i.status_id WHERE 1=1",
-    );
-    filter(&mut sql, query, member)?;
+/// With `defer`, a third column says whether a row passes the `kind` and
+/// `owner_state` criteria, which are then not in `WHERE`.
+fn general_source(query: &FindItemsQuery, member: Option<AgentId>, defer: bool) -> Result<Query> {
+    let mut sql = Query::new("SELECT i.card,s.category");
+    if defer {
+        sql.push(",(TRUE");
+        if let Some(state) = query.owner_state {
+            sql.bind(
+                " AND EXISTS(SELECT 1 FROM @.agents a WHERE a.id=i.owner AND a.state=?)",
+                enum_text(&state)?,
+            );
+        }
+        if let Some(kind) = query.kind {
+            sql.bind(" AND i.kind=?", enum_text(&kind)?);
+        }
+        sql.push(")");
+    }
+    sql.push(" FROM @.items i JOIN @.statuses s ON s.id=i.status_id WHERE 1=1");
+    filter(&mut sql, query, member, defer)?;
     Ok(sql)
 }
 
-/// Rank-ordered scan for non-waiting searches: (board, number) keyset
-/// paging with an optional preferred-board pass, and a title budget when
-/// a title criterion is set.
-fn general_ranked(
+/// Rank-ordered scan: `(board, number)` keyset paging with an optional
+/// preferred-board pass, and a title budget when a title criterion is set.
+/// `build` gives a fresh source query for each range read. With `deferred`,
+/// the third column of a row says whether it passes the criteria that the
+/// source left out of `WHERE`; every row read counts against the budget.
+fn scan(
     c: &mut Conn<'_, '_>,
     query: &FindItemsQuery,
     request: &PageRequest,
-    member: Option<AgentId>,
+    keys: (&str, &str),
+    deferred: bool,
+    build: impl Fn() -> Result<Query>,
 ) -> Result<(Vec<ItemCard>, Option<PageToken>)> {
+    let (board_key, number_key) = keys;
     let search = &query.search;
-    let (board_key, number_key) = ("i.board_id", "i.number");
     let passes: &[Option<Pass>] = if query.prefer_board.is_some() {
         &[Some(Pass::Preferred), Some(Pass::Before), Some(Pass::After)]
     } else {
@@ -199,7 +244,7 @@ fn general_ranked(
         }
         let mut resume = after.take().filter(|(start, _, _)| *start == pass);
         loop {
-            let mut sql = general_source(query, member)?;
+            let mut sql = build()?;
             if let Some((part, preferred)) = pass.zip(query.prefer_board) {
                 let op = match part {
                     Pass::Preferred => "=",
@@ -225,13 +270,15 @@ fn general_ranked(
                 i64::try_from(wanted).map_err(invalid)?,
             );
             let rows = sql.rows(c)?;
-            for card in cards(&rows)? {
+            for (row, card) in rows.iter().zip(cards(&rows)?) {
                 let position = (pass, card.board_id, card.number);
                 resume = Some(position);
-                if search
-                    .title
-                    .as_ref()
-                    .is_none_or(|title| title.matches(card.title.as_str()))
+                let passes_deferred = !deferred || col::<bool>(row, 2)?;
+                if passes_deferred
+                    && search
+                        .title
+                        .as_ref()
+                        .is_none_or(|title| title.matches(card.title.as_str()))
                 {
                     if found.len() == limit {
                         return Ok((found, last_match.map(rank_token).transpose()?));
@@ -262,6 +309,20 @@ fn rank_token((pass, board, number): (Option<Pass>, BoardId, u64)) -> Result<Pag
     .map(PageToken)
 }
 
+/// Rank-ordered scan for searches without `waiting_on`.
+fn general_ranked(
+    c: &mut Conn<'_, '_>,
+    query: &FindItemsQuery,
+    request: &PageRequest,
+    member: Option<AgentId>,
+) -> Result<(Vec<ItemCard>, Option<PageToken>)> {
+    let defer = bare_title(query);
+    scan(c, query, request, ("i.board_id", "i.number"), defer, || {
+        general_source(query, member, defer)
+    })
+}
+
+/// Rank-ordered scan for searches with `waiting_on`.
 fn ranked(
     c: &mut Conn<'_, '_>,
     query: &FindItemsQuery,
@@ -279,85 +340,14 @@ fn ranked(
         && search.subscriber.is_none()
         && search.category.is_none()
         && search.mentioned.is_none();
-    let (board_key, number_key) = if by_wait {
+    let keys = if by_wait {
         ("w.board_id", "w.item_number")
     } else {
         ("i.board_id", "i.number")
     };
-    let passes: &[Option<Pass>] = if query.prefer_board.is_some() {
-        &[Some(Pass::Preferred), Some(Pass::Before), Some(Pass::After)]
-    } else {
-        &[None]
-    };
-    let mut after = if query.prefer_board.is_some() {
-        token::<(Pass, BoardId, u64)>(request)?
-            .map(|(pass, board, number)| (Some(pass), board, number))
-    } else {
-        token::<(BoardId, u64)>(request)?.map(|(board, number)| (None, board, number))
-    };
-    let limit = usize::try_from(request.limit).map_err(invalid)?;
-    let mut budget = board_core::limits::TITLE_SCAN_BUDGET;
-    let mut found = Vec::new();
-    let mut last_match = None;
-    for &pass in passes {
-        if after.is_some_and(|(start, _, _)| start > pass) {
-            continue;
-        }
-        let mut resume = after.take().filter(|(start, _, _)| *start == pass);
-        loop {
-            let mut sql = source(query, member, recipient, by_wait)?;
-            if let Some((part, preferred)) = pass.zip(query.prefer_board) {
-                let op = match part {
-                    Pass::Preferred => "=",
-                    Pass::Before => "<",
-                    Pass::After => ">",
-                };
-                sql.bind(&format!(" AND {board_key}{op}?"), preferred.to_string());
-            }
-            if let Some((_, board, number)) = resume {
-                sql.bind(
-                    &format!(" AND ({board_key},{number_key})>(?"),
-                    board.to_string(),
-                );
-                sql.bind(",?)", integer(number)?);
-            }
-            let wanted = if search.title.is_some() {
-                budget.min(128)
-            } else {
-                limit + 1 - found.len()
-            };
-            sql.bind(
-                &format!(" ORDER BY {board_key},{number_key} LIMIT ?"),
-                i64::try_from(wanted).map_err(invalid)?,
-            );
-            let rows = sql.rows(c)?;
-            for card in cards(&rows)? {
-                let position = (pass, card.board_id, card.number);
-                resume = Some(position);
-                if search
-                    .title
-                    .as_ref()
-                    .is_none_or(|title| title.matches(card.title.as_str()))
-                {
-                    if found.len() == limit {
-                        return Ok((found, last_match.map(rank_token).transpose()?));
-                    }
-                    last_match = Some(position);
-                    found.push(card);
-                }
-                if search.title.is_some() {
-                    budget -= 1;
-                    if budget == 0 {
-                        return Ok((found, Some(rank_token(position)?)));
-                    }
-                }
-            }
-            if rows.len() < wanted {
-                break;
-            }
-        }
-    }
-    Ok((found, None))
+    scan(c, query, request, keys, false, || {
+        source(query, member, recipient, by_wait)
+    })
 }
 
 pub(in crate::store) fn find_items(
@@ -384,8 +374,10 @@ pub(in crate::store) fn find_items(
     } else {
         match query.sort {
             ItemSort::Rank => general_ranked(c, query, request, member)?,
-            ItemSort::Activity => ordered(c, query, request, general_source(query, member)?)?,
-            ItemSort::Waiting => unreachable!(),
+            ItemSort::Activity => {
+                ordered(c, query, request, general_source(query, member, false)?)?
+            }
+            ItemSort::Waiting => return Err(invalid("sort waiting requires waiting_on")),
         }
     };
     if let Some(agent) = member {

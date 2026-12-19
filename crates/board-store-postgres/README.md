@@ -41,10 +41,12 @@ push delivery, read-message and 30-day inbox-event retention pruning,
 and scoped item queries remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
-does not serve PostgreSQL. `find_items`, `resolve_items` and
-`filter_catalog` are served. Expiry records a board event. Private wait
-notices are deferred with the inbox, and the feature list omits
-`wait.target_expired`.
+does not serve PostgreSQL. The store serves `find_items` (also by title
+and for one member), `resolve_items` and `filter_catalog` to direct
+callers. A member-scoped catalog read that names an ungranted board gets
+`NotFound`, as for a missing board. Expiry records a board event.
+Private wait notices are deferred with the inbox, and the feature list
+omits `wait.target_expired`.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not

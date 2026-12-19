@@ -1225,10 +1225,23 @@ fn catalog_board(c: &mut Conn<'_, '_>, reference: &BoardRef) -> Result<(BoardId,
     ))
 }
 
+/// A board that the agent has not joined reads as a missing board: the same
+/// `NotFound`, with no board id.
+fn ungranted_board(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what: "board" }
+        }
+        error => error,
+    }
+}
+
 /// The boards, their statuses and labels, and resolved item names for a
 /// catalog query. Explicit board references are resolved in request order
-/// with duplicates (by id) skipped; member-scoped reads exclude ungranted
-/// boards; item names that do not parse or resolve are silently dropped.
+/// with duplicates (by id) skipped. A member-scoped read leaves out
+/// ungranted boards, and an explicit reference to one is `NotFound`, the
+/// same as a missing board. Item names that do not parse or resolve are
+/// silently dropped.
 pub(crate) fn filter_catalog(c: &mut Conn<'_, '_>, query: &CatalogQuery) -> Result<ScopeCatalog> {
     let member = query.member;
     let mut catalog = ScopeCatalog::default();
@@ -1243,7 +1256,7 @@ pub(crate) fn filter_catalog(c: &mut Conn<'_, '_>, query: &CatalogQuery) -> Resu
                 continue;
             }
             if let Some(agent) = member {
-                require_member(c, id, agent)?;
+                require_member(c, id, agent).map_err(ungranted_board)?;
             }
             catalog.boards.push(CatalogBoard { id, slug });
         }
