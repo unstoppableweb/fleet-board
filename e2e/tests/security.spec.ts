@@ -522,6 +522,10 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
   let armed = false;
   let content = "";
   const policy = "connection-allowlist";
+  const shellCsp = "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; " +
+    "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; " +
+    "connect-src 'none'; form-action 'none'; " +
+    "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'";
   const probeId = mode === "static" ? null : randomBytes(16).toString("hex");
   const daemon = new URL(state.httpUrl);
   const ingress = createServer((req, res) => {
@@ -538,13 +542,23 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
     const headers = { ...req.headers, host: daemon.host };
     if (headers.origin === origin) headers.origin = daemon.origin;
     const upstream = forward({ hostname: daemon.hostname, port: daemon.port, method: req.method, path, headers }, reply => {
-      if (probeShell && reply.statusCode === 200) {
+      if (probeShell) {
+        if (reply.statusCode !== 200 || reply.headersDistinct["content-security-policy"]?.length !== 1 ||
+            reply.headers["content-security-policy"] !== shellCsp || policy in reply.headers ||
+            reply.headers["content-type"] !== "text/html; charset=utf-8" ||
+            "transfer-encoding" in reply.headers || "content-encoding" in reply.headers) {
+          reply.destroy();
+          res.writeHead(502).end();
+          return;
+        }
         let shell = "";
         reply.setEncoding("utf8");
+        reply.on("error", () => res.writeHead(502).end());
         reply.on("data", chunk => { shell += chunk; });
         reply.on("end", () => {
           const empty = 'guest.setAttribute("sandbox", "");';
-          if (policy in reply.headers || shell.split('guest.setAttribute("sandbox",').length !== 2 || !shell.includes(empty)) {
+          if (!reply.complete || reply.headers["content-length"] !== String(Buffer.byteLength(shell)) ||
+              shell.split('guest.setAttribute("sandbox",').length !== 2 || !shell.includes(empty)) {
             res.writeHead(502).end();
             return;
           }
@@ -682,7 +696,7 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
     const response = page.waitForResponse(origin + shellPath);
     await page.getByRole("button", { name: "Check for HTML" }).click();
     const viewer = await response;
-    expect(viewer.status(), "Expected a static shell with exactly one empty guest sandbox and no allowlist").toBe(200);
+    expect(viewer.status(), "Expected the static shell with its exact CSP, one empty guest sandbox and no allowlist").toBe(200);
     expect(await viewer.headerValue(policy)).toBe(mode === "enforced" ? "()" : null);
     await expect(report).toHaveAttribute("data-state", "loaded");
     address = page.url();
