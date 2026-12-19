@@ -136,6 +136,16 @@ fn trim_segment(part: &str) -> &str {
 }
 
 fn is_portable_leaf(leaf: &str) -> bool {
+    if !is_portable_spelling(leaf) {
+        return false;
+    }
+    let normalized: String = ComposingNormalizerBorrowed::new_nfkc()
+        .normalize_iter(leaf.chars())
+        .collect();
+    normalized == leaf || is_portable_spelling(&normalized)
+}
+
+fn is_portable_spelling(leaf: &str) -> bool {
     let categories = CodePointMapData::<GeneralCategory>::new();
     let visible = leaf.chars().any(|ch| {
         !ch.is_whitespace()
@@ -147,18 +157,13 @@ fn is_portable_leaf(leaf: &str) -> bool {
                     | GeneralCategory::EnclosingMark
             )
     });
-    if !visible {
-        return false;
-    }
-    let normalized: String = ComposingNormalizerBorrowed::new_nfkc()
-        .normalize_iter(leaf.chars())
-        .collect();
-    let stem = device_stem(&normalized);
-    trim_segment(&normalized) == normalized
-        && !normalized.chars().any(|ch| {
+    let stem = device_stem(leaf);
+    visible
+        && trim_segment(leaf) == leaf
+        && !leaf.chars().any(|ch| {
             ch.is_control() || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
         })
-        && !is_device(&normalized)
+        && !is_device(leaf)
         && !stem.eq_ignore_ascii_case("CONIN$")
         && !stem.eq_ignore_ascii_case("CONOUT$")
 }
@@ -686,6 +691,31 @@ mod tests {
                 "portable download leaf for {stored:?}"
             );
         }
+    }
+
+    #[test]
+    fn attachment_download_rejects_forbidden_original_characters() {
+        for stored in ["<\u{0338}", "a<\u{0338}.txt"] {
+            let name: AttachmentName = stored.parse().unwrap();
+            assert_eq!(name.as_str(), stored);
+            assert_eq!(
+                name.download_name().as_str(),
+                "attachment",
+                "forbidden character in the original download leaf"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_download_rejects_invisible_normalized_leaf() {
+        let stored = "\u{ff9e}";
+        let name: AttachmentName = stored.parse().unwrap();
+        assert_eq!(name.as_str(), stored);
+        assert_eq!(
+            name.download_name().as_str(),
+            "attachment",
+            "no visible character in the normalized download leaf"
+        );
     }
 
     #[test]
