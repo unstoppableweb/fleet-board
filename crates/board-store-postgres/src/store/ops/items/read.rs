@@ -1,13 +1,14 @@
 use board_core::{
-    AgentId, AgentRef, BoardId, DescriptionRevision, ItemCard, ItemDetail, ItemId, ItemKind,
-    ItemRef, ItemSort, OwnerFilter, PageRequest, StatusId, StoreId, Timestamp, input::ItemQuery,
+    AgentId, AgentRef, BoardId, BoardSlug, DescriptionRevision, ItemCard, ItemDetail, ItemId,
+    ItemKind, ItemRef, ItemSort, ItemTitle, OwnerFilter, PageRequest, ResolvedRef, StatusId,
+    StoreId, Timestamp, input::ItemQuery,
 };
 use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
 
 use super::{Query, cards, deps, load, relations, subscribers};
 use crate::store::{
     Conn, Result,
-    db::{col, enum_text, head, integer, invalid},
+    db::{col, enum_text, head, integer, invalid, json_error, unsigned},
     ops::{labels, page, statuses, token},
 };
 
@@ -82,6 +83,89 @@ pub(super) fn hidden(error: StoreError) -> StoreError {
         }
         error => error,
     }
+}
+
+/// Display fields for a resolved reference: board, slug, number, kind,
+/// title and status category. Returns `None` when the item is absent or
+/// the member's board grant does not cover it.
+fn ref_display(
+    c: &mut Conn<'_, '_>,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<Option<board_core::RefItem>> {
+    let row = c.opt(
+        "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category \
+         FROM @.items i \
+         JOIN @.statuses s ON s.id=i.status_id \
+         JOIN @.boards b ON b.id=i.board_id \
+         WHERE i.id=$1 \
+           AND ($2::text IS NULL OR EXISTS(\
+             SELECT 1 FROM @.board_members m \
+             WHERE m.board_id=i.board_id AND m.agent_id=$2))",
+        &[&id.to_string(), &member.map(|m| m.to_string())],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    Ok(Some(board_core::RefItem {
+        id,
+        board_id: col::<&str>(&row, 0)?.parse().map_err(invalid)?,
+        board_slug: col::<&str>(&row, 1)?
+            .parse::<BoardSlug>()
+            .map_err(invalid)?,
+        number: unsigned(col::<i64>(&row, 2)?)?,
+        kind: serde_json::from_value(serde_json::Value::String(col(&row, 3)?))
+            .map_err(json_error)?,
+        title: ItemTitle::parse(col::<&str>(&row, 4)?).map_err(invalid)?,
+        status_category: serde_json::from_value(serde_json::Value::String(col(&row, 5)?))
+            .map_err(json_error)?,
+    }))
+}
+
+/// Resolves a batch of item references from one snapshot. Deduplicates by
+/// reference text; unknown, unparseable and inaccessible references are
+/// silently skipped. An empty batch or one exceeding the limit is invalid.
+pub(in crate::store) fn resolve_items(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    refs: &[String],
+    member: Option<AgentId>,
+) -> Result<Snapshot<Vec<ResolvedRef>>> {
+    if refs.is_empty() || refs.len() > board_core::limits::MAX_RESOLVE_REFS {
+        return Err(invalid(if refs.is_empty() {
+            "at least one reference is required"
+        } else {
+            "too many references"
+        }));
+    }
+    let mut seen = std::collections::HashSet::new();
+    let deduped: Vec<&String> = refs.iter().filter(|r| seen.insert(*r)).collect();
+    let mut result = Vec::new();
+    for reference in deduped {
+        let parsed: ItemRef = match ItemRef::parse_with_default(reference, None) {
+            Ok(ItemRef::Number(_, number)) if i64::try_from(number).is_err() => continue,
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        let id = match &parsed {
+            ItemRef::Id(id) => *id,
+            _ => match resolve_item(c, &parsed, member) {
+                Ok(id) => id,
+                Err(StoreError::NotFound { .. } | StoreError::Invalid(_)) => continue,
+                Err(e) => return Err(e),
+            },
+        };
+        if let Some(item) = ref_display(c, id, member)? {
+            result.push(ResolvedRef {
+                reference: reference.clone(),
+                item,
+            });
+        }
+    }
+    Ok(Snapshot {
+        value: result,
+        cursor: head(c, store)?,
+    })
 }
 
 /// A list for a board member, with its status, parent and project

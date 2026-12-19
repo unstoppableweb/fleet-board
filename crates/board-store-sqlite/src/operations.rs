@@ -4520,8 +4520,7 @@ impl Store for SqliteStore {
         agent: AgentId,
         mut messages: Vec<board_core::MessageSummary>,
     ) -> Result<Vec<board_core::MessageSummary>> {
-        let budget = std::time::Duration::from_millis(self.scope_budget_ms.load(Ordering::Relaxed));
-        self.read_within(budget, move |conn, _, _| {
+        self.read_inbox_scope(move |conn, _, _| {
             crate::delivery::scope_inbox_names(conn, &mut messages, agent)?;
             Ok(messages)
         })

@@ -146,8 +146,8 @@ mod unified;
 pub use unified::unified_column_contract;
 mod query;
 pub use query::{
-    filter_catalog_contract, query_items_filter_contract, query_items_order_contract,
-    query_items_small_set_contract,
+    filter_catalog_contract, filter_catalog_without_queries_contract, query_items_filter_contract,
+    query_items_order_contract, query_items_small_set_contract,
 };
 mod group;
 pub use group::{
@@ -217,7 +217,7 @@ pub use relations::{
     related_items_contract,
 };
 mod resolve_refs;
-pub use resolve_refs::resolve_items_contract;
+pub use resolve_refs::{resolve_items_contract, resolve_items_without_delete_contract};
 mod wiki;
 pub use wiki::{
     wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,

@@ -278,7 +278,9 @@ messages and enforces ownership.
   moved-item aliases. Item detail omits relation and dependency endpoints on
   ungranted boards and counts only visible dependencies. Denied reads and
   hosted item-targeted writes, including comment and attachment creation,
-  return the same `not_found` response as a missing target. The write
+  return the same `not_found` response as a missing target. A catalog
+  read for a member that names an ungranted board returns `not_found`
+  for `board`, with no board id, as for a missing board. The write
   transaction checks current membership and any named board; keyed replies
   recheck membership in the snapshot that reads the stored result. A keyed
   item create checks both the requested board and the item's current board
@@ -316,11 +318,13 @@ messages and enforces ownership.
   a page keeps every row it matched. On SQLite, the scoping read has its
   own 5 s time budget, not the `query_items` page budget, and an exhausted
   budget is the retryable `unavailable` (`details.reason` `query_budget`);
-  it takes a `query_items` permit, so behind slow pages it can wait and
-  then fail with `details.reason` `query_busy`. On PostgreSQL,
-  `scope_inbox_items` has the same 5 s budget and takes a query permit
-  (`query_budget` or `query_busy` when it is spent). On both backends,
-  `list_inbox_for_member` is a plain read outside that budget. A matched
+  it takes its own 1-permit admission pool, separate from `query_items`,
+  so query permits do not block it (it shares the 5 read connections);
+  when full, a call waits up to its budget and returns `query_busy`. On
+  PostgreSQL, `scope_inbox_items` has the same 5 s budget and takes a
+  query permit (`query_budget` or `query_busy` when it is spent). On
+  both backends, `list_inbox_for_member` is a plain read outside that
+  budget. A matched
   inbox wait scopes its message within the reply deadline. The inbox event
   stream scopes a page of ready events (at most 100, one generation) in one
   read. That read ends with the stream (client close, revoked credential,
@@ -665,8 +669,10 @@ that duplicate's board.
     PostgreSQL wait writes and recipient searches are store operations
     only. The daemon does not serve PostgreSQL. The store records expiry
     events and sends their private wait notices in the same write. Its
-    manifest omits `wait.target_expired` and the general `find_items`
-    method.
+    feature list omits `wait.target_expired`. The store itself serves
+    general `find_items`, `resolve_items` and `filter_catalog`, with
+    member scoping for hosted reads. The daemon does not route them to
+    PostgreSQL.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -832,8 +838,9 @@ again by it (maintainer decision 6).
   any combination of title, item kind and preferred board.
   `find_items` with `sort: "waiting"` requires `waiting_on`
   and uses `item_waits_active_agent_since` to page by the recipient's
-  active wait start time and item ID. PostgreSQL implements `find_items`
-  only for searches that include `waiting_on`.
+  active wait start time and item ID. The PostgreSQL store serves
+  `find_items` for every criterion above, with or without `waiting_on`,
+  including member-scoped reads. The daemon does not serve PostgreSQL.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -848,8 +855,9 @@ again by it (maintainer decision 6).
   number)` order (the token names its pass). A title orders by board and
   number only: `sort: activity` is refused, since its keyset is no index
   range and a deep page would re-read the rows it skipped. There is no title
-  index: the SQLite store matches titles in Rust on rows streamed in `(board,
-  number)` order. A title with no indexed criterion reads every item from the
+  index: the SQLite and PostgreSQL stores match titles in Rust on rows
+  streamed in `(board, number)` order. In both, a title with no indexed
+  criterion reads every item from the
   unique index, in passes (the preferred board, then the boards before and
   after it) that each resume with one range of that index; `kind` and
   `owner_state` are checked per row rather than in `WHERE`, so every row read
@@ -2454,7 +2462,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
     - `query_busy`: the page waited for a query permit or a read connection until its deadline, and never ran. Other pages held the connections. A client sends the same request again, as it is, after a short wait (for example 250 ms, then 1 s, with jitter).
   - **The stop log**: the daemon logs each `query_budget` and `query_busy` stop of `query_items`, `facet_counts` and `get_unified_column` as a `query.stopped` warning. The fields are the method, the reason, the order, `group_by`, `sub_group_by`, whether it is a later page of one group, the board count, `all_boards` and the filter's shape. The shape lists the fields and operators only (for example `owner:is,priority:at_least`). The log never holds a filter value, a label group's name or a free-form field's key, because these are untrusted text from the caller. The daemon writes at most one such warning in each 10 seconds, so a burst of stops cannot fill the disk through a log that has no size limit. The next warning has a `skipped` field: the count of the stops since the last warning that wrote no line.
   - The member list (`list_members`) and the board-sharing check of `get_agent` and `list_agents` run under the same budget. The Rust client (`board-client`, so the CLI and the stdio MCP adapter `board mcp`) and the web client send these three reads again by themselves after a `query_busy` (up to 3 times, about 250 ms, 1 s and 2.5 s) or a `query_budget` (1 time, about 1 s), with 50 % to 150 % jitter. The caller sees the error only after the last retry. The HTTP MCP backend (`crates/board-http/src/mcp.rs`) does not retry: an HTTP MCP client handles these reasons itself, as the board-mcp skill says.
-  - Budgeted pages can hold at most 2 of the store's 5 read connections, and a `stats` read 1 more. So the other reads (the board view, `get_item`, the inbox) always get a connection.
+  - Budgeted pages can use at most 2 of the store's 5 read connections, a `stats` read 1 more, and an inbox scoping read 1 more (4 of 5 total). At least 1 read connection stays free for other reads (the board view, `get_item`, the inbox).
   - The budget also applies to `get_unified_column`, which runs on the same engine. At 10,000 tasks × 10 boards, the expected p95 is less than 50 milliseconds. Only an expensive filter reaches the budget, for example a very selective filter on a large scope that no small set serves (see "The small set" below). The web UI's unified view keeps at most 2 of its column pages in flight, and it retries a retryable `unavailable` by itself (`docs/agents/web.md`, "Unified view").
 - **Catalog:** the daemon makes one store call for a page, `Store::query_items_in_scope`. The store reads the scope's catalog: the boards, and their statuses and labels only when the filter names some. Then it calls the daemon's resolver with that catalog, then it runs the page. All three steps use one read transaction and one budget. The catalog read reads only the ids, slugs, names and groups, and decodes no board, status or label record. The daemon looks up only the agents and items that the filter names, before the store call. `parse_filter` reads the same catalog with `Store::filter_catalog`.
 - **Store:** `Store::query_items(FilterQuery {boards, kind, filter: ResolvedFilter, order, now}, page)` runs a page. `Store::query_items_in_scope(CatalogQuery, resolver, page)` runs the catalog read, the resolver and `query_items` in one snapshot. Names are already ids and relative times are already absolute. `now` is the time `stale` counts back from, because a backend never reads the clock. A page that uses all of its budget during its work is `StoreError::QueryBudget`. A page that waits for the backend's capacity until its deadline, and does not start, is `StoreError::QueryBusy`. The conformance suite covers every field and operator, OR groups, `@me`, slug prefixes and priority ranges. It also covers every order in both directions across boards and paging under concurrent writes. It covers the bulk catalog read (also by a former slug) and one snapshot for the catalog and the page. It also covers selective filters (`query_items_small_set_contract`): in each order, each page and each token must be the same as for the same filter in an OR group. **An agreed exception to the conformance rule:** the time budget (`QueryBudget`) and the capacity wait (`QueryBusy`) depend on a backend's clock, pool and lock behavior, and no backend-neutral case can force them. Each backend tests them with its own test hooks (the SQLite budget, permit and lock-wait tests in `crates/board-store-sqlite/tests/it/backend.rs`), and the daemon test checks their `details.reason`. A new backend adds the same backend tests.

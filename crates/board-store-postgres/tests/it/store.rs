@@ -148,9 +148,12 @@ mod items {
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
         member_history_dependency_counts_contract,
         hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
-        // The slices of these contracts that need no inbox, `find_items` or item delete.
+        // The slices of these contracts that need no inbox or item delete.
         dependency_counter_transitions_contract, duplicate_dependency_repoint_without_inbox_contract,
         owner_activity_list_contract,
+        // Resolve refs, title search and filter catalog.
+        resolve_items_without_delete_contract, title_search_contract,
+        filter_catalog_without_queries_contract,
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
