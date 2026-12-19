@@ -2025,6 +2025,17 @@ pub async fn query_items_small_set_contract(store: Arc<dyn Store>) -> CaseResult
 ///   name order.
 /// - An unknown reference is `NotFound`. Too many references is `Invalid`.
 pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
+    filter_catalog_cases(store, true).await
+}
+
+/// Filter catalog reads without `*_in_scope` query assertions, for a
+/// store that serves `filter_catalog` and `find_items` before `query_items`.
+#[doc(hidden)]
+pub async fn filter_catalog_without_queries_contract(store: Arc<dyn Store>) -> CaseResult {
+    filter_catalog_cases(store, false).await
+}
+
+async fn filter_catalog_cases(store: Arc<dyn Store>, include_scoped_queries: bool) -> CaseResult {
     use crate::{CatalogQuery, ScopeCatalog};
     use board_core::BoardRef;
 
@@ -2269,7 +2280,14 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(renamed.boards[0].slug, "cat-bravo");
     assert_eq!(former, renamed, "a former slug and the id are one board");
 
-    member_scoped_queries(store.as_ref(), &ctx, zulu, boards[2].board.id).await
+    member_scoped_queries(
+        store.as_ref(),
+        &ctx,
+        zulu,
+        boards[2].board.id,
+        include_scoped_queries,
+    )
+    .await
 }
 
 async fn member_scoped_queries(
@@ -2277,6 +2295,7 @@ async fn member_scoped_queries(
     admin: &crate::WriteCtx,
     visible_board: BoardId,
     hidden_board: BoardId,
+    include_scoped_queries: bool,
 ) -> CaseResult {
     use crate::{CatalogQuery, FacetQuery, FindItemsQuery, GroupQuery, ItemSearch, ScopeCatalog};
     use board_core::filter::Grouping;
@@ -2339,72 +2358,81 @@ async fn member_scoped_queries(
         assert_eq!(found.items.len(), usize::from(granted));
         found.items.iter().for_each(assert_card);
         let visible_id = visible.id;
-        let resolve_scope = move |catalog: ScopeCatalog, filter| {
-            assert_eq!(catalog.boards.len(), usize::from(granted));
-            assert_eq!(catalog.items.len(), usize::from(granted));
-            if granted {
-                assert_eq!(catalog.boards[0].id, visible_board);
-                assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
-            }
-            FilterQuery {
-                boards: vec![],
-                kind: ItemKind::Task,
-                filter,
-                order: QueryOrder::Unified,
-                now: Timestamp(0),
-            }
-        };
-        for (text, matches) in [
-            ("", granted),
-            ("is:blocked", false),
-            ("-is:blocked", granted),
-            ("favorite:me", granted),
-            ("favorite:me is:blocked", false),
-        ] {
-            let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
-            let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
-            let query = resolver(filter.clone());
-            let group_query = resolver(filter.clone());
-            let facet_query = resolver(filter);
-            let flat = move |catalog| Ok(query(catalog));
-            let flat = store
-                .query_items_in_scope(scope.clone(), Box::new(flat), first())
-                .await
-                .map_err(internal)?;
-            let group = move |catalog| {
-                Ok(GroupQuery {
-                    query: group_query(catalog),
-                    group_by: Grouping::Board,
-                    sub_group_by: None,
-                })
+        let catalog = store.filter_catalog(scope.clone()).await?;
+        assert_eq!(catalog.boards.len(), usize::from(granted));
+        assert_eq!(catalog.items.len(), usize::from(granted));
+        if granted {
+            assert_eq!(catalog.boards[0].id, visible_board);
+            assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+        }
+        if include_scoped_queries {
+            let resolve_scope = move |catalog: ScopeCatalog, filter| {
+                assert_eq!(catalog.boards.len(), usize::from(granted));
+                assert_eq!(catalog.items.len(), usize::from(granted));
+                if granted {
+                    assert_eq!(catalog.boards[0].id, visible_board);
+                    assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+                }
+                FilterQuery {
+                    boards: vec![],
+                    kind: ItemKind::Task,
+                    filter,
+                    order: QueryOrder::Unified,
+                    now: Timestamp(0),
+                }
             };
-            let grouped = store
-                .query_groups_in_scope(scope.clone(), Box::new(group), first())
-                .await
-                .map_err(internal)?;
-            let facet = move |catalog| {
-                Ok(FacetQuery {
-                    query: facet_query(catalog),
-                    property: Grouping::Board,
-                })
-            };
-            let facets = store
-                .facet_counts_in_scope(scope.clone(), Box::new(facet))
-                .await
-                .map_err(internal)?;
-            assert_eq!(flat.items.len(), usize::from(matches), "{text}");
-            assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
-            assert_eq!(facets.values.len(), usize::from(granted), "{text}");
-            assert_eq!(facets.total, u64::from(matches), "{text}");
-            let hidden = u64::from(granted && !matches);
-            assert_eq!(facets.hidden_by_filters, hidden, "{text}");
-            if granted {
-                assert_eq!(grouped.groups[0].total, u64::from(matches));
-                assert_eq!(grouped.groups[0].items, flat.items);
-                assert_eq!(facets.values[0].key, visible_board.to_string());
-                assert_eq!(facets.values[0].count, u64::from(matches));
+            for (text, matches) in [
+                ("", granted),
+                ("is:blocked", false),
+                ("-is:blocked", granted),
+                ("favorite:me", granted),
+                ("favorite:me is:blocked", false),
+            ] {
+                let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
+                let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
+                let query = resolver(filter.clone());
+                let group_query = resolver(filter.clone());
+                let facet_query = resolver(filter);
+                let flat = move |catalog| Ok(query(catalog));
+                let flat = store
+                    .query_items_in_scope(scope.clone(), Box::new(flat), first())
+                    .await
+                    .map_err(internal)?;
+                let group = move |catalog| {
+                    Ok(GroupQuery {
+                        query: group_query(catalog),
+                        group_by: Grouping::Board,
+                        sub_group_by: None,
+                    })
+                };
+                let grouped = store
+                    .query_groups_in_scope(scope.clone(), Box::new(group), first())
+                    .await
+                    .map_err(internal)?;
+                let facet = move |catalog| {
+                    Ok(FacetQuery {
+                        query: facet_query(catalog),
+                        property: Grouping::Board,
+                    })
+                };
+                let facets = store
+                    .facet_counts_in_scope(scope.clone(), Box::new(facet))
+                    .await
+                    .map_err(internal)?;
+                assert_eq!(flat.items.len(), usize::from(matches), "{text}");
+                assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
+                assert_eq!(facets.values.len(), usize::from(granted), "{text}");
+                assert_eq!(facets.total, u64::from(matches), "{text}");
+                let hidden = u64::from(granted && !matches);
+                assert_eq!(facets.hidden_by_filters, hidden, "{text}");
+                if granted {
+                    assert_eq!(grouped.groups[0].total, u64::from(matches));
+                    assert_eq!(grouped.groups[0].items, flat.items);
+                    assert_eq!(facets.values[0].key, visible_board.to_string());
+                    assert_eq!(facets.values[0].count, u64::from(matches));
+                }
+                flat.items.iter().for_each(assert_card);
             }
-            flat.items.iter().for_each(assert_card);
         }
         if granted {
             let mut list = super::boards_items::scoped_item_list(visible_board);

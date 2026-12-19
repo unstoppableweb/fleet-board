@@ -45,7 +45,7 @@ pub(in crate::store) use owners::{
 
 pub(in crate::store) use read::{
     board_view, description_revision, item_snapshot, list_items, member_board_view, member_item,
-    member_list, resolve_item,
+    member_list, resolve_item, resolve_items,
 };
 pub(in crate::store) use write::{
     create_item, purge_description_revisions, replay_item_key, update_item,

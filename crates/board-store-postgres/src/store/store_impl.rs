@@ -48,6 +48,9 @@ impl Store for PgStore {
     fn gaps(&self) -> board_store::StoreGaps {
         super::gaps::GAPS
     }
+
+    #[rustfmt::skip]
+    fn supports_resolve_items(&self) -> bool { true }
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
     #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::new(self.inbox_feed.subscribe()) }
@@ -740,7 +743,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn mark_duplicate(&self, ctx: &WriteCtx, item: ItemId, of: ItemId, options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { self.write(ctx, (item, of, options), items::mark_duplicate).await }
     #[rustfmt::skip]    async fn relate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<RelationRecord>> { self.write(ctx, (a, b), items::relate_items).await }
     #[rustfmt::skip]    async fn unrelate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<Option<RelationRecord>>> { self.write(ctx, (a, b), items::unrelate_items).await }
-    #[rustfmt::skip]    async fn resolve_items(&self, _refs: &[String], _member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { Err(deferred("item reference resolution")) }
+    #[rustfmt::skip]    async fn resolve_items(&self, refs: &[String], member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { let refs = refs.to_vec(); self.read(move |c, store| items::resolve_items(c, store, &refs, member)).await }
     #[rustfmt::skip]    async fn find_items(&self, query: FindItemsQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, None)).await }
     #[rustfmt::skip]    async fn find_items_for_member(&self, query: FindItemsQuery, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, Some(member))).await }
     #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("item queries")) }
@@ -750,7 +753,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("item queries").into()) }
     #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("item queries").into()) }
     #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("item facets").into()) }
-    #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("item queries")) }
+    #[rustfmt::skip]    async fn filter_catalog(&self, query: CatalogQuery) -> Result<ScopeCatalog> { self.read(move |c, _| ops::filter_catalog(c, &query)).await }
     // Attachments, blob state and the erasure ledger. The store keeps
     // the rows and does no blob I/O.
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
