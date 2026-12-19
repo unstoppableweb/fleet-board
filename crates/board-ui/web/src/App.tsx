@@ -27,14 +27,7 @@ const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.
  * blocks a move. Until it is in, nothing is adopted or left; a failed fetch
  * shows Retry and is fetched afresh.
  */
-let prompts: Promise<typeof import("./views/prompts")> | undefined;
-const loadPrompts = (): Promise<typeof import("./views/prompts")> =>
-  (prompts ??= import("./views/prompts").catch((error: unknown) => {
-    prompts = undefined;
-    throw error;
-  }));
-/** Starts fetching the questions' chunk early (while a link's `hello` is asked), so the question shows without waiting for it. */
-const preloadPrompts = (): void => void loadPrompts().catch(() => undefined);
+const loadPrompts = () => import("./views/prompts");
 const TokenSwitch = lazyPanel(() => loadPrompts().then((m) => m.TokenSwitch), "the sign-in question");
 const UnsavedPrompt = lazyPanel(() => loadPrompts().then((m) => m.UnsavedPrompt), "the unsaved-changes question");
 
@@ -373,7 +366,7 @@ export function App(): JSX.Element {
   const ask = (token: string, to: string, consent: number | null = null): void => {
     const current = supersede();
     setLinkSignIn({ token, to, generation: current, under: session(), consent });
-    preloadPrompts();
+    TokenSwitch.preload();
     const answer = (agent: Agent | false): void => {
       if (current !== generation) return;
       setLinkSignIn((held) => (held !== null && held.generation === current ? { ...held, agent } : held));
@@ -386,7 +379,7 @@ export function App(): JSX.Element {
   };
   /** A link that carried no usable token: say so, and keep who the tab is. */
   const refuse = (to: string): void => {
-    preloadPrompts();
+    TokenSwitch.preload();
     const current = supersede();
     setLinkSignIn({ token: null, to, agent: false, generation: current, under: session(), consent: null });
   };
@@ -608,7 +601,7 @@ export function App(): JSX.Element {
   // refused in-app link (below), or Confirm on the switch question with
   // drafts open.
   const askLeave = (leave: Leave): void => {
-    preloadPrompts();
+    UnsavedPrompt.preload();
     // Discard goes on only once an undo in flight has landed (above).
     const proceed = leave.proceed ?? ((): void => navigateAnyway(leave.to));
     setLeaving({ to: leave.to, proceed: () => whenSettledAsking(leave.to, proceed) });

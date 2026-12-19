@@ -35,7 +35,7 @@ import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
 import { parsePrFilter } from "../pullRequests";
-import { hashQuery, itemHash, parseUnifiedRoute, unifiedItemHash, UNIFIED_HASH, withAttachment, withQuery } from "../route";
+import { hashQuery, itemHash, parseUnifiedRoute, UNIFIED_HASH, withAttachment, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
@@ -43,7 +43,7 @@ import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/short
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
+import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, unifiedItemHash, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
