@@ -527,9 +527,19 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
     "connect-src 'none'; form-action 'none'; " +
     "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'";
   const probeId = mode === "static" ? null : randomBytes(16).toString("hex");
+  let probeUsed = false;
   const daemon = new URL(state.httpUrl);
   const ingress = createServer((req, res) => {
     const path = req.url!;
+    const probeShell = probeId !== null && req.headers["x-test-board"] === probeId;
+    if (probeShell) {
+      if (probeUsed || !armed || path !== shellPath || req.method !== "GET") {
+        unexpected++;
+        res.writeHead(502).end();
+        return;
+      }
+      probeUsed = true;
+    }
     if (armed) {
       if (req.method === "GET" && path === shellPath && !req.headers.authorization) allowed.shell++;
       else if (req.method === "GET" && path === content && req.headers.authorization) allowed.content++;
@@ -537,27 +547,30 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
         if (!req.headers["x-test-board"] || !req.headers.authorization || path.includes("/content") || path.includes("probe")) counts.api++;
       } else if (!req.headers["x-test-board"]) unexpected++;
     }
-    const probeShell = probeId && armed && path === shellPath && req.method === "GET" && req.headers["x-test-board"] === probeId;
     delete req.headers["x-test-board"];
     const headers = { ...req.headers, host: daemon.host };
     if (headers.origin === origin) headers.origin = daemon.origin;
     const upstream = forward({ hostname: daemon.hostname, port: daemon.port, method: req.method, path, headers }, reply => {
       if (probeShell) {
-        if (reply.statusCode !== 200 || reply.headersDistinct["content-security-policy"]?.length !== 1 ||
-            reply.headers["content-security-policy"] !== shellCsp || policy in reply.headers ||
-            reply.headers["content-type"] !== "text/html; charset=utf-8" ||
-            "transfer-encoding" in reply.headers || "content-encoding" in reply.headers) {
+        const distinct = reply.headersDistinct;
+        const csp = distinct["content-security-policy"];
+        const type = distinct["content-type"];
+        if (reply.statusCode !== 200 || csp?.length !== 1 || csp[0] !== shellCsp ||
+            type?.length !== 1 || type[0] !== "text/html; charset=utf-8" ||
+            policy in distinct || "transfer-encoding" in distinct || "content-encoding" in distinct) {
           reply.destroy();
           res.writeHead(502).end();
           return;
         }
         let shell = "";
         reply.setEncoding("utf8");
-        reply.on("error", () => res.writeHead(502).end());
+        reply.on("error", () => { if (!res.headersSent) res.writeHead(502).end(); });
         reply.on("data", chunk => { shell += chunk; });
         reply.on("end", () => {
+          if (res.headersSent) return;
+          const contentLength = distinct["content-length"];
           const empty = 'guest.setAttribute("sandbox", "");';
-          if (!reply.complete || reply.headers["content-length"] !== String(Buffer.byteLength(shell)) ||
+          if (!reply.complete || contentLength?.length !== 1 || contentLength[0] !== String(Buffer.byteLength(shell)) ||
               shell.split('guest.setAttribute("sandbox",').length !== 2 || !shell.includes(empty)) {
             res.writeHead(502).end();
             return;
@@ -726,12 +739,16 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
       await expect(guest.locator("output")).toHaveAttribute("data-ports", "0");
       await expect(report).toHaveAttribute("data-state", "loaded");
     }
+    const shellFrame = viewer.frame();
+    const reportFrames = mode === "static" ? [] : [shellFrame, ...shellFrame.childFrames()];
+    if (mode !== "static") expect(reportFrames.length).toBe(2);
     await guest.getByText("Navigate", { exact: true }).click();
     await page.waitForTimeout(250);
     expect(page.url() === address).toBe(true);
     expect(await page.evaluate(() => !!localStorage.getItem("board.token"))).toBe(true);
     address = "";
     await page.getByTestId("preview-close").click();
+    for (const frame of reportFrames) await expect.poll(() => frame.isDetached()).toBe(true);
     await page.waitForTimeout(250);
     expect(allowed).toEqual({ content: 1, shell: 1 });
     expect(observed).toEqual(allowed);
