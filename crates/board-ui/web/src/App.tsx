@@ -45,9 +45,13 @@ const WAITING = "waiting" as const;
 
 type Route = ReturnType<typeof route>;
 
+function sameItem(left: Route["unifiedItem"], right: Route["unifiedItem"]): boolean {
+  return left?.slug === right?.slug && left?.number === right?.number;
+}
+
 /** Whether two routes show the same thing (the view, its item, its settings section, the unified item). */
 function sameRoute(a: Route, b: Route): boolean {
-  return a.view === b.view && a.item === b.item && a.settings === b.settings && a.unifiedItem?.slug === b.unifiedItem?.slug && a.unifiedItem?.number === b.unifiedItem?.number;
+  return a.view === b.view && a.item === b.item && a.settings === b.settings && sameItem(a.unifiedItem, b.unifiedItem);
 }
 
 function route(hash: string): {
@@ -176,9 +180,7 @@ export function App(): JSX.Element {
   const item = createMemo(() => current().item);
   // The board settings page shares the task view's key: opening it keeps the view mounted.
   const settings = createMemo(() => current().settings);
-  const unifiedItem = createMemo(() => current().unifiedItem, null, {
-    equals: (a, b) => a === b || (a !== null && b !== null && a.slug === b.slug && a.number === b.number),
-  });
+  const unifiedItem = createMemo(() => current().unifiedItem, null, { equals: sameItem });
   /** The 403 toast's text, null when hidden. */
   const [forbidden, setForbidden] = createSignal<string | null>(null);
   /** Where the viewer asked to go while drafts were unsaved: the unsaved-changes question is open. */

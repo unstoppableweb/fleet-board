@@ -175,7 +175,12 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
     }
   });
   return (
-    <Show when={!boards.error} fallback={<p class="notice error">Could not load boards.</p>}>
+    <Show when={!boards.error} fallback={
+      <div class="app">
+        <Topbar client={props.client} identity={props.identity} title="Unified" inbox={props.inbox} />
+        <p class="notice error">Could not load boards.</p>
+      </div>
+    }>
       <Show when={boards()} keyed fallback={<p class="muted unified-loading">Loading…</p>}>
         {/* Props passed one by one: a spread would pull Solid's mergeProps into the entry. */}
         {(list) => (
