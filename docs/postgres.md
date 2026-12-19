@@ -96,6 +96,13 @@ GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
     SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
 ```
 
+The attachment tables take only the privileges that the store uses.
+`attachments` has no more than an insert, a delete and the board change
+of a move. `blob_states` has an insert, the row lock (`FOR UPDATE`) and
+the generation update, and never a delete. `blob_erasures` has an
+insert, the generation update and the delete of a handled record.
+`blob_erasure_sources` has an insert only; its rows go with the record.
+
 Keep `migration_lock`, `board_slug_locks` and `item_key_locks` private to the
 owner. A grant on one of them is refused by the schema check. When
 upgrading an existing workspace to direct inbox support, re-apply the
@@ -286,8 +293,9 @@ boardd --store postgres --database-schema SCHEMA \
 `--store` (`BOARD_STORE`) is `sqlite` (the default) or `postgres`. With
 `postgres`, the options above and the runtime pair of variables (see
 "The database URL") apply. The data root (`--home`) keeps the run
-directory, the socket and the logs. boardd opens no `board.db` and no
-attachment directory. With `--store sqlite`, a runtime URL variable has
+directory, the socket and the logs. boardd opens no `board.db`. It opens
+the `attachments` directory of the data root for blob bytes (see the
+gaps below). With `--store sqlite`, a runtime URL variable has
 no effect: boardd logs one warning line, and a bad `BOARD_DATABASE_*`
 value does not stop a start. `boardd migrate` has no `--store` and no
 pin. It takes `--database-schema`, `--database-sslmode` and
@@ -303,12 +311,19 @@ Direct inbox messaging, reads, marks, counts, private streams, and
 hooks are served on PostgreSQL, while notification fan-out across write
 operations, overflow digest folding, push delivery, and read-message or
 30-day inbox-event retention pruning remain deferred. The store has
-other gaps: delivery, favorites, queries and search, attachments,
-comment edits, deletes, reactions and threads, wiki pages,
-`delete_item`, `delete_board` and `backup`. The manifest does not list
-them, and a call answers `unsupported` and writes nothing. Hosted mode
-is off. Use `pg_dump` for a backup. The first agent registers as on
-SQLite, over the socket with no token, and without delivery channels.
+other gaps: delivery, favorites, queries and search, comment edits,
+deletes, reactions and threads, wiki pages, `delete_item`,
+`delete_board` and `backup`. The manifest does not list them, and a
+call answers `unsupported` and writes nothing. Hosted mode is off. Use
+`pg_dump` for a backup. The first agent registers as on SQLite, over
+the socket with no token, and without delivery channels.
+
+Attachment rows, the per-digest blob state and the erasure ledger are
+in PostgreSQL. The store does no blob I/O: the daemon stores the bytes
+in the `attachments` directory of its data root unless object storage is
+configured. A `pg_dump` does not include those bytes. Attachment deletes
+record the freed digest; comment, item and board deletes are gaps and do
+not record erasures. The `backup` method is a gap too.
 
 | Exit | Meaning |
 |---|---|

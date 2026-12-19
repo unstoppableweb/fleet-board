@@ -126,6 +126,17 @@ another session has taken it.
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a
 generation update after the worker rechecks the state and references.
+Each digest has one `blob_states` row. A write locks it (`FOR UPDATE`,
+which needs `UPDATE`) before it adds a reference to the key or records
+its erasure, and the runtime role never deletes it. The generation of
+the row moves on when a key with no live attachment is published again.
+A record in `blob_erasures` holds the generation that was current when
+the key lost its last reference. An `Erased` acknowledgement deletes
+the record only while that generation is current and no attachment uses
+the key. An `InUse` acknowledgement deletes it only while one does.
+`blob_erasure_sources` takes inserts only, because its rows go with
+their record by cascade. `attachments` needs `UPDATE` for the board
+change of an item move and `DELETE` for an attachment delete.
 The runtime role has `SELECT` access on `meta`. Migration, administrative
 metadata edits, and wiki path writes use a shared settings lock. The
 migration takes it before the table DDL.

@@ -156,6 +156,14 @@ mod items {
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
         delivery_hook_ack_race_contract,
+        // Attachments. Not here: the usage, quota, blob erasure and
+        // hosted delete replay cases (they delete comments, items or
+        // boards) and the quota race case (it needs a backup).
+        attachment_comment_limit_contract, attachment_crud_contract,
+        attachment_idempotency_contract, attachment_key_contract,
+        attachment_owner_activity_contract, attachment_permissions_contract,
+        attachment_storage_full_contract, attachment_total_usage_contract,
+        idempotency_method_contract, move_board_dependencies_and_quota_contract,
     }
 }
 
@@ -306,6 +314,113 @@ mod rerank {
             rank.len() <= 3 && rank == detail && rank == raw,
             "{rank} {detail} {raw}"
         );
+        Ok(())
+    }
+}
+
+/// An erasure record holds the generation of its digest. A new
+/// reference to the digest moves the generation on, and an
+/// acknowledgement for an older generation keeps the record. The shared
+/// erasure cases need comment, item and board deletes, which this
+/// backend does not have yet.
+mod erasure {
+    use std::error::Error;
+
+    use board_core::{AttachmentName, ContentType, ItemId};
+    use board_store::{BlobErasure, NewAttachment, conformance::fixture_blob_digest};
+    use board_store_postgres::conformance_store;
+
+    use super::{
+        fixtures::agent,
+        graph::{board, task},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    type Res<T> = Result<T, Box<dyn Error>>;
+
+    fn upload(item: ItemId, label: &str) -> Res<NewAttachment> {
+        let content_type = ContentType::parse("application/octet-stream");
+        Ok(NewAttachment {
+            item,
+            comment: None,
+            blob: fixture_blob_digest(label, 3)?,
+            name: AttachmentName::sanitize("fence.bin"),
+            content_type: content_type.map_err(|error| error.to_string())?,
+            quota_bytes: 100,
+            total_quota_bytes: 1000,
+            if_owner: None,
+        })
+    }
+
+    /// The generations of the state row and of the record of `key`.
+    fn generations(
+        admin: &mut postgres::Client,
+        schema: &str,
+        key: &str,
+    ) -> Res<[Option<String>; 2]> {
+        let sql = format!(
+            "SELECT (SELECT generation::text FROM {schema}.blob_states WHERE key=$1), \
+             (SELECT generation::text FROM {schema}.blob_erasures WHERE key=$1)"
+        );
+        let row = admin.query_one(&sql, &[&key])?;
+        Ok([row.get(0), row.get(1)])
+    }
+
+    #[test]
+    #[rustfmt::skip]
+    fn erasure_records_follow_the_generation_of_the_digest() -> TestResult {
+        let workspace = workspace()?;
+        let schema = workspace.schema.clone();
+        let store = conformance_store(&workspace.runtime_config(), &schema, None)?;
+        let (rt, mut admin) = (runtime()?, workspace.admin()?);
+        let (owner, item) = rt.block_on(async {
+            let owner = agent(&store, "erase-owner", 201).await?;
+            let home = board(&store, &owner, "erase").await?;
+            let item = task(&store, &owner, home, "erase").await?;
+            Ok::<_, Box<dyn Error>>((owner, item))
+        })?;
+        let key = fixture_blob_digest("fence", 3)?.key;
+        let at = |generation: &str, record: Option<&str>| [Some(generation.to_owned()), record.map(str::to_owned)];
+        let add = || -> Res<_> { Ok(rt.block_on(store.add_attachment(&owner, upload(item, "fence")?))?.value.id) };
+        let delete = |id| -> Res<()> { rt.block_on(store.delete_attachment(&owner, id, None))?; Ok(()) };
+        let pending = || -> Res<Vec<String>> { Ok(rt.block_on(store.pending_blob_erasures())?) };
+        let checked = || -> Res<Vec<(String, bool)>> { Ok(rt.block_on(store.checked_blob_erasures())?) };
+        let finish = |erasure| -> Res<()> { Ok(rt.block_on(store.finish_blob_erasures(vec![erasure]))?) };
+
+        // A first reference starts generation 1; a second one keeps it.
+        let (first, second) = (add()?, add()?);
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("1", None));
+        // The key stays in use until its last attachment goes.
+        delete(first)?;
+        assert_eq!((generations(&mut admin, &schema, &key)?, pending()?), (at("1", None), vec![]));
+        delete(second)?;
+        assert_eq!((generations(&mut admin, &schema, &key)?, pending()?), (at("1", Some("1")), vec![key.clone()]));
+        assert_eq!(checked()?, vec![(key.clone(), false)]);
+
+        // A reuse moves the generation on and leaves the record behind.
+        let third = add()?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", Some("1")));
+        assert_eq!(checked()?, vec![(key.clone(), true)]);
+        // An acknowledgement for the older generation keeps the record.
+        finish(BlobErasure::Erased(key.clone()))?;
+        assert_eq!(pending()?, vec![key.clone()]);
+        // The next last delete moves the record to the new generation.
+        delete(third)?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("2", Some("2")));
+        assert_eq!(checked()?, vec![(key.clone(), false)]);
+        finish(BlobErasure::Erased(key.clone()))?;
+        assert_eq!((generations(&mut admin, &schema, &key)?, pending()?), (at("2", None), vec![]));
+
+        // A key in use keeps its record under `Erased` and loses it
+        // under `InUse`.
+        add()?;
+        rt.block_on(store.record_blob_erasure(key.clone()))?;
+        assert_eq!(generations(&mut admin, &schema, &key)?, at("3", Some("3")));
+        finish(BlobErasure::Erased(key.clone()))?;
+        assert_eq!(pending()?, vec![key.clone()]);
+        finish(BlobErasure::InUse(key.clone()))?;
+        assert_eq!(pending()?, Vec::<String>::new());
         Ok(())
     }
 }

@@ -2,6 +2,7 @@
 //! their events and the helpers that reads, writes, moves and ownership
 //! changes share. Inbox notices of item events come with the inbox.
 
+mod attachments;
 mod board_move;
 mod comments;
 mod deps;
@@ -13,6 +14,14 @@ mod relations;
 mod waits;
 mod write;
 
+pub(in crate::store) use attachments::{
+    add as add_attachment, admission as attachment_admission, blob as attachment_blob,
+    checked as checked_erasures, delete as delete_attachment, finish as finish_erasures,
+    get as get_attachment, hydrate_comment_events, list as list_attachments,
+    parent_deleted as attachment_parent_deleted, pending as pending_erasures,
+    record_orphan as record_orphan_erasure, recorded as recorded_erasures,
+    referenced as referenced_keys, sources as erasure_sources, total_bytes as attachment_total,
+};
 pub(in crate::store) use board_move::move_item_board;
 pub(in crate::store) use deps::counts as dependency_counts;
 pub(in crate::store) use find::find_items;
