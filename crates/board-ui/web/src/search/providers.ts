@@ -229,9 +229,11 @@ function waitForBoard<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T |
 }
 
 const MAX_CONCURRENT_BOARD_READS = 3;
-type BoardCatalog = { slug: string; statuses: Status[] };
+const CATALOG_TTL_MS = 15_000;
+type BoardCatalog = { slug: string; statuses: Status[]; fetchedAt: number };
 type BoardRead = {
   info?: BoardCatalog;
+  previous?: BoardCatalog;
   promise: Promise<BoardCatalog | undefined>;
   join: (signal?: AbortSignal) => void;
 };
@@ -258,6 +260,7 @@ export function titleSearch(
   const catalog = options.kind === "project" ? "project_statuses" : "task_statuses";
   // A board shares one queued or active read across all queries that need it.
   const read = new Map<string, BoardRead>();
+  const knownSlugs = new Map<string, string>();
   const queued = new Set<() => Promise<void>>();
   let running = 0;
   const pump = () => {
@@ -267,7 +270,7 @@ export function titleSearch(
       void start();
     }
   };
-  const boardInfo = (board: string, signal?: AbortSignal): BoardRead => {
+  const boardInfo = (board: string, signal?: AbortSignal, previous?: BoardCatalog): BoardRead => {
     const existing = read.get(board);
     if (existing !== undefined) {
       if (existing.info === undefined) existing.join(signal);
@@ -277,6 +280,7 @@ export function titleSearch(
     const waiters = new Set<AbortSignal | undefined>();
     let resolve!: (info?: BoardCatalog) => void;
     const entry: BoardRead = {
+      previous,
       promise: new Promise((done) => { resolve = done; }),
       join: (query) => {
         if (waiters.has(query)) return;
@@ -293,7 +297,9 @@ export function titleSearch(
       for (const query of waiters) query?.removeEventListener("abort", leave);
       waiters.clear();
       entry.info = info;
-      if (info === undefined && read.get(board) === entry) read.delete(board);
+      entry.previous = undefined;
+      if (info !== undefined) knownSlugs.set(board, info.slug);
+      else if (read.get(board) === entry) read.delete(board);
       resolve(info);
     };
     const cancel = () => {
@@ -306,7 +312,7 @@ export function titleSearch(
       let info: BoardCatalog | undefined;
       try {
         const result = await client.rpc("get_board", { board }, transport.signal);
-        info = { slug: result.board.slug, statuses: result[catalog] };
+        info = { slug: result.board.slug, statuses: result[catalog], fetchedAt: Date.now() };
       } catch {
         // Drop the failed lookup so a later query can retry.
       }
@@ -321,8 +327,8 @@ export function titleSearch(
     pump();
     return entry;
   };
-  const catalogStatus = (card: ItemCard, info: BoardCatalog) =>
-    currentStatus(card, info.statuses?.find((status) => status.id === card.status_id));
+  const catalogStatus = (card: ItemCard, info?: BoardCatalog) =>
+    currentStatus(card, info?.statuses?.find((status) => status.id === card.status_id));
   return {
     id,
     label: options.kind === "project" ? "Other projects" : "Other tasks",
@@ -345,6 +351,7 @@ export function titleSearch(
       }
       signal?.throwIfAborted();
       sessionSignal?.throwIfAborted();
+      const now = Date.now();
       const refreshes = new Map<string, BoardRead>();
       const late = new Map<BoardRead, Array<(rows: PaletteResult[], info: BoardCatalog) => void>>();
       const rows = await Promise.all(items.map(async (card, index) => {
@@ -352,21 +359,22 @@ export function titleSearch(
         const knownSlug = options.preferBoard === undefined || boardId === board ? options.slugOf(boardId) : undefined;
         const known = knownSlug === undefined ? undefined : options.describe(card, knownSlug);
         let asked = currentStatus(card, known?.status) === undefined ? boardInfo(boardId, signal) : undefined;
-        const previous = asked?.info;
-        if (previous !== undefined && catalogStatus(card, previous) === undefined) {
+        const settled = asked?.info;
+        if (settled !== undefined && (now - settled.fetchedAt >= CATALOG_TTL_MS || catalogStatus(card, settled) === undefined)) {
           if (read.get(boardId) === asked) read.delete(boardId);
-          asked = refreshes.get(boardId) ?? boardInfo(boardId, signal);
+          asked = refreshes.get(boardId) ?? boardInfo(boardId, signal, settled);
           refreshes.set(boardId, asked);
         }
+        const previous = asked?.previous;
         const info = asked?.info ?? (asked === undefined ? undefined : await waitForBoard(asked.promise, signal));
         signal?.throwIfAborted();
         sessionSignal?.throwIfAborted();
         // The daemon matched a substring; the fuzzy matcher finds it for the highlight.
         const spans = fuzzy(query, card.title)?.spans ?? [];
         const row = (resolved?: BoardCatalog): PaletteResult => {
-          const slug = knownSlug ?? resolved?.slug ?? previous?.slug ?? boardId;
+          const slug = knownSlug ?? resolved?.slug ?? previous?.slug ?? knownSlugs.get(boardId) ?? boardId;
           const { status, fallbackStatus, open } = known ?? options.describe(card, slug);
-          const cached = resolved === undefined ? undefined : catalogStatus(card, resolved);
+          const cached = catalogStatus(card, resolved ?? previous);
           if (resolved !== undefined && cached === undefined && read.get(boardId) === asked) read.delete(boardId);
           return { id: card.id, label: card.title, spans, detail: itemDetail(card, slug, currentStatus(card, status) ?? cached, fallbackStatus), score: items.length - index, run: open };
         };
