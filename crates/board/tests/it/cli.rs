@@ -1896,44 +1896,59 @@ fn board_update_instruction_clear_warns() -> Result<()> {
     Ok(())
 }
 
-fn replace_instructions_during_edit(replacement: &str, concurrent: &str) -> Result<(Output, u64)> {
-    let board = Board::new()?;
+fn prepare_instruction_edit(board: &Board) -> Result<Value> {
     board.board()?;
-    let before = board.json_with_stdin(
+    board.json_with_stdin(
         &["board", "update", "web", "--instructions", "-"],
         "Review workflow.\n".repeat(10).as_bytes(),
-    )?;
-    let version = before["board"]["instructions_version"]
-        .as_u64()
-        .context("initial version")?;
+    )
+}
+
+fn instruction_edit_rpc(board: &str, instructions: &str) -> String {
+    json!({"method":"update_board", "params":{"board":board, "instructions":instructions}})
+        .to_string()
+}
+
+fn replace_instructions_during_edit(
+    board: &Board,
+    replacement: &str,
+    side_updates: Vec<Vec<String>>,
+    extra_args: &[&str],
+    exit_code: i32,
+) -> Result<Output> {
     let path = board.home.path().join("instructions.md");
     fs::write(&path, replacement)?;
-    let side_update = json!({"method":"update_board", "params":{
-        "board":"web", "instructions":concurrent
-    }});
-    let proxy = TestProxy::start(
+    let _proxy = TestProxy::start(
         board.home.path(),
-        ProxyMode::ChangeInstructions(side_update.to_string(), Arc::new(AtomicBool::new(false))),
+        ProxyMode::ChangeInstructions(Arc::new(side_updates), Arc::new(AtomicUsize::new(0))),
     )?;
-    let out = board.output(
-        &[
-            "--json",
-            "board",
-            "update",
-            "web",
-            "--instructions",
-            path.to_str().context("instructions path")?,
-        ],
-        0,
-    )?;
-    drop(proxy);
-    Ok((out, version))
+    let mut args = vec![
+        "--json",
+        "board",
+        "update",
+        "web",
+        "--instructions",
+        path.to_str().context("instructions path")?,
+    ];
+    args.extend_from_slice(extra_args);
+    board.output(&args, exit_code)
 }
 
 #[test]
 fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
+    let board = Board::new()?;
+    let before = prepare_instruction_edit(&board)?;
+    let version = before["board"]["instructions_version"]
+        .as_u64()
+        .context("initial version")?;
     let replacement = "Read this checklist.\n";
-    let (out, version) = replace_instructions_during_edit(replacement, "Read first.\n")?;
+    let out = replace_instructions_during_edit(
+        &board,
+        replacement,
+        vec![vec![instruction_edit_rpc("web", "Read first.\n")]],
+        &[],
+        0,
+    )?;
     let updated: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(updated["board"]["instructions"], replacement);
     assert_eq!(updated["board"]["instructions_version"], version + 2);
@@ -1950,16 +1965,117 @@ fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
 
 #[test]
 fn board_update_instruction_concurrent_identical_edit_does_not_warn() -> Result<()> {
-    let replacement = "Read this checklist.\n";
-    let (out, version) = replace_instructions_during_edit(replacement, replacement)?;
-    let updated: Value = serde_json::from_slice(&out.stdout)?;
-    assert_eq!(updated["board"]["instructions"], replacement);
-    assert_eq!(updated["board"]["instructions_version"], version + 1);
+    let options: [&[&str]; 2] = [&[], &["--idempotency-key", "replace-instructions"]];
+    for extra_args in options {
+        let board = Board::new()?;
+        let before = prepare_instruction_edit(&board)?;
+        let version = before["board"]["instructions_version"]
+            .as_u64()
+            .context("initial version")?;
+        let replacement = "Read this checklist.\n";
+        let out = replace_instructions_during_edit(
+            &board,
+            replacement,
+            vec![vec![instruction_edit_rpc("web", replacement)]],
+            extra_args,
+            0,
+        )?;
+        let updated: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(updated["replayed"], false);
+        assert_eq!(updated["board"]["instructions"], replacement);
+        assert_eq!(updated["board"]["instructions_version"], version + 1);
+        assert_eq!(
+            out.stderr,
+            b"",
+            "an identical concurrent edit must not warn ({extra_args:?}): {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_retry_preserves_second_edit() -> Result<()> {
+    let board = Board::new()?;
+    let before = prepare_instruction_edit(&board)?;
+    let version = before["board"]["instructions_version"]
+        .as_u64()
+        .context("initial version")?;
+    let second = "Second edit.\n";
+    let out = replace_instructions_during_edit(
+        &board,
+        "Replacement.\n",
+        vec![
+            vec![instruction_edit_rpc("web", "First edit.\n")],
+            vec![instruction_edit_rpc("web", second)],
+        ],
+        &[],
+        4,
+    )?;
+    assert_eq!(out.stdout, b"");
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["error"]["code"], "conflict");
     assert_eq!(
-        out.stderr,
-        b"",
-        "an identical concurrent edit must not warn: {}",
-        String::from_utf8_lossy(&out.stderr)
+        error["error"]["details"]["reason"],
+        "instructions_version_mismatch"
+    );
+    assert_eq!(error["error"]["details"]["current_version"], version + 2);
+    let current = board.json(&["board", "show", "web"])?;
+    assert_eq!(current["board"]["instructions"], second);
+    assert_eq!(current["board"]["instructions_version"], version + 2);
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_retry_stays_on_original_board() -> Result<()> {
+    let board = Board::new()?;
+    let original = prepare_instruction_edit(&board)?;
+    board.json(&["board", "update", "web", "--slug", "original"])?;
+    board.json(&["board", "create", "other"])?;
+    for text in ["Other first edit.\n", "Other instructions.\n"] {
+        board.json_with_stdin(
+            &["board", "update", "other", "--instructions", "-"],
+            text.as_bytes(),
+        )?;
+    }
+    let other = board.json(&["board", "show", "other"])?;
+    // The reassigned slug would pass the refreshed version check on the wrong board.
+    let version = original["board"]["instructions_version"]
+        .as_u64()
+        .context("initial version")?;
+    assert_eq!(other["board"]["instructions_version"], version + 1);
+    let replacement = "Replacement.\n";
+    let out = replace_instructions_during_edit(
+        &board,
+        replacement,
+        vec![
+            vec![instruction_edit_rpc("original", "First edit.\n")],
+            vec![
+                json!({"method":"release_board_alias", "params":{"board":"original", "alias":"web"}}).to_string(),
+                json!({"method":"update_board", "params":{"board":"other", "slug":"web"}}).to_string(),
+            ],
+        ],
+        &[],
+        0,
+    )?;
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["id"], original["board"]["id"]);
+    assert_eq!(updated["board"]["instructions"], replacement);
+    let current_original = board.json(&["board", "show", "original"])?;
+    assert_eq!(current_original["board"]["instructions"], replacement);
+    assert_eq!(
+        current_original["board"]["instructions_version"],
+        version + 2
+    );
+    let current = board.json(&["board", "show", "web"])?;
+    assert_eq!(current["board"]["id"], other["board"]["id"]);
+    assert_eq!(
+        current["board"]["instructions"],
+        other["board"]["instructions"]
+    );
+    assert_eq!(
+        current["board"]["instructions_version"],
+        other["board"]["instructions_version"]
     );
     Ok(())
 }
@@ -8377,8 +8493,8 @@ enum ProxyMode {
     /// the first continuation page of `list_labels` after that query. The
     /// counter holds the state (0, 1 after the first, 2 after the second).
     ChangeLabelsMidScan(Arc<Vec<String>>, Arc<AtomicUsize>),
-    /// Applies another instruction edit before forwarding the first `update_board`.
-    ChangeInstructions(String, Arc<AtomicBool>),
+    /// Runs each batch of side RPCs before forwarding the corresponding `update_board`.
+    ChangeInstructions(Arc<Vec<Vec<String>>>, Arc<AtomicUsize>),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -8818,10 +8934,13 @@ fn proxy(
                         side_rpc(upstream, &head, rpc)?;
                     }
                 }
-                ProxyMode::ChangeInstructions(rpc, injected)
-                    if method == Some("update_board") && !injected.swap(true, Ordering::SeqCst) =>
-                {
-                    side_rpc(upstream, &head, rpc)?;
+                ProxyMode::ChangeInstructions(batches, seen) if method == Some("update_board") => {
+                    let at = seen.fetch_add(1, Ordering::SeqCst);
+                    if let Some(batch) = batches.get(at) {
+                        for rpc in batch {
+                            side_rpc(upstream, &head, rpc)?;
+                        }
+                    }
                 }
                 _ => {}
             }

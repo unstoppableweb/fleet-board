@@ -152,7 +152,7 @@ board board update web --append-instructions ./extra-rule.md
 
 An effective instruction change increments `instructions_version`; uploading identical text does not. To edit them, start from `board board instructions <b> --raw`, which prints only the text (the default output adds an `Instructions (vN):` header that must not be fed back). To add a paragraph, use `--append-instructions`: the daemon appends it atomically, so concurrent appends never lose each other. Changing instructions needs a board admin. The creator is an admin and already a member.
 
-`board board update --instructions FILE|-` refuses empty or whitespace-only input with `invalid_request` (exit 64) before authentication. Add `--allow-empty` alongside `--instructions` to clear instructions intentionally. A successful replacement can warn on stderr about a concurrent instruction edit or a sharp reduction, including clearing long instructions. `--json` still writes the update result to stdout. Revisions referenced by inbox notifications can be read with `board inbox read` and used to restore earlier text.
+`board board update --instructions FILE|-` refuses empty or whitespace-only input with `invalid_request` (exit 64) before authentication. Add `--allow-empty` alongside `--instructions` to clear instructions intentionally. Successful replacements that use the daemon's instruction version check can warn on stderr about a concurrent edit or a sharp reduction, including clearing long instructions. The CLI uses this check for unkeyed replacements when the daemon supports it. `--json` writes the update result to stdout. Revisions referenced by inbox notifications can be read with `board inbox read` and used to restore earlier text.
 
 ## Board roles
 
