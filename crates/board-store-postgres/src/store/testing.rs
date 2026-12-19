@@ -849,6 +849,35 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
         let read = until_ok(7, || store.head()).await;
         expect!(read, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
         Ok(())
+    })?;
+    // A schema-version change on reconnect returns SchemaMismatch.
+    let (ws2, store2) = self::workspace(new)?;
+    let admin2 = Arc::new(Mutex::new(ws2.admin.connect(NoTls)?));
+    let mut mig2 = ws2.migrator.connect(NoTls)?;
+    let role2 = format!("{}_rt", ws2.schema);
+    let ctx2 = run(async { agent(&store2, "ver-check").await })?;
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    mig2.batch_execute(&format!(
+        "UPDATE {}.meta SET value = '{bumped}' WHERE key = 'postgres_schema'",
+        ws2.schema
+    ))?;
+    run(async {
+        as_admin(
+            &admin2,
+            format!(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE usename = '{role2}'"
+            ),
+        )
+        .await?;
+        let write = until_ok(2, || async {
+            store2.create_board(&ctx2, board("bumped")?).await
+        })
+        .await;
+        expect!(write, Err(StoreError::SchemaMismatch(_)));
+        let read = until_ok(7, || store2.head()).await;
+        expect!(read, Err(StoreError::SchemaMismatch(_)));
+        Ok(())
     })
 }
 
@@ -2270,6 +2299,291 @@ pub fn rows_and_workspace_are_checked_in_each_transaction(new: NewFixture<'_>) -
         expect!(write, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
         Ok(())
     })
+}
+
+/// Writes are refused when the recorded schema version does not match the
+/// version this store was compiled for. The test uses `CURRENT_VERSION` + 1
+/// to simulate a forward migration, checks both the regular write path
+/// and the telemetry write path, and verifies that reads are not affected.
+pub fn writer_fence_refuses_a_mismatched_schema_version(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let ctx = run(async { agent(&store, "fence-agent").await })?;
+    let ActorRef::Agent { agent: who, .. } = &ctx.actor else {
+        return Err("not an agent actor".into());
+    };
+    let agent_id = who.id;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator.connect(NoTls)?;
+    // A write succeeds before any change.
+    run(async {
+        store.create_board(&ctx, board("fence-baseline")?).await?;
+        Ok::<_, Box<dyn Error>>(())
+    })?;
+    let head_before = run(async {
+        let h = store.head().await?;
+        Ok::<_, Box<dyn Error>>(h)
+    })?;
+    let seen_before = run(async {
+        let a = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?;
+        Ok::<_, Box<dyn Error>>(a.last_seen_at)
+    })?;
+    // Advance the recorded version past CURRENT_VERSION (forward-upgrade path).
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{bumped}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    // Writes are refused while the version does not match.
+    run(async {
+        let write = store.create_board(&ctx, board("fence-refused")?).await;
+        expect!(write, Err(StoreError::SchemaMismatch(_)));
+        let touch = store.touch_agent(agent_id, Timestamp(999_999)).await;
+        expect!(touch, Err(StoreError::SchemaMismatch(_)));
+        // No event was written.
+        assert_eq!(
+            store.head().await?,
+            head_before,
+            "a refused write left an event"
+        );
+        Ok(())
+    })?;
+    // A fresh session also fails to open: the schema is at a newer version.
+    let reopen = PgStore::open(&workspace.runtime, NoTls, schema, None);
+    match &reopen {
+        Err(RuntimeOpenError::Newer { found }) => {
+            assert_eq!(*found, bumped, "open reported the wrong version");
+        }
+        other => return Err(format!("expected Newer, got {other:?}").into()),
+    }
+    // Telemetry was not written.
+    let seen_after = run(async {
+        let a = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?;
+        Ok::<_, Box<dyn Error>>(a.last_seen_at)
+    })?;
+    assert_eq!(
+        seen_after, seen_before,
+        "a refused touch updated last_seen_at"
+    );
+    // Reads are not affected.
+    run(async {
+        store.head().await?;
+        Ok(())
+    })?;
+    // Reset the version: writes succeed again.
+    let current = crate::migrate::CURRENT_VERSION;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{current}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    run(async {
+        store.create_board(&ctx, board("fence-matched")?).await?;
+        Ok(())
+    })
+}
+
+/// Proves the write-lock ordering in both directions.
+///
+/// Case (a): a migration holds the write-lock row; a real `PgStore`
+/// write blocks deterministically (observed via `pg_stat_activity`)
+/// then returns `SchemaMismatch` after the migration commits with a
+/// bumped version. The active-wait projection on the task is verified
+/// unchanged after the fenced write.
+///
+/// Case (b): a writer holding the write lock blocks a migration's
+/// `UPDATE meta` via the `meta_lock_update_delete` trigger. A short
+/// `lock_timeout` proves contention without an indefinite wait.
+pub fn lock_ordering_between_writer_and_migrator(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let schema = &workspace.schema;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // Setup: two agents, a board, a task with an active wait.
+    let (asker, task_id) = rt.block_on(async {
+        let asker = agent(&store, "asker").await?;
+        let recip = agent(&store, "recipient").await?;
+        let board_id = store
+            .create_board(&asker, board("b")?)
+            .await?
+            .value
+            .board
+            .id;
+        let task_id = store
+            .create_item(
+                &asker,
+                serde_json::from_value(serde_json::json!({
+                    "board": board_id, "kind": "task",
+                    "title": "t", "creator_level": "none"
+                }))?,
+                None,
+            )
+            .await?
+            .value
+            .item
+            .id;
+        let wait_input = serde_json::json!({
+            "agent": recip.actor.id().ok_or("no id")?,
+            "question": "q"
+        });
+        store
+            .set_waiting(
+                &asker,
+                task_id,
+                serde_json::from_value(wait_input)?,
+                board_core::input::Precondition::default(),
+            )
+            .await?;
+        Ok::<_, Box<dyn Error>>((asker, task_id))
+    })?;
+    let head_before = rt.block_on(async { Ok::<_, Box<dyn Error>>(store.head().await?) })?;
+    let detail_before =
+        rt.block_on(async { Ok::<_, Box<dyn Error>>(store.get_item(task_id).await?.value) })?;
+    assert!(
+        detail_before.card.wait_id.is_some(),
+        "expected an active wait before fence"
+    );
+    assert_eq!(
+        detail_before.active_waits.len(),
+        1,
+        "expected one active wait row before fence"
+    );
+    // Case (a): migration holds the write-lock row; a real PgStore
+    // write blocks, then returns SchemaMismatch after the migration
+    // commits with a bumped version.
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let mut mig = workspace
+        .migrator
+        .connect(NoTls)
+        .map_err(MigrateError::from)?;
+    let mut obs = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    mig.batch_execute(&format!(
+        "BEGIN; SELECT 1 FROM {schema}.settings \
+         WHERE key = 'postgres_write_lock' FOR UPDATE"
+    ))?;
+    let blocker: i32 = mig
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    // Start a PgStore write that blocks on the held write-lock row.
+    let mut write_fut = Box::pin(store.clear_waiting(
+        &asker,
+        task_id,
+        None,
+        board_core::input::Precondition::default(),
+    ));
+    let early = rt
+        .block_on(async { tokio::time::timeout(Duration::from_millis(300), &mut write_fut).await });
+    assert!(
+        early.is_err(),
+        "PgStore write did not block behind migration"
+    );
+    // Poll pg_stat_activity to confirm the PgStore session is blocked
+    // by the migrator.
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                   WHERE usename = $1 AND $2 = ANY(pg_blocking_pids(pid)))";
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = obs
+            .query_one(waiting, &[&role, &blocker])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if blocked {
+            break;
+        }
+        assert!(Instant::now() < until, "PgStore writer never blocked");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Migrate: bump the version and commit; the trigger acquires the
+    // write lock (re-entrant in this transaction) before the UPDATE.
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    mig.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{bumped}' \
+         WHERE key = 'postgres_schema'; COMMIT"
+    ))?;
+    // The unblocked write sees the bumped version and returns a mismatch.
+    let write_result = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), write_fut).await })
+        .map_err(|_| "write did not complete after migration")?;
+    assert!(
+        matches!(write_result, Err(StoreError::SchemaMismatch(_))),
+        "expected SchemaMismatch, got {write_result:?}"
+    );
+    // Head, card, and active waits stay unchanged after the fenced write.
+    rt.block_on(async {
+        let head_after = store.head().await?;
+        assert_eq!(head_after, head_before, "head changed after fenced write");
+        let detail_after = store.get_item(task_id).await?.value;
+        assert_eq!(
+            detail_after.card, detail_before.card,
+            "card changed after fenced write"
+        );
+        assert_eq!(
+            detail_after.active_waits, detail_before.active_waits,
+            "active waits changed after fenced write"
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    // Reset to CURRENT_VERSION so Case (b) and future writes succeed.
+    let current = crate::migrate::CURRENT_VERSION;
+    obs.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{current}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    // Case (b): writer holds the write lock; a concurrent migration
+    // UPDATE meta blocks behind it (observed via pg_blocking_pids)
+    // and completes after the writer rolls back.
+    let mut b = workspace
+        .migrator
+        .connect(NoTls)
+        .map_err(MigrateError::from)?;
+    b.batch_execute(&format!(
+        "BEGIN; SELECT 1 FROM {schema}.settings \
+         WHERE key = 'postgres_write_lock' FOR UPDATE"
+    ))?;
+    let writer_pid: i32 = b
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let mig_pid: i32 = mig
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let schema_b = schema.clone();
+    let update_thread = thread::spawn(move || -> Result<(), MigrateError> {
+        mig.batch_execute(&format!(
+            "BEGIN; UPDATE {schema_b}.meta SET value = value \
+             WHERE key = 'postgres_schema'; ROLLBACK"
+        ))
+        .map_err(MigrateError::from)
+    });
+    let until_b = Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = obs
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE pid = $1 AND $2 = ANY(pg_blocking_pids(pid)))",
+                &[&mig_pid, &writer_pid],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if blocked {
+            break;
+        }
+        assert!(
+            Instant::now() < until_b,
+            "migration did not block behind writer"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    b.batch_execute("ROLLBACK")?;
+    update_thread
+        .join()
+        .map_err(|_| "migration update thread panicked")??;
+    Ok(())
 }
 
 /// A write retries a serialization failure: with three failures it commits

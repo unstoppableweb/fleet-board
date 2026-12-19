@@ -623,9 +623,16 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     // after the migration.
     let done = tokio::task::spawn_blocking(move || {
         let result = match endpoint.lock_workspace(&schema) {
-            Ok(lock) => endpoint
-                .migrate_watched(&schema, &lock)
-                .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string())),
+            Ok(lock) => {
+                report(
+                    "boardd: warning: writers built before the per-write schema check \
+                     (first release 0.1.0; pre-change unreleased 0.1.0 builds are not \
+                     fenced) must stop before migrating",
+                );
+                endpoint
+                    .migrate_watched(&schema, &lock)
+                    .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string()))
+            }
             Err(LockError::Held) => Err(Refused::new(
                 3,
                 "a boardd is serving this workspace; stop it first",

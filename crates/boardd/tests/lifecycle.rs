@@ -1871,7 +1871,13 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     assert!(!meta_exists(&mut workspace.admin, &workspace.schema)?);
     runtime.block_on(lock.release());
     let (code, first, stderr) = run(&workspace.schema)?;
-    assert_eq!((code, stderr.as_str()), (Some(0), warning));
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("database TLS is off"),
+        "TLS warning: {stderr}"
+    );
+    let fence_warn = "writers built before the per-write schema check";
+    assert!(stderr.contains(fence_warn), "fence warning: {stderr}");
     let mut lines = first.lines();
     assert_eq!(
         lines.next(),
@@ -1888,7 +1894,12 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     assert_eq!(lines.next(), None);
     assert!(meta_exists(&mut workspace.admin, &workspace.schema)?);
     let (code, second, stderr) = run(&workspace.schema)?;
-    assert_eq!((code, stderr.as_str()), (Some(0), warning));
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("database TLS is off"),
+        "TLS warning: {stderr}"
+    );
+    assert!(stderr.contains(fence_warn), "fence warning: {stderr}");
     assert_eq!(
         second,
         first.replace(
@@ -1909,9 +1920,16 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     assert_eq!(code, Some(0));
     let (code, stdout, stderr) = run("fbt_boardd_no_such_schema")?;
     assert_eq!((code, stdout.as_str()), (Some(4), ""));
+    assert!(stderr.contains(fence_warn), "fence warning: {stderr}");
     assert_eq!(
         stderr,
-        format!("{warning}boardd: the workspace schema does not exist\n")
+        format!(
+            "{warning}\
+             boardd: warning: writers built before the per-write schema check \
+             (first release 0.1.0; pre-change unreleased 0.1.0 builds are not \
+             fenced) must stop before migrating\n\
+             boardd: the workspace schema does not exist\n"
+        )
     );
     Ok(())
 }

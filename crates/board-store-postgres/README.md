@@ -64,9 +64,9 @@ workspace with another `store_id` is refused. Each refusal has its own
 does not run migrations or require access to the private lock tables.
 
 `PgStore` (public with the `store` feature) opens one writer and
-five readers as the runtime role. The `boardd` daemon does not construct
-it, and this staged backend is not ready for production use: its wiring
-follow-up is open. Every session needs the read-write primary,
+five readers as the runtime role. `boardd --store postgres` opens it
+for internal testing only; this backend is not production-ready.
+Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
 by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
@@ -88,12 +88,28 @@ restarts. Drain and close all reader and writer pools for the workspace.
 Run the migration with the migrator role. The wait backfill checks the
 logging settings and sets `log_parameter_max_length_on_error` to zero in
 the transaction. On success, start only clients for the new schema version.
-The upgrade from schema 8 to 9 has no enforced writer fence: no released
-`boardd` serves PostgreSQL before this step. `boardd migrate` takes the
-per-schema advisory lock and exits 3 if another session has taken it.
-A daemon from schema 9 on takes this lock; a schema 8 writer never did.
-An open schema 8 writer can resume writes at commit. Do not use a
-rolling upgrade.
+
+Each write transaction reads `meta.postgres_schema` after taking the
+write lock and before any data change. If the recorded version does
+not match `CURRENT_VERSION`, the write is refused with
+`StoreError::SchemaMismatch` and the row state is left unchanged. The
+`meta_lock_update_delete` trigger (added in migration `0005`) ensures
+that a migration's UPDATE to `meta.postgres_schema` waits for any
+writer that holds the write lock before the row changes. After the
+migration commits, every write from a session compiled for a different
+version is refused; the connection stays alive and each attempt
+returns the same error. A session opened with matching code passes
+`open_runtime`'s version check and succeeds.
+This fence is prospective: only binaries containing `db::check_meta`
+(first release `boardd` 0.1.0; pre-change unreleased 0.1.0 builds
+skip `db::check_meta` and are not fenced) run the check on each write.
+Stop and drain all pre-change sessions before running a migration.
+Every migration must lock `settings.postgres_write_lock` (via
+`acquire_workspace_write_lock()` or `FOR UPDATE`) before its first
+backfill read.
+
+`boardd migrate` takes the per-schema advisory lock and exits 3 if
+another session has taken it.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a

@@ -137,7 +137,14 @@ fn alive(client: &mut PgClient) -> bool {
 
 /// A session that was lost and could not be opened and validated again.
 fn lost(error: RuntimeOpenError) -> StoreError {
-    StoreError::Unavailable(format!("PostgreSQL session not restored: {error}"))
+    match error {
+        RuntimeOpenError::Newer { .. }
+        | RuntimeOpenError::Older { .. }
+        | RuntimeOpenError::VersionUnreadable => {
+            StoreError::SchemaMismatch(format!("PostgreSQL session not restored: {error}"))
+        }
+        other => StoreError::Unavailable(format!("PostgreSQL session not restored: {other}")),
+    }
 }
 
 impl PgStore {
