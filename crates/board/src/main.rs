@@ -2042,7 +2042,11 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
             let activity = if all_boards || params.source.is_some() {
                 client
                     .call_checked::<ActivityMethod>(params, |manifest| {
-                        if manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS) {
+                        // Hosted daemons return their own refusal for these filters.
+                        if manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS)
+                            || manifest
+                                .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT)
+                        {
                             Ok(())
                         } else {
                             Err(ApiError::unsupported("activity filters are unavailable").into())

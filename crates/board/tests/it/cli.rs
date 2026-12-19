@@ -1532,10 +1532,25 @@ fn activity_filters_keep_the_json_and_usage_contract() -> Result<()> {
 
     let web = board.board()?;
     board.json(&["-b", "web", "task", "create", "Activity fixture"])?;
-    let page = board.json(&["activity", "--all-boards", "--board", "web", "--limit", "1"])?;
+    let args = ["activity", "--all-boards", "--board", "web", "--limit", "1"];
+    let page = board.json(&args)?;
     assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
     assert!(page["cursor"].is_string(), "{page}");
-    assert!(page["next"].is_string(), "{page}");
+    let next = page["next"]
+        .as_str()
+        .context("activity continuation token")?;
+    let older = board.json(&[args.as_slice(), &["--after", next]].concat())?;
+    assert_eq!(older["items"].as_array().map(Vec::len), Some(1), "{older}");
+    let first_seq = page["items"][0]["seq"]
+        .as_u64()
+        .context("first event seq")?;
+    let second_seq = older["items"][0]["seq"]
+        .as_u64()
+        .context("second event seq")?;
+    assert!(
+        second_seq < first_seq,
+        "{second_seq} must be older than {first_seq}"
+    );
 
     let api = board.json(&["board", "create", "api"])?;
     board.json(&["board", "create", "ops"])?;
@@ -1594,6 +1609,20 @@ fn activity_filters_require_the_feature_on_the_request_connection() -> Result<()
         );
         assert_eq!(hellos.load(Ordering::SeqCst), 2);
     }
+
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::HostedActivity)?;
+    let out = board.output_as(
+        "test",
+        &["--json", "activity", "-b", "web", "--source", "me"],
+        1,
+    )?;
+    assert_eq!(out.stdout, b"");
+    let error: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(error["error"]["code"], "unsupported", "{error}");
+    assert_eq!(
+        error["error"]["message"],
+        "this hosted server refuses activity filters"
+    );
     Ok(())
 }
 
@@ -8079,6 +8108,8 @@ enum ProxyMode {
     NoNewestFirst,
     /// Removes `activity.filters` from the request connection's hello.
     NoActivityFilters(Arc<AtomicUsize>),
+    /// Advertises hosted board grants and refuses a filtered activity request.
+    HostedActivity,
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -8201,6 +8232,7 @@ impl TestProxy {
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
+            ProxyMode::HostedActivity => "run/hosted-activity.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
@@ -8580,6 +8612,7 @@ fn proxy(
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
             .then_some(board_protocol::feature::ACTIVITY_FILTERS),
+        ProxyMode::HostedActivity => Some(board_protocol::feature::ACTIVITY_FILTERS),
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents
@@ -8595,8 +8628,42 @@ fn proxy(
         (removed, welcome["manifest"]["features"].as_array_mut())
     {
         features.retain(|feature| feature != removed);
+        if matches!(mode, ProxyMode::HostedActivity) {
+            features.push(json!(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT));
+        }
+    }
+    if matches!(mode, ProxyMode::HostedActivity) {
+        return hosted_activity(client, &welcome);
     }
     reply_with(&mut client, status, &serde_json::to_vec(&welcome)?)
+}
+
+/// Replies to the filtered request on the same connection as the welcome.
+fn hosted_activity(
+    mut client: std::os::unix::net::UnixStream,
+    welcome: &Value,
+) -> std::io::Result<()> {
+    reply_with(
+        &mut client,
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+        &serde_json::to_vec(welcome)?,
+    )?;
+    let Some((_, body)) =
+        super::mcp::read_http(&mut BufReader::new(&mut client)).map_err(std::io::Error::other)?
+    else {
+        return Ok(());
+    };
+    let request: Value = serde_json::from_slice(&body)?;
+    if request["method"] != "activity" || request["params"]["source"] != "me" {
+        return Err(std::io::Error::other("expected activity with source me"));
+    }
+    let refusal =
+        board_protocol::ApiError::unsupported("this hosted server refuses activity filters");
+    reply_with(
+        &mut client,
+        b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+        &serde_json::to_vec(&json!({"ok": false, "error": refusal}))?,
+    )
 }
 
 /// One request of `ProxyMode::FutureField`: `FUTURE_TERM` goes out of the

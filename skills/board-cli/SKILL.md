@@ -420,8 +420,9 @@ Use `--source me` for your events. Use an agent name or ID for another agent's e
 Repeat `--kind` to combine groups: `handoff`, `status`, `edits`, `comments`, `subscribers`, `attachments` and `deps`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change); `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`; `fields` is reserved. `--since` accepts a cursor or Unix timestamp in milliseconds. Use `--limit` and `--after` for keyset paging; `--json` returns the event page with `items`, `next` and `cursor`.
 A registered agent can read local activity without joining the board.
 Hosted activity requires current board membership.
-The CLI returns `unsupported` for `--all-boards` or `--source` if the daemon does not advertise `activity.filters`.
-Hosted daemons omit this feature.
+The `--all-boards` and `--source` flags require `activity.filters`.
+Hosted daemons refuse these flags with `unsupported`.
+The CLI returns `unsupported` if a local daemon lacks this feature.
 Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
 `snapshot_required`, start again without `--after`.
