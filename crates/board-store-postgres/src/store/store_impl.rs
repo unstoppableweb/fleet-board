@@ -24,11 +24,11 @@ use board_store::{
     AgentListQuery, AttachmentAdmission, BlobErasure, BoardView, BoardWithStatuses, CatalogQuery,
     ChannelExclusion, ChannelProbe, CommentAdded, CommentEdited, CommentOptions, DeliveryBatch,
     DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery,
-    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, InboxCounts, InboxFeed, InboxFilter,
-    InboxPage, ItemCreated, ItemTransition, ItemUpdated, MarkDuplicateResult, MemberListQuery,
-    MessageSent, NewAttachment, ReactionTarget, ScopeCatalog, ScopeResolver, ScopedQueryError,
-    SendMessage, Snapshot, StatsQuery, Store, StoreError, StoredResult, ThreadChanged,
-    WaitAnswered, WriteCtx, Written,
+    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest, InboxCounts,
+    InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
+    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ScopeCatalog,
+    ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
+    StoredResult, ThreadChanged, WaitAnswered, WriteCtx, Written,
 };
 
 use board_store::write_scope;
@@ -617,6 +617,18 @@ impl Store for PgStore {
         self.scanned(member, move |conn, store, scan| {
             let scans = Arc::clone(&scan.scans);
             items::activity(conn, store, (query, Some(scan), scans), &page)
+        })
+        .await
+    }
+    async fn activity_hosted(
+        &self,
+        request: HostedActivityRequest,
+        page: PageRequest,
+    ) -> Result<Page<Event>> {
+        let member = request.member;
+        self.scanned(member, move |conn, store, scan| {
+            let scans = Arc::clone(&scan.scans);
+            items::activity_hosted(conn, store, (request, scan, scans), &page)
         })
         .await
     }

@@ -3897,9 +3897,13 @@ against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
 
-**Activity filters.** A local daemon announces `activity.filters` if its
-store supports it. Hosted daemons omit this feature and return
-`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+**Activity filters.** A daemon announces `activity.filters` if its
+store supports it. With hosted read scoping, `activity` applies
+grant-first filtering via `event_scope_boards`: the store uses ESB
+rows to pre-filter candidates before the per-page cap, so members
+read `all_boards`, `source`, `boards` and `projects` with the same
+filters as local callers. A daemon whose store does not support
+activity filters returns `unsupported` for those fields.
 Select one `board`,
 `project`, `item` or `all_boards: true`. The last scope combines the
 feeds of current boards the caller can read. The other optional fields
@@ -3939,8 +3943,11 @@ Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
 Local reads require a registered identity but not board membership.
-Hosted reads apply the same board grants and redaction rules in each
-scope. Neither local administrator form can read activity.
+Hosted reads apply board grants and redaction rules per scope.
+`activity_hosted` uses ESB grant-first filtering and a bounded
+readable head for the feed cursor. The head is the first readable
+event in the page, or the store start when the page is empty.
+Neither local administrator form can read activity.
 A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
@@ -4675,7 +4682,10 @@ One database file `$BOARD_HOME/board.db`.
     `(seq, board_id)`, a cascading foreign key to `events(seq)` and index
     `event_scope_boards_board_seq(board_id, seq DESC)`. It has one row
     for each distinct board in `Event::board_scope()`, so a read can seek
-    the events of one board. An event with an empty scope has no row.
+    the events of one board. `activity_hosted` uses it for grant-first
+    filtering: a candidate passes when ESB has at least one row for a
+    board the member has and no row for a board the member lacks.
+    An event with an empty scope has no row.
     Every event insert writes its rows in the same transaction. The
     migration decodes the stored events in `seq` order, 1,000 at a time,
     and writes the rows of each; it keeps data, the `store_id` and cursors.

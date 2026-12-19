@@ -1655,6 +1655,29 @@ fn event_sql_limit(limit: u32, member: Option<AgentId>) -> i64 {
 /// grant predicate, so a long withheld range costs bounded work per statement.
 const SCAN_WINDOW: i64 = 1024;
 
+/// Grant-first predicate: at least one board of the event is in
+/// the member's grants, using the `event_scope_boards` index.
+const ESB_EXISTS: &str = " AND EXISTS(\
+    SELECT 1 FROM event_scope_boards esb \
+    WHERE esb.seq=events.seq \
+    AND esb.board_id IN (\
+    SELECT board_id FROM board_members WHERE agent_id=?))";
+
+/// Grant-first predicate: no board of the event is outside the
+/// member's grants, covering cross-board events.
+const ESB_NOT_EXISTS: &str = " AND NOT EXISTS(\
+    SELECT 1 FROM event_scope_boards esb \
+    WHERE esb.seq=events.seq \
+    AND esb.board_id NOT IN (\
+    SELECT board_id FROM board_members WHERE agent_id=?))";
+
+fn bind_grant_first(sql: &mut String, values: &mut Vec<Value>, member: AgentId) {
+    sql.push_str(ESB_EXISTS);
+    values.push(member.to_string().into());
+    sql.push_str(ESB_NOT_EXISTS);
+    values.push(member.to_string().into());
+}
+
 /// The sequence and tag of an examined event row.
 type EventPosition = (Seq, EventTag);
 
@@ -2341,6 +2364,694 @@ fn append_activity_filters(
         values.extend(kinds.iter().map(|kind| Value::Text((*kind).into())));
     }
     Ok(())
+}
+
+/// SQL for a hosted activity page: grant-first predicates using
+/// `event_scope_boards`, before ORDER BY and LIMIT.
+fn activity_hosted_sql(
+    query: &ActivityQuery,
+    bounds: ActivityBounds,
+    kinds: &[&str],
+    extra_filters: ActivityExtraFilters,
+    fetch_limit: i64,
+    member: AgentId,
+) -> Result<(String, Vec<Value>)> {
+    const PROJECTION: &str = "seq,tag,at,board_id,item_id,actor,\
+        actor_name,actor_parent,via,surface,client_session,\
+        redacted,kind,data";
+    let mut sql;
+    let mut values;
+    let limit = |sql: &mut String, values: &mut Vec<Value>| {
+        sql.push_str(" ORDER BY seq DESC LIMIT ?");
+        values.push(fetch_limit.into());
+    };
+    match &query.scope {
+        ActivityScope::AllBoards => {
+            // Drive via event_scope_boards_board_seq index then
+            // filter out cross-board events not fully granted.
+            sql = format!(
+                "SELECT {PROJECTION} FROM events \
+                 WHERE (item_id IS NOT NULL \
+                 OR kind IN {BOARD_ACTIVITY_KINDS}) \
+                 AND events.seq IN (\
+                 SELECT esb.seq \
+                 FROM board_members bm \
+                 JOIN event_scope_boards esb \
+                 ON esb.board_id=bm.board_id \
+                 WHERE bm.agent_id=?)"
+            );
+            values = vec![member.to_string().into()];
+            sql.push_str(ESB_NOT_EXISTS);
+            values.push(member.to_string().into());
+            append_activity_filters(
+                &mut sql,
+                &mut values,
+                bounds,
+                kinds,
+                extra_filters,
+                &query.filters,
+            )?;
+            limit(&mut sql, &mut values);
+        }
+        ActivityScope::Board(board) => {
+            sql = format!(
+                "SELECT {PROJECTION} FROM events \
+                 WHERE board_id=? \
+                 AND (item_id IS NOT NULL \
+                 OR kind IN {BOARD_ACTIVITY_KINDS})"
+            );
+            values = vec![board.to_string().into()];
+            bind_grant_first(&mut sql, &mut values, member);
+            append_activity_filters(
+                &mut sql,
+                &mut values,
+                bounds,
+                kinds,
+                extra_filters,
+                &query.filters,
+            )?;
+            limit(&mut sql, &mut values);
+        }
+        ActivityScope::Item(item) => {
+            sql = format!(
+                "SELECT {PROJECTION} FROM events WHERE item_id=? \
+                 AND NOT (kind='item_board_changed' \
+                 AND json_extract(data,'$.departure')=1)"
+            );
+            values = vec![item.to_string().into()];
+            bind_grant_first(&mut sql, &mut values, member);
+            append_activity_filters(
+                &mut sql,
+                &mut values,
+                bounds,
+                kinds,
+                extra_filters,
+                &query.filters,
+            )?;
+            limit(&mut sql, &mut values);
+        }
+        ActivityScope::Project(project) => {
+            let arm = |column: &str, index: &str| -> Result<(String, Vec<Value>)> {
+                let mut arm = format!(
+                    "SELECT {PROJECTION} FROM events \
+                     INDEXED BY {index} \
+                     WHERE {column}=? AND item_id IS NOT NULL"
+                );
+                let mut values = vec![project.to_string().into()];
+                bind_grant_first(&mut arm, &mut values, member);
+                append_activity_filters(
+                    &mut arm,
+                    &mut values,
+                    bounds,
+                    kinds,
+                    extra_filters,
+                    &query.filters,
+                )?;
+                arm.push_str(" ORDER BY seq DESC LIMIT ?");
+                values.push(fetch_limit.into());
+                Ok((arm, values))
+            };
+            let (project_arm, mut pv) = arm("project_id", "events_project")?;
+            let (from_arm, fv) = arm("from_project_id", "events_from_project")?;
+            sql = format!(
+                "WITH matching AS (\
+                 SELECT * FROM ({project_arm}) \
+                 UNION SELECT * FROM ({from_arm})) \
+                 SELECT {PROJECTION} FROM matching \
+                 ORDER BY seq DESC LIMIT ?"
+            );
+            pv.extend(fv);
+            pv.push(fetch_limit.into());
+            values = pv;
+        }
+    }
+    Ok((sql, values))
+}
+
+/// Returns a deterministic sentinel that matches no stored agent.
+fn nil_agent_id() -> Result<AgentId> {
+    "agt_00000000000000000000000000"
+        .parse()
+        .map_err(db::invalid)
+}
+
+pub(crate) fn activity_hosted(
+    conn: &Connection,
+    timeline: StoreId,
+    request: &board_store::HostedActivityRequest,
+    page: &PageRequest,
+    deadline: &Deadline,
+    scans: &Continuations,
+) -> Result<Page<Event>> {
+    let member = request.member;
+
+    // Resolve source in-tx with shared-board check.
+    // An agent that shares no board with the member maps to a
+    // deterministic sentinel that matches no stored event.
+    let source = match &request.source {
+        None => None,
+        Some(src) => {
+            let resolved = match src {
+                board_core::AgentLookup::Id(id) => {
+                    let ms = member.to_string();
+                    let is = id.to_string();
+                    let shared: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(\
+                             SELECT 1 FROM board_members bm1 \
+                             JOIN board_members bm2 \
+                             ON bm1.board_id=bm2.board_id \
+                             WHERE bm1.agent_id=? \
+                             AND bm2.agent_id=?) OR ?=?",
+                            rusqlite::params![ms, is, ms, is],
+                            |r| r.get(0),
+                        )
+                        .map_err(db::error)?;
+                    if shared { Some(*id) } else { None }
+                }
+                board_core::AgentLookup::Name(name) => conn
+                    .query_row(
+                        "SELECT a.id FROM agents a \
+                         WHERE a.name=? COLLATE NOCASE \
+                         AND (a.id=? OR EXISTS(\
+                         SELECT 1 FROM board_members bm1 \
+                         JOIN board_members bm2 \
+                         ON bm1.board_id=bm2.board_id \
+                         WHERE bm1.agent_id=? \
+                         AND bm2.agent_id=a.id))",
+                        rusqlite::params![name.as_str(), member.to_string(), member.to_string(),],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db::error)?
+                    .and_then(|s| s.parse().ok()),
+            };
+            Some(match resolved {
+                Some(id) => id,
+                None => nil_agent_id()?,
+            })
+        }
+    };
+
+    // Resolve filter boards in-tx: single query joined with
+    // board_members so ungranted refs return NotFound.
+    let filter_boards: Option<Vec<board_core::BoardId>> = request
+        .filter_boards
+        .as_deref()
+        .map(|refs| -> Result<Vec<board_core::BoardId>> {
+            if refs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut id_strs: Vec<String> = Vec::new();
+            let mut slug_strs: Vec<String> = Vec::new();
+            for r in refs {
+                match r {
+                    board_core::BoardRef::Id(id) => {
+                        id_strs.push(id.to_string());
+                    }
+                    board_core::BoardRef::Slug(s) => {
+                        slug_strs.push(s.to_string());
+                    }
+                }
+            }
+            let mut sql = String::from(
+                "SELECT b.id,b.slug FROM boards b \
+                 JOIN board_members bm \
+                 ON bm.board_id=b.id AND bm.agent_id=? \
+                 WHERE (",
+            );
+            let mut vals: Vec<Value> = vec![member.to_string().into()];
+            let mut parts: Vec<&str> = Vec::new();
+            for s in &id_strs {
+                parts.push("b.id=?");
+                vals.push(s.clone().into());
+            }
+            for s in &slug_strs {
+                parts.push("b.slug=?");
+                vals.push(s.clone().into());
+            }
+            sql.push_str(&parts.join(" OR "));
+            sql.push(')');
+            let mut stmt = conn.prepare_cached(&sql).map_err(db::error)?;
+            let mut id_map: HashMap<String, board_core::BoardId> = HashMap::new();
+            let mut slug_map: HashMap<String, board_core::BoardId> = HashMap::new();
+            for row in stmt
+                .query_map(rusqlite::params_from_iter(vals), |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(db::error)?
+            {
+                let (raw_id, slug) = row.map_err(db::error)?;
+                if let Ok(bid) = raw_id.parse::<board_core::BoardId>() {
+                    id_map.insert(raw_id, bid);
+                    slug_map.insert(slug.to_ascii_lowercase(), bid);
+                }
+            }
+            refs.iter()
+                .map(|r| match r {
+                    board_core::BoardRef::Id(id) => id_map
+                        .get(&id.to_string())
+                        .copied()
+                        .ok_or(StoreError::NotFound { what: "board" }),
+                    board_core::BoardRef::Slug(s) => slug_map
+                        .get(&s.as_str().to_ascii_lowercase())
+                        .copied()
+                        .ok_or(StoreError::NotFound { what: "board" }),
+                })
+                .collect()
+        })
+        .transpose()?;
+
+    // Resolve filter projects in-tx with membership check.
+    // A Task ref returns Invalid; an ungranted ref returns NotFound.
+    let filter_projects: Option<Vec<board_core::ProjectId>> = request
+        .filter_projects
+        .as_deref()
+        .map(|refs| -> Result<Vec<board_core::ProjectId>> {
+            if refs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut result = Vec::with_capacity(refs.len());
+            // Collect refs by type for batched queries.
+            let mut project_ids: Vec<board_core::ProjectId> = Vec::new();
+            let mut num_refs: Vec<(usize, &BoardRef, u64)> = Vec::new();
+            let mut key_refs_v: Vec<(usize, &BoardRef, &board_core::ItemKey)> = Vec::new();
+            for (i, r) in refs.iter().enumerate() {
+                match r {
+                    board_core::ItemRef::Id(board_core::ItemId::Task(_)) => {
+                        return Err(StoreError::Invalid(
+                            "expected a project item reference".to_owned(),
+                        ));
+                    }
+                    board_core::ItemRef::Id(board_core::ItemId::Project(pid)) => {
+                        project_ids.push(*pid);
+                    }
+                    board_core::ItemRef::Number(b, n) => {
+                        num_refs.push((i, b, *n));
+                    }
+                    board_core::ItemRef::Key(b, k) => {
+                        key_refs_v.push((i, b, k));
+                    }
+                }
+            }
+            // Batch-query granted project items by ID.
+            let granted_ids: std::collections::HashSet<board_core::ProjectId> =
+                if project_ids.is_empty() {
+                    std::collections::HashSet::new()
+                } else {
+                    let ph: String = project_ids
+                        .iter()
+                        .map(|_| "?")
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let sql = format!(
+                        "SELECT i.id FROM items i \
+                     JOIN board_members bm \
+                     ON bm.board_id=i.board_id AND bm.agent_id=? \
+                     WHERE i.kind='project' AND i.id IN ({ph})"
+                    );
+                    let mut vals: Vec<Value> = vec![member.to_string().into()];
+                    for pid in &project_ids {
+                        vals.push(pid.to_string().into());
+                    }
+                    let mut stmt = conn.prepare_cached(&sql).map_err(db::error)?;
+                    stmt.query_map(rusqlite::params_from_iter(vals), |r| r.get::<_, String>(0))
+                        .map_err(db::error)?
+                        .filter_map(|r| r.ok()?.parse::<board_core::ProjectId>().ok())
+                        .collect()
+                };
+            // Batch Number refs: items directly + moved aliases,
+            // each joined with board_members for the grant check.
+            let mut num_bid: HashMap<(String, i64), ItemId> = HashMap::new();
+            let mut num_slug: HashMap<(String, i64), ItemId> = HashMap::new();
+            if !num_refs.is_empty() {
+                let mut pd: Vec<&str> = Vec::new();
+                let mut pa: Vec<&str> = Vec::new();
+                let mut vd: Vec<Value> = vec![member.to_string().into()];
+                let mut va: Vec<Value> = vec![member.to_string().into()];
+                for (_, board, num) in &num_refs {
+                    let n = i64::try_from(*num).unwrap_or(i64::MAX);
+                    match board {
+                        BoardRef::Id(id) => {
+                            pd.push("(b.id=? AND i.number=?)");
+                            vd.push(id.to_string().into());
+                            vd.push(n.into());
+                            pa.push("(b.id=? AND a.number=?)");
+                            va.push(id.to_string().into());
+                            va.push(n.into());
+                        }
+                        BoardRef::Slug(s) => {
+                            pd.push(
+                                "(lower(b.slug)=lower(?) \
+                                 AND i.number=?)",
+                            );
+                            vd.push(s.to_string().into());
+                            vd.push(n.into());
+                            pa.push(
+                                "(lower(b.slug)=lower(?) \
+                                 AND a.number=?)",
+                            );
+                            va.push(s.to_string().into());
+                            va.push(n.into());
+                        }
+                    }
+                }
+                let cd = pd.join(" OR ");
+                let ca = pa.join(" OR ");
+                let sql = format!(
+                    "SELECT i.id,b.id,b.slug,i.number \
+                     FROM items i \
+                     JOIN boards b ON b.id=i.board_id \
+                     JOIN board_members bm \
+                     ON bm.board_id=i.board_id \
+                     AND bm.agent_id=? \
+                     WHERE ({cd}) \
+                     UNION ALL \
+                     SELECT i2.id,b.id,b.slug,a.number \
+                     FROM item_aliases a \
+                     JOIN boards b ON b.id=a.board_id \
+                     JOIN items i2 ON i2.id=a.item_id \
+                     JOIN board_members bm \
+                     ON bm.board_id=i2.board_id \
+                     AND bm.agent_id=? \
+                     WHERE ({ca})"
+                );
+                vd.extend(va);
+                let mut stmt = conn.prepare_cached(&sql).map_err(db::error)?;
+                for row in stmt
+                    .query_map(rusqlite::params_from_iter(vd.iter()), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(db::error)?
+                {
+                    let (raw, bid, bslug, n) = row.map_err(db::error)?;
+                    if let Ok(iid) = raw.parse::<ItemId>() {
+                        num_bid.insert((bid, n), iid);
+                        num_slug.insert((bslug.to_ascii_lowercase(), n), iid);
+                    }
+                }
+            }
+            // Batch Key refs: items directly + key aliases,
+            // each joined with board_members for the grant check.
+            let mut key_bid: HashMap<(String, String), ItemId> = HashMap::new();
+            let mut key_slug: HashMap<(String, String), ItemId> = HashMap::new();
+            if !key_refs_v.is_empty() {
+                let mut pd: Vec<&str> = Vec::new();
+                let mut pa: Vec<&str> = Vec::new();
+                let mut vd: Vec<Value> = vec![member.to_string().into()];
+                let mut va: Vec<Value> = vec![member.to_string().into()];
+                for (_, board, key) in &key_refs_v {
+                    let ks = key.as_str().to_owned();
+                    match board {
+                        BoardRef::Id(id) => {
+                            pd.push("(b.id=? AND i.key=?)");
+                            vd.push(id.to_string().into());
+                            vd.push(ks.clone().into());
+                            pa.push("(b.id=? AND a.key=?)");
+                            va.push(id.to_string().into());
+                            va.push(ks.into());
+                        }
+                        BoardRef::Slug(s) => {
+                            pd.push(
+                                "(lower(b.slug)=lower(?) \
+                                 AND i.key=?)",
+                            );
+                            vd.push(s.to_string().into());
+                            vd.push(ks.clone().into());
+                            pa.push(
+                                "(lower(b.slug)=lower(?) \
+                                 AND a.key=?)",
+                            );
+                            va.push(s.to_string().into());
+                            va.push(ks.into());
+                        }
+                    }
+                }
+                let cd = pd.join(" OR ");
+                let ca = pa.join(" OR ");
+                let sql = format!(
+                    "SELECT i.id,b.id,b.slug,i.key \
+                     FROM items i \
+                     JOIN boards b ON b.id=i.board_id \
+                     JOIN board_members bm \
+                     ON bm.board_id=i.board_id \
+                     AND bm.agent_id=? \
+                     WHERE ({cd}) \
+                     UNION ALL \
+                     SELECT i2.id,b.id,b.slug,a.key \
+                     FROM item_key_aliases a \
+                     JOIN boards b ON b.id=a.board_id \
+                     JOIN items i2 ON i2.id=a.item_id \
+                     JOIN board_members bm \
+                     ON bm.board_id=i2.board_id \
+                     AND bm.agent_id=? \
+                     WHERE ({ca})"
+                );
+                vd.extend(va);
+                let mut stmt = conn.prepare_cached(&sql).map_err(db::error)?;
+                for row in stmt
+                    .query_map(rusqlite::params_from_iter(vd.iter()), |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                        ))
+                    })
+                    .map_err(db::error)?
+                {
+                    let (raw, bid, bslug, k) = row.map_err(db::error)?;
+                    if let Ok(iid) = raw.parse::<ItemId>() {
+                        key_bid.insert((bid, k.clone()), iid);
+                        key_slug.insert((bslug.to_ascii_lowercase(), k), iid);
+                    }
+                }
+            }
+            // Build result in original ref order.
+            for r in refs {
+                match r {
+                    board_core::ItemRef::Id(board_core::ItemId::Project(pid)) => {
+                        if granted_ids.contains(pid) {
+                            result.push(*pid);
+                        } else {
+                            return Err(StoreError::NotFound { what: "item" });
+                        }
+                    }
+                    board_core::ItemRef::Id(board_core::ItemId::Task(_)) => unreachable!(),
+                    board_core::ItemRef::Number(board, num) => {
+                        let n = i64::try_from(*num).unwrap_or(i64::MAX);
+                        let iid = match board {
+                            BoardRef::Id(id) => num_bid.get(&(id.to_string(), n)),
+                            BoardRef::Slug(s) => {
+                                num_slug.get(&(s.as_str().to_ascii_lowercase(), n))
+                            }
+                        }
+                        .copied()
+                        .ok_or(StoreError::NotFound { what: "item" })?;
+                        match iid {
+                            ItemId::Project(pid) => {
+                                result.push(pid);
+                            }
+                            ItemId::Task(_) => {
+                                return Err(StoreError::Invalid(
+                                    "expected a project item \
+                                     reference"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    board_core::ItemRef::Key(board, key) => {
+                        let k = key.as_str().to_owned();
+                        let iid = match board {
+                            BoardRef::Id(id) => key_bid.get(&(id.to_string(), k.clone())),
+                            BoardRef::Slug(s) => {
+                                key_slug.get(&(s.as_str().to_ascii_lowercase(), k.clone()))
+                            }
+                        }
+                        .copied()
+                        .ok_or(StoreError::NotFound { what: "item" })?;
+                        match iid {
+                            ItemId::Project(pid) => {
+                                result.push(pid);
+                            }
+                            ItemId::Task(_) => {
+                                return Err(StoreError::Invalid(
+                                    "expected a project item \
+                                     reference"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(result)
+        })
+        .transpose()?;
+
+    let mut query = ActivityQuery {
+        scope: request.scope,
+        kinds: request.kinds.clone(),
+        since: request.since,
+        filters: board_core::ActivityFilters {
+            viewer: request.viewer,
+            source,
+            boards: filter_boards,
+            projects: filter_projects,
+        },
+    };
+    query.normalize(page).map_err(db::invalid)?;
+
+    match &query.scope {
+        ActivityScope::AllBoards => {}
+        ActivityScope::Board(board) => {
+            let board = *board;
+            if !db::is_board_member(conn, board, member)? {
+                return Err(StoreError::NotFound { what: "board" });
+            }
+        }
+        ActivityScope::Item(item_id) => {
+            hosted_item(conn, &ItemRef::Id(*item_id), member)?;
+        }
+        ActivityScope::Project(project) => {
+            hosted_item(
+                conn,
+                &ItemRef::Id(board_core::ItemId::Project(*project)),
+                member,
+            )?;
+        }
+    }
+
+    let scope = Scope::Activity(member, query.clone());
+    let after = scans.page_after(conn, timeline, page, &scope)?;
+    let after = match after {
+        None => token(page)?,
+        value => value,
+    };
+    let scoped = Some((scans, scope, timeline));
+
+    let mut since_seq = 0u64;
+    let mut since_at: Option<i64> = None;
+    match query.since.as_ref() {
+        Some(ActivitySince::Cursor(c)) => {
+            db::check_cursor(conn, timeline, c)?;
+            since_seq = c.seq.0;
+        }
+        Some(ActivitySince::Timestamp(at)) => {
+            since_at = Some(at.0);
+        }
+        None => {}
+    }
+
+    let mut kinds = Vec::new();
+    let include_dependencies = query.kinds.contains(&ActivityKind::Deps);
+    let include_subscriber_levels = query.kinds.contains(&ActivityKind::Subscribers);
+    let include_mentions = query.kinds.contains(&ActivityKind::Mentions);
+    let include_waiting = query.kinds.contains(&ActivityKind::Waiting);
+    let include_relations = query.kinds.contains(&ActivityKind::Relations);
+    for kind in &query.kinds {
+        match kind {
+            ActivityKind::Handoff => {
+                kinds.extend(["owner_changed", "item_claimed", "item_released"]);
+            }
+            ActivityKind::Status => kinds.push("item_moved"),
+            ActivityKind::Edits => {
+                kinds.extend(["board_updated", "item_updated", "item_board_changed"]);
+            }
+            ActivityKind::Comments => kinds.extend([
+                "comment_added",
+                "comment_edited",
+                "comment_deleted",
+                "comment_revisions_purged",
+            ]),
+            ActivityKind::Subscribers => kinds.extend([
+                "member_joined",
+                "member_left",
+                "member_role_changed",
+                "subscribers_changed",
+            ]),
+            ActivityKind::Attachments => kinds.extend(["attachment_added", "attachment_removed"]),
+            ActivityKind::Relations
+            | ActivityKind::Deps
+            | ActivityKind::Waiting
+            | ActivityKind::Fields
+            | ActivityKind::Mentions => {}
+        }
+    }
+    kinds.sort_unstable();
+    kinds.dedup();
+
+    if !query.kinds.is_empty()
+        && kinds.is_empty()
+        && !include_dependencies
+        && !include_mentions
+        && !include_waiting
+        && !include_relations
+    {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+            cursor: Cursor::start(timeline),
+        });
+    }
+
+    let extra_filters = ActivityExtraFilters {
+        dependencies: include_dependencies,
+        subscription_levels: include_subscriber_levels,
+        mentions: include_mentions,
+        waiting: include_waiting,
+        relations: include_relations,
+    };
+
+    let (mut items, resume) = read_event_rows(
+        conn,
+        page.limit + 1,
+        Some(member),
+        false,
+        true,
+        Some(deadline),
+        |position, batch| {
+            activity_hosted_sql(
+                &query,
+                ActivityBounds {
+                    after: position.or(after),
+                    since_seq,
+                    since_at,
+                },
+                &kinds,
+                extra_filters,
+                batch,
+                member,
+            )
+        },
+    )?;
+
+    // Bounded readable head: first readable event, or start.
+    let head = items.first().map_or_else(
+        || Cursor::start(timeline),
+        |e| Cursor {
+            store_id: timeline,
+            seq: e.seq,
+            tag: e.tag,
+        },
+    );
+
+    for event in &mut items {
+        event.body.clear_dependency_counts();
+    }
+
+    let next = event_page_token(&mut items, page, resume, |seq| db::encode(&seq), scoped)?;
+    Ok(Page {
+        items,
+        next,
+        cursor: head,
+    })
 }
 
 pub(crate) fn description_revision(

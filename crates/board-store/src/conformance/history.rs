@@ -4,9 +4,9 @@ use super::{
 };
 use crate::{ActivityQuery, Store, StoreError, WriteCtx};
 use board_core::{
-    ActivityKind, ActivityScope, ActivitySince, AgentRef, Color, Cursor, Event, EventBody,
-    HandOffReason, ItemChange, ItemId, LabelAppliesTo, LabelName, Link, PageRequest, Priority,
-    StatusSnapshot, StoreId, Timestamp,
+    ActivityKind, ActivityScope, ActivitySince, AgentLookup, AgentRef, BoardRef, Color, Cursor,
+    Event, EventBody, HandOffReason, ItemChange, ItemId, ItemRef, LabelAppliesTo, LabelName, Link,
+    PageRequest, Priority, StatusSnapshot, StoreId, Timestamp,
     input::{ItemPatch, NewItem, Position, Precondition, SetOwner},
 };
 use std::{collections::HashSet, sync::Arc};
@@ -1761,5 +1761,366 @@ pub async fn optional_history_fields_compatibility_contract(store: Arc<dyn Store
         decoded.body,
         EventBody::OwnerChanged { reason: None, .. }
     ));
+    Ok(())
+}
+
+/// Grant-first read contract: a hosted member sees events from boards
+/// it has and no events from boards it lacks.
+pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board_a = make_board(&store, "hosted-grant-a", 1).await?;
+    let board_b = make_board(&store, "hosted-grant-b", 2).await?;
+    // member1: board A only
+    let member1 = context_as(store.as_ref(), "hosted-grant-m1", 3).await?;
+    store.join_board(&member1, board_a.board.id).await?;
+    let member1_id = member1.actor.id().ok_or(StoreError::Unauthorized)?;
+    // member2: boards A and B
+    let member2 = context_as(store.as_ref(), "hosted-grant-m2", 4).await?;
+    store.join_board(&member2, board_a.board.id).await?;
+    store.join_board(&member2, board_b.board.id).await?;
+    let member2_id = member2.actor.id().ok_or(StoreError::Unauthorized)?;
+    // Add events to each board.
+    let item_a = make_item(&store, board_a.board.id, None, "A task", 5).await?;
+    let item_b = make_item(&store, board_b.board.id, None, "B task", 6).await?;
+
+    let req = |member, scope| crate::HostedActivityRequest {
+        member,
+        scope,
+        kinds: Vec::new(),
+        since: None,
+        source: None,
+        filter_boards: None,
+        filter_projects: None,
+        viewer: None,
+    };
+
+    // member1 (A only) sees only board A events.
+    let page = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !page.items.is_empty(),
+        "member1 must see at least one event"
+    );
+    assert!(
+        page.items.iter().all(|e| e.board == Some(board_a.board.id)),
+        "member1 must not see board B events"
+    );
+
+    // member2 (A and B) sees events from both boards.
+    let page2 = store
+        .activity_hosted(
+            req(member2_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    let board_ids: std::collections::HashSet<_> =
+        page2.items.iter().filter_map(|e| e.board).collect();
+    assert!(
+        board_ids.contains(&board_a.board.id),
+        "member2 must see board A"
+    );
+    assert!(
+        board_ids.contains(&board_b.board.id),
+        "member2 must see board B"
+    );
+
+    // member1 can read Board(A) it has.
+    store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Board(board_a.board.id)),
+            PageRequest::first(),
+        )
+        .await?;
+
+    // member1 may not read Board(B) — not a member.
+    assert_eq!(
+        store
+            .activity_hosted(
+                req(member1_id, ActivityScope::Board(board_b.board.id)),
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    );
+
+    // Item scope: member1 may read an item on board A.
+    store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Item(item_a.item.id)),
+            PageRequest::first(),
+        )
+        .await?;
+
+    // Item scope: member1 may not read an item on board B.
+    assert_eq!(
+        store
+            .activity_hosted(
+                req(member1_id, ActivityScope::Item(item_b.item.id)),
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+
+    // Project scope setup.
+    let proj_a = store
+        .create_item(
+            &context(store.as_ref(), 7).await?,
+            project_input(board_a.board.id, "hosted-grant-proj-a")?,
+            None,
+        )
+        .await?
+        .value;
+    let proj_a_id = project_id(proj_a.item.id)?;
+    let proj_b = store
+        .create_item(
+            &context(store.as_ref(), 8).await?,
+            project_input(board_b.board.id, "hosted-grant-proj-b")?,
+            None,
+        )
+        .await?
+        .value;
+    let proj_b_id = project_id(proj_b.item.id)?;
+
+    // Project scope: member1 may read a project on board A.
+    store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Project(proj_a_id)),
+            PageRequest::first(),
+        )
+        .await?;
+
+    // Project scope: member1 may not read a project on board B.
+    assert_eq!(
+        store
+            .activity_hosted(
+                req(member1_id, ActivityScope::Project(proj_b_id)),
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+
+    // Cursor invariant: board B events with higher seqs do not
+    // appear in member1's AllBoards page.
+    make_item(&store, board_b.board.id, None, "extra-b1", 9).await?;
+    make_item(&store, board_b.board.id, None, "extra-b2", 10).await?;
+    make_item(&store, board_b.board.id, None, "extra-b3", 11).await?;
+    let page_tail = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_tail
+            .items
+            .iter()
+            .all(|e| e.board == Some(board_a.board.id)),
+        "cursor invariant: only board A events visible to member1"
+    );
+
+    // Source parity: an unknown agent name maps to the nil
+    // sentinel and returns an empty feed with no error.
+    let page_nil_src = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: Some(AgentLookup::Name(board_core::AgentName::parse(
+                    "unknown-agent-xyz",
+                )?)),
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_nil_src.items.is_empty(),
+        "unknown source name must return empty"
+    );
+
+    // filter_boards: granted board passes; ungranted board
+    // returns NotFound.
+    store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: Some(vec![BoardRef::Id(board_a.board.id)]),
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: Some(vec![BoardRef::Id(board_b.board.id),]),
+                    filter_projects: None,
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    );
+
+    // filter_projects: a task ref returns Invalid; an ungranted
+    // project ref returns NotFound; a granted ref passes.
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: None,
+                    filter_projects: Some(vec![ItemRef::Id(item_a.item.id),]),
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::Invalid(
+            "expected a project item reference".to_owned(),
+        ))
+    );
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: None,
+                    filter_projects: Some(vec![ItemRef::Id(ItemId::Project(proj_b_id)),]),
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+    store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: Some(vec![ItemRef::Id(ItemId::Project(proj_a_id))]),
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+
+    // Source parity: an agent that shares no board with member1
+    // maps to the nil sentinel, same as an unknown agent name.
+    let member3 = context_as(store.as_ref(), "hosted-grant-m3", 50).await?;
+    store.join_board(&member3, board_b.board.id).await?;
+    let member3_id = member3.actor.id().ok_or(StoreError::Unauthorized)?;
+    let page_hidden = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: Some(AgentLookup::Id(member3_id)),
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let page_unknown2 = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: Some(AgentLookup::Name(board_core::AgentName::parse(
+                    "unknown-xyz-99",
+                )?)),
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    // No events by member3 (board B only) appear on board A.
+    assert!(
+        page_hidden.items.is_empty(),
+        "no-shared-board agent returns empty items"
+    );
+    assert!(
+        page_unknown2.items.is_empty(),
+        "unknown agent name returns empty items"
+    );
+
+    // Seed extra board B events to prove grant-first selection.
+    for i in 0..20i64 {
+        make_item(
+            &store,
+            board_b.board.id,
+            None,
+            &format!("tail-b-{i}"),
+            100 + i,
+        )
+        .await?;
+    }
+    let page_tail = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_tail
+            .items
+            .iter()
+            .all(|e| e.board == Some(board_a.board.id)),
+        "grant-first: board B events never appear for member1"
+    );
+    // member1 cursor seq is bounded to board A events.
+    let page_m2_tail = store
+        .activity_hosted(
+            req(member2_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_tail.cursor.seq <= page_m2_tail.cursor.seq,
+        "member1 cursor bounded to board A events"
+    );
+
     Ok(())
 }

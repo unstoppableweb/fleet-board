@@ -124,7 +124,8 @@ mod items {
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
         stale_credential_writes_contract, unresolved_mentions_contract,
         // Comments, subscribers, history, activity and mentions.
-        activity_filters_refused_for_members, activity_paging_filters_and_scope_contract,
+        activity_filters_refused_for_members, activity_hosted_grant_first_contract,
+        activity_paging_filters_and_scope_contract,
         bounds_contract, client_session_contract,
         done_claim_reopen_contract,
         history_keyed_replay_race_contract, identity_attribution_contract,
