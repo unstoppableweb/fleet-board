@@ -2012,8 +2012,11 @@ from release builds and makes no network call of its own. Build with
 `BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
 For the static case, omit the flag at both build and test time.
 The test proxy removes only `Connection-Allowlist: ()` for a loopback ICE
-control. With the header intact, require WebRTC refusal and zero traffic at fresh
-listeners. Require separate owner review and reliable refusal on unsupported browsers.
+control. Require a local offer in both runs. The control must retain one ICE
+server and send a STUN binding request. With the header intact, Chromium
+filters the server instead of rejecting the offer. Require an empty ICE server
+list, no non-host candidates for five seconds and zero traffic at fresh listeners.
+Production scripts require separate owner review and reliable refusal on unsupported browsers.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.
 Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not

@@ -487,6 +487,7 @@ async function listen(server: Server) {
 const reportProbe = process.env.BOARD_REPORT_PROBE === "1";
 test(`HTML report: opaque guest and zero network (${reportProbe ? "probe" : "static"})`, async ({ page }) => {
   if (reportProbe) {
+    console.log(`Report Chromium: ${page.context().browser()!.version()}`);
     const control = await page.context().newPage();
     try {
       await test.step("ICE control without Connection-Allowlist", () => reportBoundary(control, "control"));
@@ -591,18 +592,17 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
       attempt();
       document.querySelector('#probe').onclick = async () => {
         attempt(); blocked(() => window.open('${remote}/open')); blocked(() => alert('probe'));
-        if (self.ReportingObserver) new ReportingObserver(reports => {
-          if (reports.some(report => report.type === 'connection-allowlist' &&
-              report.body.connection === 'webrtc' && report.body.disposition === 'enforce')) output.value = 'WebRTC refused';
-        }).observe();
         try {
           const peer = new RTCPeerConnection({iceServers:[{urls:'stun:127.0.0.1:${udp.address().port}'}]});
+          output.dataset.candidates = '';
+          peer.onicecandidate = ({candidate}) => {
+            if (candidate?.candidate) output.dataset.candidates += candidate.type + ' ';
+          };
           peer.createDataChannel('probe');
           await peer.setLocalDescription(await peer.createOffer());
-          if (output.value === 'Isolated') output.value = 'Probed';
+          output.value = peer.signalingState + ', ICE servers: ' + peer.getConfiguration().iceServers.length;
         } catch (error) {
-          if (error.name === 'NotAllowedError' && /connection[- ]allowlist/i.test(error.message)) output.value = 'WebRTC refused';
-          else if (output.value === 'Isolated') output.value = 'Unexpected error';
+          output.value = 'WebRTC error: ' + error.name;
         }
       };
       </script>`;
@@ -683,12 +683,15 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
       await expect(output).toBeVisible();
       await expect(output).toHaveText("Isolated");
       await guest.locator("#probe").click();
-      await expect.soft(output).toHaveText(mode === "control" ? "Probed" : "WebRTC refused");
+      await expect.soft(output).toHaveText(`have-local-offer, ICE servers: ${mode === "control" ? 1 : 0}`);
       if (mode === "control") await expect.poll(() => bindings).toBeGreaterThan(0);
     }
     for (const label of ["Submit", "Popup", "Save", "Local"]) await guest.getByText(label, { exact: true }).click();
     await page.waitForTimeout(mode === "enforced" ? 5000 : 1200);
     if (mode !== "static") {
+      const candidates = await guest.locator("output").getAttribute("data-candidates");
+      console.log(`Report ICE ${mode}: ${await guest.locator("output").textContent()}, candidates: ${candidates?.trim() || "none"}`);
+      if (mode === "enforced") expect.soft(candidates).toMatch(/^(host )*$/);
       await expect(guest.locator("output")).toHaveAttribute("data-ports", "0");
       await expect(report).toHaveAttribute("data-state", "loaded");
     }
