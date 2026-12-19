@@ -75,7 +75,6 @@
 .find-pr-results a:hover,
 .find-pr-results a:focus-visible {
   background: var(--bg-primary);
-  outline: none;
 }
 
 .find-status {
