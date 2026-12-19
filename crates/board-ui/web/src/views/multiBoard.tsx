@@ -19,7 +19,7 @@ import {
   type ItemKind,
   type Rpc,
 } from "../api/types";
-import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
+import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLevels, hasTitleSearch } from "../features";
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
@@ -468,6 +468,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       crossBoardDependencies={manifest?.features.includes(CROSS_BOARD_DEPENDENCIES_FEATURE) ?? false}
       boardSlug={props.boardSlug}
       features={manifest?.features}
+      titleSearch={hasTitleSearch(manifest)}
       attachmentQuota={manifest?.limits?.attachment_board_quota_bytes}
       relocate={props.relocate}
       onMoved={(fn) => props.entry.controller.onMoved(fn)}

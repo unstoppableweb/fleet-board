@@ -3,6 +3,7 @@ use crate::{
     Result,
     db::{self, Mutation},
 };
+use board_core::inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT};
 use board_core::{
     Agent, AgentId, AgentName, AgentRef, BoardId, DeliveryChannel, DeliveryChannelRegistration,
     DeliveryChannelState, DeliveryFailure, DeliveryFailureReason, DeliveryLane, DeliveryPayload,
@@ -243,16 +244,18 @@ pub(crate) fn report(
     })
 }
 
+fn event_row(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
+    conn.query_row(
+        "SELECT kind,data FROM events WHERE seq=?",
+        [db::integer(seq.0)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+    .map_err(db::error)
+}
+
 fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, String)>> {
-    let row: Option<(String, String)> = conn
-        .query_row(
-            "SELECT kind,data FROM events WHERE seq=?",
-            [db::integer(seq.0)?],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()
-        .map_err(db::error)?;
-    let Some((kind, data)) = row else {
+    let Some((kind, data)) = event_row(conn, seq)? else {
         return Ok(None);
     };
     let Some(body) = EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)? else {
@@ -311,6 +314,69 @@ fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, Strin
     Ok(from_name.zip(to_name))
 }
 
+fn resolve_wait_target(conn: &Connection, notice: &Message) -> Result<Option<AgentName>> {
+    let Some(reference) = &notice.reference else {
+        return Ok(None);
+    };
+    let (Some(seq), Some(item_id), Some(board)) = (reference.seq, reference.item, reference.board)
+    else {
+        return Ok(None);
+    };
+    if notice
+        .subject
+        .as_ref()
+        .is_none_or(|subject| matches!(subject.as_str(), DELETED_BOARD_TEXT | DELETED_ITEM_TEXT))
+    {
+        return Ok(None);
+    }
+    let board_exists = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM boards WHERE id=?)",
+            [board.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(db::error)?;
+    if !board_exists {
+        return Ok(None);
+    }
+    let Some((kind, data)) = event_row(conn, seq)? else {
+        return Ok(None);
+    };
+    let Ok(data) = db::decode(&data) else {
+        return Ok(None);
+    };
+    let Ok(Some(EventBody::ItemUpdated {
+        item,
+        changes: Some(changes),
+        ..
+    })) = EventBody::decode(&kind, data)
+    else {
+        return Ok(None);
+    };
+    if item.id != item_id || item.board_id != board {
+        return Ok(None);
+    }
+    // A legacy replacement can have no wait IDs. Its previous answerer gets a clear notice.
+    let mut targets = changes.into_iter().filter_map(|change| match change {
+        ItemChange::WaitingOn {
+            from,
+            to: Some(target),
+            target_expired: false,
+            ..
+        } if target.wait_id == reference.wait
+            && from.as_ref().is_none_or(|previous| {
+                previous.agent.id != notice.recipient || previous.agent.id == target.agent.id
+            }) =>
+        {
+            Some(target.agent.name)
+        }
+        _ => None,
+    });
+    Ok(targets
+        .next()
+        .filter(|name| targets.next().is_none() && !board_core::holds_token(name.as_str())))
+}
+
 fn seq_of(message: &board_core::DeliveryMessage) -> Option<board_core::Seq> {
     message
         .reference
@@ -340,7 +406,7 @@ fn hides_item_title_checked(
     let found: Option<Option<bool>> = conn
         .query_row(
             "SELECT CASE WHEN json_valid(e.data) THEN EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
-             WHERE json_extract(c.value,'$.target_expired')=1) ELSE NULL END \
+             WHERE CASE WHEN c.type='object' THEN json_extract(c.value,'$.target_expired')=1 END) ELSE NULL END \
              FROM events e WHERE e.seq=?1 AND e.kind='item_updated'",
             [seq],
             |row| row.get(0),
@@ -398,7 +464,8 @@ fn read_message_record(
 /// on each pass and with no use of the names that the payload holds. Each
 /// message with an item gets the item's current reference and title when
 /// `member` holds a grant on the item's current board (an expired wait
-/// target's notice gets no title), and no names otherwise. In summary mode,
+/// target's notice gets no title), and no names otherwise. The wait answerer
+/// also requires a grant on the source board. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
 /// the message names, and is left out otherwise. A notice whose text names
@@ -425,15 +492,32 @@ fn scope_item_names_checked(
     summary_mode: bool,
 ) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
-        let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
+        let wait_target = message.wait_target.take();
+        let Some(reference) = &message.reference else {
+            continue;
+        };
+        let Some(item) = reference.item else {
             continue;
         };
         message.item_ref = None;
         message.item_title = None;
-        if let Some((slug, number, title, _)) = granted_item(conn, item, member)? {
+        if let Some((slug, number, title, board)) = granted_item(conn, item, member)? {
             message.item_ref = Some(format!("{slug}#{number}"));
             if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
+            }
+            // A source grant can exist only while its board exists.
+            if message.topic == Some(Topic::WaitingOn)
+                && message.item_title.is_some()
+                && let Some(source) = reference.board
+                && (source == board || db::is_board_member(conn, source, member)?)
+            {
+                message.wait_target = wait_target;
+                if message.wait_target.is_none()
+                    && let Some(notice) = read_message_record(conn, message.id)?
+                {
+                    message.wait_target = resolve_wait_target(conn, &notice)?;
+                }
             }
         }
     }
@@ -599,8 +683,12 @@ fn event_names_readable(
     Ok(Some(true))
 }
 
-fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
-    for message in &mut payload.messages {
+fn enrich_payload(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    notices: &[Message],
+) -> Result<()> {
+    for (message, notice) in payload.messages.iter_mut().zip(notices) {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
                 Some(sender) => conn
@@ -634,6 +722,9 @@ fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()
                     message.item_title = Some(title);
                 }
             }
+        }
+        if message.topic == Some(Topic::WaitingOn) && message.item_title.is_some() {
+            message.wait_target = resolve_wait_target(conn, notice)?;
         }
         if message.topic == Some(Topic::Status)
             && let Some(seq) = message
@@ -1591,7 +1682,7 @@ fn claim_head(
             crate::inbox::unread(m.conn, agent.id)?,
             channel.registration.content(),
         );
-        enrich_payload(m.conn, &mut payload)?;
+        enrich_payload(m.conn, &mut payload, &messages)?;
         if m.admin_grants_only {
             let summary_mode =
                 channel.registration.content() == board_core::DeliveryContent::Summary;

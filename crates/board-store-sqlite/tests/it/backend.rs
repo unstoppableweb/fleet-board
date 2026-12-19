@@ -1704,6 +1704,108 @@ async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_wait_event_does_not_block_delivery_claims() -> TestResult {
+    for (data, serde_valid) in [(r#"{"item":"\ud800"}"#, false), (r#"{"item":[]}"#, true)] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data).is_ok(),
+            serde_valid
+        );
+        claim_after_malformed_wait_event(data).await?;
+    }
+    Ok(())
+}
+
+async fn claim_after_malformed_wait_event(data: &str) -> TestResult {
+    use board_core::{EventBody, SetWaiting, Topic, WaitingQuestion};
+    use board_store::{ChannelExclusion, DeliveryOutcome};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wait-delivery.db");
+    let store = SqliteStore::open(&path)?;
+    let asker = WriteCtx {
+        actor: named_actor(&store, "wait-asker", 81).await?,
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let answerer = queued_agent_with(&store, "wait-answerer", 82, 0).await?;
+    let board = store
+        .create_board(
+            &asker,
+            NewBoard {
+                slug: BoardSlug::parse("wait-delivery")?,
+                name: "Wait delivery".to_owned(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let item = store
+        .create_item(&asker, marker_new_item(board.id, "Confirm the plan")?, None)
+        .await?
+        .value
+        .item;
+    let waiting = store
+        .set_waiting(
+            &asker,
+            item.id,
+            SetWaiting {
+                agent: answerer,
+                question: WaitingQuestion::parse("Can we ship?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let event = waiting
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+        .ok_or("wait event missing")?;
+    let healthy = queued_agent(&store, "healthy-channel", 83).await?;
+    let conn = Connection::open(&path)?;
+    assert!(conn.query_row("SELECT json_valid(?)", [data], |row| row.get::<_, bool>(0))?);
+    assert_eq!(
+        conn.execute(
+            "UPDATE events SET data=? WHERE seq=?",
+            params![data, i64::try_from(event.seq.0)?],
+        )?,
+        1
+    );
+
+    let excluded = ChannelExclusion::new();
+    let first = store
+        .claim_delivery(Timestamp(10), &excluded)
+        .await
+        .map_err(|_| "malformed wait event aborted the claim")?
+        .ok_or("wait delivery missing")?;
+    assert_eq!(first.agent.id, answerer);
+    let notice = first
+        .payload
+        .messages
+        .iter()
+        .find(|message| message.topic == Some(Topic::WaitingOn))
+        .ok_or("wait notice missing")?;
+    assert_eq!(notice.wait_target, None);
+    assert_eq!(notice.item_title.as_deref(), Some("Confirm the plan"));
+    store
+        .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(11))
+        .await?;
+    let second = store
+        .claim_delivery(Timestamp(12), &excluded)
+        .await?
+        .ok_or("healthy delivery missing")?;
+    assert_eq!(second.agent.id, healthy);
+    store.close().await?;
+    Ok(())
+}
+
 /// A failure of the store is not a damaged record: the claim fails, and no
 /// channel is skipped for it.
 #[tokio::test(flavor = "multi_thread")]
@@ -3828,6 +3930,147 @@ async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
     test_support::set_scope_budget(&store, std::time::Duration::from_secs(60));
     let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
     assert_eq!(scoped, std::slice::from_ref(&row), "within the budget");
+    Ok(())
+}
+
+/// `scope_inbox_items` uses its own 1-permit pool, separate from
+/// `query_items`:
+/// 1. With all query permits held, a scoping read completes under a
+///    bounded watchdog.
+/// 2. With the inbox scope permit held and a positive budget, a competing
+///    scoping read blocks on the dedicated semaphore (observed via
+///    `inbox_scope_permit_users == 2`) and completes after release.
+/// 3. With a positive budget (150 ms) and the inbox scope permit held,
+///    a competing read times out as `QueryBusy`, whereas the same budget
+///    succeeds after the permit is released.
+#[tokio::test]
+async fn scope_inbox_items_has_its_own_permit_pool() -> TestResult {
+    use board_store::{SendMessage, Store};
+    use board_store_sqlite::test_support;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "scope-pool-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "scope-pool-board").await?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Pool test task")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store
+        .send_message(
+            &admin,
+            SendMessage {
+                recipients: vec![reader],
+                subject: Some(board_core::MessageSubject::parse("pool test")?),
+                body: board_core::MessageBody::parse("body")?,
+                reference: Some(board_core::MessageRef {
+                    board: Some(board),
+                    item: Some(item),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let page = store
+        .list_inbox(
+            reader,
+            board_store::InboxFilter::default(),
+            board_core::PageRequest::first(),
+        )
+        .await?;
+    let row: board_core::MessageSummary = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .find(|r| r.kind == board_core::MessageKind::Direct)
+        .ok_or("missing direct message")?;
+
+    // 1. Holding all query permits does not block scope_inbox_items.
+    let held_query = test_support::hold_query_permits(&store).await?;
+    let scoped = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "scope_inbox_items timed out with query permits held")??;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scope_inbox_items completes with all query permits held"
+    );
+    drop(held_query);
+
+    // 2. Two-sync-point handshake on the dedicated semaphore with a
+    //    positive budget: observe the waiter, verify it stays blocked,
+    //    then release and observe completion.
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 1);
+    let store_task = Arc::clone(&store);
+    let row_task = row.clone();
+    let waiter =
+        tokio::spawn(async move { store_task.scope_inbox_items(reader, vec![row_task]).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while test_support::inbox_scope_permit_users(&store) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "scoping read never reached inbox_scope_permits wait")?;
+    assert!(
+        !waiter.is_finished(),
+        "scoping read must wait while inbox_scope_permits is saturated"
+    );
+    drop(held_inbox);
+    let scoped = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .map_err(|_| "scoping read timed out after permit release")???;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scoping read succeeds after dedicated permit release"
+    );
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 0);
+
+    // 3. Positive-budget saturation returns QueryBusy; releasing the
+    //    permit lets the same positive budget succeed.
+    test_support::set_scope_budget(&store, Duration::from_millis(150));
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    let busy = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "saturated scope_inbox_items hung past watchdog")?;
+    assert!(
+        matches!(busy, Err(StoreError::QueryBusy(_))),
+        "positive-budget saturation: {busy:?}"
+    );
+    drop(held_inbox);
+    let scoped = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "scope_inbox_items hung after permit release")??;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "same positive budget succeeds after permit release"
+    );
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 0);
     Ok(())
 }
 

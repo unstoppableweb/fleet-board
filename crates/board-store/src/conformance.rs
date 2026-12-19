@@ -41,6 +41,7 @@ pub use hosted_notices::{
     hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
     hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
     hosted_inbox_board_filter_contract, hosted_inbox_scope_contract, hosted_notice_scope_contract,
+    hosted_wait_delivery_retry_contract, wait_delivery_source_deletion_contract,
 };
 mod delivery;
 pub use delivery::{
@@ -73,7 +74,9 @@ pub use attachments::{
 mod comment_edits;
 pub use comment_edits::{
     comment_delete_contract, comment_edit_contract, comment_edit_participants_contract,
-    comment_reactions_contract, commit_generation_contract,
+    comment_edit_without_inbox_contract, comment_reactions_contract,
+    comment_reactions_without_inbox_contract, comment_threads_without_inbox_contract,
+    commit_generation_contract,
 };
 mod item_redaction;
 pub use item_redaction::{
@@ -143,8 +146,8 @@ mod unified;
 pub use unified::unified_column_contract;
 mod query;
 pub use query::{
-    filter_catalog_contract, query_items_filter_contract, query_items_order_contract,
-    query_items_small_set_contract,
+    filter_catalog_contract, filter_catalog_without_queries_contract, query_items_filter_contract,
+    query_items_order_contract, query_items_small_set_contract,
 };
 mod group;
 pub use group::{
@@ -214,7 +217,7 @@ pub use relations::{
     related_items_contract,
 };
 mod resolve_refs;
-pub use resolve_refs::resolve_items_contract;
+pub use resolve_refs::{resolve_items_contract, resolve_items_without_delete_contract};
 mod wiki;
 pub use wiki::{
     wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
@@ -3364,6 +3367,8 @@ where
     hosted_board_scope_contract(factory().await).await?;
     hosted_notice_scope_contract(factory().await).await?;
     hosted_delivery_retry_scope_contract(factory().await).await?;
+    Box::pin(wait_delivery_source_deletion_contract(factory().await)).await?;
+    Box::pin(hosted_wait_delivery_retry_contract(factory().await)).await?;
     hosted_inbox_board_filter_contract(factory().await).await?;
     hosted_delivery_scope_contract(factory().await).await?;
     hosted_delivery_watch_contract(factory().await).await?;
@@ -4338,6 +4343,20 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_delivery_retry_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_delivery_source_deletion_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_delivery_source_deletion_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_wait_delivery_retry_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_wait_delivery_retry_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

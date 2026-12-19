@@ -136,6 +136,8 @@ export interface ItemPanelProps {
    * board…" in the header, and the dialog reads its own.
    */
   features?: readonly string[] | undefined;
+  /** Title search works: the manifest has `item.title_search` and `find_items` (`hasTitleSearch`); without it the pickers take typed references only. */
+  titleSearch?: boolean;
   /** The per-board attachment quota (manifest `limits.attachment_board_quota_bytes`), for the move's preview. */
   attachmentQuota?: number | undefined;
   /**
@@ -864,6 +866,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <PullRequestsSection controller={controller} track={track} write={write} />
                 </Show>
               );
+              const titleSearch = props.titleSearch === true;
               const deps = (
                 <Show when={props.dependencies && c().kind === "task"}>
                   <DependenciesShell
@@ -875,6 +878,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     boardId={props.boardId}
                     number={props.number}
                     crossBoard={props.crossBoardDependencies ?? false}
+                    titleSearch={titleSearch}
                     rpc={props.rpc}
                     cap={page() ? GUTTER_LIST_CAP : undefined}
                   />
@@ -884,7 +888,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const relateAdder = addForm();
               const relations = (
                 <Show when={props.relations && c().kind === "task"}>
-                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -1745,6 +1749,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={() => setMenu(null)}
+              titleSearch={props.titleSearch === true}
             />
           );
         }}

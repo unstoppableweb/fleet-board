@@ -3338,7 +3338,8 @@ pub struct CatalogQuery {
     /// These boards (ids or slugs), in this order. `None` means every board.
     pub boards: Option<Vec<BoardRef>>,
     /// Limits an all-board catalog to this agent's boards. An explicit list
-    /// that names a board the agent has not joined returns `NotAMember`.
+    /// that names a board the agent has not joined returns `NotFound`, the
+    /// same error as a missing board and with no board id.
     pub member: Option<AgentId>,
     /// Also read the statuses of the boards.
     pub statuses: bool,

@@ -59,4 +59,6 @@ export interface BoardCtx {
   boardChip?: { slug: () => string; name: () => string };
   /** The unified view: the card's own status name, when it differs from its column's title. */
   statusNote?: (card: ItemCard) => string | undefined;
+  /** The daemon supports title search (manifest feature `item.title_search`). */
+  titleSearch?: boolean;
 }

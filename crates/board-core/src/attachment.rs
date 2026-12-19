@@ -3,7 +3,11 @@
 
 use std::{fmt, str::FromStr};
 
-use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::{
+    CodePointMapData, CodePointSetData,
+    props::{DefaultIgnorableCodePoint, GeneralCategory},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{AgentRef, AttachmentId, BoardId, CommentId, CoreError, ItemId, Timestamp};
@@ -84,9 +88,15 @@ impl AttachmentName {
             .map_or(self.as_str(), |(_, leaf)| leaf)
     }
 
+    /// A portable leaf for saving the downloaded bytes.
     #[must_use]
     pub fn download_name(&self) -> Self {
-        Self::sanitize(self.file_name())
+        let leaf = Self::sanitize(self.file_name());
+        if is_portable_leaf(leaf.as_str()) {
+            leaf
+        } else {
+            Self("attachment".into())
+        }
     }
 
     /// The path for a replay lookup under the stored text rule.
@@ -125,11 +135,47 @@ fn trim_segment(part: &str) -> &str {
         .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
 }
 
-fn is_device(part: &str) -> bool {
-    let stem = part
-        .split_once('.')
+fn is_portable_leaf(leaf: &str) -> bool {
+    if !is_portable_spelling(leaf) {
+        return false;
+    }
+    let normalized: String = ComposingNormalizerBorrowed::new_nfkc()
+        .normalize_iter(leaf.chars())
+        .collect();
+    normalized == leaf || is_portable_spelling(&normalized)
+}
+
+fn is_portable_spelling(leaf: &str) -> bool {
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let visible = leaf.chars().any(|ch| {
+        !ch.is_whitespace()
+            && !matches!(ch, '\u{2800}' | '\u{fffc}')
+            && !matches!(
+                categories.get(ch),
+                GeneralCategory::Format
+                    | GeneralCategory::NonspacingMark
+                    | GeneralCategory::EnclosingMark
+            )
+    });
+    let stem = device_stem(leaf);
+    visible
+        && trim_segment(leaf) == leaf
+        && !leaf.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+        })
+        && !is_device(leaf)
+        && !stem.eq_ignore_ascii_case("CONIN$")
+        && !stem.eq_ignore_ascii_case("CONOUT$")
+}
+
+fn device_stem(part: &str) -> &str {
+    part.split_once('.')
         .map_or(part, |(stem, _)| stem)
-        .trim_end();
+        .trim_end()
+}
+
+fn is_device(part: &str) -> bool {
+    let stem = device_stem(part);
     match stem.as_bytes() {
         [prefix @ .., b'1'..=b'9'] => {
             prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
@@ -617,6 +663,59 @@ mod tests {
             let name: AttachmentName = serde_json::from_str(&wire).unwrap();
             assert_eq!(name.as_str(), path);
         }
+    }
+
+    #[test]
+    fn attachment_download_names_are_portable() {
+        for (stored, expected) in [
+            ("docs/Résumé.txt", "Résumé.txt"),
+            ("e\u{301}.txt", "e\u{301}.txt"),
+            ("CON.txt", "_CON.txt"),
+            ("\u{034f}\u{00ad}", "attachment"),
+            ("\u{2800}\u{fffc}", "attachment"),
+            ("docs/report／notes.txt", "attachment"),
+            ("report＼notes.txt", "attachment"),
+            ("C:notes.txt", "attachment"),
+            ("Ｃ﹕notes.txt", "attachment"),
+            ("COM¹.log", "attachment"),
+            ("CONOUT$.log", "attachment"),
+            ("notes．", "attachment"),
+            ("notes?.txt", "attachment"),
+        ] {
+            let wire = serde_json::to_string(stored).unwrap();
+            let decoded: AttachmentName = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded.as_str(), stored);
+            assert_eq!(
+                decoded.download_name().as_str(),
+                expected,
+                "portable download leaf for {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_download_rejects_forbidden_original_characters() {
+        for stored in ["<\u{0338}", "a<\u{0338}.txt"] {
+            let name: AttachmentName = stored.parse().unwrap();
+            assert_eq!(name.as_str(), stored);
+            assert_eq!(
+                name.download_name().as_str(),
+                "attachment",
+                "forbidden character in the original download leaf"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_download_rejects_invisible_normalized_leaf() {
+        let stored = "\u{ff9e}";
+        let name: AttachmentName = stored.parse().unwrap();
+        assert_eq!(name.as_str(), stored);
+        assert_eq!(
+            name.download_name().as_str(),
+            "attachment",
+            "no visible character in the normalized download leaf"
+        );
     }
 
     #[test]

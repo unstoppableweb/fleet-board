@@ -9,19 +9,16 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &[
         "delete_item", "delete_board", "test_delivery", "delivery_report",
         "favorite", "unfavorite", "list_favorites",
-        "repoint_fleet_channel", "resolve_items", "find_items",
+        "repoint_fleet_channel",
         "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
-        "backup", "list_thread",
-        "resolve_thread", "reopen_thread", "edit_comment", "list_comment_revisions",
-        "delete_comment", "purge_comment_revisions", "react", "unreact", "list_reactions",
+        "backup", "delete_comment", "purge_comment_revisions",
     ],
     features: &[
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status",
         "query", "query.due", "query.waiting_order", "stats",
-        "favorites.v1", "item.resolve_refs", "item.title_search", "board.unified_column",
-        "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
-        "wiki.read", "wait.target_expired",
+        "favorites.v1", "board.unified_column",
+        "comment.delete", "wiki.write", "wiki.read", "wait.target_expired",
     ],
 };
 
@@ -75,17 +72,16 @@ mod tests {
         },
         Group { // query engine
             store_fns: &[
-                "resolve_items", "query_items", "query_groups", "facet_counts",
+                "query_items", "query_groups", "facet_counts",
                 "stats", "query_items_in_scope", "query_groups_in_scope",
-                "facet_counts_in_scope", "filter_catalog",
+                "facet_counts_in_scope",
             ],
             methods: &[
-                "resolve_items", "find_items", "query_items", "facet_counts", "stats",
+                "query_items", "facet_counts", "stats",
                 "get_unified_column", "parse_filter",
             ],
             features: &[
-                "query", "query.due", "query.waiting_order", "stats", "item.resolve_refs",
-                "item.title_search", "board.unified_column",
+                "query", "query.due", "query.waiting_order", "stats", "board.unified_column",
             ],
         },
         Group { // backup
@@ -93,19 +89,10 @@ mod tests {
             methods: &["backup"],
             features: &[],
         },
-        Group { // comment threads, edits, deletes and reactions
-            store_fns: &[
-                "list_thread", "list_thread_for_member", "resolve_thread", "reopen_thread",
-                "edit_comment", "list_comment_revisions", "list_comment_revisions_for_member",
-                "delete_comment", "purge_comment_revisions", "react", "unreact",
-                "list_reactions", "list_reactions_for_member",
-            ],
-            methods: &[
-                "list_thread", "resolve_thread", "reopen_thread", "edit_comment",
-                "list_comment_revisions", "delete_comment", "purge_comment_revisions", "react",
-                "unreact", "list_reactions",
-            ],
-            features: &["comment.threads", "comment.edit", "comment.delete", "comment.reactions"],
+        Group { // comment deletes
+            store_fns: &["delete_comment", "purge_comment_revisions"],
+            methods: &["delete_comment", "purge_comment_revisions"],
+            features: &["comment.delete"],
         },
         Group { // wiki
             store_fns: &[
@@ -158,17 +145,9 @@ mod tests {
 
     #[test]
     fn the_gap_lists_match_the_stubs_and_the_protocol() {
-        assert_eq!(
-            (
-                GAPS.methods.contains(&"find_items"),
-                GAPS.features.contains(&"wait.target_expired")
-            ),
-            (true, true),
-            "recipient search and expiry notices must remain manifest gaps"
-        );
         assert!(
-            GAPS.features.contains(&"item.title_search"),
-            "recipient filtering must not advertise standalone title search"
+            GAPS.features.contains(&"wait.target_expired"),
+            "expiry notices must remain a manifest gap"
         );
         let own = include_str!("store_impl.rs");
         let trait_src = include_str!("../../../board-store/src/lib.rs");
