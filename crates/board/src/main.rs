@@ -752,6 +752,17 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     if let Command::Wiki { command } = cli.command {
         return wiki::run(&app, command).await;
     }
+    let replacement = match &mut cli.command {
+        Command::Board {
+            command:
+                Board::Update {
+                    instructions: source,
+                    allow_empty,
+                    ..
+                },
+        } => instructions(source.take(), *allow_empty).await?,
+        _ => None,
+    };
     let board_membership_command = matches!(
         &cli.command,
         Command::Board {
@@ -909,7 +920,7 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
             }
         }
     }
-    let (value, verb) = dispatch(&app, &client, cli.command).await?;
+    let (value, verb) = dispatch(&app, &client, cli.command, replacement).await?;
     let empty_claim = verb == "next" && value.get("task").is_none_or(Value::is_null);
     if app.json {
         println!("{}", serde_json::to_string(&value)?);
@@ -1074,11 +1085,18 @@ async fn body(raw: String) -> Result<String> {
     .context("read stdin")
 }
 
-async fn instructions(source: Option<String>) -> Result<Option<Instructions>> {
+async fn instructions(source: Option<String>, allow_empty: bool) -> Result<Option<Instructions>> {
     let Some(source) = source else {
         return Ok(None);
     };
-    Ok(Some(Instructions::parse(&instruction_text(source).await?)?))
+    let text = instruction_text(source).await?;
+    if !allow_empty && text.trim().is_empty() {
+        return Err(ApiError::invalid_request(
+            "instructions are empty or whitespace-only. Pass --allow-empty to clear them intentionally.",
+        )
+        .into());
+    }
+    Ok(Some(Instructions::parse(&text)?))
 }
 
 /// Reads instruction text from a file, or stdin for `-`.
@@ -1203,7 +1221,12 @@ fn field_map(fields: Vec<FieldFilter>) -> board_core::ItemFields {
         .collect()
 }
 
-async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value, &'static str)> {
+async fn dispatch(
+    app: &App,
+    client: &Client,
+    command: Command,
+    replacement: Option<Instructions>,
+) -> Result<(Value, &'static str)> {
     Ok(match command {
         Command::Mentions { agent, page } => {
             require_mentions(client)?;
@@ -1235,7 +1258,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                         slug,
                         name,
                         description,
-                        instructions: instructions(source).await?,
+                        instructions: instructions(source, true).await?,
                         task_statuses: new_statuses(task_statuses)?,
                         project_statuses: new_statuses(project_statuses)?,
                     },
@@ -1288,10 +1311,10 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 slug,
                 name,
                 description,
-                instructions: source,
                 append_instructions,
                 move_policy,
                 estimate_scale,
+                ..
             } => {
                 // The daemon appends in its write transaction, so the request
                 // doesn't depend on what this client read, and a keyed retry
@@ -1306,24 +1329,52 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 if estimate_scale.is_some() {
                     require_item_estimate(client)?;
                 }
-                (
-                    value::<UpdateBoardMethod>(
-                        client,
-                        UpdateBoardParams {
-                            estimate_scale: estimate_scale.map(Into::into),
-                            board,
-                            slug,
-                            name,
-                            description,
-                            instructions: instructions(source).await?,
-                            move_policy: move_policy.map(Into::into),
-                            append_instructions,
-                            if_instructions_version: None,
-                        },
-                    )
-                    .await?,
-                    "updated",
-                )
+                let current = if replacement.is_some() {
+                    // A keyed retry can replay even after its board ref stops resolving.
+                    client
+                        .call::<GetBoardMethod>(GetBoardParams {
+                            board: board.clone(),
+                        })
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let updated = client
+                    .call::<UpdateBoardMethod>(UpdateBoardParams {
+                        estimate_scale: estimate_scale.map(Into::into),
+                        board,
+                        slug,
+                        name,
+                        description,
+                        instructions: replacement,
+                        move_policy: move_policy.map(Into::into),
+                        append_instructions,
+                        if_instructions_version: None,
+                    })
+                    .await?;
+                if let Some(current) = current
+                    && updated.board.id == current.board.id
+                    && !updated.replayed
+                    && updated.board.instructions_version > current.board.instructions_version
+                {
+                    if updated.board.instructions_version
+                        > current.board.instructions_version.saturating_add(1)
+                    {
+                        eprintln!(
+                            "board: warning: instructions changed concurrently before this replacement. Revisions linked from inbox notifications can be used for rollback."
+                        );
+                    } else {
+                        let old_len = current.board.instructions.as_str().trim().chars().count();
+                        let new_len = updated.board.instructions.as_str().trim().chars().count();
+                        if old_len >= 100 && new_len * 4 < old_len {
+                            eprintln!(
+                                "board: warning: instructions shrank from {old_len} to {new_len} characters. Revisions linked from inbox notifications can be used for rollback."
+                            );
+                        }
+                    }
+                }
+                (serde_json::to_value(updated)?, "updated")
             }
             Board::Delete { board, yes: _ } => (
                 value::<DeleteBoardMethod>(client, DeleteBoardParams { board }).await?,
