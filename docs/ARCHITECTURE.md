@@ -321,22 +321,23 @@ messages and enforces ownership.
   it takes its own 1-permit admission pool, separate from `query_items`,
   so query permits do not block it (it shares the 5 read connections);
   when full, a call waits up to its budget and returns `query_busy`. On
-  PostgreSQL,
-  `scope_inbox_items` and `list_inbox_for_member` run as read-only
-  transactions bounded by PostgreSQL statement and lock timeouts, with no
-  separate query-permit pool. A matched
+  PostgreSQL, `scope_inbox_items` has the same 5 s budget and takes a
+  query permit (`query_budget` or `query_busy` when it is spent). On
+  both backends, `list_inbox_for_member` is a plain read outside that
+  budget. A matched
   inbox wait scopes its message within the reply deadline. The inbox event
   stream scopes a page of ready events (at most 100, one generation) in one
   read. That read ends with the stream (client close, revoked credential,
   shutdown, end of the stream watch) and with the 5 s release deadline;
   the client resumes from its last `Last-Event-ID`. A local daemon
-  gives messages as stored. PostgreSQL serves direct messaging, inbox
-  reads, marks, counts, private inbox streams, inbox hooks, and store-level
-  hosted inbox filtering and item-reference scoping, while PostgreSQL
-  daemon hosted mode stays off; notification fan-out across write
-  operations, overflow digest folding, push delivery, and read-message or
-  30-day inbox-event retention pruning are deferred to follow-on work. A
-  hosted delivery names an item, and a fleet mention
+  gives messages as stored. PostgreSQL serves direct messaging, the
+  notices of board, item, comment, member and wait writes, overflow
+  digest folding, inbox reads, marks, counts, private inbox streams,
+  inbox hooks, and store-level hosted inbox filtering and
+  item-reference scoping, while PostgreSQL daemon hosted mode stays
+  off; push delivery (no outbox row is written) and read-message or
+  30-day inbox-event retention pruning are deferred to follow-on work.
+  A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -667,10 +668,10 @@ that duplicate's board.
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
     PostgreSQL wait writes and recipient searches are store operations
     only. The daemon does not serve PostgreSQL. The store records expiry
-    events but defers private wait notices with the inbox. Its feature
-    list omits `wait.target_expired`. The store itself serves general
-    `find_items`, `resolve_items` and `filter_catalog`, with member
-    scoping for hosted reads. The daemon does not route them to
+    events and sends their private wait notices in the same write. Its
+    feature list omits `wait.target_expired`. The store itself serves
+    general `find_items`, `resolve_items` and `filter_catalog`, with
+    member scoping for hosted reads. The daemon does not route them to
     PostgreSQL.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
