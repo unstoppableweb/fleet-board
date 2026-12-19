@@ -301,6 +301,215 @@ pub fn hosted_board_scope_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::hosted_board_scope_contract)
 }
 
+pub fn hosted_inbox_board_filter_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::hosted_inbox_board_filter_contract)
+}
+
+/// Hosted `scope_inbox_items` redacts ungranted item and board refs on
+/// direct messages while keeping granted refs, plain messages and direct
+/// subjects, and brings the names back with a new grant.
+pub fn hosted_inbox_scope_direct_redaction(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async move {
+        let owner = agent(&store, "scope-owner").await?;
+        let reader = agent(&store, "scope-reader").await?;
+        let reader_id = reader.actor.id().ok_or("no reader id")?;
+        let kept = store
+            .create_board(&owner, board("sc-kept")?)
+            .await?
+            .value
+            .board
+            .id;
+        let closed = store
+            .create_board(&owner, board("sc-closed")?)
+            .await?
+            .value
+            .board
+            .id;
+        let new_task = |board| -> Result<board_core::input::NewItem, Box<dyn Error>> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "board": board,
+                "kind": "task",
+                "title": "t",
+                "creator_level": "none"
+            }))?)
+        };
+        let mut items = Vec::new();
+        for b in [kept, closed] {
+            store
+                .add_member(
+                    &admin(1),
+                    b,
+                    board_core::AgentLookup::Id(reader_id),
+                    Some(board_core::BoardRole::Member),
+                )
+                .await?;
+            let item = store
+                .create_item(&owner, new_task(b)?, None)
+                .await?
+                .value
+                .item
+                .id;
+            items.push(item);
+            let msg = board_store::SendMessage {
+                recipients: vec![reader_id],
+                subject: Some(board_core::MessageSubject::parse("Direct note")?),
+                body: board_core::MessageBody::parse("body")?,
+                reference: Some(board_core::MessageRef {
+                    board: Some(b),
+                    item: Some(item),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            };
+            store.send_message(&reader, msg).await?;
+        }
+        let [kept_item, closed_item] = items[..] else {
+            return Err("two items expected".into());
+        };
+        let plain = board_store::SendMessage {
+            recipients: vec![reader_id],
+            subject: Some(board_core::MessageSubject::parse("Plain note")?),
+            body: board_core::MessageBody::parse("no item")?,
+            reference: None,
+            urgent: false,
+        };
+        store.send_message(&reader, plain).await?;
+        store.set_admin_grants_only(true);
+        store
+            .remove_member(
+                &admin(1),
+                closed,
+                board_core::AgentLookup::Id(reader_id),
+                false,
+            )
+            .await?;
+        let page = store
+            .list_inbox(
+                reader_id,
+                board_store::InboxFilter::default(),
+                board_core::PageRequest::first(),
+            )
+            .await?;
+        let summaries: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .collect();
+        let scoped = store
+            .scope_inbox_items(reader_id, summaries.clone())
+            .await?;
+        assert_eq!(scoped.len(), 3);
+        let kept_row = scoped.iter().find(|m| {
+            m.reference.as_ref().and_then(|r| r.board) == Some(kept)
+                && m.reference.as_ref().and_then(|r| r.item) == Some(kept_item)
+        });
+        assert!(kept_row.is_some(), "granted item ref must stay");
+        let redacted_row = scoped.iter().find(|m| {
+            m.subject.as_ref().map(board_core::MessageSubject::as_str) == Some("Direct note")
+                && m.reference.as_ref().and_then(|r| r.item).is_none()
+        });
+        assert!(redacted_row.is_some(), "ungranted item ref must redact");
+        assert!(
+            redacted_row.is_some_and(|m| m.reference.as_ref().and_then(|r| r.board).is_none()),
+            "ungranted board ref must clear alongside item ref"
+        );
+        let plain_row = scoped.iter().find(|m| {
+            m.subject.as_ref().map(board_core::MessageSubject::as_str) == Some("Plain note")
+        });
+        assert!(plain_row.is_some_and(|m| m.reference.is_none()));
+        store
+            .add_member(
+                &admin(2),
+                closed,
+                board_core::AgentLookup::Id(reader_id),
+                Some(board_core::BoardRole::Member),
+            )
+            .await?;
+        let after_grant = store.scope_inbox_items(reader_id, summaries).await?;
+        assert!(
+            after_grant.iter().any(|m| {
+                m.reference.as_ref().and_then(|r| r.board) == Some(closed)
+                    && m.reference.as_ref().and_then(|r| r.item) == Some(closed_item)
+            }),
+            "names must return after a new grant"
+        );
+        Ok(())
+    })
+}
+
+/// A multi-recipient `send_message` refuses a delegate whose TTL has
+/// reached `now_at_write` even when its persisted row stays `active`,
+/// leaving every recipient's inbox and cursor unchanged.
+pub fn send_message_refuses_expired_recipient_atomically(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async move {
+        let mut sender = agent(&store, "exp-send").await?;
+        let sender_id = sender.actor.id().ok_or("no sender id")?;
+        let active = agent(&store, "exp-active").await?;
+        let active_id = active.actor.id().ok_or("no active id")?;
+        let expiring = register_queued_delegate(
+            &store,
+            sender_id,
+            "exp-delegate",
+            TokenDigest::new([77; 32]),
+            Timestamp(1),
+        )
+        .await?;
+        let expiry = expiring.expires_at.ok_or("delegate must have expires_at")?;
+        let active_head = store.inbox_head(active_id).await?;
+        let expiring_head = store.inbox_head(expiring.id).await?;
+
+        sender.now = expiry;
+        let refused = store
+            .send_message(
+                &sender,
+                board_store::SendMessage {
+                    recipients: vec![active_id, expiring.id],
+                    subject: Some(board_core::MessageSubject::parse("Atomic send")?),
+                    body: board_core::MessageBody::parse("body")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(StoreError::Invalid(_))),
+            "expected Invalid for expired recipient, got {refused:?}"
+        );
+        assert_eq!(store.unread_count(active_id).await?, 0);
+        assert_eq!(store.unread_count(expiring.id).await?, 0);
+        assert_eq!(store.inbox_head(active_id).await?, active_head);
+        assert_eq!(store.inbox_head(expiring.id).await?, expiring_head);
+        assert_eq!(
+            store
+                .list_inbox(
+                    active_id,
+                    board_store::InboxFilter::default(),
+                    PageRequest::first(),
+                )
+                .await?
+                .items,
+            Vec::new()
+        );
+
+        store
+            .send_message(
+                &sender,
+                board_store::SendMessage {
+                    recipients: vec![active_id],
+                    subject: Some(board_core::MessageSubject::parse("Active only")?),
+                    body: board_core::MessageBody::parse("ok")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        assert_eq!(store.unread_count(active_id).await?, 1);
+        Ok(())
+    })
+}
+
 pub fn token_rotation_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::token_rotation_contract)
 }
@@ -848,6 +1057,35 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
         expect!(write, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
         let read = until_ok(7, || store.head()).await;
         expect!(read, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
+        Ok(())
+    })?;
+    // A schema-version change on reconnect returns SchemaMismatch.
+    let (ws2, store2) = self::workspace(new)?;
+    let admin2 = Arc::new(Mutex::new(ws2.admin.connect(NoTls)?));
+    let mut mig2 = ws2.migrator.connect(NoTls)?;
+    let role2 = format!("{}_rt", ws2.schema);
+    let ctx2 = run(async { agent(&store2, "ver-check").await })?;
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    mig2.batch_execute(&format!(
+        "UPDATE {}.meta SET value = '{bumped}' WHERE key = 'postgres_schema'",
+        ws2.schema
+    ))?;
+    run(async {
+        as_admin(
+            &admin2,
+            format!(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+                 WHERE usename = '{role2}'"
+            ),
+        )
+        .await?;
+        let write = until_ok(2, || async {
+            store2.create_board(&ctx2, board("bumped")?).await
+        })
+        .await;
+        expect!(write, Err(StoreError::SchemaMismatch(_)));
+        let read = until_ok(7, || store2.head()).await;
+        expect!(read, Err(StoreError::SchemaMismatch(_)));
         Ok(())
     })
 }
@@ -1803,7 +2041,7 @@ pub fn a_fence_stops_queued_writes_and_a_plain_close_drains(new: NewFixture<'_>)
     let releaser = Arc::clone(&store);
     let release = thread::spawn(move || {
         thread::sleep(Duration::from_millis(150));
-        releaser.fence();
+        releaser.test_fence().trip();
         drop(lock);
     });
     let queued = runtime
@@ -1857,7 +2095,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         tokio::time::timeout(Duration::from_millis(300), store.touch_agent(id, seen)).await
     });
     assert!(waiting.is_err(), "the touch must wait on meta");
-    store.fence();
+    store.test_fence().trip();
     drop(lock);
     // The next job runs after the touch ended.
     let _ = runtime.block_on(agent(&store, "after"));
@@ -1868,7 +2106,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         "the touch committed after the fence"
     );
     let closing = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
-    let handle = closing.fence_handle();
+    let handle = closing.test_fence();
     let lock = stall_read(&workspace, &closing, &runtime, true)?;
     let queued = runtime.block_on(async {
         tokio::time::timeout(Duration::from_millis(100), agent(&closing, "queued")).await
@@ -1878,7 +2116,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
     let early = runtime
         .block_on(async { tokio::time::timeout(Duration::from_millis(300), &mut done).await });
     assert!(early.is_err(), "close ended before the stall");
-    handle.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle.trip();
     drop(lock);
     runtime.block_on(done)?;
     assert_eq!(
@@ -1886,6 +2124,314 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         1,
         "close ran a write after the fence"
     );
+    Ok(())
+}
+
+/// A fenced write pending on a full channel resolves FENCED promptly.
+pub fn fenced_write_on_full_channel(new: NewFixture<'_>) -> TestResult {
+    let (workspace, _) = workspace(new)?;
+    let store = PgStore::open_1(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    let s = Arc::new(store);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &s, &rt, true)?;
+    let (a, b) = (Arc::clone(&s), Arc::clone(&s));
+    let j1 = rt.spawn(async move { agent(&*a, "j1").await.map_err(|e| e.to_string()) });
+    let d = Instant::now() + Duration::from_secs(2);
+    while s.writer_capacity() > 0 {
+        assert!(Instant::now() < d);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let (sub_tx, sub_rx) = std::sync::mpsc::channel();
+    let j2 = rt.spawn(async move {
+        let mut fut = std::pin::pin!(agent(&*b, "j2"));
+        let mut signalled = false;
+        std::future::poll_fn(|cx| {
+            let poll = fut.as_mut().poll(cx);
+            if poll.is_pending() && !signalled {
+                signalled = true;
+                let _ = sub_tx.send(());
+            }
+            poll
+        })
+        .await
+        .map_err(|e| e.to_string())
+    });
+    sub_rx
+        .recv_timeout(Duration::from_secs(2))
+        .map_err(|_| "j2 did not reach Pending on full channel")?;
+    assert!(!j2.is_finished(), "j2 must block on a full channel");
+    s.test_fence().trip();
+    let r2 = rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), j2).await })??;
+    assert!(r2.err().is_some_and(|e| e.contains(FENCED)));
+    drop(lock);
+    let j1_err = rt.block_on(j1)?.err().ok_or("j1 succeeded unexpectedly")?;
+    assert!(j1_err.contains(FENCED));
+    Ok(())
+}
+
+/// A writer reconnect failure after lock loss returns FENCED.
+pub fn reconnect_failure_during_loss_returns_fenced(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let mut blocker_conn = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    // End the writer session and drop it with one failed write.
+    admin.batch_execute(&format!(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = '{role}'"
+    ))?;
+    let _ = rt.block_on(agent(&*store, "drop-dead-writer"));
+    // Block reconnect's open_runtime on meta, then trip the fence.
+    blocker_conn.batch_execute(&format!(
+        "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+        workspace.schema
+    ))?;
+    let blocker_pid: i32 = blocker_conn
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let s2 = Arc::clone(&store);
+    let write_task = rt.spawn(async move {
+        agent(&*s2, "reconnect-fenced")
+            .await
+            .map_err(|e| e.to_string())
+    });
+    let until = Instant::now() + Duration::from_secs(5);
+    let blocked_pid: i32 = loop {
+        let row = admin.query_opt(
+            "SELECT pid FROM pg_stat_activity WHERE usename = $1 \
+             AND $2 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            &[&role, &blocker_pid],
+        )?;
+        if let Some(r) = row {
+            break r.try_get(0)?;
+        }
+        assert!(Instant::now() < until, "writer reconnect did not block");
+        thread::sleep(Duration::from_millis(10));
+    };
+    store.test_fence().trip();
+    admin.execute("SELECT pg_terminate_backend($1)", &[&blocked_pid])?;
+    let res =
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), write_task).await })??;
+    blocker_conn.batch_execute("ROLLBACK")?;
+    let err = res.err().ok_or("write succeeded after fenced reconnect")?;
+    assert!(err.contains(FENCED), "expected FENCED, got {err}");
+    Ok(())
+}
+
+/// A store paired with a workspace lock on a new workspace, after one
+/// write that landed. The fields drop in this order: runtime, store,
+/// lock, connector, workspace.
+struct Locked {
+    rt: tokio::runtime::Runtime,
+    store: Arc<PgStore>,
+    lock: crate::lock::WorkspaceLock,
+    connector: crate::connect::Connector,
+    workspace: Fixture,
+}
+
+fn locked(new: NewFixture<'_>) -> Result<Locked, Box<dyn Error>> {
+    use crate::{TlsMode, connect::Connector, lock::WorkspaceLock};
+    let workspace = new()?;
+    let connector = Connector::new(TlsMode::Disable, None)?;
+    let lock = WorkspaceLock::take(
+        &workspace.runtime,
+        &connector,
+        &workspace.schema,
+        Duration::from_secs(60),
+        None,
+    )?;
+    let store = Arc::new(PgStore::open_with_fence(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        None,
+        lock.fence().clone(),
+    )?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(agent(&*store, "before-loss"))?;
+    assert_eq!(agent_count(&workspace)?, 1, "normal write did not land");
+    Ok(Locked {
+        rt,
+        store,
+        lock,
+        connector,
+        workspace,
+    })
+}
+
+/// One agent registration that keeps the store's own error type.
+async fn register_typed(store: &dyn Store, name: &str) -> Result<(), StoreError> {
+    agent(store, name)
+        .await
+        .map(|_| ())
+        .map_err(|e| match e.downcast::<StoreError>() {
+            Ok(e) => *e,
+            Err(e) => StoreError::Internal(e.to_string()),
+        })
+}
+
+/// A lock check that fails with a database error trips the fence and
+/// returns `FENCED`, which no retry runs again. The write rolls back,
+/// the arm gets one message and the next write is refused with no wait.
+pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) -> TestResult {
+    let s = locked(new)?;
+    let head_before = s.rt.block_on(s.store.head())?;
+    let (arm_tx, arm_rx) = mpsc::channel();
+    s.lock.attach_arm(arm_tx);
+    let fence = s.store.test_fence();
+    fence.arm_probe_failure();
+    let err =
+        s.rt.block_on(register_typed(&*s.store, "probe-err"))
+            .err()
+            .ok_or("the write should fail")?;
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED, got {err:?}"
+    );
+    assert!(!fence.take_probe_failure(), "the fault was not consumed");
+    assert!(fence.is_tripped(), "the fence was not tripped");
+    assert_eq!(agent_count(&s.workspace)?, 1, "the write committed");
+    assert_eq!(s.rt.block_on(s.store.head())?, head_before);
+    assert!(
+        arm_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "exit watchdog not armed"
+    );
+    // The next write is refused before it starts: no retry, no wait.
+    let begun = Instant::now();
+    let again =
+        s.rt.block_on(register_typed(&*s.store, "after-err2"))
+            .err()
+            .ok_or("the second write should fail")?;
+    assert!(
+        matches!(&again, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED, got {again:?}"
+    );
+    assert!(begun.elapsed() < Duration::from_secs(1), "refusal was late");
+    assert_eq!(agent_count(&s.workspace)?, 1, "the second write committed");
+    assert!(arm_rx.try_recv().is_err(), "the arm got a second message");
+    Ok(())
+}
+
+/// A fence trip between the lock check and COMMIT sends no COMMIT: the
+/// write returns `FENCED` and rolls back.
+pub fn fence_trip_after_lock_check_sends_no_commit(new: NewFixture<'_>) -> TestResult {
+    let s = locked(new)?;
+    let head_before = s.rt.block_on(s.store.head())?;
+    let (arm_tx, arm_rx) = mpsc::channel();
+    s.lock.attach_arm(arm_tx);
+    let fence = s.store.test_fence();
+    let guard = fence.arm_post_probe();
+    let store_th = Arc::clone(&s.store);
+    let write =
+        s.rt.spawn(async move { register_typed(&*store_th, "late-trip").await });
+    guard
+        .signal
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "writer never passed the lock check")?;
+    assert!(!fence.is_tripped(), "the lock check tripped the fence");
+    fence.trip();
+    guard.gate.send(()).map_err(|_| "writer channel closed")?;
+    let result = s.rt.block_on(write).map_err(|_| "writer task panicked")?;
+    let err = result.err().ok_or("the write should fail")?;
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED, got {err:?}"
+    );
+    assert_eq!(agent_count(&s.workspace)?, 1, "the write committed");
+    assert_eq!(s.rt.block_on(s.store.head())?, head_before);
+    assert!(
+        arm_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "exit watchdog not armed"
+    );
+    assert!(arm_rx.try_recv().is_err(), "the arm got a second message");
+    Ok(())
+}
+
+/// A barrier at the pre-commit point lets a test terminate the lock
+/// session and confirm that `check_workspace_lock` trips the fence
+/// and rolls back the transaction. The agent row is never committed,
+/// and a store on the successor lock writes with no wait.
+pub fn lock_loss_at_commit_trips_fence_and_rolls_back(new: NewFixture<'_>) -> TestResult {
+    use crate::lock::WorkspaceLock;
+    let s = locked(new)?;
+    let (rt, store, lock, workspace) = (&s.rt, &s.store, &s.lock, &s.workspace);
+    let pid = lock.fence().lock_pid().ok_or("fence has no pid")?;
+    let head_before = rt.block_on(store.head())?;
+    let (arm_tx, arm_rx) = mpsc::channel();
+    lock.attach_arm(arm_tx);
+    let guard = store.test_fence().arm_barrier();
+    let store_th = Arc::clone(store);
+    let write = rt.spawn(async move { register_typed(&*store_th, "fenced-commit").await });
+    guard
+        .signal
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "writer never reached the barrier")?;
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    admin.execute("SELECT pg_terminate_backend($1)", &[&pid])?;
+    // Check whether the lock row cleared before releasing the write.
+    let check = "SELECT NOT EXISTS(\
+         SELECT 1 FROM pg_catalog.pg_locks \
+         WHERE locktype = 'advisory' AND objsubid = 1 AND pid = $1)";
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let gone: bool = admin.query_one(check, &[&pid])?.try_get(0)?;
+        if gone {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lock row never cleared");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A successor daemon takes the same schema advisory lock on a new
+    // PID; the stale writer's check must reject it via pid matching.
+    let successor = WorkspaceLock::take(
+        &workspace.runtime,
+        &s.connector,
+        &workspace.schema,
+        Duration::from_secs(60),
+        None,
+    )?;
+    guard.gate.send(()).map_err(|_| "writer channel closed")?;
+    let result = rt.block_on(write).map_err(|_| "writer task panicked")?;
+    let err = result.err().ok_or("the write should fail")?;
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED error: {err:?}"
+    );
+    assert_eq!(agent_count(workspace)?, 1, "write committed after the loss");
+    assert_eq!(
+        rt.block_on(store.head())?,
+        head_before,
+        "event head moved after failed pre-commit lock check"
+    );
+    assert!(store.test_fence().is_tripped(), "the fence was not tripped");
+    // trip() sends the arm message before it returns, outside the state
+    // mutex; the 60-second tick keeps the lock monitor from tripping
+    // first.
+    assert!(
+        arm_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "exit watchdog not armed"
+    );
+    // The rolled-back transaction freed the write lock row: a store on
+    // the successor lock commits a write with no wait.
+    let successor_store = PgStore::open_with_fence(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        None,
+        successor.fence().clone(),
+    )?;
+    rt.block_on(agent(&successor_store, "after-loss"))?;
+    assert_eq!(agent_count(workspace)?, 2, "successor write did not land");
+    drop(successor_store);
+    drop(successor);
     Ok(())
 }
 
@@ -2270,6 +2816,291 @@ pub fn rows_and_workspace_are_checked_in_each_transaction(new: NewFixture<'_>) -
         expect!(write, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
         Ok(())
     })
+}
+
+/// Writes are refused when the recorded schema version does not match the
+/// version this store was compiled for. The test uses `CURRENT_VERSION` + 1
+/// to simulate a forward migration, checks both the regular write path
+/// and the telemetry write path, and verifies that reads are not affected.
+pub fn writer_fence_refuses_a_mismatched_schema_version(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let ctx = run(async { agent(&store, "fence-agent").await })?;
+    let ActorRef::Agent { agent: who, .. } = &ctx.actor else {
+        return Err("not an agent actor".into());
+    };
+    let agent_id = who.id;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator.connect(NoTls)?;
+    // A write succeeds before any change.
+    run(async {
+        store.create_board(&ctx, board("fence-baseline")?).await?;
+        Ok::<_, Box<dyn Error>>(())
+    })?;
+    let head_before = run(async {
+        let h = store.head().await?;
+        Ok::<_, Box<dyn Error>>(h)
+    })?;
+    let seen_before = run(async {
+        let a = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?;
+        Ok::<_, Box<dyn Error>>(a.last_seen_at)
+    })?;
+    // Advance the recorded version past CURRENT_VERSION (forward-upgrade path).
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{bumped}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    // Writes are refused while the version does not match.
+    run(async {
+        let write = store.create_board(&ctx, board("fence-refused")?).await;
+        expect!(write, Err(StoreError::SchemaMismatch(_)));
+        let touch = store.touch_agent(agent_id, Timestamp(999_999)).await;
+        expect!(touch, Err(StoreError::SchemaMismatch(_)));
+        // No event was written.
+        assert_eq!(
+            store.head().await?,
+            head_before,
+            "a refused write left an event"
+        );
+        Ok(())
+    })?;
+    // A fresh session also fails to open: the schema is at a newer version.
+    let reopen = PgStore::open(&workspace.runtime, NoTls, schema, None);
+    match &reopen {
+        Err(RuntimeOpenError::Newer { found }) => {
+            assert_eq!(*found, bumped, "open reported the wrong version");
+        }
+        other => return Err(format!("expected Newer, got {other:?}").into()),
+    }
+    // Telemetry was not written.
+    let seen_after = run(async {
+        let a = store
+            .get_agent(&board_core::AgentLookup::Id(agent_id))
+            .await?;
+        Ok::<_, Box<dyn Error>>(a.last_seen_at)
+    })?;
+    assert_eq!(
+        seen_after, seen_before,
+        "a refused touch updated last_seen_at"
+    );
+    // Reads are not affected.
+    run(async {
+        store.head().await?;
+        Ok(())
+    })?;
+    // Reset the version: writes succeed again.
+    let current = crate::migrate::CURRENT_VERSION;
+    migrator.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{current}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    run(async {
+        store.create_board(&ctx, board("fence-matched")?).await?;
+        Ok(())
+    })
+}
+
+/// Proves the write-lock ordering in both directions.
+///
+/// Case (a): a migration holds the write-lock row; a real `PgStore`
+/// write blocks deterministically (observed via `pg_stat_activity`)
+/// then returns `SchemaMismatch` after the migration commits with a
+/// bumped version. The active-wait projection on the task is verified
+/// unchanged after the fenced write.
+///
+/// Case (b): a writer holding the write lock blocks a migration's
+/// `UPDATE meta` via the `meta_lock_update_delete` trigger. A short
+/// `lock_timeout` proves contention without an indefinite wait.
+pub fn lock_ordering_between_writer_and_migrator(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let schema = &workspace.schema;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // Setup: two agents, a board, a task with an active wait.
+    let (asker, task_id) = rt.block_on(async {
+        let asker = agent(&store, "asker").await?;
+        let recip = agent(&store, "recipient").await?;
+        let board_id = store
+            .create_board(&asker, board("b")?)
+            .await?
+            .value
+            .board
+            .id;
+        let task_id = store
+            .create_item(
+                &asker,
+                serde_json::from_value(serde_json::json!({
+                    "board": board_id, "kind": "task",
+                    "title": "t", "creator_level": "none"
+                }))?,
+                None,
+            )
+            .await?
+            .value
+            .item
+            .id;
+        let wait_input = serde_json::json!({
+            "agent": recip.actor.id().ok_or("no id")?,
+            "question": "q"
+        });
+        store
+            .set_waiting(
+                &asker,
+                task_id,
+                serde_json::from_value(wait_input)?,
+                board_core::input::Precondition::default(),
+            )
+            .await?;
+        Ok::<_, Box<dyn Error>>((asker, task_id))
+    })?;
+    let head_before = rt.block_on(async { Ok::<_, Box<dyn Error>>(store.head().await?) })?;
+    let detail_before =
+        rt.block_on(async { Ok::<_, Box<dyn Error>>(store.get_item(task_id).await?.value) })?;
+    assert!(
+        detail_before.card.wait_id.is_some(),
+        "expected an active wait before fence"
+    );
+    assert_eq!(
+        detail_before.active_waits.len(),
+        1,
+        "expected one active wait row before fence"
+    );
+    // Case (a): migration holds the write-lock row; a real PgStore
+    // write blocks, then returns SchemaMismatch after the migration
+    // commits with a bumped version.
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let mut mig = workspace
+        .migrator
+        .connect(NoTls)
+        .map_err(MigrateError::from)?;
+    let mut obs = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    mig.batch_execute(&format!(
+        "BEGIN; SELECT 1 FROM {schema}.settings \
+         WHERE key = 'postgres_write_lock' FOR UPDATE"
+    ))?;
+    let blocker: i32 = mig
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    // Start a PgStore write that blocks on the held write-lock row.
+    let mut write_fut = Box::pin(store.clear_waiting(
+        &asker,
+        task_id,
+        None,
+        board_core::input::Precondition::default(),
+    ));
+    let early = rt
+        .block_on(async { tokio::time::timeout(Duration::from_millis(300), &mut write_fut).await });
+    assert!(
+        early.is_err(),
+        "PgStore write did not block behind migration"
+    );
+    // Poll pg_stat_activity to confirm the PgStore session is blocked
+    // by the migrator.
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                   WHERE usename = $1 AND $2 = ANY(pg_blocking_pids(pid)))";
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = obs
+            .query_one(waiting, &[&role, &blocker])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if blocked {
+            break;
+        }
+        assert!(Instant::now() < until, "PgStore writer never blocked");
+        thread::sleep(Duration::from_millis(10));
+    }
+    // Migrate: bump the version and commit; the trigger acquires the
+    // write lock (re-entrant in this transaction) before the UPDATE.
+    let bumped = crate::migrate::CURRENT_VERSION + 1;
+    mig.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{bumped}' \
+         WHERE key = 'postgres_schema'; COMMIT"
+    ))?;
+    // The unblocked write sees the bumped version and returns a mismatch.
+    let write_result = rt
+        .block_on(async { tokio::time::timeout(Duration::from_secs(5), write_fut).await })
+        .map_err(|_| "write did not complete after migration")?;
+    assert!(
+        matches!(write_result, Err(StoreError::SchemaMismatch(_))),
+        "expected SchemaMismatch, got {write_result:?}"
+    );
+    // Head, card, and active waits stay unchanged after the fenced write.
+    rt.block_on(async {
+        let head_after = store.head().await?;
+        assert_eq!(head_after, head_before, "head changed after fenced write");
+        let detail_after = store.get_item(task_id).await?.value;
+        assert_eq!(
+            detail_after.card, detail_before.card,
+            "card changed after fenced write"
+        );
+        assert_eq!(
+            detail_after.active_waits, detail_before.active_waits,
+            "active waits changed after fenced write"
+        );
+        Ok::<(), Box<dyn Error>>(())
+    })?;
+    // Reset to CURRENT_VERSION so Case (b) and future writes succeed.
+    let current = crate::migrate::CURRENT_VERSION;
+    obs.batch_execute(&format!(
+        "UPDATE {schema}.meta SET value = '{current}' \
+         WHERE key = 'postgres_schema'"
+    ))?;
+    // Case (b): writer holds the write lock; a concurrent migration
+    // UPDATE meta blocks behind it (observed via pg_blocking_pids)
+    // and completes after the writer rolls back.
+    let mut b = workspace
+        .migrator
+        .connect(NoTls)
+        .map_err(MigrateError::from)?;
+    b.batch_execute(&format!(
+        "BEGIN; SELECT 1 FROM {schema}.settings \
+         WHERE key = 'postgres_write_lock' FOR UPDATE"
+    ))?;
+    let writer_pid: i32 = b
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let mig_pid: i32 = mig
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let schema_b = schema.clone();
+    let update_thread = thread::spawn(move || -> Result<(), MigrateError> {
+        mig.batch_execute(&format!(
+            "BEGIN; UPDATE {schema_b}.meta SET value = value \
+             WHERE key = 'postgres_schema'; ROLLBACK"
+        ))
+        .map_err(MigrateError::from)
+    });
+    let until_b = Instant::now() + Duration::from_secs(5);
+    loop {
+        let blocked: bool = obs
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                 WHERE pid = $1 AND $2 = ANY(pg_blocking_pids(pid)))",
+                &[&mig_pid, &writer_pid],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if blocked {
+            break;
+        }
+        assert!(
+            Instant::now() < until_b,
+            "migration did not block behind writer"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    b.batch_execute("ROLLBACK")?;
+    update_thread
+        .join()
+        .map_err(|_| "migration update thread panicked")??;
+    Ok(())
 }
 
 /// A write retries a serialization failure: with three failures it commits

@@ -228,6 +228,14 @@ pub enum ConflictReason {
         /// Number of pages preventing deletion.
         pages: u64,
     },
+    /// An active wait question context names an attachment
+    /// on another item.
+    #[error(
+        "an active wait question context names an \
+         attachment on another item; \
+         clear or re-ask the wait first"
+    )]
+    WaitContextOtherItem,
     /// A conflict reason this build does not know.
     #[serde(other)]
     #[error("conflict")]

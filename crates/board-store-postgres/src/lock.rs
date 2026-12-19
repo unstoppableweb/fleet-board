@@ -12,13 +12,28 @@
 //! client closes the socket at the deadline: no call blocks the thread
 //! for longer.
 //!
-//! The lock does not fence the store's writer. A holder whose
-//! session ends stops its writes only when its owner calls
-//! `PgStore::fence`; a COMMIT that the server already has can apply.
+//! When the lock ends, the lock thread trips the write fence and
+//! arms the exit watchdog. A store that is paired with this lock
+//! also checks the lock session's `pg_locks` row on the write's own
+//! transaction connection, in each write before COMMIT. At commit:
+//!
+//! - A missing row, or a failed check, trips the fence and rolls back
+//!   with no COMMIT sent.
+//! - A fence trip that the local check after the `pg_locks` check
+//!   sees rolls back with no COMMIT sent.
+//! - A loss after the last check, and before the server ends COMMIT,
+//!   can apply on the server. `settings.postgres_write_lock` orders
+//!   that write before the first write of a successor.
+//! - A COMMIT with a disrupted reply leaves the caller without a
+//!   result.
 
 use std::{
     fmt,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -35,6 +50,59 @@ use crate::{
         client::{self, PgClient},
     },
 };
+
+/// The PID and advisory key of the workspace lock session.
+/// Carried by the write fence when a workspace lock is paired
+/// with the store; absent for direct-open stores.
+pub(crate) struct LockIdentity {
+    pub(crate) pid: i32,
+    pub(crate) key: i64,
+}
+
+/// Channels stored in the fence for the pre-commit barrier hook.
+/// The writer sends on `signal` to announce it is at the barrier,
+/// then blocks on `gate` for the test to release it.
+#[cfg(feature = "pg-tests")]
+struct BarrierSlot {
+    signal: mpsc::SyncSender<()>,
+    gate: mpsc::Receiver<()>,
+}
+
+/// The test side of a barrier. `signal` receives the announcement
+/// from the writer; `gate` releases it. A dropped guard releases it.
+#[cfg(feature = "pg-tests")]
+pub(crate) struct BarrierGuard {
+    pub(crate) signal: mpsc::Receiver<()>,
+    pub(crate) gate: mpsc::SyncSender<()>,
+}
+
+/// Puts a new barrier in `slot`.
+#[cfg(feature = "pg-tests")]
+fn arm_slot(slot: &Mutex<Option<BarrierSlot>>) -> BarrierGuard {
+    let (sig_tx, sig_rx) = mpsc::sync_channel(1);
+    let (gate_tx, gate_rx) = mpsc::sync_channel(1);
+    if let Ok(mut slot) = slot.lock() {
+        *slot = Some(BarrierSlot {
+            signal: sig_tx,
+            gate: gate_rx,
+        });
+    }
+    BarrierGuard {
+        signal: sig_rx,
+        gate: gate_tx,
+    }
+}
+
+/// Takes the barrier out of `slot`, if one is armed. The mutex is free
+/// before the wait.
+#[cfg(feature = "pg-tests")]
+fn pause_slot(slot: &Mutex<Option<BarrierSlot>>) {
+    let slot = slot.lock().ok().and_then(|mut g| g.take());
+    if let Some(slot) = slot {
+        let _ = slot.signal.send(());
+        let _ = slot.gate.recv();
+    }
+}
 
 /// The time between two checks of the lock row.
 pub(crate) const TICK: Duration = Duration::from_secs(5);
@@ -137,6 +205,182 @@ impl fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+/// Trips on lock loss, stopping writes in the paired store.
+/// One fence is shared between a workspace lock and its store.
+#[derive(Clone)]
+pub struct WriteFence(Arc<WriteFenceInner>);
+
+impl fmt::Debug for WriteFence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteFence")
+            .field("tripped", &self.is_tripped())
+            .finish()
+    }
+}
+
+struct ArmState {
+    tripped: bool,
+    arm: Option<mpsc::Sender<()>>,
+}
+
+struct WriteFenceInner {
+    tripped: AtomicBool,
+    notify: tokio::sync::watch::Sender<bool>,
+    arm_state: Mutex<ArmState>,
+    identity: Option<LockIdentity>,
+    #[cfg(feature = "pg-tests")]
+    barrier: Mutex<Option<BarrierSlot>>,
+    /// Pauses a write after its lock check and before the last local
+    /// fence check.
+    #[cfg(feature = "pg-tests")]
+    post_probe: Mutex<Option<BarrierSlot>>,
+    /// Makes the next lock check of a write fail with a database error.
+    #[cfg(feature = "pg-tests")]
+    fail_probe: AtomicBool,
+}
+
+impl WriteFence {
+    /// Creates an untripped write fence.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_identity(None)
+    }
+
+    pub(crate) fn with_identity(identity: Option<LockIdentity>) -> Self {
+        let (notify, _) = tokio::sync::watch::channel(false);
+        Self(Arc::new(WriteFenceInner {
+            tripped: AtomicBool::new(false),
+            notify,
+            arm_state: Mutex::new(ArmState {
+                tripped: false,
+                arm: None,
+            }),
+            identity,
+            #[cfg(feature = "pg-tests")]
+            barrier: Mutex::new(None),
+            #[cfg(feature = "pg-tests")]
+            post_probe: Mutex::new(None),
+            #[cfg(feature = "pg-tests")]
+            fail_probe: AtomicBool::new(false),
+        }))
+    }
+
+    /// The lock session identity; `None` for a fence with no workspace lock.
+    pub(crate) fn identity(&self) -> Option<&LockIdentity> {
+        self.0.identity.as_ref()
+    }
+
+    /// Returns true when the fence is tripped.
+    pub fn is_tripped(&self) -> bool {
+        self.0.tripped.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the fence to be tripped.
+    pub async fn wait(&self) {
+        if self.is_tripped() {
+            return;
+        }
+        let mut rx = self.0.notify.subscribe();
+        if self.is_tripped() {
+            return;
+        }
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    /// Trips the fence, wakes waiters, and fires any attached arm. Only
+    /// the first call does this: a second call changes nothing and
+    /// sends nothing.
+    pub fn trip(&self) {
+        let arm = {
+            let mut state = self
+                .0
+                .arm_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if state.tripped {
+                return;
+            }
+            state.tripped = true;
+            self.0.tripped.store(true, Ordering::SeqCst);
+            self.0.notify.send_replace(true);
+            state.arm.clone()
+        };
+        if let Some(tx) = arm {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Arms `arm` to fire on trip; fires immediately if already tripped.
+    pub fn attach_arm(&self, arm: mpsc::Sender<()>) {
+        let fire = {
+            let mut state = self
+                .0
+                .arm_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let send = state.tripped.then(|| arm.clone());
+            state.arm = Some(arm);
+            send
+        };
+        if let Some(tx) = fire {
+            let _ = tx.send(());
+        }
+    }
+
+    /// The lock session PID; `None` for a fence with no workspace lock.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn lock_pid(&self) -> Option<i32> {
+        self.0.identity.as_ref().map(|id| id.pid)
+    }
+
+    /// Arms the pre-commit barrier. The next write that reaches the
+    /// barrier sends on the guard's `signal`, then waits on `gate`.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn arm_barrier(&self) -> BarrierGuard {
+        arm_slot(&self.0.barrier)
+    }
+
+    /// Pauses at the pre-commit barrier if one is armed. The write
+    /// thread sends a notification and waits for release.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn pause_at_barrier(&self) {
+        pause_slot(&self.0.barrier);
+    }
+
+    /// Arms the barrier after the lock check. The next write that
+    /// passes the lock check sends on the guard's `signal`, then waits
+    /// on `gate`, before its last local fence check.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn arm_post_probe(&self) -> BarrierGuard {
+        arm_slot(&self.0.post_probe)
+    }
+
+    /// Pauses at the barrier after the lock check if one is armed.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn pause_post_probe(&self) {
+        pause_slot(&self.0.post_probe);
+    }
+
+    /// Makes the lock check of the next write fail with a database
+    /// error. The first check that reads the flag clears it.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn arm_probe_failure(&self) {
+        self.0.fail_probe.store(true, Ordering::SeqCst);
+    }
+
+    /// Whether a test armed a failed lock check. Clears the flag.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn take_probe_failure(&self) -> bool {
+        self.0.fail_probe.swap(false, Ordering::AcqRel)
+    }
+}
+
+impl Default for WriteFence {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// A taken workspace lock. Dropping it ends the session, which frees the
 /// lock, with no wait: an error path can drop it. A clean stop calls
 /// [`WorkspaceLock::release`], which also waits for the end.
@@ -146,6 +390,10 @@ pub struct WorkspaceLock {
     /// when the session ended by the loss of the lock.
     closed: oneshot::Receiver<bool>,
     gone: watch::Receiver<bool>,
+    /// The fence shared with the store opened on this lock.
+    fence: WriteFence,
+    /// Serializes lock-loss fence trip against discovery commit.
+    discovery_guard: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for WorkspaceLock {
@@ -155,6 +403,22 @@ impl fmt::Debug for WorkspaceLock {
 }
 
 impl WorkspaceLock {
+    #[must_use]
+    pub fn fence(&self) -> &WriteFence {
+        &self.fence
+    }
+
+    /// Serializes lock-loss fence trip against discovery commit.
+    #[must_use]
+    pub fn discovery_guard(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.discovery_guard)
+    }
+
+    /// Arms `arm` to fire on lock loss; fires immediately if already gone.
+    pub fn attach_arm(&self, arm: mpsc::Sender<()>) {
+        self.fence.attach_arm(arm);
+    }
+
     /// Takes the lock of `schema` on a new session of `config`, and
     /// checks it every `tick`. Blocks, for at most the connect budget
     /// of the config.
@@ -181,7 +445,7 @@ impl WorkspaceLock {
         let key = lock_key(schema);
         // The connect checks that the server is writable (a lock on a
         // standby does not exclude a boardd on the primary).
-        let (client, taken) = PgClient::connect(
+        let (client, (taken, pid)) = PgClient::connect(
             &configs,
             connector,
             per_address,
@@ -190,15 +454,23 @@ impl WorkspaceLock {
             |client| {
                 client
                     .batch_execute(&format!(
-                        "SET statement_timeout = {STATEMENT_TIMEOUT_MS}; SET idle_session_timeout = 0"
+                        "SET statement_timeout = {STATEMENT_TIMEOUT_MS}; \
+                         SET idle_session_timeout = 0"
                     ))
                     .map_err(SetupError::initialize)?;
                 let rows = client
-                    .query("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
+                    .query(
+                        "SELECT pg_catalog.pg_try_advisory_lock($1), \
+                         pg_catalog.pg_backend_pid()",
+                        &[&key],
+                    )
                     .map_err(SetupError::initialize)?;
-                rows.first()
-                    .and_then(|row| row.try_get::<_, bool>(0).ok())
-                    .ok_or(SetupError::Terminal(RuntimeOpenError::Database))
+                let row = rows
+                    .first()
+                    .ok_or(SetupError::Terminal(RuntimeOpenError::Database))?;
+                let taken = row.try_get::<_, bool>(0).map_err(SetupError::initialize)?;
+                let pid = row.try_get::<_, i32>(1).map_err(SetupError::initialize)?;
+                Ok((taken, pid))
             },
         )
         .map_err(|_| LockError::Database)?;
@@ -206,16 +478,36 @@ impl WorkspaceLock {
             client.abort();
             return Err(LockError::Held);
         }
+        let fence = WriteFence::with_identity(Some(LockIdentity { pid, key }));
+        let discovery_guard: Arc<Mutex<()>> = Arc::default();
         let (stop, wait) = mpsc::channel();
         let (done, closed) = oneshot::channel();
         let (sender, gone) = watch::channel(false);
         let sql = lock_probe_sql(key);
         let probe = probe.unwrap_or_else(|| Arc::new(move |_| sql.clone()));
+        let fence_th = fence.clone();
+        let guard_th = Arc::clone(&discovery_guard);
         thread::Builder::new()
             .name("board-postgres-lock".into())
-            .spawn(move || run_session(client, &wait, (key, probe), tick, &sender, done))
+            .spawn(move || {
+                let _ = done.send(watch_session(
+                    client,
+                    &wait,
+                    (key, &probe),
+                    tick,
+                    &sender,
+                    &fence_th,
+                    &guard_th,
+                ));
+            })
             .map_err(|_| LockError::Database)?;
-        Ok(Self { stop, closed, gone })
+        Ok(Self {
+            stop,
+            closed,
+            gone,
+            fence,
+            discovery_guard,
+        })
     }
 
     /// A watch of the lock. Its value turns true when the check finds
@@ -250,20 +542,6 @@ impl Drop for WorkspaceLock {
     }
 }
 
-/// Runs the session, then signals `done`. `done` stays in this frame
-/// and `client` moves into [`watch_session`]: the session closes first
-/// on a return and on an unwind, and `done` drops or sends after it.
-fn run_session(
-    client: PgClient,
-    wait: &mpsc::Receiver<()>,
-    (key, probe): (i64, Probe),
-    tick: Duration,
-    gone: &watch::Sender<bool>,
-    done: oneshot::Sender<bool>,
-) {
-    let _ = done.send(watch_session(client, wait, (key, &probe), tick, gone));
-}
-
 /// The count of failed checks in a row after one check, or `None` when
 /// the check ends the lock. `rows` is the count that the check read
 /// (`None` for a statement error, including the server's timeout),
@@ -283,16 +561,18 @@ fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Option<u32> {
 
 /// Checks the lock row at each tick, up to a stop message (or a dropped
 /// lock) or the end of the lock. A stop frees the lock and closes the
-/// session. The end of the lock sets `gone` and closes the socket.
-/// Each call has the deadline [`CALL`] on the client. Returns true
-/// when the lock ended, or when the unlock fails or says that the
-/// session did not have the lock.
+/// session. Lock end trips `fence` under `guard`, sets `gone`, and
+/// closes the socket; each call has deadline [`CALL`] on the client.
+/// Returns true when the lock ended, or when the unlock fails or says
+/// that the session did not have the lock.
 fn watch_session(
     mut client: PgClient,
     wait: &mpsc::Receiver<()>,
     (key, probe): (i64, &Probe),
     tick: Duration,
     gone: &watch::Sender<bool>,
+    fence: &WriteFence,
+    guard: &Mutex<()>,
 ) -> bool {
     let mut failures = 0;
     let mut checks = 0;
@@ -310,6 +590,9 @@ fn watch_session(
             .and_then(|text| text.parse::<i64>().ok());
         client.ready();
         let Some(count) = verdict(rows, client.is_closed(), failures) else {
+            let g = guard.lock().unwrap_or_else(PoisonError::into_inner);
+            fence.trip();
+            drop(g);
             gone.send_replace(true);
             client.abort();
             return true;
@@ -326,7 +609,90 @@ fn watch_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{FAILURES, verdict};
+    use super::{FAILURES, WriteFence, verdict};
+    use std::future::Future;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    #[test]
+    fn write_fence_wakes_pending_waiter_and_late_subscriber() {
+        let fence = WriteFence::new();
+        let mut fut = Box::pin(fence.wait());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        fence.trip();
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
+        // A subscriber arriving after trip resolves on the first poll.
+        let mut late = Box::pin(fence.wait());
+        assert!(matches!(late.as_mut().poll(&mut cx), Poll::Ready(())));
+        // Tripping with zero receivers retains true in the watch channel.
+        let zero_rx = WriteFence::new();
+        zero_rx.trip();
+        assert!(
+            *zero_rx.0.notify.borrow(),
+            "zero-receiver trip must retain true in watch channel"
+        );
+    }
+
+    #[test]
+    fn write_fence_attach_arm_before_after_and_concurrent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Attach before trip fires when tripped.
+        let f1 = WriteFence::new();
+        let (tx1, rx1) = mpsc::channel();
+        f1.attach_arm(tx1);
+        assert!(rx1.try_recv().is_err());
+        f1.trip();
+        assert!(rx1.recv_timeout(Duration::from_secs(1)).is_ok());
+
+        // Attach after trip fires immediately.
+        let f2 = WriteFence::new();
+        f2.trip();
+        let (tx2, rx2) = mpsc::channel();
+        f2.attach_arm(tx2);
+        assert!(rx2.try_recv().is_ok());
+
+        // Concurrent attach and trip always fires the arm.
+        for _ in 0..64 {
+            let f = WriteFence::new();
+            let f_trip = f.clone();
+            let b = Arc::new(Barrier::new(2));
+            let b2 = Arc::clone(&b);
+            let (tx, rx) = mpsc::channel();
+            let t = std::thread::spawn(move || {
+                b2.wait();
+                f_trip.trip();
+            });
+            b.wait();
+            f.attach_arm(tx);
+            t.join().map_err(|_| "trip thread panicked")?;
+            assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn trip_sends_one_message_to_the_arm() {
+        let fence = WriteFence::new();
+        let (tx, rx) = mpsc::channel();
+        fence.attach_arm(tx);
+        fence.trip();
+        fence.trip();
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(fence.is_tripped());
+
+        // An arm that comes after the trip gets its one message.
+        let tripped = WriteFence::new();
+        tripped.trip();
+        tripped.trip();
+        let (tx, rx) = mpsc::channel();
+        tripped.attach_arm(tx);
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+    }
 
     #[test]
     fn the_verdict_follows_the_probe_and_the_failure_count() {

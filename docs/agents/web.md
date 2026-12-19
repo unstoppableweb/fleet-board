@@ -159,7 +159,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 336,541 B** (about 328.7 KB) covers all JS and CSS in
+- **Total at most 343,543 B** (about 335.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -2027,16 +2027,35 @@ failure, replacement or disposal. Author CSS works without scripts.
 Never change a live sandbox. The guest has no
 message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
 
-Report scripts do not run. The guest always has an empty sandbox attribute.
+Production reports stay static. The guest has an empty sandbox attribute.
 Only the fixed shell has a script grant for the private channel. Chromium
 sent WebRTC UDP packets from the interactive test guest. Script support
 requires stronger isolation and a probe with zero UDP arrivals.
 Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
 `token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
-ICE traffic. Check the exact list of static CSP failures separately. Count
+ICE traffic. Check the exact CSP failures for each mode separately. Count
 responses, unknown failures and pending requests as possible egress.
-Reject all guest traffic. The local scratch probe serves a separate test
-page to measure interactive UDP.
+Reject all guest traffic. Build once with `cargo build -p boardd`.
+Debug and release daemons always serve the static guest. Only the Playwright
+test reads `BOARD_REPORT_PROBE`. From `e2e`, run
+`BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
+For the static case, omit `BOARD_REPORT_PROBE`. CI runs only the static case.
+Rerun the probe manually after Chromium or Playwright upgrades and after
+changes to the report shell or its CSP. Only the opt-in Playwright
+proxy changes the guest sandbox on the test page's first shell request.
+It makes no extra network call. Only the enforced response adds
+`Connection-Allowlist: ()`. Require a local offer in both runs. The control
+proves the observer works: require one ICE server, a STUN binding request,
+a host candidate, completed gathering and the final candidate event.
+With the header, Chromium 158.0.8127.18 stayed in `gathering` with zero
+candidate events for at least 50 seconds. Require an empty ICE server list.
+Allow only host candidates because ICE runs no connectivity checks without
+a remote description. Loopback listeners cannot detect local network mDNS
+traffic. After five seconds, record `gathering` (incomplete,
+no final event) or `complete` (final event required). Reject `new`.
+Require zero guest traffic at the fresh loopback listeners and in the
+browser through frame detachment.
+Production scripts require separate owner review and reliable refusal on unsupported browsers.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.
 Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
@@ -2155,10 +2174,14 @@ number, and its old `board#n` keeps opening it.
   pages until the cursor ends), and the task's key there
   (`get_item` of `<slug>/<key>`). The status picker defaults to the
   category mapping (`moveBoard.ts`: the first task status by position in the
-  task's category; a task in the Duplicate-role status stays a duplicate,
-  so the dialog shows no status picker for it and never sends `status`,
-  which the daemon refuses for it; none is the "no status in this category" refusal until a status is
-  picked) and the project picker to "No project". The preview lists the
+  task's category; a linked Duplicate-role task (`duplicate_of` set) stays
+  a duplicate, so the dialog shows no status picker for it and never sends
+  `status`, which the daemon refuses for it; an orphaned local
+  Duplicate-role task maps by category and shows the status picker; in
+  hosted mode a Duplicate-role task without a visible `duplicate_of` uses
+  `duplicate_unknown` so default submit sends no `status` and picking a
+  status overrides it if unlinked; none is the "no status in this category"
+  refusal before a status is picked) and the project picker to "No project". The preview lists the
   board (the number is assigned on submit), the status, labels kept and
   dropped (by name, case-insensitively, onto labels that apply to tasks;
   of the mapped labels in one target label group only the first by folded

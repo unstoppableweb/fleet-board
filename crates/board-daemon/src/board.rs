@@ -1322,6 +1322,7 @@ impl Board {
                     | StoreError::Invalid(_)
                     | StoreError::Forbidden(_)
                     | StoreError::Unsupported(_)
+                    | StoreError::SchemaMismatch(_)
                     | StoreError::LocalAdminRequired),
                 ) => {
                     // Flags clear before the lock goes, so no frame decides
@@ -6092,6 +6093,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
+        StoreError::SchemaMismatch(_) => "schema_mismatch",
         StoreError::Unsupported(_) => "unsupported",
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
@@ -6300,6 +6302,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         StoreError::SnapshotRequired => {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }
+        StoreError::SchemaMismatch(message) => ApiError::unavailable(message, false),
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
         StoreError::Unsupported(what) => ApiError::store_unsupported(what),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
@@ -7323,6 +7326,15 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn schema_mismatch_maps_to_non_retryable_unavailable() {
+        let err = StoreError::SchemaMismatch("mismatch".into());
+        assert_eq!(store_error_class(&err), "schema_mismatch");
+        let mapped = map_store_error(err);
+        assert_eq!(mapped.code, board_protocol::ErrorCode::Unavailable);
+        assert!(!mapped.retryable);
+    }
+
     /// `query_items`' `today` is the daemon's UTC
     /// date or one day before or after it; anything else is refused, and no
     /// `today` means the UTC date. The bounds hold at both ends of a UTC day.
@@ -7630,6 +7642,26 @@ mod tests {
         assert!(
             !*kept.revoked.borrow(),
             "the refused disable left a flag set"
+        );
+        board.still_valid(&kept).await.unwrap();
+        crate::test_support::refuse_next_credential_change_with(
+            &board,
+            StoreError::SchemaMismatch("schema version changed".into()),
+        );
+        let request2: Request = serde_json::from_value(serde_json::json!({
+            "method": "disable_agent",
+            "params": { "agent": "kept" },
+        }))
+        .unwrap();
+        let error2 = board
+            .dispatch(request2, &ActorRef::LocalAdmin)
+            .await
+            .unwrap_err();
+        assert_eq!(error2.code, board_protocol::ErrorCode::Unavailable);
+        assert!(!error2.retryable);
+        assert!(
+            !*kept.revoked.borrow(),
+            "the schema-refused disable left a flag set"
         );
         board.still_valid(&kept).await.unwrap();
     }

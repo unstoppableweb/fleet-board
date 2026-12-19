@@ -12,7 +12,7 @@ use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode, sync::Arc};
 use board_core::StoreId;
 use board_store_postgres::{
     CURRENT_VERSION, Endpoint, LockError, MigrateError, MigrateOutcome, PgStore, RuntimeOpenError,
-    TlsFailure, TlsMode, WorkspaceLock,
+    TlsFailure, TlsMode, WorkspaceLock, WriteFence,
 };
 
 use crate::report;
@@ -477,8 +477,8 @@ impl PgStart {
         })
     }
 
-    /// Opens the store and checks the schema.
-    pub(crate) async fn open(&self) -> Result<PgStore, Refused> {
+    /// Opens with the fence from the workspace lock.
+    pub(crate) async fn open_with_fence(&self, fence: WriteFence) -> Result<PgStore, Refused> {
         let (endpoint, schema, expected) = (
             Arc::clone(&self.endpoint),
             self.schema.clone(),
@@ -486,7 +486,7 @@ impl PgStart {
         );
         let (result, failure) = tokio::task::spawn_blocking(move || {
             (
-                endpoint.open_store(&schema, expected),
+                endpoint.open_store_with_fence(&schema, expected, fence),
                 endpoint.last_failure(),
             )
         })
@@ -623,9 +623,16 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     // after the migration.
     let done = tokio::task::spawn_blocking(move || {
         let result = match endpoint.lock_workspace(&schema) {
-            Ok(lock) => endpoint
-                .migrate_watched(&schema, &lock)
-                .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string())),
+            Ok(lock) => {
+                report(
+                    "boardd: warning: writers built before the per-write schema check \
+                     (first release 0.1.0; pre-change unreleased 0.1.0 builds are not \
+                     fenced) must stop before migrating",
+                );
+                endpoint
+                    .migrate_watched(&schema, &lock)
+                    .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string()))
+            }
             Err(LockError::Held) => Err(Refused::new(
                 3,
                 "a boardd is serving this workspace; stop it first",

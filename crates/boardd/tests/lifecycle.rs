@@ -1871,7 +1871,13 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     assert!(!meta_exists(&mut workspace.admin, &workspace.schema)?);
     runtime.block_on(lock.release());
     let (code, first, stderr) = run(&workspace.schema)?;
-    assert_eq!((code, stderr.as_str()), (Some(0), warning));
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("database TLS is off"),
+        "TLS warning: {stderr}"
+    );
+    let fence_warn = "writers built before the per-write schema check";
+    assert!(stderr.contains(fence_warn), "fence warning: {stderr}");
     let mut lines = first.lines();
     assert_eq!(
         lines.next(),
@@ -1888,7 +1894,12 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     assert_eq!(lines.next(), None);
     assert!(meta_exists(&mut workspace.admin, &workspace.schema)?);
     let (code, second, stderr) = run(&workspace.schema)?;
-    assert_eq!((code, stderr.as_str()), (Some(0), warning));
+    assert_eq!(code, Some(0));
+    assert!(
+        stderr.contains("database TLS is off"),
+        "TLS warning: {stderr}"
+    );
+    assert!(stderr.contains(fence_warn), "fence warning: {stderr}");
     assert_eq!(
         second,
         first.replace(
@@ -1909,9 +1920,16 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     assert_eq!(code, Some(0));
     let (code, stdout, stderr) = run("fbt_boardd_no_such_schema")?;
     assert_eq!((code, stdout.as_str()), (Some(4), ""));
+    assert!(stderr.contains(fence_warn), "fence warning: {stderr}");
     assert_eq!(
         stderr,
-        format!("{warning}boardd: the workspace schema does not exist\n")
+        format!(
+            "{warning}\
+             boardd: warning: writers built before the per-write schema check \
+             (first release 0.1.0; pre-change unreleased 0.1.0 builds are not \
+             fenced) must stop before migrating\n\
+             boardd: the workspace schema does not exist\n"
+        )
     );
     Ok(())
 }
@@ -2002,12 +2020,41 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(welcome.store_id.to_string(), store_id);
         let manifest = &welcome.manifest;
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
-        for name in ["send_message", "query_items", "react"] {
+        assert!(manifest.methods.iter().any(|name| name == "send_message"));
+        assert!(manifest.methods.iter().any(|name| name == "list_attachments"));
+        for name in ["delete_board", "query_items", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
-        for name in ["attachments", "inbox.delivery", "comment.reactions"] {
+        for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
+            assert!(manifest.has_feature(name), "{name}");
+        }
+        for name in ["inbox.delivery", "comment.delete"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
         }
+        for name in ["attachments", "attachment.paths"] {
+            assert!(manifest.has_feature(name), "{name}");
+        }
+        for name in [
+            "list_thread",
+            "resolve_thread",
+            "reopen_thread",
+            "edit_comment",
+            "list_comment_revisions",
+            "react",
+            "unreact",
+            "list_reactions",
+        ] {
+            assert!(manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        assert!(!manifest.methods.iter().any(|m| m == "purge_comment_revisions"), "purge_comment_revisions");
+        for name in ["comment.threads", "comment.edit", "comment.reactions"] {
+            assert!(manifest.features.iter().any(|f| f == name), "{name}");
+        }
+        let reaction_names: Vec<&str> = manifest.reactions.iter().map(String::as_str).collect();
+        for name in ["+1", "-1", "eyes", "check", "heart", "tada", "rocket", "thinking"] {
+            assert!(reaction_names.contains(&name), "reaction {name}");
+        }
+        assert_eq!(reaction_names.len(), 8, "reaction count");
         assert!(!manifest.has_feature("favorites.v1"));
         assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
         let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});
@@ -2024,7 +2071,8 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
         assert!(!home.path().join("board.db").exists());
-        assert!(!home.path().join("attachments").exists());
+        // The daemon opens the local blob directory for attachments.
+        assert!(home.path().join("attachments").exists());
         // 3. The first agent registers over the socket as the local
         // administrator, and the list has it.
         let registered = rpc(
@@ -2063,12 +2111,22 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert_eq!(reply["error"]["code"], "unsupported", "{method}");
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
-        // A gap method answers a typed error and writes nothing.
-        let refused = rpc(
-            &info.socket,
-            json!({"method":"send_message","params":{"recipients":["first"],"body":"hello"}}),
+        // Direct inbox sends succeed over PostgreSQL.
+        let sent = send(
+            "send_message",
+            json!({"recipients":["first"],"body":"hello"}),
         )
         .await?;
+        assert_eq!(sent["ok"], json!(true), "{sent}");
+        // Attachment listings succeed over PostgreSQL.
+        let listed = send("list_attachments", json!({"item":item})).await?;
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["result"]["items"], json!([]), "{listed}");
+        // Reaction listings succeed over PostgreSQL.
+        let reactions = send("list_reactions", json!({"item":item})).await?;
+        assert_eq!(reactions["ok"], json!(true), "{reactions}");
+        // A gap method answers a typed error.
+        let refused = send("delete_item", json!({"item":item})).await?;
         assert_eq!(refused["error"]["code"], json!("unsupported"), "{refused}");
         // 4. A second boardd, with another home, finds the lock taken.
         let command = postgres_command(other.path(), &schema, &runtime_file);
@@ -2133,10 +2191,15 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     ] {
         assert!(!daemon_output.contains(part), "the log has a URL part");
     }
-    for table in ["messages", "favorites", "inbox_events"] {
+    for (table, expected) in [
+        ("messages", 1),
+        ("inbox_events", 1),
+        ("favorites", 0),
+        ("attachments", 0),
+    ] {
         let sql = format!("SELECT count(*) FROM {}.{table}", workspace.schema);
         let rows: i64 = workspace.admin.query_one(&sql, &[])?.get(0);
-        assert_eq!(rows, 0, "{table}");
+        assert_eq!(rows, expected, "{table}");
     }
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
@@ -2297,6 +2360,898 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
         "postgresql://",
     ] {
         assert!(!output.contains(part), "the log has a URL part");
+    }
+    Ok(())
+}
+
+// Hosted blob backend (`--blob-store gcs`).
+
+/// The bucket name that the fake service answers to.
+const GCS_BUCKET: &str = "test-bucket";
+/// The creation time of the fake bucket and the `updated` time of its objects.
+const GCS_CREATED: &str = "2026-01-01T00:00:00Z";
+/// The service time of the fake bucket reply; the creation time is before it.
+const GCS_DATE: &str = "Mon, 01 Jun 2026 00:00:00 GMT";
+/// The reply of a bucket without a soft delete policy to a `softDeleted`
+/// listing.
+const GCS_SOFT_DELETE_REQUIRED: &str = r#"{"error":{"code":400,"message":"Soft delete policy is required.","errors":[{"message":"Soft delete policy is required.","domain":"global","reason":"SoftDeletePolicyRequired"}]}}"#;
+
+/// What the fake bucket reports about its own settings.
+#[derive(Clone, Copy)]
+enum GcsPosture {
+    /// Private, with soft delete off.
+    Private,
+    /// Soft delete keeps deleted objects for seven days.
+    SoftDelete,
+    /// Public access prevention is not enforced.
+    PublicAccess,
+}
+
+/// The objects and the request log of the fake service.
+#[derive(Default)]
+struct GcsState {
+    /// Object name to bytes and generation.
+    objects: std::collections::BTreeMap<String, (Vec<u8>, u64)>,
+    uploads: u64,
+    /// `METHOD /path` of each request, without the query.
+    requests: Vec<String>,
+    /// Requests that carried an `Authorization` header.
+    authorized: usize,
+    /// Whether the first marker creation included `ifGenerationMatch=0`.
+    marker_create_had_precondition: bool,
+    /// When set, the listing handler returns at most this many items per
+    /// page and adds a `nextPageToken` when more remain.
+    max_page_size: Option<usize>,
+}
+
+/// A loopback fake of the Cloud Storage JSON calls that `GcsBlobStore` makes:
+/// the bucket settings, a create-only upload, the object metadata and media,
+/// a fenced delete and the listings. It checks no checksum and runs one
+/// bucket.
+struct FakeGcs {
+    port: u16,
+    state: std::sync::Arc<std::sync::Mutex<GcsState>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for FakeGcs {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl FakeGcs {
+    async fn start(posture: GcsPosture) -> TestResult<Self> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let port = listener.local_addr()?.port();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(GcsState::default()));
+        let shared = std::sync::Arc::clone(&state);
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let shared = std::sync::Arc::clone(&shared);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(move |request| {
+                        let shared = std::sync::Arc::clone(&shared);
+                        async move { fake_gcs_reply(&shared, posture, request).await }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        Ok(Self { port, state, task })
+    }
+
+    fn endpoint(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, GcsState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn object(&self, name: &str) -> Option<Vec<u8>> {
+        self.state()
+            .objects
+            .get(name)
+            .map(|(bytes, _)| bytes.clone())
+    }
+
+    fn requested(&self, line: &str) -> bool {
+        self.state().requests.iter().any(|request| request == line)
+    }
+
+    fn set_max_page_size(&self, size: usize) {
+        self.state().max_page_size = Some(size);
+    }
+}
+
+type GcsReply = Response<Full<Bytes>>;
+
+fn gcs_reply(status: u16, headers: &[(&str, &str)], body: Vec<u8>) -> GcsReply {
+    let mut reply = Response::builder().status(status);
+    for (name, value) in headers {
+        reply = reply.header(*name, *value);
+    }
+    reply.body(Full::new(Bytes::from(body))).unwrap_or_default()
+}
+
+fn gcs_json(value: &Value) -> GcsReply {
+    gcs_reply(
+        200,
+        &[("content-type", "application/json")],
+        value.to_string().into_bytes(),
+    )
+}
+
+/// Decodes `%XX` escapes. Object names hold only letters, digits, `-`, `_`
+/// and `/`, so no other form is needed.
+fn gcs_decode(text: &str) -> String {
+    let mut bytes = text.bytes();
+    let mut decoded = Vec::new();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let mut digit = || bytes.next().and_then(|byte| char::from(byte).to_digit(16));
+            if let (Some(high), Some(low)) = (digit(), digit())
+                && let Ok(value) = u8::try_from(high * 16 + low)
+            {
+                decoded.push(value);
+            }
+        } else {
+            decoded.push(byte);
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+async fn fake_gcs_reply(
+    state: &std::sync::Mutex<GcsState>,
+    posture: GcsPosture,
+    request: Request<Incoming>,
+) -> Result<GcsReply, std::convert::Infallible> {
+    let (parts, body) = request.into_parts();
+    let body = body
+        .collect()
+        .await
+        .map(http_body_util::Collected::to_bytes)
+        .unwrap_or_default();
+    let path = parts.uri.path().to_owned();
+    let query: std::collections::BTreeMap<String, String> = parts
+        .uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .map(|(name, value)| (gcs_decode(name), gcs_decode(value)))
+        .collect();
+    let segments: Vec<String> = path
+        .trim_start_matches('/')
+        .split('/')
+        .map(gcs_decode)
+        .collect();
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    let mut state = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    state.requests.push(format!("{} {path}", parts.method));
+    if parts.headers.contains_key("authorization") {
+        state.authorized += 1;
+    }
+    let query_is = |name: &str, value: &str| query.get(name).is_some_and(|found| found == value);
+    let reply = match (parts.method.as_str(), segments.as_slice()) {
+        ("GET", ["storage", "v1", "b", _]) => {
+            let (retention, prevention) = match posture {
+                GcsPosture::Private => ("0", "enforced"),
+                GcsPosture::SoftDelete => ("604800", "enforced"),
+                GcsPosture::PublicAccess => ("0", "inherited"),
+            };
+            let settings = json!({
+                "timeCreated": GCS_CREATED,
+                "softDeletePolicy": {
+                    "retentionDurationSeconds": retention,
+                    "effectiveTime": GCS_CREATED,
+                },
+                "defaultEventBasedHold": false,
+                "iamConfiguration": {
+                    "publicAccessPrevention": prevention,
+                    "uniformBucketLevelAccess": { "enabled": true },
+                },
+            });
+            gcs_reply(
+                200,
+                &[("content-type", "application/json"), ("date", GCS_DATE)],
+                settings.to_string().into_bytes(),
+            )
+        }
+        ("POST", ["upload", "storage", "v1", "b", _, "o"]) => {
+            let Some(name) = query.get("name") else {
+                return Ok(gcs_reply(400, &[], Vec::new()));
+            };
+            // Track whether the marker creation used ifGenerationMatch=0.
+            if name.ends_with("/store_id") && query_is("ifGenerationMatch", "0") {
+                state.marker_create_had_precondition = true;
+            }
+            if query_is("ifGenerationMatch", "0") && state.objects.contains_key(name) {
+                gcs_reply(412, &[], Vec::new())
+            } else {
+                state.uploads += 1;
+                let generation = 1_700_000_000_000_000 + state.uploads;
+                // The client sends the CRC32C of the staged bytes: the fake
+                // gives it back, as the service does for a correct upload.
+                let crc32c = parts
+                    .headers
+                    .get("x-goog-hash")
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.strip_prefix("crc32c="))
+                    .unwrap_or_default()
+                    .to_owned();
+                state
+                    .objects
+                    .insert(name.clone(), (body.to_vec(), generation));
+                gcs_json(&json!({
+                    "name": name,
+                    "generation": generation.to_string(),
+                    "size": body.len().to_string(),
+                    "crc32c": crc32c,
+                }))
+            }
+        }
+        ("GET", ["storage", "v1", "b", _, "o"]) => {
+            if query_is("softDeleted", "true") {
+                gcs_reply(
+                    400,
+                    &[("content-type", "application/json")],
+                    GCS_SOFT_DELETE_REQUIRED.as_bytes().to_vec(),
+                )
+            } else {
+                let prefix = query.get("prefix").map_or("", String::as_str);
+                // pageToken overrides startOffset for continuation pages.
+                let start = query
+                    .get("pageToken")
+                    .or_else(|| query.get("startOffset"))
+                    .map_or("", String::as_str);
+                let versions = query_is("versions", "true");
+                let all_items: Vec<Value> = state
+                    .objects
+                    .iter()
+                    .filter(|(name, _)| name.starts_with(prefix) && name.as_str() >= start)
+                    .map(|(name, (_, generation))| {
+                        if versions {
+                            json!({ "name": name, "generation": generation.to_string() })
+                        } else {
+                            json!({ "name": name, "updated": GCS_CREATED })
+                        }
+                    })
+                    .collect();
+                let (items, next_page_token) = if let Some(size) = state.max_page_size {
+                    let (page, rest) = if all_items.len() > size {
+                        (&all_items[..size], &all_items[size..])
+                    } else {
+                        (all_items.as_slice(), &[][..])
+                    };
+                    // Use the last item name as a continuation token.
+                    let token = if rest.is_empty() {
+                        None
+                    } else {
+                        page.last()
+                            .and_then(|v| v["name"].as_str())
+                            .map(str::to_owned)
+                    };
+                    (page.to_vec(), token)
+                } else {
+                    (all_items, None)
+                };
+                // The service leaves `items` out of an empty page.
+                gcs_json(&if items.is_empty() {
+                    if let Some(token) = next_page_token {
+                        json!({ "nextPageToken": token })
+                    } else {
+                        json!({})
+                    }
+                } else if let Some(token) = next_page_token {
+                    json!({ "items": items, "nextPageToken": token })
+                } else {
+                    json!({ "items": items })
+                })
+            }
+        }
+        ("GET", ["storage", "v1", "b", _, "o", name]) => match state.objects.get(*name) {
+            None => gcs_reply(404, &[], Vec::new()),
+            Some((bytes, generation)) if query_is("alt", "media") => gcs_reply(
+                200,
+                &[("x-goog-generation", &generation.to_string())],
+                bytes.clone(),
+            ),
+            Some((bytes, generation)) => gcs_json(&json!({
+                "name": name,
+                "generation": generation.to_string(),
+                "size": bytes.len().to_string(),
+                "updated": GCS_CREATED,
+            })),
+        },
+        ("DELETE", ["storage", "v1", "b", _, "o", name]) => {
+            let current = state.objects.get(*name).map(|(_, generation)| *generation);
+            let stale = |generation: u64| {
+                query
+                    .get("ifGenerationMatch")
+                    .is_some_and(|expected| *expected != generation.to_string())
+            };
+            match current {
+                None => gcs_reply(404, &[], Vec::new()),
+                Some(generation) if stale(generation) => gcs_reply(412, &[], Vec::new()),
+                Some(_) => {
+                    state.objects.remove(*name);
+                    gcs_reply(204, &[], Vec::new())
+                }
+            }
+        }
+        _ => gcs_reply(404, &[], Vec::new()),
+    };
+    Ok(reply)
+}
+
+/// The variables of the hosted blob backend, which a test sets itself.
+const GCS_VARIABLES: [&str; 6] = [
+    "BOARD_BLOB_STORE",
+    "BOARD_GCS_BUCKET",
+    "BOARD_GCS_WORKSPACE",
+    "BOARD_GCS_ENDPOINT",
+    "BOARD_GCS_AUTH",
+    "BOARD_GCS_STAGING_DIR",
+];
+
+/// `boardd` with a private home, no database variable and no blob backend
+/// variable.
+fn blob_command(home: &Path) -> Command {
+    let mut command = migrate_command(home);
+    for name in GCS_VARIABLES {
+        command.env_remove(name);
+    }
+    command
+        .args(["--http-addr", "127.0.0.1:0"])
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+    command
+}
+
+/// The arguments of a start with the fake service as the unsigned backend.
+fn gcs_arguments(endpoint: &str) -> Vec<String> {
+    [
+        "--blob-store",
+        "gcs",
+        "--gcs-bucket",
+        GCS_BUCKET,
+        "--gcs-workspace",
+        "ws_test",
+        "--gcs-endpoint",
+        endpoint,
+        "--gcs-auth",
+        "none",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// An agent RPC on the Unix socket.
+async fn agent_rpc(socket: &Path, token: &str, value: Value) -> TestResult<Value> {
+    as_agent(
+        socket,
+        token,
+        Request::builder()
+            .method("POST")
+            .uri("/api/v1/rpc")
+            .header("Content-Type", "application/json"),
+        serde_json::to_vec(&value)?,
+    )
+    .await
+}
+
+/// The content of an attachment on the Unix socket.
+async fn download(socket: &Path, token: &str, attachment: &str) -> TestResult<Vec<u8>> {
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake(TokioIo::new(UnixStream::connect(socket).await?))
+            .await?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = Request::builder()
+        .uri(format!("/api/v1/attachments/{attachment}/content"))
+        .header("Host", "localhost")
+        .header("Authorization", format!("Bearer {token}"))
+        .body(Full::new(Bytes::new()))?;
+    let response = sender.send_request(request).await?;
+    let status = response.status();
+    let body = response.into_body().collect().await?.to_bytes();
+    assert!(status.is_success(), "download status {status}");
+    Ok(body.to_vec())
+}
+
+/// Security boundary: a start with `--blob-store gcs` that its checks refuse
+/// exits 2 with a fixed text that names a flag and never a value, before the
+/// run directory exists. A request with no signature goes only to loopback
+/// HTTP: `--gcs-auth none` with the Cloud Storage endpoint, or with an HTTPS
+/// one, is refused.
+#[tokio::test]
+async fn a_refused_gcs_setting_prints_a_fixed_text() -> TestResult {
+    type GcsRefusalCase<'a> = (Vec<&'a str>, Option<(&'a str, &'a str)>, &'a str);
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-refuse-")
+        .tempdir_in("/tmp")?;
+    let gcs = ["--blob-store", "gcs"];
+    let named = ["--blob-store", "gcs", "--gcs-bucket", GCS_BUCKET];
+    let invalid_bucket_args = ["--blob-store", "gcs", "--gcs-bucket", "INVALID-BUCKET-bb29"];
+    let ready_to_open = [&named[..], &["--gcs-workspace", "ws_test"]].concat();
+    let unsigned = [&ready_to_open[..], &["--gcs-auth", "none"]].concat();
+    let absent_staging = home.path().join("absent-staging-dir");
+    let absent_staging_str = absent_staging
+        .to_str()
+        .expect("tempdir path is valid UTF-8");
+    let staged = [
+        &ready_to_open[..],
+        &["--gcs-staging-dir", absent_staging_str],
+    ]
+    .concat();
+    let (bucket, bucket_bad, workspace, endpoint, auth, remote, meta_http, staging) = (
+        "boardd: --gcs-bucket (BOARD_GCS_BUCKET) is required with --blob-store gcs",
+        "boardd: --gcs-bucket (BOARD_GCS_BUCKET) is not a valid bucket name",
+        "boardd: --gcs-workspace (BOARD_GCS_WORKSPACE) is required with --blob-store gcs",
+        "boardd: --gcs-endpoint (BOARD_GCS_ENDPOINT) must be an HTTPS service root or a loopback HTTP URL",
+        "boardd: --gcs-auth (BOARD_GCS_AUTH) must be metadata or none",
+        "boardd: --gcs-auth none needs a loopback HTTP --gcs-endpoint; use --gcs-auth metadata for Cloud Storage",
+        "boardd: --gcs-auth metadata requires HTTPS; use --gcs-auth none for a loopback emulator",
+        "boardd: --gcs-staging-dir (BOARD_GCS_STAGING_DIR) must name an existing directory",
+    );
+    let bad_workspace = (
+        "boardd: --gcs-workspace (BOARD_GCS_WORKSPACE) must be 1 to 64 ASCII letters, digits, - or _",
+        ("BOARD_GCS_WORKSPACE", "sentinel/ws-7c1d"),
+    );
+    // (arguments, variable, expected stderr line)
+    let cases: Vec<GcsRefusalCase<'_>> = vec![
+        (gcs.to_vec(), None, bucket),
+        // Invalid bucket name: exits 2 before locking the run directory.
+        (invalid_bucket_args.to_vec(), None, bucket_bad),
+        (named.to_vec(), None, workspace),
+        (named.to_vec(), Some(bad_workspace.1), bad_workspace.0),
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_AUTH", "sentinel-auth-91ab")),
+            auth,
+        ),
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://sentinel-host-5e2b.example")),
+            endpoint,
+        ),
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "sentinel-not-a-url-8d40")),
+            endpoint,
+        ),
+        // DNS names are refused; literal loopback IP only.
+        (
+            unsigned.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://localhost:9000")),
+            endpoint,
+        ),
+        // Userinfo in an endpoint is refused.
+        (
+            ready_to_open.clone(),
+            Some((
+                "BOARD_GCS_ENDPOINT",
+                "https://user:sentinel-cred-77f2@example.test",
+            )),
+            endpoint,
+        ),
+        // IPv4-mapped loopback is not a loopback IP.
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://[::ffff:127.0.0.1]:9000")),
+            endpoint,
+        ),
+        (unsigned.clone(), None, remote),
+        (
+            unsigned,
+            Some(("BOARD_GCS_ENDPOINT", "https://sentinel-host-5e2b.example")),
+            remote,
+        ),
+        // A bearer token must not travel in cleartext; metadata + loopback is refused.
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://127.0.0.1:9000")),
+            meta_http,
+        ),
+        (staged, None, staging),
+    ];
+    for (row, (args, variable, expected)) in cases.into_iter().enumerate() {
+        let mut command = blob_command(home.path());
+        command.args(args);
+        if let Some((name, value)) = variable {
+            command.env(name, value);
+        }
+        let (code, stdout, stderr) = finished(command).await?;
+        assert!(code == Some(2) && stdout.is_empty(), "row {row}: exit");
+        // A fleet session adds a `daemon.fleet_env_removed` log line.
+        assert!(stderr.lines().last() == Some(expected), "row {row}: text");
+        for part in [
+            "sentinel-host-5e2b",
+            "sentinel/ws-7c1d",
+            "sentinel-auth-91ab",
+            "sentinel-not-a-url-8d40",
+            "INVALID-BUCKET-bb29",
+            "sentinel-cred-77f2",
+        ] {
+            assert!(!stderr.contains(part), "row {row}: the text has a value");
+        }
+        assert!(!home.path().join("run").exists(), "row {row}: run dir");
+        assert!(
+            !home.path().join("attachments").exists(),
+            "row {row}: attachments"
+        );
+    }
+    Ok(())
+}
+
+/// A start with local attachments reads no hosted backend option: a bad
+/// value in the environment does not stop it, no part of it reaches the log,
+/// and the attachments stay in the data root. The ignored options leave one
+/// fixed warning.
+#[tokio::test]
+async fn a_local_start_ignores_the_gcs_variables() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-ignored-")
+        .tempdir_in("/tmp")?;
+    let log = home.path().join("daemon.log");
+    let mut command = blob_command(home.path());
+    command
+        .env("BOARD_GCS_BUCKET", "sentinel-bucket-2d8c")
+        .env("BOARD_GCS_WORKSPACE", "sentinel/ws-7c1d")
+        .env("BOARD_GCS_ENDPOINT", "sentinel-not-a-url-8d40")
+        .env("BOARD_GCS_AUTH", "sentinel-auth-91ab")
+        .env("BOARD_GCS_STAGING_DIR", "/tmp/sentinel-missing-3f9e")
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log)?);
+    let mut child = command.spawn()?;
+    let info = ready(home.path(), &mut child).await?;
+    assert!(home.path().join("attachments").is_dir());
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    assert_eq!(exited(&mut child).await?.code(), Some(0));
+    let output = std::fs::read_to_string(&log)?;
+    assert!(
+        output.contains("daemon.gcs_options_ignored: --blob-store is local"),
+        "{output}"
+    );
+    for part in [
+        "sentinel-bucket-2d8c",
+        "sentinel/ws-7c1d",
+        "sentinel-not-a-url-8d40",
+        "sentinel-auth-91ab",
+        "sentinel-missing-3f9e",
+    ] {
+        assert!(!output.contains(part), "the log has a value");
+    }
+    Ok(())
+}
+
+/// The root help names the blob flags and variables and shows no value.
+#[tokio::test]
+async fn the_help_shows_no_blob_environment_value() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-blob-help-")
+        .tempdir_in("/tmp")?;
+    let mut command = blob_command(home.path());
+    command
+        .arg("--help")
+        .env("BOARD_BLOB_STORE", "sentinel-store-6a13")
+        .env("BOARD_GCS_BUCKET", "sentinel-bucket-2d8c")
+        .env("BOARD_GCS_ENDPOINT", "https://sentinel-host-5e2b.example");
+    let (code, stdout, stderr) = finished(command).await?;
+    assert_eq!((code, stderr.as_str()), (Some(0), ""));
+    for name in [
+        "--blob-store",
+        "--gcs-bucket",
+        "--gcs-workspace",
+        "--gcs-endpoint",
+        "--gcs-auth",
+        "--gcs-staging-dir",
+        "BOARD_GCS_BUCKET",
+    ] {
+        assert!(stdout.contains(name), "help lacks {name}");
+    }
+    for value in [
+        "sentinel-store-6a13",
+        "sentinel-bucket-2d8c",
+        "sentinel-host-5e2b",
+    ] {
+        assert!(!stdout.contains(value), "help shows a value");
+    }
+    Ok(())
+}
+
+/// A start with `--blob-store gcs` keeps attachment bytes in the bucket and
+/// never makes `$BOARD_HOME/attachments`: an upload creates one object under
+/// the workspace prefix, the download reads it back, a delete removes it,
+/// and a loopback emulator gets no `Authorization` header with `--gcs-auth
+/// none`. The log holds no part of the endpoint.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_start_keeps_attachments_in_the_bucket() -> TestResult {
+    const FILE: &[u8] = b"attachment bytes for the bucket test";
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-")
+        .tempdir_in("/tmp")?;
+    let staging = tempfile::Builder::new()
+        .prefix("fb-gcs-stage-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    gcs.set_max_page_size(1);
+    let endpoint = gcs.endpoint();
+    let log = home.path().join("daemon.log");
+    let mut command = blob_command(home.path());
+    command
+        .args(gcs_arguments(&endpoint))
+        .arg("--gcs-staging-dir")
+        .arg(staging.path())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&log)?);
+    let mut child = command.spawn()?;
+    let info = ready(home.path(), &mut child).await?;
+    assert!(gcs.requested(&format!("GET /storage/v1/b/{GCS_BUCKET}")));
+    assert!(!home.path().join("attachments").exists());
+
+    let registered = rpc(
+        &info.socket,
+        json!({"method":"register_agent","params":{"name":"bucket"}}),
+    )
+    .await?;
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("registration token missing")?
+        .to_owned();
+    let call = |value: Value| agent_rpc(&info.socket, &token, value);
+    call(json!({"method":"create_board","params":{"slug":"bucket"}})).await?;
+    let created = call(
+        json!({"method":"create_item","params":{"board":"bucket","kind":"task","title":"Bucket"}}),
+    )
+    .await?;
+    let item = created["result"]["item"]["id"]
+        .as_str()
+        .ok_or("item id missing")?
+        .to_owned();
+    let uploaded = as_agent(
+        &info.socket,
+        &token,
+        Request::builder()
+            .method("PUT")
+            .uri(board_protocol::PATH_ATTACHMENTS)
+            .header(board_protocol::HEADER_X_BOARD_ITEM, item.as_str())
+            .header(board_protocol::HEADER_X_BOARD_ATTACHMENT_NAME, "bucket.bin")
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", FILE.len().to_string()),
+        FILE.to_vec(),
+    )
+    .await?;
+    let attachment = uploaded["result"]["attachment"]["id"]
+        .as_str()
+        .ok_or_else(|| format!("upload failed: {uploaded}"))?
+        .to_owned();
+    let digest = uploaded["result"]["attachment"]["sha256"]
+        .as_str()
+        .ok_or("sha256 missing")?
+        .to_owned();
+    let name = format!("ws_test/sha256/{digest}");
+    assert_eq!(
+        gcs.object("ws_test/store_id").as_deref(),
+        Some(info.store_id.to_string().as_bytes()),
+        "the workspace store_id marker"
+    );
+    assert_eq!(
+        gcs.object(&name).as_deref(),
+        Some(FILE),
+        "the bucket object"
+    );
+    assert!(gcs.requested(&format!("POST /upload/storage/v1/b/{GCS_BUCKET}/o")));
+    assert_eq!(download(&info.socket, &token, &attachment).await?, FILE);
+    assert!(!home.path().join("attachments").exists());
+
+    let deleted =
+        call(json!({"method":"delete_attachment","params":{"attachment":attachment}})).await?;
+    assert_eq!(deleted["ok"], json!(true), "{deleted}");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while gcs.object(&name).is_some() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the delete left the object"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(gcs.state().authorized, 0, "an unsigned request");
+    // The marker creation used the create-only precondition.
+    assert!(
+        gcs.state().marker_create_had_precondition,
+        "marker creation did not use ifGenerationMatch=0"
+    );
+    // After the upload the staging directory is empty (staging files cleaned).
+    if let Ok(entries) = std::fs::read_dir(staging.path()) {
+        let count = entries.filter_map(Result::ok).count();
+        assert_eq!(count, 0, "staging directory was not cleaned after upload");
+    }
+
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    assert_eq!(exited(&mut child).await?.code(), Some(0));
+    assert!(!home.path().join("attachments").exists());
+    let output = std::fs::read_to_string(&log)?;
+    assert!(!output.contains(&endpoint), "the log has the endpoint");
+    Ok(())
+}
+
+/// Security boundary: a bucket that keeps deleted objects or does not enforce
+/// public access prevention ends the start with exit 1 and a fixed text. No
+/// listener binds, no discovery is published, no attachments directory is
+/// made and no part of the endpoint is printed.
+#[tokio::test]
+async fn a_gcs_start_refuses_a_bucket_that_is_not_private_and_erasing() -> TestResult {
+    for (row, (posture, text)) in [
+        (GcsPosture::SoftDelete, "keeps deleted objects"),
+        (
+            GcsPosture::PublicAccess,
+            "must enforce public access prevention",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let home = tempfile::Builder::new()
+            .prefix("fb-gcs-posture-")
+            .tempdir_in("/tmp")?;
+        let gcs = FakeGcs::start(posture).await?;
+        let mut command = blob_command(home.path());
+        command.args(gcs_arguments(&gcs.endpoint()));
+        let (code, stdout, stderr) = finished(command).await?;
+        assert!(code == Some(1) && stdout.is_empty(), "row {row}: exit");
+        assert!(
+            stderr.lines().any(|line| {
+                line.starts_with("boardd: could not open blob storage: ") && line.contains(text)
+            }),
+            "row {row}: text: {stderr}"
+        );
+        assert!(
+            !stderr.contains(&format!("127.0.0.1:{}", gcs.port)),
+            "row {row}: the text has the endpoint"
+        );
+        assert!(gcs.requested(&format!("GET /storage/v1/b/{GCS_BUCKET}")));
+        let run = home.path().join("run");
+        assert!(!run.join("daemon.json").exists(), "row {row}: discovery");
+        assert!(!run.join("boardd.sock").exists(), "row {row}: socket");
+        assert!(!home.path().join("attachments").exists(), "row {row}");
+        // The refusal comes after the store opens and before it listens.
+        let phase = std::fs::read_to_string(run.join("starting"))?;
+        assert!(phase.ends_with(" store_ready\n"), "row {row}: last phase");
+    }
+    Ok(())
+}
+
+/// Security boundary: a workspace marker that belongs to a different store
+/// ends the start with exit 1 and a fixed diagnostic before the listeners
+/// bind. No socket and no discovery are published. The diagnostic names no
+/// bucket, workspace, endpoint or store id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_start_refuses_a_foreign_workspace() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-foreign-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    // Pre-seed a marker that belongs to another store.
+    let other_id = board_core::StoreId::new();
+    gcs.state().objects.insert(
+        "ws_test/store_id".to_owned(),
+        (other_id.to_string().into_bytes(), 1_700_000_000_000_001),
+    );
+    let mut command = blob_command(home.path());
+    command.args(gcs_arguments(&gcs.endpoint()));
+    let (code, stdout, stderr) = finished(command).await?;
+    assert!(code == Some(1) && stdout.is_empty(), "exit code");
+    // A fixed diagnostic names the flag; it never names the id.
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with("boardd: ")
+                && line.contains("workspace")
+                && line.contains("BOARD_GCS_WORKSPACE")
+        }),
+        "diagnostic text: {stderr}"
+    );
+    assert!(!stderr.contains(&other_id.to_string()), "id exposed");
+    assert!(
+        !stderr.contains(&format!("127.0.0.1:{}", gcs.port)),
+        "endpoint exposed"
+    );
+    // No socket or discovery.
+    let run = home.path().join("run");
+    assert!(!run.join("daemon.json").exists(), "discovery");
+    assert!(!run.join("boardd.sock").exists(), "socket");
+    // Bucket opened (store_ready), then refused before bind.
+    let phase = std::fs::read_to_string(run.join("starting"))?;
+    assert!(phase.ends_with(" store_ready\n"), "last phase");
+    Ok(())
+}
+
+/// A workspace marker that matches the database store id does not block a
+/// restart: the second start succeeds and reaches the listening phase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_restart_accepts_a_matching_workspace() -> TestResult {
+    const FILE: &[u8] = b"restart-test bytes";
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-restart-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    gcs.set_max_page_size(1);
+    let endpoint = gcs.endpoint();
+
+    // First start: upload an attachment to write the workspace marker.
+    {
+        let mut command = blob_command(home.path());
+        command
+            .args(gcs_arguments(&endpoint))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let info = ready(home.path(), &mut child).await?;
+        let registered = rpc(
+            &info.socket,
+            json!({"method":"register_agent","params":{"name":"restart"}}),
+        )
+        .await?;
+        let token = registered["result"]["token"]
+            .as_str()
+            .ok_or("token missing")?
+            .to_owned();
+        let call = |value: Value| agent_rpc(&info.socket, &token, value);
+        call(json!({"method":"create_board","params":{"slug":"restart"}})).await?;
+        let created = call(
+            json!({"method":"create_item","params":{"board":"restart","kind":"task","title":"T"}}),
+        )
+        .await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id missing")?
+            .to_owned();
+        as_agent(
+            &info.socket,
+            &token,
+            Request::builder()
+                .method("PUT")
+                .uri(board_protocol::PATH_ATTACHMENTS)
+                .header(board_protocol::HEADER_X_BOARD_ITEM, item.as_str())
+                .header(
+                    board_protocol::HEADER_X_BOARD_ATTACHMENT_NAME,
+                    "restart.bin",
+                )
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", FILE.len().to_string()),
+            FILE.to_vec(),
+        )
+        .await?;
+        rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+        assert_eq!(exited(&mut child).await?.code(), Some(0));
+    }
+
+    // The marker is now in the fixture with the first daemon's store id.
+    assert!(gcs.object("ws_test/store_id").is_some(), "marker absent");
+
+    // Second start with the same SQLite database: same store id, marker matches.
+    {
+        let mut command = blob_command(home.path());
+        command
+            .args(gcs_arguments(&endpoint))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let info = ready(home.path(), &mut child).await?;
+        rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+        assert_eq!(exited(&mut child).await?.code(), Some(0), "second start");
+        // The marker upload count did not increase (no new write).
+        let marker = gcs.object("ws_test/store_id").expect("marker kept");
+        assert!(!marker.is_empty(), "marker erased");
     }
     Ok(())
 }

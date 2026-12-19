@@ -2,7 +2,7 @@
 // here, not in the panels they gate, so importing one does not pull a lazily
 // loaded panel's module into the entry chunk (docs/agents/web.md, "Bundle
 // budget").
-import { ATTACHMENTS_FEATURE, SUBSCRIPTION_LEVELS_FEATURE, type Manifest } from "./api/types";
+import { ATTACHMENTS_FEATURE, SUBSCRIPTION_LEVELS_FEATURE, TITLE_SEARCH_FEATURE, type Manifest } from "./api/types";
 import { isApiError } from "./api/client";
 
 /** The manifest feature behind task dependencies and the blocked badge. */
@@ -36,4 +36,19 @@ export function hasActivity(manifest: Manifest | null): boolean {
 /** Whether the daemon offers attachments. */
 export function hasAttachments(manifest: Manifest | null): boolean {
   return manifest?.features.includes(ATTACHMENTS_FEATURE) ?? false;
+}
+
+/** Whether the daemon supports the delete_board method. */
+export function hasDeleteBoard(manifest: Manifest | null): boolean {
+  return manifest?.methods.includes("delete_board") ?? false;
+}
+
+/** Whether the daemon supports the find_items method. */
+export function hasFindItems(manifest: Manifest | null): boolean {
+  return manifest?.methods.includes("find_items") ?? false;
+}
+
+/** Whether the daemon supports item title search (feature item.title_search and method find_items). */
+export function hasTitleSearch(manifest: Manifest | null): boolean {
+  return (manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false) && hasFindItems(manifest);
 }

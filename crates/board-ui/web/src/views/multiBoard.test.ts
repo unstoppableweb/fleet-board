@@ -533,6 +533,30 @@ it("offers a hosted membership retry while admin proof is unknown", () => {
   }
 });
 
+it("gives the item panel title search only with item.title_search and find_items together", () => {
+  const { stream, entries, client } = hostedStream(undefined, 1);
+  try {
+    const entry = entries.get("brd_0")!;
+    const mounted = (methods: string[]) => {
+      const withManifest = { ...client, manifest: { features: ["item.title_search"], methods } } as unknown as ApiClient;
+      MultiBoardItemPanel({
+        client: withManifest, identity: "signed-in", entry, stream, state: createMultiBoardPanelState(withManifest),
+        number: 1, mount: 0, kind: "task", slug: () => "board", boardSlug: () => undefined,
+        agents: () => [], presence: null, notify: vi.fn(), relocate: vi.fn(), close: vi.fn(),
+        deleted: vi.fn(), remount: vi.fn(), onUnauthorized: vi.fn(),
+      });
+      return vi.mocked(ItemPanel).mock.lastCall?.[0];
+    };
+    // The feature alone is not enough: the pickers then take typed references only.
+    const without = mounted(["get_item"]);
+    expect(without?.features).toContain("item.title_search");
+    expect(without?.titleSearch).toBe(false);
+    expect(mounted(["get_item", "find_items"])?.titleSearch).toBe(true);
+  } finally {
+    stream.dispose();
+  }
+});
+
 it("paces scoped probes of a suspended board outside inventory", async () => {
   vi.useFakeTimers();
   const { stream, rpc } = hostedStream(undefined, 1);

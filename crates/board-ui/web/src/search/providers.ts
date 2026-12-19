@@ -6,7 +6,8 @@
 // commands and places. This module is the shell's contract and the card
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
 import type { ApiClient } from "../api/client";
-import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } from "../api/types";
+import type { ItemCard, ItemKind, PageToken } from "../api/types";
+import { hasTitleSearch } from "../features";
 import { setHash } from "../egress";
 import { boardHash, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
@@ -201,7 +202,7 @@ export function titleSearch(
     describe: (card: ItemCard, slug: string) => { detail: string; open: () => void };
   },
 ): PaletteProvider | null {
-  if (!(client.manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false)) return null;
+  if (!hasTitleSearch(client.manifest)) return null;
   // Other boards' slugs, read once per board for the palette's life.
   const read = new Map<string, Promise<string>>();
   const slugOf = (board: string): string | Promise<string> => {
