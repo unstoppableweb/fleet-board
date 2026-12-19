@@ -12,13 +12,17 @@
 //! client closes the socket at the deadline: no call blocks the thread
 //! for longer.
 //!
-//! The lock does not fence the store's writer. A holder whose
-//! session ends stops its writes only when its owner calls
-//! `PgStore::fence`; a COMMIT that the server already has can apply.
+//! When the lock ends, the lock thread trips the write fence and
+//! arms the exit watchdog. A COMMIT that the server already has
+//! can apply.
 
 use std::{
     fmt,
-    sync::{Arc, mpsc},
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -137,6 +141,49 @@ impl fmt::Display for LockError {
 
 impl std::error::Error for LockError {}
 
+/// Trips on lock loss, stopping writes in the paired store.
+/// One fence is shared between a workspace lock and its store.
+#[derive(Clone)]
+#[allow(missing_debug_implementations, reason = "inner wraps a watch Sender")]
+pub struct WriteFence(Arc<WriteFenceInner>);
+
+struct WriteFenceInner {
+    tripped: AtomicBool,
+    notify: tokio::sync::watch::Sender<bool>,
+}
+
+impl WriteFence {
+    pub(crate) fn new() -> Self {
+        let (notify, _) = tokio::sync::watch::channel(false);
+        Self(Arc::new(WriteFenceInner {
+            tripped: AtomicBool::new(false),
+            notify,
+        }))
+    }
+
+    /// Returns true when the fence is tripped.
+    pub fn is_tripped(&self) -> bool {
+        self.0.tripped.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the fence to be tripped.
+    pub async fn wait(&self) {
+        if self.is_tripped() {
+            return;
+        }
+        let mut rx = self.0.notify.subscribe();
+        if self.is_tripped() {
+            return;
+        }
+        let _ = rx.wait_for(|v| *v).await;
+    }
+
+    pub fn trip(&self) {
+        self.0.tripped.store(true, Ordering::SeqCst);
+        let _ = self.0.notify.send(true);
+    }
+}
+
 /// A taken workspace lock. Dropping it ends the session, which frees the
 /// lock, with no wait: an error path can drop it. A clean stop calls
 /// [`WorkspaceLock::release`], which also waits for the end.
@@ -146,6 +193,12 @@ pub struct WorkspaceLock {
     /// when the session ended by the loss of the lock.
     closed: oneshot::Receiver<bool>,
     gone: watch::Receiver<bool>,
+    /// The fence shared with the store opened on this lock.
+    fence: WriteFence,
+    /// Set to true on lock loss to gate discovery publish.
+    discovery_guard: Arc<Mutex<bool>>,
+    /// Sends one message to the exit watchdog on lock loss.
+    arm: Arc<OnceLock<mpsc::Sender<()>>>,
 }
 
 impl fmt::Debug for WorkspaceLock {
@@ -155,6 +208,28 @@ impl fmt::Debug for WorkspaceLock {
 }
 
 impl WorkspaceLock {
+    #[must_use]
+    pub fn fence(&self) -> &WriteFence {
+        &self.fence
+    }
+
+    /// Set to true on lock loss to gate discovery publish.
+    #[must_use]
+    pub fn discovery_guard(&self) -> Arc<Mutex<bool>> {
+        Arc::clone(&self.discovery_guard)
+    }
+
+    /// Arms `arm` to fire on lock loss. If the lock is already gone,
+    /// fires immediately. `SeqCst` ordering ensures no loss is missed.
+    pub fn attach_arm(&self, arm: mpsc::Sender<()>) {
+        let _ = self.arm.set(arm);
+        if self.fence.is_tripped()
+            && let Some(a) = self.arm.get()
+        {
+            let _ = a.send(());
+        }
+    }
+
     /// Takes the lock of `schema` on a new session of `config`, and
     /// checks it every `tick`. Blocks, for at most the connect budget
     /// of the config.
@@ -206,16 +281,40 @@ impl WorkspaceLock {
             client.abort();
             return Err(LockError::Held);
         }
+        let fence = WriteFence::new();
+        let discovery_guard: Arc<Mutex<bool>> = Arc::default();
+        let arm: Arc<OnceLock<mpsc::Sender<()>>> = Arc::default();
         let (stop, wait) = mpsc::channel();
         let (done, closed) = oneshot::channel();
         let (sender, gone) = watch::channel(false);
         let sql = lock_probe_sql(key);
         let probe = probe.unwrap_or_else(|| Arc::new(move |_| sql.clone()));
+        let fence_th = fence.clone();
+        let guard_th = Arc::clone(&discovery_guard);
+        let arm_th = Arc::clone(&arm);
         thread::Builder::new()
             .name("board-postgres-lock".into())
-            .spawn(move || run_session(client, &wait, (key, probe), tick, &sender, done))
+            .spawn(move || {
+                let _ = done.send(watch_session(
+                    client,
+                    &wait,
+                    (key, &probe),
+                    tick,
+                    &sender,
+                    &fence_th,
+                    &guard_th,
+                    &arm_th,
+                ));
+            })
             .map_err(|_| LockError::Database)?;
-        Ok(Self { stop, closed, gone })
+        Ok(Self {
+            stop,
+            closed,
+            gone,
+            fence,
+            discovery_guard,
+            arm,
+        })
     }
 
     /// A watch of the lock. Its value turns true when the check finds
@@ -250,20 +349,6 @@ impl Drop for WorkspaceLock {
     }
 }
 
-/// Runs the session, then signals `done`. `done` stays in this frame
-/// and `client` moves into [`watch_session`]: the session closes first
-/// on a return and on an unwind, and `done` drops or sends after it.
-fn run_session(
-    client: PgClient,
-    wait: &mpsc::Receiver<()>,
-    (key, probe): (i64, Probe),
-    tick: Duration,
-    gone: &watch::Sender<bool>,
-    done: oneshot::Sender<bool>,
-) {
-    let _ = done.send(watch_session(client, wait, (key, &probe), tick, gone));
-}
-
 /// The count of failed checks in a row after one check, or `None` when
 /// the check ends the lock. `rows` is the count that the check read
 /// (`None` for a statement error, including the server's timeout),
@@ -283,16 +368,21 @@ fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Option<u32> {
 
 /// Checks the lock row at each tick, up to a stop message (or a dropped
 /// lock) or the end of the lock. A stop frees the lock and closes the
-/// session. The end of the lock sets `gone` and closes the socket.
-/// Each call has the deadline [`CALL`] on the client. Returns true
-/// when the lock ended, or when the unlock fails or says that the
-/// session did not have the lock.
+/// session. Lock end sets `guard`, trips `fence`, arms `arm`,
+/// sets `gone`, closes the socket; each call has deadline [`CALL`]
+/// on the client. Returns true when the lock ended, or when the unlock
+/// fails or says that the session did not have the lock.
+#[allow(clippy::too_many_arguments, reason = "8 signal args")]
+#[allow(clippy::redundant_closure_for_method_calls, reason = "fmt expand")]
 fn watch_session(
     mut client: PgClient,
     wait: &mpsc::Receiver<()>,
     (key, probe): (i64, &Probe),
     tick: Duration,
     gone: &watch::Sender<bool>,
+    fence: &WriteFence,
+    guard: &Mutex<bool>,
+    arm: &OnceLock<mpsc::Sender<()>>,
 ) -> bool {
     let mut failures = 0;
     let mut checks = 0;
@@ -310,6 +400,10 @@ fn watch_session(
             .and_then(|text| text.parse::<i64>().ok());
         client.ready();
         let Some(count) = verdict(rows, client.is_closed(), failures) else {
+            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
+            *g = true;
+            fence.trip();
+            let _ = arm.get().map(|a| a.send(()));
             gone.send_replace(true);
             client.abort();
             return true;

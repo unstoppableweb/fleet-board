@@ -649,6 +649,23 @@ impl Endpoint {
     ) -> Result<PgStore, RuntimeOpenError> {
         PgStore::open(&self.url.config, self.connector.clone(), schema, expected)
     }
+
+    /// [`Self::open_store`] with a fence from the workspace lock.
+    /// Blocks: call off worker threads.
+    pub fn open_store_with_fence(
+        &self,
+        schema: &str,
+        expected: Option<StoreId>,
+        fence: crate::lock::WriteFence,
+    ) -> Result<PgStore, RuntimeOpenError> {
+        PgStore::open_with_fence(
+            &self.url.config,
+            self.connector.clone(),
+            schema,
+            expected,
+            fence,
+        )
+    }
 }
 
 impl<S> MakeTlsConnect<S> for Connector

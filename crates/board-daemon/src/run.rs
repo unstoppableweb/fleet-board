@@ -69,14 +69,19 @@ impl RunDir {
         self.home.join("run/boardd.sock")
     }
 
-    /// Publishes readiness atomically, after the store and listeners are ready.
-    pub fn publish(&self, info: &DaemonInfo) -> Result<(), RunError> {
+    /// Writes discovery to a temp file and syncs it, ready to rename.
+    pub fn stage_publish(&self, info: &DaemonInfo) -> Result<PathBuf, RunError> {
         let path = self.home.join("run/daemon.json.tmp");
         let mut file = private_file(&path, true)?;
         serde_json::to_writer(&mut file, info)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        fs::rename(path, self.home.join("run/daemon.json"))?;
+        Ok(path)
+    }
+
+    /// Renames the staged file to `daemon.json`.
+    pub fn commit_publish(&self, staged: PathBuf) -> Result<(), RunError> {
+        fs::rename(staged, self.home.join("run/daemon.json"))?;
         Ok(())
     }
 }

@@ -1803,7 +1803,7 @@ pub fn a_fence_stops_queued_writes_and_a_plain_close_drains(new: NewFixture<'_>)
     let releaser = Arc::clone(&store);
     let release = thread::spawn(move || {
         thread::sleep(Duration::from_millis(150));
-        releaser.fence();
+        releaser.test_fence().trip();
         drop(lock);
     });
     let queued = runtime
@@ -1857,7 +1857,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         tokio::time::timeout(Duration::from_millis(300), store.touch_agent(id, seen)).await
     });
     assert!(waiting.is_err(), "the touch must wait on meta");
-    store.fence();
+    store.test_fence().trip();
     drop(lock);
     // The next job runs after the touch ended.
     let _ = runtime.block_on(agent(&store, "after"));
@@ -1868,7 +1868,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         "the touch committed after the fence"
     );
     let closing = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
-    let handle = closing.fence_handle();
+    let handle = closing.test_fence();
     let lock = stall_read(&workspace, &closing, &runtime, true)?;
     let queued = runtime.block_on(async {
         tokio::time::timeout(Duration::from_millis(100), agent(&closing, "queued")).await
@@ -1878,7 +1878,7 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
     let early = runtime
         .block_on(async { tokio::time::timeout(Duration::from_millis(300), &mut done).await });
     assert!(early.is_err(), "close ended before the stall");
-    handle.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle.trip();
     drop(lock);
     runtime.block_on(done)?;
     assert_eq!(
@@ -1886,6 +1886,34 @@ pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> 
         1,
         "close ran a write after the fence"
     );
+    Ok(())
+}
+
+/// A fenced write pending on a full channel resolves FENCED promptly.
+pub fn fenced_write_on_full_channel(new: NewFixture<'_>) -> TestResult {
+    let (workspace, _) = workspace(new)?;
+    let store = PgStore::open_1(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    let s = Arc::new(store);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &s, &rt, true)?;
+    let (a, b) = (Arc::clone(&s), Arc::clone(&s));
+    let j1 = rt.spawn(async move { agent(&*a, "j1").await.map_err(|e| e.to_string()) });
+    let d = Instant::now() + Duration::from_secs(2);
+    while s.writer_capacity() > 0 {
+        assert!(Instant::now() < d);
+        thread::sleep(Duration::from_millis(1));
+    }
+    let j2 = rt.spawn(async move { agent(&*b, "j2").await.map_err(|e| e.to_string()) });
+    thread::sleep(Duration::from_millis(50));
+    assert!(!j2.is_finished(), "j2 must block on a full channel");
+    s.test_fence().trip();
+    let r2 = rt.block_on(async { tokio::time::timeout(Duration::from_secs(1), j2).await })??;
+    assert!(r2.err().is_some_and(|e| e.contains(FENCED)));
+    drop(lock);
+    let j1_err = rt.block_on(j1)?.err().ok_or("j1 succeeded unexpectedly")?;
+    assert!(j1_err.contains(FENCED));
     Ok(())
 }
 

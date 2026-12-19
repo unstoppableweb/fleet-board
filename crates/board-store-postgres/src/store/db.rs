@@ -3,8 +3,10 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicI64, Ordering},
 };
+
+use crate::lock::WriteFence;
 
 use board_core::{
     ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, ItemId,
@@ -388,7 +390,7 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    fence: &AtomicBool,
+    fence: &WriteFence,
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
@@ -510,7 +512,7 @@ pub(super) fn write_once<T: Serialize>(
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
 /// drop of `tx` rolls the transaction back.
-pub(super) fn commit(tx: super::client::Tx<'_>, fence: &AtomicBool) -> Result<()> {
+pub(super) fn commit(tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
     unfenced(fence)?;
     tx.commit().map_err(error)
 }
@@ -518,8 +520,8 @@ pub(super) fn commit(tx: super::client::Tx<'_>, fence: &AtomicBool) -> Result<()
 /// The one check of the fence. A fenced store gives the fixed text and
 /// writes nothing. It runs when a write is submitted, when a job starts
 /// and before each retry (`retried`), and before each COMMIT.
-pub(super) fn unfenced(fence: &AtomicBool) -> Result<()> {
-    if fence.load(Ordering::SeqCst) {
+pub(super) fn unfenced(fence: &WriteFence) -> Result<()> {
+    if fence.is_tripped() {
         return Err(StoreError::Unavailable(super::FENCED.into()));
     }
     Ok(())
@@ -803,21 +805,22 @@ mod tests {
     /// ends a job with the fixed text and runs no further attempt.
     #[test]
     fn a_fence_stops_a_job_at_its_start_and_before_a_retry() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::lock::WriteFence;
 
         use board_store::StoreError;
 
         let fenced = |result: super::Result<()>| matches!(result, Err(StoreError::Unavailable(text)) if text == super::super::FENCED);
-        let (fence, mut runs) = (AtomicBool::new(true), 0);
+        let (fence, mut runs) = (WriteFence::new(), 0);
+        fence.trip();
         let result = super::super::retried(&fence, || {
             runs += 1;
             Ok(())
         });
         assert!(fenced(result) && runs == 0);
-        let (fence, mut runs) = (AtomicBool::new(false), 0);
+        let (fence, mut runs) = (WriteFence::new(), 0);
         let result = super::super::retried(&fence, || {
             runs += 1;
-            fence.store(true, Ordering::SeqCst);
+            fence.trip();
             Err(StoreError::Unavailable(super::super::RETRY.into()))
         });
         assert!(fenced(result) && runs == 1);
