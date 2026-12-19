@@ -329,7 +329,7 @@ export function BoardView(props: {
           props.client.onStreamConnected?.();
         },
         event: (envelope) => {
-          props.client.onBoardsChanged?.(envelope.kind);
+          props.client.onBoardsChanged?.(envelope);
           controller.applyEvent(envelope);
           props.waiting?.applyBoardEvent(envelope);
           for (const tap of taps) {
@@ -844,6 +844,7 @@ export function BoardView(props: {
         }
         inbox={props.inbox}
         connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
+        unavailable={unavailable()}
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>

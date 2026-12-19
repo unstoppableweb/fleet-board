@@ -24,6 +24,7 @@ export function Topbar(props: {
   actions?: JSX.Element;
   inbox: InboxUi | null;
   connection?: ConnectionState;
+  unavailable?: boolean;
   drawer?: [Accessor<Drawer>, Setter<Drawer>];
   itemExit?: () => string | undefined;
 }): JSX.Element {
@@ -46,6 +47,7 @@ export function Topbar(props: {
   const nav = useContext(Navigation);
   const account = {
     get connection() { return props.connection; },
+    get unavailable() { return props.unavailable; },
     get activity() { return enabled() ? mine() : undefined; },
     toggle,
   };

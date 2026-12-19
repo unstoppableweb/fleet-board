@@ -32,6 +32,8 @@ export default function LeftNav(props: {
     ? new Set(saved.expandedIds.slice(0, 10000).filter((id): id is string => typeof id === "string")) : undefined);
   const route = createMemo(() => props.view?.includes(" ") ? parseRouteKey(props.view) : null);
   const client = props.client;
+  const hosted = !allowsBoardSelfJoin(client.manifest?.features);
+  const [searchScope, resetSearch] = createSignal(1);
   const [boards, { refetch }] = boardResource(props, open);
   const list = () => boards.error ? undefined : boards();
   const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
@@ -40,8 +42,13 @@ export default function LeftNav(props: {
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
   const reload = (): void => { if (open() && !boards.loading) void refetch(); };
   let refresh: ReturnType<typeof setTimeout>;
-  client.onBoardsChanged = (kind) => {
+  client.onBoardsChanged = (event) => {
+    const kind = event?.kind;
     if (kind && kind !== "board_updated" && kind !== "board_deleted" && !kind.startsWith("member_")) return;
+    if (!event || kind === "board_deleted" || (hosted && kind === "member_left" &&
+      (event.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
+      resetSearch((scope) => scope + 1);
+    }
     clearTimeout(refresh);
     const retry = (): void => {
       if (boards.loading) refresh = setTimeout(retry, 250);
@@ -75,8 +82,8 @@ export default function LeftNav(props: {
   const kind = () => props.settings ? "settings" : route()?.kind;
   return (
     <>
-      <Show when={hasPullRequests(client.manifest)}>
-        <FindPr rpc={client.rpc} onUnauthorized={props.onUnauthorized} />
+      <Show when={hasPullRequests(client.manifest) && searchScope()} keyed>
+        {(_scope) => <FindPr rpc={client.rpc} remember={!hosted} onUnauthorized={props.onUnauthorized} />}
       </Show>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}

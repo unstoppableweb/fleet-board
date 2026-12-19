@@ -12,8 +12,8 @@ export interface FindMemory {
 
 const FindPrMenu = lazyPanel(() => import("./FindPrMenu").then((m) => m.FindPrMenu), "Find PR");
 
-export function FindPr(props: { rpc: Rpc; onUnauthorized: () => void }): JSX.Element {
-  const memory: FindMemory = { query: "", state: { phase: "idle" } };
+export function FindPr(props: { rpc: Rpc; remember: boolean; onUnauthorized: () => void }): JSX.Element {
+  const memory: FindMemory | undefined = props.remember ? { query: "", state: { phase: "idle" } } : undefined;
   const menu = navigationMenu();
   return (
     <div ref={menu.ref} onKeyDown={menu.keydown}>

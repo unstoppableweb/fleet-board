@@ -1,5 +1,5 @@
 import { test, expect } from "../backstop";
-import { createBoard, createTask, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, holdBoardStream, openBoard, readState, rpc, uniqueSlug } from "../helpers";
 
 test("resize the rail and navigate boards with the rail and drawer", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -70,4 +70,45 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await drawer.getByRole("link", { name: "Board list" }).click();
   await expect(drawer).toHaveCount(0);
   await expect(page.getByTestId("nav-open")).toBeFocused();
+});
+
+test("losing access to an open task restores navigation without old Find PR results", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-grant");
+  const pr = `owner/${board}#1`;
+  await createTask(state, board, "Restricted task", { pull_requests: [pr] });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  const gap = await holdBoardStream(page);
+  await authorize(page, state);
+  await page.goto(boardUrl(state, board));
+  const find = page.getByTestId("find-pr-toggle");
+  const field = page.getByTestId("find-pr-input");
+  await find.click();
+  await field.fill(pr);
+  await field.press("Enter");
+  await page.getByTestId("find-pr-result").click();
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toHaveAttribute("data-loaded", "true");
+  const nav = page.getByTestId("left-nav");
+  await expect(nav).toBeHidden();
+  await page.route("**/api/v1/rpc", (route) => route.request().postDataJSON()?.method === "get_board_view"
+    ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable", retryable: false } } })
+    : route.fallback());
+  gap.end();
+  await expect(page.getByTestId("board-unavailable")).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="item-panel"][hidden]')).toHaveCount(1);
+  await expect(nav).toBeVisible();
+  await find.click();
+  await expect(field).toHaveValue("");
+  await expect(page.getByTestId("find-pr-result")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("nav-open")).toBeVisible();
+  await page.keyboard.press("[");
+  await expect(nav).toBeVisible();
 });

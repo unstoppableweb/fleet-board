@@ -17,6 +17,7 @@ const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.defa
 
 interface Account {
   connection: ConnectionState | undefined;
+  unavailable?: boolean;
   activity: boolean | undefined;
   toggle(): void;
 }
@@ -50,7 +51,8 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const width = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
-  const loaded = createMemo((before: boolean) => before || drawer() || (props.wanted && wide()), false);
+  const wanted = () => props.wanted || account()?.unavailable;
+  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && !!wanted()), false);
   const view = () => props.route.view;
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
@@ -81,8 +83,8 @@ export function Shell(props: {
   onCleanup(() => desktop.removeEventListener("change", resize));
   onCleanup(registerShortcut({
     id: "nav.focus", key: "[", scope: "global", label: "Focus navigation",
-    when: () => props.wanted && !drawer() && !nav.contains(document.activeElement) &&
-      !document.querySelector('[aria-modal=true], [role=menu], .is-dragging, .item-panel[data-layout=page]'),
+    when: () => !drawer() && !nav.contains(document.activeElement) && !!(wide() ? nav : opener)?.getClientRects().length &&
+      !document.querySelector('[aria-modal=true], [role=menu], .is-dragging'),
     run: enter,
   }));
   createEffect(on(() => props.route, () => {
@@ -120,7 +122,7 @@ export function Shell(props: {
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
     }}>
       <div class="shell" style={{ "--nav-width": `${width[0]()}px` }}>
-        <div class="nav-slot" hidden={!drawer() && (!wide() || !props.wanted)} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={!drawer() && (!wide() || !wanted())} role={drawer() ? "dialog" : undefined}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={(event) => {
             if (event.target === event.currentTarget && drawer()) close();
