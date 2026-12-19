@@ -205,6 +205,22 @@ export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?:
   };
 }
 
+/** Bound the query's wait and leave the shared lookup running. */
+function waitForBoard<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const finish = (value?: T) => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", stop);
+      resolve(value);
+    };
+    const stop = () => finish();
+    const timer = setTimeout(stop, 150);
+    if (signal?.aborted) stop();
+    else signal?.addEventListener("abort", stop, { once: true });
+    void pending.then(finish, stop);
+  });
+}
+
 /**
  * The daemon's title search (`find_items { title }`, manifest feature
  * `item.title_search`) for cards not loaded yet: a case-insensitive substring
@@ -232,7 +248,10 @@ export function titleSearch(
     if (asked === undefined) {
       asked = client.rpc("get_board", { board }, sessionSignal).then(
         (info) => ({ slug: info.board.slug, statuses: info[catalog] }),
-        () => undefined,
+        () => {
+          if (read.get(board) === asked) read.delete(board);
+          return undefined;
+        },
       );
       read.set(board, asked);
     }
@@ -262,13 +281,21 @@ export function titleSearch(
       return Promise.all(items.map(async (card, index) => {
         const boardId = card.board_id;
         const knownSlug = options.preferBoard === undefined || boardId === board ? options.slugOf(boardId) : undefined;
-        const slug = knownSlug ?? (await boardInfo(boardId))?.slug ?? boardId;
-        const { status, fallbackStatus, open } = options.describe(card, slug);
-        const resolved = status ?? (await boardInfo(boardId))?.statuses?.find((entry) => entry.id === card.status_id);
+        const known = knownSlug === undefined ? undefined : options.describe(card, knownSlug);
+        const asked = known?.status === undefined ? boardInfo(boardId) : undefined;
+        const info = asked === undefined ? undefined : await waitForBoard(asked, signal);
+        signal?.throwIfAborted();
+        const slug = knownSlug ?? info?.slug ?? boardId;
+        const { status, fallbackStatus, open } = known ?? options.describe(card, slug);
+        let cached = info?.statuses?.find((entry) => entry.id === card.status_id);
+        if (cached !== undefined && card.status_category !== undefined && cached.category !== card.status_category) {
+          if (read.get(boardId) === asked) read.delete(boardId);
+          cached = undefined;
+        }
         // The daemon matched a substring; the fuzzy matcher finds it for the highlight.
         const found = fuzzy(query, card.title);
         // The daemon's order stands (the preferred board's first): the score is the position.
-        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail: itemDetail(card, slug, resolved, fallbackStatus), score: items.length - index, run: open };
+        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail: itemDetail(card, slug, status ?? cached, fallbackStatus), score: items.length - index, run: open };
       }));
     },
   };
