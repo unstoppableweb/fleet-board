@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
-import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
+import type { Agent, EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
 import { ACTIVITY_PAGE, ActivityFeed, actorLabel, admits } from "./activity";
+import { ACTOR_REFRESH_MS, ActivityActors } from "./activityActors";
 import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
@@ -17,6 +18,7 @@ function withCard(seq: number, kind: string, id: string, number: number, title: 
 interface Call {
   method: MethodName;
   params: Record<string, unknown>;
+  signal?: AbortSignal;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
 }
@@ -24,8 +26,8 @@ interface Call {
 /** An RPC whose calls wait until the test answers them. */
 function fakeRpc(): { rpc: Rpc; calls: Call[] } {
   const calls: Call[] = [];
-  const rpc = ((method: MethodName, params: ParamsOf<MethodName>) =>
-    new Promise((resolve, reject) => calls.push({ method, params: params as Record<string, unknown>, resolve: resolve as (value: unknown) => void, reject }))) as Rpc;
+  const rpc = ((method: MethodName, params: ParamsOf<MethodName>, signal?: AbortSignal) =>
+    new Promise((resolve, reject) => calls.push({ method, params: params as Record<string, unknown>, signal, resolve: resolve as (value: unknown) => void, reject }))) as Rpc;
   return { rpc, calls };
 }
 
@@ -39,12 +41,90 @@ const seqs = (feed: ActivityFeed): number[] => feed.items.map((e) => e.seq);
 it("formats activity actors and redacts token-shaped names", () => {
   const entry = event(1, "item_created");
   const tokenShape = "bat_" + "a".repeat(52);
-  expect(actorLabel(entry)).toBe(`@${entry.actor_name}`);
-  expect(actorLabel(entry, "Alice Chen")).toBe("Alice Chen");
-  expect(actorLabel({ ...entry, actor_name: tokenShape })).toBe("@bat_…");
-  expect(actorLabel(entry, tokenShape)).toBe("bat_…");
-  expect(actorLabel({ ...entry, actor: null, actor_name: "" })).toBe("administrator");
-  expect(actorLabel({ ...entry, via: "local_admin" }, "Alice Chen")).toBe("Alice Chen (as local admin)");
+  const handle = `@${entry.actor_name}`;
+  for (const display of [undefined, "   ", ` ${entry.actor_name} `, ` ${handle} `]) {
+    expect(actorLabel(entry, display)).toEqual({ handle });
+  }
+  expect(actorLabel(entry, " Alice Chen ")).toEqual({ handle, display: "Alice Chen" });
+  expect(actorLabel({ ...entry, actor_name: tokenShape }, tokenShape + " Profile")).toEqual({
+    handle: "@bat_…", display: "bat_… Profile",
+  });
+  expect(actorLabel({ ...entry, actor: null, actor_name: "" }, "Alice Chen")).toEqual({ handle: "administrator" });
+  expect(actorLabel({ ...entry, via: "local_admin" }, "Alice Chen")).toEqual({ handle, display: "Alice Chen" });
+});
+
+describe("activity actor lookups", () => {
+  it("reuses a loaded agent, refreshes changed and cleared names, and retries failures", async () => {
+    vi.useFakeTimers();
+    const { rpc, calls } = fakeRpc();
+    const known: Agent = { id: "first", name: "first", display_name: "Original", kind: "agent", state: "active", created_at: 0 };
+    const actors = new ActivityActors(rpc, (id) => id === known.id ? known : undefined);
+    try {
+      const first = actors.watch("first");
+      const second = actors.watch("second");
+      await vi.advanceTimersByTimeAsync(0);
+      expect(first()).toBe("Original");
+      expect(calls.map(({ params }) => params.agent)).toEqual(["second"]);
+      calls[0]?.reject(new Error("Temporary failure"));
+      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
+      expect(calls.map(({ params }) => params.agent)).toEqual(["second", "first", "second"]);
+      calls[1]?.resolve({ agent: { display_name: "Renamed" } });
+      calls[2]?.resolve({ agent: { display_name: "Available" } });
+      await vi.advanceTimersByTimeAsync(0);
+      expect([first(), second()]).toEqual(["Renamed", "Available"]);
+      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
+      calls[3]?.resolve({ agent: {} });
+      calls[4]?.resolve({ agent: {} });
+      await vi.advanceTimersByTimeAsync(0);
+      expect([first(), second()]).toEqual([undefined, undefined]);
+    } finally {
+      actors.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("shares actor reads and publishes results in bounded batches", async () => {
+    const { rpc, calls } = fakeRpc();
+    const actors = new ActivityActors(rpc, () => undefined);
+    try {
+      const names = Array.from({ length: 50 }, (_, id) => actors.watch(String(id)));
+      expect(actors.watch("0")).toBe(names[0]);
+      await flush();
+      expect(calls.map(({ params }) => params.agent)).toEqual(["0", "1", "2", "3"]);
+      calls[0]?.resolve({ agent: { display_name: "First" } });
+      await flush();
+      expect(names[0]?.()).toBeUndefined();
+      expect(calls).toHaveLength(4);
+      for (const call of calls.slice(1, 4)) call.resolve({ agent: {} });
+      await flush();
+      expect(names[0]?.()).toBe("First");
+      expect(calls.map(({ params }) => params.agent)).toEqual(["0", "1", "2", "3", "4", "5", "6", "7"]);
+    } finally {
+      actors.dispose();
+    }
+  });
+
+  it("ignores a replaced row's lookup and aborts lookups on disposal", async () => {
+    const { rpc, calls } = fakeRpc();
+    const actors = new ActivityActors(rpc, () => undefined);
+    try {
+      const previous = actors.watch("first");
+      await flush();
+      actors.unwatch("first");
+      const current = actors.watch("first");
+      calls[0]?.resolve({ agent: { display_name: "Earlier" } });
+      await flush();
+      expect([previous(), current()]).toEqual([undefined, undefined]);
+      expect(calls).toHaveLength(2);
+      actors.dispose();
+      expect(calls[1]?.signal?.aborted).toBe(true);
+      calls[1]?.resolve({ agent: { display_name: "Later" } });
+      await flush();
+      expect(current()).toBeUndefined();
+    } finally {
+      actors.dispose();
+    }
+  });
 });
 
 describe("project task activity", () => {

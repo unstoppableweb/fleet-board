@@ -975,6 +975,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <ProjectPage
                     panel={props}
                     project={c}
+                    agent={(id) => agentsById().get(id)}
                     statuses={() => {
                       track();
                       return controller.statuses();

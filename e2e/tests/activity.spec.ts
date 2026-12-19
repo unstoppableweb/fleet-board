@@ -236,7 +236,8 @@ test("the board activity panel filters by kind, pages older entries and stays li
   await rpc(state, "add_comment", { item: handedRef, body: "A comment for the feed" }, builder);
   const commented = entries.first();
   await expect(commented).toHaveAttribute("data-kind", "comment_added");
-  await expect(commented.locator(".history-actor")).toHaveText("Build Agent");
+  await expect(commented.locator(".history-actor")).toHaveText(`Build Agent @${builder.agent.name}`);
+  await expect(commented.getByTestId("activity-local-admin")).toHaveCount(0);
   await expect(commented.locator('[data-testid="activity-comment"]')).toHaveText("A comment for the feed");
   await expect(commented.locator('[data-testid="activity-item"]')).toHaveText(`#${handed.item.number} Handed over`);
 
