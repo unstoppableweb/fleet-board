@@ -16,7 +16,7 @@ use std::{
 use anyhow::Result;
 use board_blob::{
     BlobStore, DEFAULT_GCS_ENDPOINT, GcpMetadataTokenProvider, GcsBlobStore, GcsConfig,
-    LocalBlobStore, PinnedBlobRoot, WorkspaceId, validate_bucket,
+    LocalBlobStore, WorkspaceId, validate_bucket,
 };
 use board_core::StoreId;
 

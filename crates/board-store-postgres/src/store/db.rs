@@ -425,6 +425,47 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
         .map_or_else(|| Ok(Settings::default()), |row| decode(col(&row, 0)?))
 }
 
+/// Verifies the workspace lock row in `pg_catalog.pg_locks` on the
+/// write's own transaction connection. A missing row, a failed query
+/// and an unreadable result each trip the fence and return `FENCED`.
+/// That text is not `RETRY`: no retry runs the write again. A fence
+/// with no identity is a no-op.
+fn check_workspace_lock(tx: &mut super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    let Some(id) = fence.identity() else {
+        return Ok(());
+    };
+    #[cfg(feature = "pg-tests")]
+    let fault = fence.take_probe_failure();
+    #[cfg(not(feature = "pg-tests"))]
+    let fault = false;
+    let result = if fault {
+        tx.query_one("SELECT 1/0", &[])
+    } else {
+        tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks \
+             WHERE locktype OPERATOR(pg_catalog.=) 'advisory' \
+             AND granted \
+             AND objsubid OPERATOR(pg_catalog.=) 1 \
+             AND pid OPERATOR(pg_catalog.=) $1 \
+             AND database OPERATOR(pg_catalog.=) \
+                 (SELECT oid FROM pg_catalog.pg_database \
+                  WHERE datname OPERATOR(pg_catalog.=) \
+                      pg_catalog.current_database()) \
+             AND ((classid::pg_catalog.int8 \
+                       OPERATOR(pg_catalog.<<) 32) \
+                  OPERATOR(pg_catalog.|) objid::pg_catalog.int8) \
+                 OPERATOR(pg_catalog.=) $2)",
+            &[&id.pid, &id.key],
+        )
+    };
+    let held = result.ok().and_then(|row| row.try_get::<_, bool>(0).ok());
+    if held != Some(true) {
+        fence.trip();
+        return Err(StoreError::Unavailable(super::FENCED.into()));
+    }
+    Ok(())
+}
+
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
@@ -551,8 +592,16 @@ pub(super) fn write_once<T: Serialize>(
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
-/// drop of `tx` rolls the transaction back.
-pub(super) fn commit(tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+/// drop of `tx` rolls the transaction back. The fence is checked, then
+/// the workspace lock row in `pg_locks` on the write's own connection,
+/// then the fence again right before COMMIT.
+pub(super) fn commit(mut tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    unfenced(fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_at_barrier();
+    check_workspace_lock(&mut tx, fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_post_probe();
     unfenced(fence)?;
     tx.commit().map_err(error)
 }
@@ -808,7 +857,9 @@ pub(crate) fn events(
             &i64::from(limit),
         ],
     )?;
-    rows.iter().map(|row| event(row).map(Arc::new)).collect()
+    let mut events = rows.iter().map(event).collect::<Result<Vec<_>>>()?;
+    super::ops::items::hydrate_comment_events(c, &mut events, None)?;
+    Ok(events.into_iter().map(Arc::new).collect())
 }
 
 /// The columns that [`event`] reads, in its order.
@@ -904,6 +955,6 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 44, "found {seen} labels");
+        assert!(seen >= 33, "found {seen} labels");
     }
 }

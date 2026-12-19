@@ -1626,10 +1626,9 @@ async fn build_client(
 
 fn loopback_host(endpoint: &Url) -> bool {
     match endpoint.host() {
-        Some(Host::Domain(_)) => false,
         Some(Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
         Some(Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
-        None => false,
+        Some(Host::Domain(_)) | None => false,
     }
 }
 
@@ -2132,8 +2131,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        BlobError, BucketReply, GcsBlobStore, GcsConfig, GcsCore, Generation, Obj, ObjectMeta,
-        Page, STORE_ID_MAX_BYTES, UploadReply, Version, bucket_settings, crc32c_base64,
+        BlobError, BucketReply, GcsConfig, GcsCore, Generation, Obj, ObjectMeta, Page,
+        STORE_ID_MAX_BYTES, UploadReply, Url, Version, bucket_settings, crc32c_base64,
         crc32c_update, http_date_nanos, parse_generation, soft_delete_policy_required, unix_nanos,
         validate_bucket, validate_endpoint,
     };
@@ -2495,11 +2494,12 @@ mod tests {
     async fn serve_sequence(replies: Vec<(u16, Vec<u8>)>) -> (Url, tokio::task::JoinHandle<()>) {
         use axum::{Router, body::Body, extract::State, response::Response};
 
-        let queue: ReplyQueue =
-            std::sync::Arc::new(std::sync::Mutex::new(replies.into_iter().collect()));
-
         async fn pop_reply(State(q): State<ReplyQueue>) -> Response<Body> {
-            let (status, body) = q.lock().unwrap().pop_front().unwrap_or((503, Vec::new()));
+            let (status, body) = q
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or((503, Vec::new()));
             // Include a Date header so bucket-settings checks find a
             // valid service time.
             Response::builder()
@@ -2507,8 +2507,11 @@ mod tests {
                 .header("content-type", "application/json")
                 .header("date", "Mon, 01 Jun 2026 00:00:00 GMT")
                 .body(Body::from(body))
-                .unwrap()
+                .expect("reply")
         }
+
+        let queue: ReplyQueue =
+            std::sync::Arc::new(std::sync::Mutex::new(replies.into_iter().collect()));
 
         let app = Router::new().fallback(pop_reply).with_state(queue);
 
