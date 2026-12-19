@@ -5855,11 +5855,12 @@ passes `open_runtime`'s version check and succeeds. This fence
 applies to both regular writes (`write_once`) and telemetry
 writes (`touch_once`).
 This fence is prospective: only binaries containing `db::check_meta`
-(added in `boardd` 0.1.0) run the check on each write. Binaries
-built before this change skip `db::check_meta` and are not fenced.
-Stop and drain all such sessions before running a migration. Every
-migration must acquire `settings.postgres_write_lock` FOR UPDATE
-before its first backfill read.
+(first release `boardd` 0.1.0; pre-change unreleased 0.1.0 builds
+skip `db::check_meta` and are not fenced) run the check on each write.
+Stop and drain all pre-change sessions before running a migration.
+Every migration must lock `settings.postgres_write_lock` (via
+`acquire_workspace_write_lock()` or `FOR UPDATE`) before its first
+backfill read.
 
 Wiki path inserts and changes take the workspace write lock before they
 lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the

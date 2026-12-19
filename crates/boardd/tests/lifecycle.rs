@@ -1925,8 +1925,9 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
         stderr,
         format!(
             "{warning}\
-             boardd: warning: writers built before the per-write schema check (boardd 0.1.0) \
-             are not fenced; stop them before migrating\n\
+             boardd: warning: writers built before the per-write schema check \
+             (first release 0.1.0; pre-change unreleased 0.1.0 builds are not \
+             fenced) must stop before migrating\n\
              boardd: the workspace schema does not exist\n"
         )
     );

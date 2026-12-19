@@ -368,7 +368,7 @@ pub(crate) fn same_workspace(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<
     }
 }
 
-/// One meta round trip for workspace identity and schema version, used
+/// One SQL statement for workspace identity and schema version, used
 /// under the write lock. `store_id` is checked before schema version so
 /// the error priority is deterministic regardless of SQL row order.
 pub(crate) fn check_meta(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<()> {

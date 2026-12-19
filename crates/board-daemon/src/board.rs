@@ -1313,6 +1313,7 @@ impl Board {
                     | StoreError::Invalid(_)
                     | StoreError::Forbidden(_)
                     | StoreError::Unsupported(_)
+                    | StoreError::SchemaMismatch(_)
                     | StoreError::LocalAdminRequired),
                 ) => {
                     // Flags clear before the lock goes, so no frame decides
@@ -7543,6 +7544,26 @@ mod tests {
         assert!(
             !*kept.revoked.borrow(),
             "the refused disable left a flag set"
+        );
+        board.still_valid(&kept).await.unwrap();
+        crate::test_support::refuse_next_credential_change_with(
+            &board,
+            StoreError::SchemaMismatch("schema version changed".into()),
+        );
+        let request2: Request = serde_json::from_value(serde_json::json!({
+            "method": "disable_agent",
+            "params": { "agent": "kept" },
+        }))
+        .unwrap();
+        let error2 = board
+            .dispatch(request2, &ActorRef::LocalAdmin)
+            .await
+            .unwrap_err();
+        assert_eq!(error2.code, board_protocol::ErrorCode::Unavailable);
+        assert!(!error2.retryable);
+        assert!(
+            !*kept.revoked.borrow(),
+            "the schema-refused disable left a flag set"
         );
         board.still_valid(&kept).await.unwrap();
     }

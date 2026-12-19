@@ -101,11 +101,12 @@ version is refused; the connection stays alive and each attempt
 returns the same error. A session opened with matching code passes
 `open_runtime`'s version check and succeeds.
 This fence is prospective: only binaries containing `db::check_meta`
-(added in `boardd` 0.1.0) run the check on each write. Binaries
-built before this change skip `db::check_meta` and are not fenced.
-Stop and drain all such sessions before running a migration. Every
-migration must acquire `settings.postgres_write_lock` FOR UPDATE
-before its first backfill read.
+(first release `boardd` 0.1.0; pre-change unreleased 0.1.0 builds
+skip `db::check_meta` and are not fenced) run the check on each write.
+Stop and drain all pre-change sessions before running a migration.
+Every migration must lock `settings.postgres_write_lock` (via
+`acquire_workspace_write_lock()` or `FOR UPDATE`) before its first
+backfill read.
 
 `boardd migrate` takes the per-schema advisory lock and exits 3 if
 another session has taken it.
