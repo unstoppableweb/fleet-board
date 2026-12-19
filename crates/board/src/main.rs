@@ -1301,40 +1301,51 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     require_item_estimate(client)?;
                 }
                 let instructions = instructions(source, allow_empty).await?;
-                if let Some(new) = &instructions
-                    && !new.as_str().trim().is_empty()
+                let current = if instructions
+                    .as_ref()
+                    .is_some_and(|text| !text.as_str().trim().is_empty())
                 {
-                    let current = client
+                    // A keyed retry can replay even after its board ref stops resolving.
+                    client
                         .call::<GetBoardMethod>(GetBoardParams {
                             board: board.clone(),
                         })
-                        .await?;
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                let updated = client
+                    .call::<UpdateBoardMethod>(UpdateBoardParams {
+                        estimate_scale: estimate_scale.map(Into::into),
+                        board,
+                        slug,
+                        name,
+                        description,
+                        instructions,
+                        move_policy: move_policy.map(Into::into),
+                        append_instructions,
+                        if_instructions_version: None,
+                    })
+                    .await?;
+                if let Some(current) = current
+                    && !updated.replayed
+                {
                     let old_len = current.board.instructions.as_str().trim().chars().count();
-                    let new_len = new.as_str().trim().chars().count();
+                    let new_len = updated.board.instructions.as_str().trim().chars().count();
                     if old_len >= 100 && new_len * 4 < old_len {
                         eprintln!(
-                            "board: warning: instructions would shrink from {old_len} to {new_len} characters. Revisions linked from inbox notifications can be used for rollback."
+                            "board: warning: instructions shrank from {old_len} to {new_len} characters. Revisions linked from inbox notifications can be used for rollback."
+                        );
+                    } else if updated.board.instructions_version
+                        > current.board.instructions_version.saturating_add(1)
+                    {
+                        eprintln!(
+                            "board: warning: instructions changed concurrently before this replacement. Revisions linked from inbox notifications can be used for rollback."
                         );
                     }
                 }
-                (
-                    value::<UpdateBoardMethod>(
-                        client,
-                        UpdateBoardParams {
-                            estimate_scale: estimate_scale.map(Into::into),
-                            board,
-                            slug,
-                            name,
-                            description,
-                            instructions,
-                            move_policy: move_policy.map(Into::into),
-                            append_instructions,
-                            if_instructions_version: None,
-                        },
-                    )
-                    .await?,
-                    "updated",
-                )
+                (serde_json::to_value(updated)?, "updated")
             }
             Board::Delete { board, yes: _ } => (
                 value::<DeleteBoardMethod>(client, DeleteBoardParams { board }).await?,
