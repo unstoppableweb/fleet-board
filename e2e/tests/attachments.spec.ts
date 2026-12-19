@@ -261,8 +261,12 @@ test("a stream reset keeps the attachment search and open folders", async ({ pag
   const search = files.getByRole("searchbox");
   await folder.press("ArrowRight");
   await search.fill("txt");
+  const mount = await panel(page).getAttribute("data-mount");
+  const timeline = Number(await panel(page).getAttribute("data-timeline"));
   await add("reports/two.txt");
   gap.end();
+  await expect.poll(async () => Number(await panel(page).getAttribute("data-timeline")), { timeout: 15000 }).toBeGreaterThan(timeline);
+  await expect(panel(page)).toHaveAttribute("data-mount", mount!);
   await expect(files.getByTestId("attachment-open")).toHaveText(["one.txt", "two.txt"], { timeout: 15000 });
   await expect(search).toHaveValue("txt");
   await expect(search).toBeFocused();
