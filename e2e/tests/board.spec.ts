@@ -607,10 +607,11 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   const state = readState();
   const alpha = await createBoard(state, "unified-a");
   const beta = uniqueSlug("unified-b");
+  const betaName = "Beta release coordination and long-term planning for shared services";
   // Board beta has no Review status, and calls its queued status "Todo".
   await rpc(state, "create_board", {
     slug: beta,
-    name: "Beta board",
+    name: betaName,
     task_statuses: [
       { name: "Todo", category: "queued" },
       { name: "Doing", category: "active" },
@@ -627,14 +628,34 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   const unified = page.locator('[data-testid="unified"]');
   await expect(unified).toBeVisible();
   await expect(page.locator('[data-testid="connection"]')).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  const findPr = page.locator("header.topbar").getByTestId("find-pr-toggle");
+  await findPr.click();
+  await expect(page.getByTestId("find-pr-input")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("find-pr")).toHaveCount(0);
   // Other tests' boards are here too: the Board filter (a menu of checkbox items) keeps this test's two.
   const filter = page.locator('[data-testid="board-filter"]');
   const toggle = filter.locator('[data-testid="board-filter-toggle"]');
   // The menu is the shared Menu primitive, in a popover layer (a portal outside the toolbar).
   const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
   const item = (slug: string) => menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`);
+  const all = menu.getByRole("menuitemcheckbox", { name: "All boards" });
   await toggle.click();
   await expect(menu).toBeVisible();
+  await expect(all).toBeChecked();
+  const betaLabel = item(beta).locator(".ui-menu-label");
+  const betaHint = item(beta).locator(".ui-menu-count");
+  await expect(betaLabel).toHaveText(betaName);
+  await expect.poll(() => betaLabel.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(true);
+  await expect(betaHint).toContainText(beta);
+  await expect(betaHint).toHaveCSS("font-family", /monospace/);
+  await expect(item(beta)).toHaveAttribute("title", `${betaName} (${beta})`);
+  await item(alpha).click();
+  await expect(all).not.toBeChecked();
+  await all.click();
+  await expect(all).toBeChecked();
+  await expect(toggle).toContainText("Boards All");
+  await expect(item(alpha)).not.toBeChecked();
   await item(alpha).click();
   await expect(item(alpha)).toHaveAttribute("aria-checked", "true");
   await page.keyboard.press("Escape");
@@ -647,6 +668,10 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   await expect(rows.first()).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(rows.nth(1)).toBeFocused();
+  await page.keyboard.type("release coordination");
+  await expect(rows).toHaveCount(1);
+  await expect(item(beta)).toBeFocused();
+  await page.keyboard.press("Escape");
   // Typing filters the rows (type-to-filter): beta's slug leaves its row, which takes focus;
   // Enter toggles it (Space would type a space into the filter) and the menu stays open.
   await page.keyboard.type(beta);
