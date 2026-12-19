@@ -11,18 +11,15 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "favorite", "unfavorite", "list_favorites",
         "repoint_fleet_channel", "resolve_items", "find_items",
         "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
-        "list_attachments", "get_attachment", "delete_attachment", "backup", "list_thread",
-        "resolve_thread", "reopen_thread", "edit_comment", "list_comment_revisions",
-        "delete_comment", "purge_comment_revisions", "react", "unreact", "list_reactions",
+        "list_attachments", "get_attachment", "delete_attachment", "backup", "delete_comment",
+        "purge_comment_revisions",
     ],
     features: &[
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status",
         "query", "query.due", "query.waiting_order", "stats",
         "favorites.v1", "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
-        "attachment.paths",
-        "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
-        "wiki.read", "wait.target_expired",
+        "attachment.paths", "comment.delete", "wiki.write", "wiki.read", "wait.target_expired",
     ],
 };
 
@@ -100,19 +97,10 @@ mod tests {
             methods: &["list_attachments", "get_attachment", "delete_attachment", "backup"],
             features: &["attachments", "attachment.paths"],
         },
-        Group { // comment threads, edits, deletes and reactions
-            store_fns: &[
-                "list_thread", "list_thread_for_member", "resolve_thread", "reopen_thread",
-                "edit_comment", "list_comment_revisions", "list_comment_revisions_for_member",
-                "delete_comment", "purge_comment_revisions", "react", "unreact",
-                "list_reactions", "list_reactions_for_member",
-            ],
-            methods: &[
-                "list_thread", "resolve_thread", "reopen_thread", "edit_comment",
-                "list_comment_revisions", "delete_comment", "purge_comment_revisions", "react",
-                "unreact", "list_reactions",
-            ],
-            features: &["comment.threads", "comment.edit", "comment.delete", "comment.reactions"],
+        Group { // comment deletes
+            store_fns: &["delete_comment", "purge_comment_revisions"],
+            methods: &["delete_comment", "purge_comment_revisions"],
+            features: &["comment.delete"],
         },
         Group { // wiki
             store_fns: &[

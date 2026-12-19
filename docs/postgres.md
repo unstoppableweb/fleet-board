@@ -304,11 +304,17 @@ hooks are served on PostgreSQL, while notification fan-out across write
 operations, overflow digest folding, push delivery, and read-message or
 30-day inbox-event retention pruning remain deferred. The store has
 other gaps: delivery, favorites, queries and search, attachments,
-comment edits, deletes, reactions and threads, wiki pages,
-`delete_item`, `delete_board` and `backup`. The manifest does not list
-them, and a call answers `unsupported` and writes nothing. Hosted mode
-is off. Use `pg_dump` for a backup. The first agent registers as on
-SQLite, over the socket with no token, and without delivery channels.
+comment deletes, wiki pages, `delete_item`, `delete_board` and
+`backup`. The manifest does not list them, and a call answers
+`unsupported` and writes nothing. Hosted mode is off. Use `pg_dump` for
+a backup. The first agent registers as on SQLite, over the socket with
+no token, and without delivery channels.
+
+Comment threads, edits, revision reads and reactions are served and
+write their events; reply, mention and reaction inbox notices remain
+deferred with notification fan-out. Comment deletes and revision purges
+stay deferred with in-place redaction. The runtime role needs no new
+grant for these operations.
 
 | Exit | Meaning |
 |---|---|

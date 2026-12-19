@@ -156,6 +156,10 @@ mod items {
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
         delivery_hook_ack_race_contract,
+        // Comment threads, edits, revisions and reactions: the slices
+        // of these contracts that need no inbox or comment delete.
+        comment_edit_without_inbox_contract, comment_reactions_without_inbox_contract,
+        comment_thread_races_contract, comment_threads_without_inbox_contract,
     }
 }
 
@@ -1540,6 +1544,126 @@ mod comments {
             assert!(matches!(&plain, Err(StoreError::Invalid(text)) if text.contains("another item")), "{plain:?}");
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+
+    /// Hosted thread, edit and reaction writes: an outsider sees a
+    /// missing item, an edit stays with the author, a keyed result
+    /// replays only while the board grant holds, and member reads of a
+    /// thread, its revisions and its reactions follow the current
+    /// board.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_thread_edit_and_reaction_writes() -> TestResult {
+        use board_core::ReactionName;
+        use board_store::ReactionTarget;
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, outsider) = (agent(&store, "ht-owner", 120).await?, agent(&store, "ht-editor", 121).await?, agent(&store, "ht-outsider", 122).await?);
+            let (owner_id, eid, oid) = (owner.actor.id().ok_or("id")?, editor.actor.id().ok_or("id")?, outsider.actor.id().ok_or("id")?);
+            let board = store.create_board(&owner, input(json!({ "slug": "ht-items", "name": "ht" }))?).await?.value.board.id;
+            store.add_member(&owner, board, AgentLookup::Id(eid), Some(BoardRole::Member)).await?;
+            let new = json!({ "board": board, "kind": "task", "title": "a", "creator_level": "none" });
+            let item = store.create_item(&owner, input(new)?, None).await?.value.item.id;
+            let none = Precondition::default();
+            let root = store.add_comment(&owner, item, body("root")?, CommentKind::Comment, None, none).await?.value.comment.id;
+            let reply = store.add_comment(&editor, item, body("reply v1")?, CommentKind::Comment, Some(root), none).await?.value.comment.id;
+            let target = ReactionTarget { item, comment: Some(reply) };
+            let on_comment = |id| Target::Comment(id, None);
+            let on_target = || Target::Item(ItemRef::Id(item), Some(reply));
+            store.set_admin_grants_only(true);
+            // An outsider sees a missing item for every write.
+            let refused = [
+                run(oid, "edit_comment", on_comment(reply), store.edit_comment(&outsider, reply, body("x")?, None)).await.map(drop),
+                run(oid, "resolve_thread", on_comment(root), store.resolve_thread(&outsider, root, None)).await.map(drop),
+                run(oid, "reopen_thread", on_comment(root), store.reopen_thread(&outsider, root)).await.map(drop),
+                run(oid, "react", on_target(), store.react(&outsider, target, ReactionName::Eyes)).await.map(drop),
+                run(oid, "unreact", on_target(), store.unreact(&outsider, target, ReactionName::Eyes)).await.map(drop),
+            ];
+            assert!(refused.iter().all(|r| missing(r, "item")), "{refused:?}");
+            // A member edits only its own comment; the keyed edit
+            // replays.
+            let refused = run(owner_id, "edit_comment", on_comment(reply), store.edit_comment(&owner, reply, body("not yours")?, None)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AuthorRequired))), "{refused:?}");
+            let edit_ctx = keyed(&editor, "ht-edit", "edit_comment", 1)?;
+            let edited = run(eid, "edit_comment", on_comment(reply), store.edit_comment(&edit_ctx, reply, body("reply v2")?, Some(0))).await?;
+            let again = run(eid, "edit_comment", on_comment(reply), store.edit_comment(&edit_ctx, reply, body("reply v2")?, Some(0))).await?;
+            assert!(!edited.replayed && again.replayed && again.value.comment.revision == 1);
+            // A keyed reaction replays too, and the owner resolves the
+            // thread with the reply as its answer.
+            let react_ctx = keyed(&editor, "ht-react", "react", 2)?;
+            let reacted = run(eid, "react", on_target(), store.react(&react_ctx, target, ReactionName::Eyes)).await?;
+            let replayed = run(eid, "react", on_target(), store.react(&react_ctx, target, ReactionName::Eyes)).await?;
+            assert!(!reacted.replayed && replayed.replayed && replayed.value == reacted.value);
+            assert_eq!(reacted.value.iter().map(|r| r.count).collect::<Vec<_>>(), vec![1]);
+            let resolve_ctx = keyed(&owner, "ht-resolve", "resolve_thread", 3)?;
+            let resolved = run(owner_id, "resolve_thread", Target::Comment(root, Some(reply)), store.resolve_thread(&resolve_ctx, root, Some(reply))).await?;
+            assert_eq!(resolved.value.changed, Some(true));
+            // Member reads: a member sees them, an outsider sees a
+            // missing comment or item.
+            let reference = ItemRef::Id(item);
+            assert_eq!(store.list_comment_revisions_for_member(reply, eid).await?.value.len(), 1);
+            assert_eq!(store.list_thread_for_member(root, PageRequest::first(), eid).await?.items.len(), 1);
+            assert_eq!(store.list_reactions_for_member(&reference, Some(reply), eid).await?.value.len(), 1);
+            assert!(missing(&store.list_comment_revisions_for_member(reply, oid).await, "item"));
+            assert!(missing(&store.list_thread_for_member(root, PageRequest::first(), oid).await, "comment"));
+            assert!(missing(&store.list_reactions_for_member(&reference, Some(reply), oid).await, "item"));
+            // Once the grant is gone no keyed result replays and no
+            // read shows.
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.remove_member(&local, board, AgentLookup::Id(eid), false).await?;
+            let refused = [
+                run(eid, "edit_comment", on_comment(reply), store.edit_comment(&edit_ctx, reply, body("reply v2")?, Some(0))).await.map(drop),
+                run(eid, "react", on_target(), store.react(&react_ctx, target, ReactionName::Eyes)).await.map(drop),
+            ];
+            assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
+            assert!(missing(&store.list_reactions_for_member(&reference, Some(reply), eid).await, "item"));
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// An edit derives a thread's participants again from the live
+    /// comments: the author and the mentions of every comment of the
+    /// thread, read from the table.
+    #[test]
+    #[rustfmt::skip]
+    fn edits_derive_thread_participants_again() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (replier, ids, root, reply) = runtime.block_on(async {
+            let (owner, replier, mentioned) = (agent(&store, "tp-owner", 130).await?, agent(&store, "tp-replier", 131).await?, agent(&store, "tp-mentioned", 132).await?);
+            let board = store.create_board(&owner, input(json!({ "slug": "tp-items", "name": "tp" }))?).await?.value.board.id;
+            for member in [&replier, &mentioned] {
+                store.add_member(&owner, board, AgentLookup::Id(member.actor.id().ok_or("id")?), None).await?;
+            }
+            let new = json!({ "board": board, "kind": "task", "title": "a", "creator_level": "none" });
+            let item = store.create_item(&owner, input(new)?, None).await?.value.item.id;
+            let none = Precondition::default();
+            let root = store.add_comment(&owner, item, body("root")?, CommentKind::Comment, None, none).await?.value.comment.id;
+            let reply = store.add_comment(&replier, item, body("reply @tp-mentioned")?, CommentKind::Comment, Some(root), none).await?.value.comment.id;
+            let ids = [owner.actor.id().ok_or("id")?, replier.actor.id().ok_or("id")?, mentioned.actor.id().ok_or("id")?];
+            Ok::<_, Box<dyn Error>>((replier, ids, root, reply))
+        })?;
+        let participants = |admin: &mut postgres::Client| -> Result<Vec<String>, Box<dyn Error>> {
+            let sql = format!("SELECT agent_id FROM {schema}.comment_thread_participants WHERE root_id=$1 ORDER BY agent_id");
+            Ok(admin.query(&sql, &[&root.to_string()])?.iter().map(|row| row.get(0)).collect())
+        };
+        let expected = |picked: &[usize]| -> Vec<String> {
+            let mut names: Vec<String> = picked.iter().map(|index| ids[*index].to_string()).collect();
+            names.sort();
+            names
+        };
+        assert_eq!(participants(&mut admin)?, expected(&[0, 1, 2]));
+        // An edit that drops the mention drops the agent; the author
+        // stays.
+        runtime.block_on(store.edit_comment(&replier, reply, body("reply nobody")?, None))?;
+        assert_eq!(participants(&mut admin)?, expected(&[0, 1]));
+        // An edit that adds the mention adds the agent again.
+        runtime.block_on(store.edit_comment(&replier, reply, body("reply @tp-mentioned again")?, None))?;
+        assert_eq!(participants(&mut admin)?, expected(&[0, 1, 2]));
+        Ok(())
     }
 
     /// A hosted mention read has the page budget: while another session

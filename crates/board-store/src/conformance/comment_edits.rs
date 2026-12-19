@@ -135,6 +135,17 @@ fn text_of(value: &impl serde::Serialize) -> CaseResult<String> {
 /// Edits are author-only, keep revisions, re-index mentions, honour
 /// `if_revision`, and refuse a structured wait answer.
 pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(edits(store, true)).await
+}
+
+/// The edit contract without its inbox, structured answer and delete
+/// checks, for a store that has no inbox yet.
+#[doc(hidden)]
+pub async fn comment_edit_without_inbox_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(edits(store, false)).await
+}
+
+async fn edits(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
     let author = context_as(store.as_ref(), "edit-author", 100).await?;
     let member = context_as(store.as_ref(), "edit-member", 100).await?;
     let first = context_as(store.as_ref(), "edit-mention-x", 100).await?;
@@ -224,13 +235,15 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
     .await?;
     assert!(replay.replayed);
     assert_eq!(replay.events, Vec::new());
-    assert_eq!(
-        notices(store.as_ref(), second_id, Topic::Mentioned, comment.id)
-            .await?
-            .len(),
-        1,
-        "an added mention is notified once"
-    );
+    if inbox {
+        assert_eq!(
+            notices(store.as_ref(), second_id, Topic::Mentioned, comment.id)
+                .await?
+                .len(),
+            1,
+            "an added mention is notified once"
+        );
+    }
     assert_eq!(
         comment_mentions(store.as_ref(), first_id, comment.id).await?,
         0
@@ -317,11 +330,24 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(revisions.first().map(|revision| revision.revision), Some(4));
     assert_eq!(revisions.last().map(|revision| revision.revision), Some(23));
 
+    if inbox {
+        structured_answer_edit_contract(store.as_ref(), (board.id, item.id)).await?;
+    }
+    Ok(())
+}
+
+/// A structured wait answer cannot be edited, and its author can delete
+/// it: the answer's text leaves every event and notice. Needs the inbox
+/// and the delete.
+async fn structured_answer_edit_contract(
+    store: &dyn Store,
+    (board_id, item_id): (board_core::BoardId, ItemId),
+) -> CaseResult {
     // C10: a structured wait answer cannot be edited; its author can delete it.
-    let asker = context_as(store.as_ref(), "structured-wait-asker", 300).await?;
-    let target = context_as(store.as_ref(), "structured-wait-target", 300).await?;
+    let asker = context_as(store, "structured-wait-asker", 300).await?;
+    let target = context_as(store, "structured-wait-target", 300).await?;
     for agent in [&asker, &target] {
-        store.join_board(agent, board.id).await?;
+        store.join_board(agent, board_id).await?;
     }
     let asker_cursor = store
         .list_inbox(actor_id(&asker)?, InboxFilter::default(), all()?)
@@ -332,7 +358,7 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
     let wait_id = store
         .set_waiting(
             &asker,
-            item.id,
+            item_id,
             board_core::SetWaiting {
                 agent: actor_id(&target)?,
                 question: rendered,
@@ -346,7 +372,7 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
     let answer = store
         .answer_wait(
             &target,
-            item.id,
+            item_id,
             board_core::AnswerWait {
                 wait: wait_id,
                 answers: super::inbox::structured_answers(),
@@ -357,7 +383,7 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
         .value
         .comment;
     assert!(answer.structured.is_some());
-    let refused = edit(store.as_ref(), &target, answer.id, "Changed answer", None).await;
+    let refused = edit(store, &target, answer.id, "Changed answer", None).await;
     assert!(matches!(
         refused,
         Err(StoreError::Forbidden(ForbiddenReason::StructuredAnswer))
@@ -381,7 +407,7 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(deleted.structured.is_none());
     // The waiting-on change that the answer cleared lost its answers, and
     // its event carries the redaction marker.
-    let events = history(store.as_ref(), item.id).await?;
+    let events = history(store, item_id).await?;
     let cleared = events
         .iter()
         .find(|event| {
@@ -393,7 +419,7 @@ pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
             what: "wait-clear event",
         })?;
     assert!(cleared.redacted, "a rewritten waiting-on event is marked");
-    let history = text_of(&history(store.as_ref(), item.id).await?)?;
+    let history = text_of(&history(store, item_id).await?)?;
     assert!(
         !history.contains(freeform),
         "a deleted answer's freeform text is in no event"
@@ -821,6 +847,17 @@ pub async fn comment_delete_contract(store: Arc<dyn Store>) -> CaseResult {
 /// a repeat, one `reaction` notice per (reactor, comment, name) to the
 /// comment's author only, and none for a description.
 pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(reactions(store, true)).await
+}
+
+/// The reaction contract without its notice checks, for a store that
+/// has no inbox yet.
+#[doc(hidden)]
+pub async fn comment_reactions_without_inbox_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(reactions(store, false)).await
+}
+
+async fn reactions(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
     let author = context_as(store.as_ref(), "reaction-author", 100).await?;
     let reactor = context_as(store.as_ref(), "reaction-reactor", 100).await?;
     let outsider = context_as(store.as_ref(), "reaction-outsider", 100).await?;
@@ -895,13 +932,16 @@ pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
     store
         .react(&at(author.clone(), 125), target, ReactionName::PlusOne)
         .await?;
-    let reaction_notices = notices(store.as_ref(), author_id, Topic::Reaction, comment.id).await?;
-    assert_eq!(reaction_notices.len(), 1);
-    assert!(reaction_notices[0].body.as_str().contains("+1"));
-    assert_eq!(
-        notices(store.as_ref(), reactor_id, Topic::Reaction, comment.id).await?,
-        Vec::new()
-    );
+    if inbox {
+        let reaction_notices =
+            notices(store.as_ref(), author_id, Topic::Reaction, comment.id).await?;
+        assert_eq!(reaction_notices.len(), 1);
+        assert!(reaction_notices[0].body.as_str().contains("+1"));
+        assert_eq!(
+            notices(store.as_ref(), reactor_id, Topic::Reaction, comment.id).await?,
+            Vec::new()
+        );
+    }
 
     // A description reaction notifies nobody.
     let description = ReactionTarget {
@@ -915,18 +955,20 @@ pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
         on_description.events.as_slice(),
         [event] if matches!(&event.body, EventBody::ReactionAdded { comment_id: None, .. })
     ));
-    let inbox = store
-        .list_inbox(
-            author_id,
-            InboxFilter {
-                topic: Some(Topic::Reaction),
-                ..InboxFilter::default()
-            },
-            all()?,
-        )
-        .await?
-        .items;
-    assert_eq!(inbox.len(), 1);
+    if inbox {
+        let received = store
+            .list_inbox(
+                author_id,
+                InboxFilter {
+                    topic: Some(Topic::Reaction),
+                    ..InboxFilter::default()
+                },
+                all()?,
+            )
+            .await?
+            .items;
+        assert_eq!(received.len(), 1);
+    }
 
     // Reads: the summary per name, oldest reactor first.
     let summary = store.list_reactions(target).await?.value;
@@ -1005,6 +1047,289 @@ pub async fn comment_reactions_contract(store: Arc<dyn Store>) -> CaseResult {
         store.react(&outsider, target, ReactionName::Heart).await,
         Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
     ));
+    Ok(())
+}
+
+async fn keyed_reply(
+    store: &dyn Store,
+    ctx: &WriteCtx,
+    (item, root): (ItemId, CommentId),
+) -> CaseResult<crate::Written<crate::CommentAdded>> {
+    store
+        .add_comment(
+            ctx,
+            item,
+            CommentBody::parse("First reply")?,
+            CommentKind::Comment,
+            Some(root),
+            Precondition::default(),
+        )
+        .await
+}
+
+/// The thread contract without its inbox, attachment, delete and
+/// board-move checks, for a store that serves threads and not those:
+/// who replies, resolves and reopens, how a thread reads and pages, and
+/// how a resolve or a reopen replays or changes nothing.
+#[doc(hidden)]
+pub async fn comment_threads_without_inbox_contract(store: Arc<dyn Store>) -> CaseResult {
+    let root_author = context_as(store.as_ref(), "thread-slice-root", 100).await?;
+    let first_replier = context_as(store.as_ref(), "thread-slice-first", 101).await?;
+    let second_replier = context_as(store.as_ref(), "thread-slice-second", 102).await?;
+    let outsider = context_as(store.as_ref(), "thread-slice-outsider", 103).await?;
+    let board = make_board(&store, "comment-thread-slice", 100).await?.board;
+    for member in [&root_author, &first_replier, &second_replier] {
+        store.join_board(member, board.id).await?;
+    }
+    let item = make_item(&store, board.id, None, "Thread slice", 105)
+        .await?
+        .item;
+    let (root_id, first_id) = (actor_id(&root_author)?, actor_id(&first_replier)?);
+    let root = add(store.as_ref(), &root_author, item.id, "Root", None).await?;
+    assert_eq!(root.reply_to, None);
+    assert_eq!(root.resolved_at, None);
+
+    // Only a member of the board writes in a thread, and the local
+    // administrator has no agent identity to resolve with.
+    let before = store.head().await?;
+    let refused = add(store.as_ref(), &outsider, item.id, "denied", Some(root.id)).await;
+    assert!(matches!(
+        refused,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    assert!(matches!(
+        store.resolve_thread(&outsider, root.id, None).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    assert!(matches!(
+        store.reopen_thread(&outsider, root.id).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
+    ));
+    assert!(matches!(
+        store.resolve_thread(&local_admin(106), root.id, None).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert!(matches!(
+        store.reopen_thread(&local_admin(106), root.id).await,
+        Err(StoreError::Unauthorized)
+    ));
+    assert_eq!(store.head().await?, before);
+
+    // A keyed reply names its root, and its replay writes nothing.
+    let reply_ctx = keyed(
+        at(first_replier.clone(), 110),
+        "thread-slice-reply",
+        "add_comment",
+        31,
+    )?;
+    let first = keyed_reply(store.as_ref(), &reply_ctx, (item.id, root.id)).await?;
+    assert_eq!(first.value.comment.reply_to, Some(root.id));
+    assert!(matches!(
+        &first.events[0].body,
+        EventBody::CommentAdded { reply_to: Some(id), .. } if *id == root.id
+    ));
+    let replayed = keyed_reply(store.as_ref(), &reply_ctx, (item.id, root.id)).await?;
+    assert!(replayed.replayed);
+    assert_eq!(replayed.value.comment.id, first.value.comment.id);
+    assert_eq!(replayed.events, Vec::new());
+    let first_reply = first.value.comment;
+    let second_reply = add(
+        store.as_ref(),
+        &at(second_replier.clone(), 111),
+        item.id,
+        "Second reply",
+        Some(root.id),
+    )
+    .await?;
+
+    // A thread reads in creation order, pages by token, and is hidden
+    // from a reader outside the board; the flat list stays flat.
+    assert!(matches!(
+        store
+            .list_thread_for_member(root.id, PageRequest::first(), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "comment" })
+    ));
+    let page_one = store
+        .list_thread_for_member(root.id, PageRequest::new(Some(1), None)?, root_id)
+        .await?;
+    assert_eq!(
+        page_one.items.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![first_reply.id]
+    );
+    let next = page_one
+        .next
+        .ok_or_else(|| StoreError::Internal("thread page has no next token".into()))?;
+    let page_two = store
+        .list_thread(root.id, PageRequest::new(Some(1), Some(next))?)
+        .await?;
+    assert_eq!(
+        page_two.items.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![second_reply.id]
+    );
+    assert!(page_two.next.is_none());
+    let flat = store.list_comments(item.id, all()?).await?.items;
+    assert_eq!(
+        flat.iter().map(|c| c.id).collect::<Vec<_>>(),
+        vec![root.id, first_reply.id, second_reply.id]
+    );
+
+    // A reply names a root of its own item, a thread id names a root,
+    // and an answer is a reply of that thread.
+    let nested = add(
+        store.as_ref(),
+        &second_replier,
+        item.id,
+        "Nested reply",
+        Some(first_reply.id),
+    )
+    .await;
+    assert!(
+        matches!(nested, Err(StoreError::Invalid(message)) if message.contains(&root.id.to_string()))
+    );
+    let other_item = make_item(&store, board.id, None, "Other item", 106)
+        .await?
+        .item;
+    let cross_item = add(
+        store.as_ref(),
+        &second_replier,
+        other_item.id,
+        "Cross-item reply",
+        Some(root.id),
+    )
+    .await;
+    assert!(
+        matches!(cross_item, Err(StoreError::Invalid(message)) if message.contains(&root.id.to_string()))
+    );
+    let other_root = add(store.as_ref(), &root_author, item.id, "Another root", None).await?;
+    let other_answer = add(
+        store.as_ref(),
+        &second_replier,
+        item.id,
+        "Answer in another thread",
+        Some(other_root.id),
+    )
+    .await?;
+    assert!(matches!(
+        store
+            .resolve_thread(&root_author, root.id, Some(other_answer.id))
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .resolve_thread(&root_author, first_reply.id, None)
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+    assert!(matches!(
+        store
+            .list_thread(first_reply.id, PageRequest::first())
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    // A resolve changes the root once, replays from its key, and a
+    // second resolve changes nothing.
+    let resolve_ctx = keyed(
+        at(first_replier.clone(), 120),
+        "thread-slice-resolve",
+        "resolve_thread",
+        32,
+    )?;
+    let resolved = store
+        .resolve_thread(&resolve_ctx, root.id, Some(first_reply.id))
+        .await?;
+    assert_eq!(resolved.value.changed, Some(true));
+    assert_eq!(resolved.value.root.resolved_at, Some(Timestamp(120)));
+    assert_eq!(
+        resolved.value.root.resolved_by_comment,
+        Some(first_reply.id)
+    );
+    assert_eq!(
+        resolved
+            .value
+            .root
+            .resolved_by
+            .as_ref()
+            .map(|agent| agent.id),
+        Some(first_id)
+    );
+    assert!(matches!(
+        &resolved.events[..],
+        [event] if matches!(&event.body, EventBody::ThreadResolved { root: event_root }
+            if event_root.id == root.id)
+    ));
+    let resolve_replay = store
+        .resolve_thread(&resolve_ctx, root.id, Some(first_reply.id))
+        .await?;
+    assert!(resolve_replay.replayed);
+    assert_eq!(resolve_replay.events, Vec::new());
+    assert_eq!(resolve_replay.value, resolved.value);
+    let again = keyed(
+        root_author.clone(),
+        "thread-slice-resolve-again",
+        "resolve_thread",
+        33,
+    )?;
+    let no_op_resolve = store.resolve_thread(&again, root.id, None).await?;
+    assert_eq!(no_op_resolve.value.changed, Some(false));
+    assert_eq!(no_op_resolve.events, Vec::new());
+    assert_eq!(
+        no_op_resolve
+            .value
+            .root
+            .resolved_by
+            .as_ref()
+            .map(|agent| agent.id),
+        Some(first_id)
+    );
+    let listed = store.list_comments(item.id, all()?).await?.items;
+    let listed_root = listed
+        .iter()
+        .find(|comment| comment.id == root.id)
+        .ok_or(StoreError::NotFound { what: "comment" })?;
+    assert_eq!(listed_root.resolved_by_comment, Some(first_reply.id));
+
+    // A reopen clears the resolution once, replays from its key, and a
+    // second reopen changes nothing.
+    let reopen_ctx = keyed(
+        at(root_author.clone(), 130),
+        "thread-slice-reopen",
+        "reopen_thread",
+        34,
+    )?;
+    let reopened = store.reopen_thread(&reopen_ctx, root.id).await?;
+    assert_eq!(reopened.value.changed, Some(true));
+    let reopened_root = &reopened.value.root;
+    assert!(reopened_root.resolved_at.is_none());
+    assert!(reopened_root.resolved_by.is_none());
+    assert!(reopened_root.resolved_by_comment.is_none());
+    assert!(matches!(
+        &reopened.events[..],
+        [event] if matches!(&event.body, EventBody::ThreadReopened { root: event_root }
+            if event_root.id == root.id)
+    ));
+    let reopen_replay = store.reopen_thread(&reopen_ctx, root.id).await?;
+    assert!(reopen_replay.replayed);
+    assert_eq!(reopen_replay.events, Vec::new());
+    assert_eq!(reopen_replay.value, reopened.value);
+    let again = keyed(
+        root_author.clone(),
+        "thread-slice-reopen-again",
+        "reopen_thread",
+        35,
+    )?;
+    let no_op_reopen = store.reopen_thread(&again, root.id).await?;
+    assert_eq!(no_op_reopen.value.changed, Some(false));
+    assert_eq!(no_op_reopen.events, Vec::new());
+    let listed = store.list_comments(item.id, all()?).await?.items;
+    assert!(
+        listed
+            .iter()
+            .find(|comment| comment.id == root.id)
+            .is_some_and(|comment| comment.resolved_at.is_none())
+    );
     Ok(())
 }
 

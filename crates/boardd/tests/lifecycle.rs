@@ -2021,14 +2021,26 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let manifest = &welcome.manifest;
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
         assert!(manifest.methods.iter().any(|name| name == "send_message"));
-        for name in ["list_attachments", "query_items", "react"] {
+        for name in ["list_attachments", "query_items", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
             assert!(manifest.has_feature(name), "{name}");
         }
-        for name in ["attachments", "inbox.delivery", "comment.reactions"] {
+        for name in ["attachments", "inbox.delivery", "comment.delete"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
+        }
+        for name in [
+            "list_thread",
+            "resolve_thread",
+            "edit_comment",
+            "react",
+            "list_reactions",
+        ] {
+            assert!(manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        for name in ["comment.threads", "comment.edit", "comment.reactions"] {
+            assert!(manifest.features.iter().any(|f| f == name), "{name}");
         }
         assert!(!manifest.has_feature("favorites.v1"));
         assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));

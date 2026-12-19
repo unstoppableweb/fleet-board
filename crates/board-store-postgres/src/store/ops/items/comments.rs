@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use board_core::{
-    AgentId, AgentRef, Comment, CommentBody, CommentId, EventBody, ItemCard, ItemChange,
+    AgentId, AgentRef, BoardId, Comment, CommentBody, CommentId, EventBody, ItemCard, ItemChange,
     ItemDetail, ItemId, MentionOccurrence, MentionOutcome, MentionSource, NotSubscribed,
     NotSubscribedReason, Page, PageRequest, StoreId, SubscriptionLevel, SubscriptionRef,
     UnresolvedMention, UnresolvedMentionReason as Reason, input::Precondition,
@@ -22,7 +22,10 @@ use crate::store::{
     ops::{join, page, token},
 };
 
-use super::history::{NewestRead, newest, newest_token};
+use super::{
+    comment_edits::hydrate_reactions,
+    history::{NewestRead, newest, newest_token},
+};
 
 /// The agents of `ids` in that order, read in one statement.
 fn agent_refs(c: &mut Conn<'_, '_>, ids: &[AgentId]) -> Result<Vec<AgentRef>> {
@@ -104,7 +107,7 @@ pub(super) fn subscriber_changes(
 
 /// A new version of an item whose subscriber rows changed: the item row
 /// and those rows are written, and no other child row.
-fn bump(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool) -> Result<()> {
+pub(super) fn bump(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool) -> Result<()> {
     if activity {
         refresh_activity(m, &mut t.card);
     }
@@ -233,18 +236,18 @@ pub(in crate::store) fn set_subscription_level(
     Ok(item.card)
 }
 
-/// The resolved mentions of a new comment's text.
+/// The resolved mentions of a comment's text.
 #[derive(Default)]
-struct Mentions {
-    occurrences: Vec<MentionOccurrence>,
-    mentioned: Vec<AgentRef>,
-    unresolved: Vec<UnresolvedMention>,
+pub(super) struct Mentions {
+    pub(super) occurrences: Vec<MentionOccurrence>,
+    pub(super) mentioned: Vec<AgentRef>,
+    pub(super) unresolved: Vec<UnresolvedMention>,
 }
 
 /// Resolves the `@handles` of a text in one statement (the parser keeps at
 /// most 20 names). An unknown, disabled or expired handle is plain text
 /// and is reported once per name, and so is each name past the limit.
-fn resolve_mentions(m: &mut Mutation<'_, '_>, text: &str) -> Result<Mentions> {
+pub(super) fn resolve_mentions(m: &mut Mutation<'_, '_>, text: &str) -> Result<Mentions> {
     let parsed = board_core::parse_mentions(text).map_err(invalid)?;
     let mut names: Vec<String> = parsed
         .candidates
@@ -303,7 +306,7 @@ fn resolve_mentions(m: &mut Mutation<'_, '_>, text: &str) -> Result<Mentions> {
 }
 
 /// Whether a mention occurs in a blockquote line copied from the root.
-fn quotes_root_line(reply: &str, start: usize, root: &str) -> bool {
+pub(super) fn quotes_root_line(reply: &str, start: usize, root: &str) -> bool {
     let line_start = reply[..start].rfind('\n').map_or(0, |index| index + 1);
     let line_end = reply[start..]
         .find('\n')
@@ -317,6 +320,25 @@ fn quotes_root_line(reply: &str, start: usize, root: &str) -> bool {
     };
     let quoted = quoted.strip_prefix(' ').unwrap_or(quoted);
     root.lines().any(|line| line == quoted)
+}
+
+/// The agents of `added` that are members of `board`, in one statement.
+pub(super) fn members_among(
+    m: &mut Mutation<'_, '_>,
+    board: BoardId,
+    added: &[AgentRef],
+) -> Result<HashSet<AgentId>> {
+    if added.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<String> = added.iter().map(|a| a.id.to_string()).collect();
+    m.c.rows(
+        "SELECT agent_id FROM @.board_members WHERE board_id=$1 AND agent_id=ANY($2::text[])",
+        &[&board.to_string(), &ids],
+    )?
+    .iter()
+    .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+    .collect()
 }
 
 fn not_subscribed(outcome: &mut MentionOutcome, agent: &AgentRef, reason: NotSubscribedReason) {
@@ -333,7 +355,7 @@ fn not_subscribed(outcome: &mut MentionOutcome, agent: &AgentRef, reason: NotSub
 /// Subscribes newly mentioned agents at the status level, except the
 /// author, the owner and current subscribers. An agent outside the board
 /// joins it first; at the subscriber or member cap it is reported.
-fn subscribe_mentioned(
+pub(super) fn subscribe_mentioned(
     m: &mut Mutation<'_, '_>,
     t: &mut ItemDetail,
     added: &[AgentRef],
@@ -544,18 +566,7 @@ fn post_reply(
         }
     }
     let board = t.card.board_id;
-    let ids: Vec<String> = added.iter().map(|a| a.id.to_string()).collect();
-    let members: HashSet<AgentId> = if ids.is_empty() {
-        HashSet::new()
-    } else {
-        m.c.rows(
-            "SELECT agent_id FROM @.board_members WHERE board_id=$1 AND agent_id=ANY($2::text[])",
-            &[&board.to_string(), &ids],
-        )?
-        .iter()
-        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
-        .collect::<Result<_>>()?
-    };
+    let members = members_among(m, board, &added)?;
     if mentions_members_only {
         added.retain(|agent| members.contains(&agent.id));
     }
@@ -650,14 +661,7 @@ fn post_reply(
     let first = m.events.len();
     emit_all(m, events)?;
     if changes.is_some() {
-        // The activity filter for mentions reads this row.
-        let seq = m.events.get(first).map(|event| event.seq.0);
-        let seq = seq.ok_or_else(|| StoreError::Internal("comment event missing".into()))?;
-        let actor = m.ctx.actor.id().map(|a| a.to_string());
-        m.c.exec(
-            "INSERT INTO @.mention_events(seq,item,actor,at) VALUES($1,$2,$3,$4)",
-            &[&integer(seq)?, &id.to_string(), &actor, &m.ctx.now.0],
-        )?;
+        record_mention_event(m, first, id)?;
     }
     let added = CommentAdded {
         comment,
@@ -665,6 +669,23 @@ fn post_reply(
         mentions: outcome.reported(),
     };
     Ok((added, t.card))
+}
+
+/// Records the event at `first` of this write's events as one that
+/// changed mentions: the activity filter for mentions reads this row.
+pub(super) fn record_mention_event(
+    m: &mut Mutation<'_, '_>,
+    first: usize,
+    item: ItemId,
+) -> Result<()> {
+    let seq = m.events.get(first).map(|event| event.seq.0);
+    let seq = seq.ok_or_else(|| StoreError::Internal("comment event missing".into()))?;
+    let actor = m.ctx.actor.id().map(|a| a.to_string());
+    m.c.exec(
+        "INSERT INTO @.mention_events(seq,item,actor,at) VALUES($1,$2,$3,$4)",
+        &[&integer(seq)?, &item.to_string(), &actor, &m.ctx.now.0],
+    )?;
+    Ok(())
 }
 
 /// The comment row, its mention rows and its thread participants (the
@@ -682,19 +703,8 @@ fn insert_comment(m: &mut Mutation<'_, '_>, comment: &Comment) -> Result<()> {
         params,
     )?;
     let mentions = &comment.mentions;
-    if !mentions.is_empty() {
-        let offset = |value: usize| i64::try_from(value).map_err(invalid);
-        let starts = mentions.iter().map(|o| offset(o.start));
-        let starts = starts.collect::<Result<Vec<_>>>()?;
-        let lens = mentions.iter().map(|o| offset(o.len));
-        let lens = lens.collect::<Result<Vec<_>>>()?;
-        let agents: Vec<String> = mentions.iter().map(|o| o.agent.id.to_string()).collect();
-        m.c.exec(
-            "INSERT INTO @.mentions(item,source_kind,source_id,start,len,agent,created_at) \
-             SELECT $1,'comment',$2,s,l,a,$3 FROM unnest($4::int8[],$5::int8[],$6::text[]) AS u(s,l,a)",
-            &[&item, &id, &comment.created_at.0, &starts, &lens, &agents],
-        )?;
-    }
+    let source = (item.as_str(), id.as_str());
+    insert_mentions(&mut m.c, source, comment.created_at.0, mentions)?;
     let mut participants: Vec<String> = std::iter::once(comment.author.id)
         .chain(mentions.iter().map(|o| o.agent.id))
         .map(|agent| agent.to_string())
@@ -710,7 +720,34 @@ fn insert_comment(m: &mut Mutation<'_, '_>, comment: &Comment) -> Result<()> {
     Ok(())
 }
 
-/// One comment by id; a deleted comment is its tombstone.
+/// The mention rows of the comment `id` of `item`, in one statement. A
+/// text with no mention writes none.
+pub(super) fn insert_mentions(
+    c: &mut Conn<'_, '_>,
+    (item, id): (&str, &str),
+    at: i64,
+    mentions: &[MentionOccurrence],
+) -> Result<()> {
+    if mentions.is_empty() {
+        return Ok(());
+    }
+    let offset = |value: usize| i64::try_from(value).map_err(invalid);
+    let starts = mentions.iter().map(|o| offset(o.start));
+    let starts = starts.collect::<Result<Vec<_>>>()?;
+    let lens = mentions.iter().map(|o| offset(o.len));
+    let lens = lens.collect::<Result<Vec<_>>>()?;
+    let agents: Vec<String> = mentions.iter().map(|o| o.agent.id.to_string()).collect();
+    c.exec(
+        "INSERT INTO @.mentions(item,source_kind,source_id,start,len,agent,created_at) \
+         SELECT $1,'comment',$2,s,l,a,$3 FROM unnest($4::int8[],$5::int8[],$6::text[]) AS u(s,l,a)",
+        &[&item, &id, &at, &starts, &lens, &agents],
+    )?;
+    Ok(())
+}
+
+/// One comment by id, as stored: a deleted comment is its tombstone,
+/// and the reactions are not read (see
+/// `comment_edits::hydrate_reactions`).
 pub(in crate::store) fn comment(c: &mut Conn<'_, '_>, id: CommentId) -> Result<Comment> {
     c.data("comments", id, "comment")
 }
@@ -739,7 +776,7 @@ pub(in crate::store) fn comments(
         let before: Option<(i64, String)> =
             newest_token(request, NewestRead::Comments, item, None)?;
         let order = "ORDER BY created_at DESC,id DESC";
-        let rows: Vec<Comment> = match before {
+        let mut rows: Vec<Comment> = match before {
             Some((at, id)) => c.datas(
                 &format!(
                     "SELECT data FROM @.comments WHERE item_id=$1 \
@@ -752,6 +789,7 @@ pub(in crate::store) fn comments(
                 &[&item.to_string(), &limit],
             )?,
         };
+        hydrate_reactions(c, &mut rows)?;
         let cursor = head(c, store)?;
         return page(rows, request, cursor, |comment| {
             newest(key(comment), NewestRead::Comments, item, None)
@@ -759,11 +797,12 @@ pub(in crate::store) fn comments(
     }
     let after: Option<(i64, String)> = token(request)?;
     let (at, id) = after.unwrap_or((i64::MIN, String::new()));
-    let rows: Vec<Comment> = c.datas(
+    let mut rows: Vec<Comment> = c.datas(
         "SELECT data FROM @.comments WHERE item_id=$1 AND (created_at,id)>($2::int8,$3::text) \
          ORDER BY created_at,id LIMIT $4",
         &[&item.to_string(), &at, &id, &limit],
     )?;
+    hydrate_reactions(c, &mut rows)?;
     let cursor = head(c, store)?;
     page(rows, request, cursor, key)
 }
