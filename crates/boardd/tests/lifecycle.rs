@@ -2022,7 +2022,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
         assert!(manifest.methods.iter().any(|name| name == "send_message"));
         assert!(manifest.methods.iter().any(|name| name == "list_attachments"));
-        for name in ["delete_board", "query_items", "delete_comment"] {
+        for name in ["query_items", "stats", "get_unified_column"] {
+            assert!(manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        for name in ["stats", "board.unified_column"] {
+            assert!(manifest.has_feature(name), "{name}");
+        }
+        for name in ["delete_board", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
@@ -2062,7 +2068,6 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         facets["property"] = json!("board");
         for (method, params) in [
             ("parse_filter", json!({"text":"favorite:me"})),
-            ("query_items", query),
             ("facet_counts", facets),
         ] {
             assert!(!manifest.has_method(method), "{method}");
@@ -2608,16 +2613,25 @@ async fn fake_gcs_reply(
                 )
             } else {
                 let prefix = query.get("prefix").map_or("", String::as_str);
-                // pageToken overrides startOffset for continuation pages.
-                let start = query
-                    .get("pageToken")
-                    .or_else(|| query.get("startOffset"))
-                    .map_or("", String::as_str);
+                // pageToken is an exclusive cursor (the name of the last item
+                // on the previous page); startOffset is inclusive.
+                let (exclusive, start) = if let Some(token) = query.get("pageToken") {
+                    (true, token.as_str())
+                } else {
+                    (false, query.get("startOffset").map_or("", String::as_str))
+                };
                 let versions = query_is("versions", "true");
                 let all_items: Vec<Value> = state
                     .objects
                     .iter()
-                    .filter(|(name, _)| name.starts_with(prefix) && name.as_str() >= start)
+                    .filter(|(name, _)| {
+                        name.starts_with(prefix)
+                            && if exclusive {
+                                name.as_str() > start
+                            } else {
+                                name.as_str() >= start
+                            }
+                    })
                     .map(|(name, (_, generation))| {
                         if versions {
                             json!({ "name": name, "generation": generation.to_string() })
@@ -3072,10 +3086,10 @@ async fn a_gcs_start_keeps_attachments_in_the_bucket() -> TestResult {
         "marker creation did not use ifGenerationMatch=0"
     );
     // After the upload the staging directory is empty (staging files cleaned).
-    if let Ok(entries) = std::fs::read_dir(staging.path()) {
-        let count = entries.filter_map(Result::ok).count();
-        assert_eq!(count, 0, "staging directory was not cleaned after upload");
-    }
+    let count = std::fs::read_dir(staging.path())?
+        .filter_map(Result::ok)
+        .count();
+    assert_eq!(count, 0, "staging directory was not cleaned after upload");
 
     rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
     assert_eq!(exited(&mut child).await?.code(), Some(0));
@@ -3175,6 +3189,122 @@ async fn a_gcs_start_refuses_a_foreign_workspace() -> TestResult {
     Ok(())
 }
 
+/// A corrupt or unreadable workspace marker exits 1 with a diagnostic that
+/// names the marker, distinct from the foreign-workspace diagnostic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_start_refuses_a_corrupt_workspace_marker() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-corrupt-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    // A marker that is valid UTF-8 but not a canonical store id.
+    gcs.state().objects.insert(
+        "ws_test/store_id".to_owned(),
+        (b"not-a-valid-store-id".to_vec(), 1),
+    );
+    let mut command = blob_command(home.path());
+    command.args(gcs_arguments(&gcs.endpoint()));
+    let (code, stdout, stderr) = finished(command).await?;
+    assert!(code == Some(1) && stdout.is_empty(), "exit code: {code:?}");
+    // The diagnostic names the marker problem; it does not name a foreign store.
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with("boardd: ")
+                && line.contains("marker")
+                && line.contains("BOARD_GCS_WORKSPACE")
+        }),
+        "corrupt-marker diagnostic not found: {stderr}"
+    );
+    assert!(
+        !stderr.contains("belongs to a different store"),
+        "corrupt marker got the foreign-store diagnostic: {stderr}"
+    );
+    // No socket or discovery.
+    let run = home.path().join("run");
+    assert!(!run.join("daemon.json").exists(), "discovery");
+    assert!(!run.join("boardd.sock").exists(), "socket");
+    Ok(())
+}
+
+/// A GCS workspace with two sha256 objects and no `store_id` marker exercises
+/// multi-page listing when `max_page_size=1`. The exclusive `pageToken` cursor
+/// is required: an inclusive cursor returns the same first item on page 2 and
+/// triggers a "repeated page token" error that masks the unadopted-storage
+/// refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_paging_follows_the_page_token_in_an_unadopted_workspace() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-page-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    gcs.set_max_page_size(1);
+    // Two sha256 objects, no store_id marker: an unadopted workspace.
+    // The listing needs two GCS requests (max_page_size=1) to visit both.
+    {
+        let mut state = gcs.state();
+        state
+            .objects
+            .insert(format!("ws_test/sha256/{}", "a".repeat(64)), (vec![1u8], 1));
+        state
+            .objects
+            .insert(format!("ws_test/sha256/{}", "b".repeat(64)), (vec![2u8], 2));
+    }
+    let endpoint = gcs.endpoint();
+    let mut command = blob_command(home.path());
+    command
+        .args(gcs_arguments(&endpoint))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut child = command.spawn()?;
+    let info = ready(home.path(), &mut child).await?;
+
+    let registered = rpc(
+        &info.socket,
+        json!({"method":"register_agent","params":{"name":"pager"}}),
+    )
+    .await?;
+    let token = registered["result"]["token"]
+        .as_str()
+        .ok_or("token missing")?
+        .to_owned();
+    let call = |value: Value| agent_rpc(&info.socket, &token, value);
+    call(json!({"method":"create_board","params":{"slug":"pager"}})).await?;
+    let created =
+        call(json!({"method":"create_item","params":{"board":"pager","kind":"task","title":"P"}}))
+            .await?;
+    let item = created["result"]["item"]["id"]
+        .as_str()
+        .ok_or("item id missing")?
+        .to_owned();
+
+    // The upload triggers ensure_store_id_recorded, which calls list_group
+    // over the unadopted workspace. The exclusive pageToken cursor advances
+    // past page 1; without it the listing fails on a repeated token and
+    // returns "unavailable" instead of the "no owner record" refusal.
+    let result = as_agent(
+        &info.socket,
+        &token,
+        Request::builder()
+            .method("PUT")
+            .uri(board_protocol::PATH_ATTACHMENTS)
+            .header(board_protocol::HEADER_X_BOARD_ITEM, item.as_str())
+            .header(board_protocol::HEADER_X_BOARD_ATTACHMENT_NAME, "p.bin")
+            .header("Content-Type", "application/octet-stream")
+            .header("Content-Length", "1"),
+        vec![0u8],
+    )
+    .await?;
+    let msg = result["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        msg.contains("no owner record"),
+        "expected unadopted-storage refusal; paging may be broken; got: {result}"
+    );
+
+    rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+    assert_eq!(exited(&mut child).await?.code(), Some(0));
+    Ok(())
+}
+
 /// A workspace marker that matches the database store id does not block a
 /// restart: the second start succeeds and reaches the listening phase.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3188,6 +3318,7 @@ async fn a_gcs_restart_accepts_a_matching_workspace() -> TestResult {
     let endpoint = gcs.endpoint();
 
     // First start: upload an attachment to write the workspace marker.
+    let first_store_id;
     {
         let mut command = blob_command(home.path());
         command
@@ -3196,6 +3327,7 @@ async fn a_gcs_restart_accepts_a_matching_workspace() -> TestResult {
             .stderr(Stdio::null());
         let mut child = command.spawn()?;
         let info = ready(home.path(), &mut child).await?;
+        first_store_id = info.store_id;
         let registered = rpc(
             &info.socket,
             json!({"method":"register_agent","params":{"name":"restart"}}),
@@ -3237,6 +3369,7 @@ async fn a_gcs_restart_accepts_a_matching_workspace() -> TestResult {
 
     // The marker is now in the fixture with the first daemon's store id.
     assert!(gcs.object("ws_test/store_id").is_some(), "marker absent");
+    let uploads_after_first = gcs.state().uploads;
 
     // Second start with the same SQLite database: same store id, marker matches.
     {
@@ -3249,9 +3382,92 @@ async fn a_gcs_restart_accepts_a_matching_workspace() -> TestResult {
         let info = ready(home.path(), &mut child).await?;
         rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
         assert_eq!(exited(&mut child).await?.code(), Some(0), "second start");
-        // The marker upload count did not increase (no new write).
+        // The marker was not re-uploaded on restart: its bytes and upload
+        // count are unchanged.
         let marker = gcs.object("ws_test/store_id").expect("marker kept");
-        assert!(!marker.is_empty(), "marker erased");
+        assert_eq!(
+            marker.as_slice(),
+            first_store_id.to_string().as_bytes(),
+            "marker bytes changed"
+        );
+        assert_eq!(
+            gcs.state().uploads,
+            uploads_after_first,
+            "marker re-uploaded on restart"
+        );
+        // The store id from the second start's hello matches the first.
+        assert_eq!(info.store_id, first_store_id, "store id changed");
     }
+    Ok(())
+}
+
+/// A PostgreSQL store with a loopback GCS blob store starts, reaches the
+/// listening phase, and returns a store id that matches the migrate output.
+/// No local attachments directory is created.
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_starts_on_postgres_with_a_loopback_gcs() -> TestResult {
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let mut workspace = LiveWorkspace::new(&server)?;
+    let home = tempfile::Builder::new()
+        .prefix("fb-pg-gcs-")
+        .tempdir_in("/tmp")?;
+    let (owner_file, runtime_file) = (
+        home.path().join("owner.url"),
+        home.path().join("runtime.url"),
+    );
+    write_private(&owner_file, workspace.url.as_bytes())?;
+    write_private(&runtime_file, workspace.runtime_url.as_bytes())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let schema = workspace.schema.clone();
+    let (code, stdout, _) = {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["migrate", "--database-schema", &schema])
+            .args(["--database-sslmode", "disable"])
+            .env("BOARD_DATABASE_OWNER_URL_FILE", &owner_file);
+        runtime.block_on(finished(command))?
+    };
+    assert_eq!(code, Some(0));
+    let store_id = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("store_id: "))
+        .ok_or("migrate printed no store_id")?
+        .to_owned();
+    workspace.grant_runtime()?;
+    runtime.block_on(async {
+        let gcs = FakeGcs::start(GcsPosture::Private).await?;
+        let endpoint = gcs.endpoint();
+        let mut command = postgres_command(home.path(), &schema, &runtime_file);
+        for name in GCS_VARIABLES {
+            command.env_remove(name);
+        }
+        command
+            .args(gcs_arguments(&endpoint))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let info = ready(home.path(), &mut child).await?;
+        let hello = call(&info.socket, None).await?;
+        let welcome: Welcome =
+            serde_json::from_slice(&hello.into_body().collect().await?.to_bytes())?;
+        assert_eq!(welcome.store_id.to_string(), store_id);
+        // GCS is the blob backend: no local attachments directory is created.
+        assert!(!home.path().join("attachments").exists());
+        let status = Command::new("kill")
+            .arg("-TERM")
+            .arg(signal_target(&child, &info)?)
+            .status()
+            .await?;
+        assert!(status.success());
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .map_err(|_| "SIGTERM shutdown deadline")??;
+        assert_eq!(status.code(), Some(0));
+        TestResult::Ok(())
+    })?;
     Ok(())
 }

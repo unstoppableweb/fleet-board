@@ -10,6 +10,7 @@ mod comment_edits;
 mod continuations;
 mod db;
 mod delivery;
+mod event_scope;
 mod favorites;
 mod group;
 mod hosted;

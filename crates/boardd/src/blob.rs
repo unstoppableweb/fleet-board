@@ -25,7 +25,7 @@ use crate::database::Refused;
 /// The text of a missing bucket name.
 const BUCKET_UNSET: &str = "--gcs-bucket (BOARD_GCS_BUCKET) is required with --blob-store gcs";
 
-/// The text of a bucket name that is not UTF-8.
+/// The text of a bucket name that is not UTF-8 or fails naming rules.
 const BUCKET_BAD: &str = "--gcs-bucket (BOARD_GCS_BUCKET) is not a valid bucket name";
 
 /// The text of a missing workspace name.
@@ -66,6 +66,10 @@ const AUTH_METADATA_HTTP: &str =
 
 /// The text when the workspace marker belongs to a different store.
 const WORKSPACE_OWNER_BAD: &str = "the blob workspace belongs to a different store; \
+     check --gcs-workspace (BOARD_GCS_WORKSPACE)";
+
+/// The text when the workspace marker could not be read or parsed.
+const WORKSPACE_MARKER_UNREADABLE: &str = "the blob workspace marker could not be read; \
      check --gcs-workspace (BOARD_GCS_WORKSPACE)";
 
 /// The values of `--blob-store`.
@@ -300,19 +304,25 @@ impl GcsStart {
         })?;
         // Check whether the workspace is already owned by another store. An
         // absent marker is accepted (the first write claims the workspace).
-        // A marker that cannot be read, or one that holds a different id,
+        // A marker that fails to read, or one that holds a different id,
         // ends the start before listeners bind.
         let pinned = store.pin_root().await.map_err(|_| Refused {
             code: 1,
-            text: WORKSPACE_OWNER_BAD.to_owned(),
+            text: WORKSPACE_MARKER_UNREADABLE.to_owned(),
         })?;
         match pinned.read_store_id().await {
             Ok(None) => {}
             Ok(Some(found)) if found == expected_store_id => {}
-            _ => {
+            Ok(Some(_)) => {
                 return Err(Refused {
                     code: 1,
                     text: WORKSPACE_OWNER_BAD.to_owned(),
+                });
+            }
+            Err(_) => {
+                return Err(Refused {
+                    code: 1,
+                    text: WORKSPACE_MARKER_UNREADABLE.to_owned(),
                 });
             }
         }

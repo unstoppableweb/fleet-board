@@ -9,21 +9,22 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use board_core::{
     ActorRef, Agent, AgentId, AgentRef, Comment, CommentBody, CommentId, CommentRevision,
-    ConflictReason, EventBody, ItemChange, ItemDetail, ItemId, MentionOccurrence, MentionOutcome,
-    MentionSource, ReactionName, ReactionSummary, StoreId, Timestamp, limits,
+    ConflictReason, EventBody, EventKind, ItemChange, ItemDetail, ItemId, MentionOccurrence,
+    MentionOutcome, MentionSource, ReactionName, ReactionSummary, StoreId, Timestamp, limits,
 };
 use board_store::{CommentEdited, ForbiddenReason, ReactionTarget, Snapshot, StoreError};
 
 use super::{
     comments::{
-        bump, insert_mentions, members_among, quotes_root_line, record_mention_event,
-        resolve_mentions, subscribe_mentioned, subscriber_changes,
+        bump, insert_mentions, members_among, quotes_root_line, resolve_mentions,
+        subscribe_mentioned, subscriber_changes,
     },
     emit, emit_all, load, member, subscribers,
 };
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, decode, encode, head, integer, invalid, unsigned},
+    notify::Notice,
 };
 
 /// What an edit does with the mentions of the new text.
@@ -185,13 +186,24 @@ pub(in crate::store) fn edit_comment(
     }
     // Stored JSON keeps attachments empty; hydrate the result and event.
     super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut comment))?;
+    // Newly mentioned agents that are auto-subscribed receive the mention
+    // notice only; suppress the duplicate subscription-change notice for them.
+    if !added_subscribers.is_empty() {
+        let subscribed: Vec<AgentId> = added_subscribers.iter().map(|agent| agent.id).collect();
+        m.expect_notice(
+            (item.card.id, EventKind::SubscribersChanged),
+            Notice::without(subscribed),
+        );
+    }
     let changed_subscribers = (added_subscribers, removed_subscribers);
+    let notice_start = m.mention_notices.len();
     publish(
         m,
         &item,
         (&comment, revision),
         (mention_change, changed_subscribers),
     )?;
+    found.outcome.mention_notices = m.mention_notices[notice_start..].to_vec();
     Ok(CommentEdited {
         comment,
         mentions: found.outcome.reported(),
@@ -209,7 +221,6 @@ fn publish(
     (mention_change, (added, removed)): (Option<ItemChange>, (Vec<AgentRef>, Vec<AgentRef>)),
 ) -> Result<()> {
     let (board, item_id) = (item.card.board_id, item.card.id);
-    let mentions_changed = mention_change.is_some();
     let edited = EventBody::CommentEdited {
         comment: comment.clone(),
         revision,
@@ -228,11 +239,7 @@ fn publish(
             },
         ));
     }
-    let first = m.events.len();
     emit_all(m, events)?;
-    if mentions_changed {
-        record_mention_event(m, first, item_id)?;
-    }
     Ok(())
 }
 
@@ -432,6 +439,43 @@ fn summaries(c: &mut Conn<'_, '_>, target: ReactionTarget) -> Result<Vec<Reactio
 fn stored_name(name: &str) -> Result<ReactionName> {
     ReactionName::parse(name)
         .map_err(|_| StoreError::Internal("invalid stored reaction name".into()))
+}
+
+/// Returns the comment author's id when `body` is a [`EventBody::ReactionAdded`]
+/// on a comment and this (reactor, comment, name) triple has not been noticed,
+/// or `None` when the reactor is the author or the dedup table already holds
+/// the row.
+pub(in crate::store) fn reaction_recipient(
+    m: &mut Mutation<'_, '_>,
+    body: &EventBody,
+) -> Result<Option<AgentId>> {
+    let EventBody::ReactionAdded {
+        comment_id: Some(comment_id),
+        name,
+        agent,
+        ..
+    } = body
+    else {
+        return Ok(None);
+    };
+    let row = m.c.row(
+        "SELECT author FROM @.comments WHERE id=$1",
+        &[&comment_id.to_string()],
+    )?;
+    let author: AgentId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+    if author == agent.id {
+        return Ok(None);
+    }
+    let changed = m.c.exec(
+        "INSERT INTO @.comment_reaction_notices(comment_id,agent,name) \
+         VALUES($1,$2,$3) ON CONFLICT DO NOTHING",
+        &[
+            &comment_id.to_string(),
+            &agent.id.to_string(),
+            &name.as_str(),
+        ],
+    )?;
+    Ok((changed > 0).then_some(author))
 }
 
 /// Adds each comment's reactions to a page read from the store. Two

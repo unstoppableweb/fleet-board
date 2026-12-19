@@ -321,22 +321,23 @@ messages and enforces ownership.
   it takes its own 1-permit admission pool, separate from `query_items`,
   so query permits do not block it (it shares the 5 read connections);
   when full, a call waits up to its budget and returns `query_busy`. On
-  PostgreSQL,
-  `scope_inbox_items` and `list_inbox_for_member` run as read-only
-  transactions bounded by PostgreSQL statement and lock timeouts, with no
-  separate query-permit pool. A matched
+  PostgreSQL, `scope_inbox_items` has the same 5 s budget and takes a
+  query permit (`query_budget` or `query_busy` when it is spent). On
+  both backends, `list_inbox_for_member` is a plain read outside that
+  budget. A matched
   inbox wait scopes its message within the reply deadline. The inbox event
   stream scopes a page of ready events (at most 100, one generation) in one
   read. That read ends with the stream (client close, revoked credential,
   shutdown, end of the stream watch) and with the 5 s release deadline;
   the client resumes from its last `Last-Event-ID`. A local daemon
-  gives messages as stored. PostgreSQL serves direct messaging, inbox
-  reads, marks, counts, private inbox streams, inbox hooks, and store-level
-  hosted inbox filtering and item-reference scoping, while PostgreSQL
-  daemon hosted mode stays off; notification fan-out across write
-  operations, overflow digest folding, push delivery, and read-message or
-  30-day inbox-event retention pruning are deferred to follow-on work. A
-  hosted delivery names an item, and a fleet mention
+  gives messages as stored. PostgreSQL serves direct messaging, the
+  notices of board, item, comment, member and wait writes, overflow
+  digest folding, inbox reads, marks, counts, private inbox streams,
+  inbox hooks, and store-level hosted inbox filtering and
+  item-reference scoping, while PostgreSQL daemon hosted mode stays
+  off; push delivery (no outbox row is written) and read-message or
+  30-day inbox-event retention pruning are deferred to follow-on work.
+  A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -667,10 +668,10 @@ that duplicate's board.
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
     PostgreSQL wait writes and recipient searches are store operations
     only. The daemon does not serve PostgreSQL. The store records expiry
-    events but defers private wait notices with the inbox. Its feature
-    list omits `wait.target_expired`. The store itself serves general
-    `find_items`, `resolve_items` and `filter_catalog`, with member
-    scoping for hosted reads. The daemon does not route them to
+    events and sends their private wait notices in the same write. Its
+    feature list omits `wait.target_expired`. The store itself serves
+    general `find_items`, `resolve_items` and `filter_catalog`, with
+    member scoping for hosted reads. The daemon does not route them to
     PostgreSQL.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
@@ -1511,7 +1512,7 @@ the daemon and the client can be built in parallel.
   runtime URL from the environment and, as options,
   `--database-sslmode`, `--database-ca-file` and `--database-store-id`
   (a pin). The home directory keeps the run directory, the socket and
-  the logs; boardd opens no `board.db` and no blob store.
+  the logs; boardd opens no `board.db`.
   `--blob-store local|gcs` (`BOARD_BLOB_STORE`, default `local`) selects
   the attachment backend. With `gcs` the daemon needs `--gcs-bucket`
   and `--gcs-workspace`, and takes `--gcs-endpoint`, `--gcs-auth` and
@@ -2207,8 +2208,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     locks one state row for each key, counts the publications of the key
     and ties an erasure acknowledgement to the generation that the
     daemon checked. It does not pass object generations into that state.
-    So such objects are not reconciled before the hosted storage slice
-    wires the backend into the daemon.
+    The PostgreSQL store does not reconcile these objects against
+    stored object generations.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
     So after each delete the backend lists the object name with
     `versions=true`, then with `softDeleted=true`, each for at most 1,000
@@ -2316,14 +2317,13 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     refused). `--gcs-auth metadata` requires HTTPS; a loopback HTTP
     endpoint with `metadata` is refused. An invalid bucket name exits 2
     before the run directory is locked.
-  - **Deferred.** `presign_get` returns no URL. `boardd --blob-store
-    gcs` opens the backend (see "Daemon configuration"), but it is not
-    ready for production use. PostgreSQL migration 0005 provides the
-    per-digest blob state and pending-erasure tables, and `PgStore`
-    keeps state row locks, a publication counter, and generation-bound
-    acknowledgements. Production readiness requires object generation
-    matching (`ifGenerationMatch`) for reuse and removal and
-    conformance against a disposable Cloud Storage bucket under the
+  - **Deferred.** `presign_get` returns no URL. PostgreSQL migration
+    0005 provides the per-digest blob state and pending-erasure tables,
+    and `PgStore` keeps state row locks, a publication counter, and
+    generation-bound acknowledgements. Full production readiness
+    requires object generation matching (`ifGenerationMatch`) for reuse
+    and removal and conformance against a disposable Cloud Storage
+    bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
@@ -3374,7 +3374,7 @@ a relay already received, are delivered copies.
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
-| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets only the last credential check |
 
 A hosted reply whose watch ended answers by its kind (above): a read
 the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
@@ -4228,8 +4228,8 @@ One database file `$BOARD_HOME/board.db`.
   `deliveries.seq` and `mention_events.seq`). It may renumber the rowid of
   every other table that has one. These tables are: `agents`,
   `attachments`, `board_members`, `boards`, `comment_reactions`,
-  `comments`, `delivery_channels`, `hook_cursors`, `idempotency`,
-  `inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
+  `comments`, `delivery_channels`, `event_scope_boards`, `hook_cursors`,
+  `idempotency`, `inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
   `instruction_revisions`, `item_labels`, `item_links`, `item_subscribers`,
   `items`, `labels`, `meta`, `settings`, `sqlite_sequence` and `statuses`.
   **Nothing may depend on the rowids of these tables**: no column, cursor,
@@ -4671,7 +4671,18 @@ One database file `$BOARD_HOME/board.db`.
   - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
     actor can seek by sequence without scanning other actors' events.
     The index adds no text columns to the token pass.
-    `CURRENT_SCHEMA_VERSION = 48` (exported as
+  - `0049` adds `event_scope_boards(seq, board_id)`, with primary key
+    `(seq, board_id)`, a cascading foreign key to `events(seq)` and index
+    `event_scope_boards_board_seq(board_id, seq DESC)`. It has one row
+    for each distinct board in `Event::board_scope()`, so a read can seek
+    the events of one board. An event with an empty scope has no row.
+    Every event insert writes its rows in the same transaction. The
+    migration decodes the stored events in `seq` order, 1,000 at a time,
+    and writes the rows of each; it keeps data, the `store_id` and cursors.
+    The table adds one text column (`board_id`, an id) to the token pass.
+    PostgreSQL migration `0010` adds the same table and index. Redaction
+    rewrites an event payload and leaves its rows as they were.
+    `CURRENT_SCHEMA_VERSION = 49` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4759,6 +4770,25 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **49 → 48 downgrade (event board index).** Stop the daemon and every agent
+  that can start it. Keep the schema 48 backup. Use the file-based
+  procedure above. This step removes only the derived index table. The
+  next upgrade builds it again from the events.
+
+  ```sql
+  -- 49 → 48: drop the event board index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 49" CHECK (v=49));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP TABLE event_scope_boards;
+  PRAGMA user_version=48;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -5290,7 +5320,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 49 → 48, 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5933,7 +5963,7 @@ A writer session that fails its health check closes before the reply.
 The next write opens a new session. The feed carries only the events of the
 same handle until `LISTEN/NOTIFY` is added.
 
-Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
+Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and
 measure (1) 50 concurrent writers, each creating boards with idempotency keys
 for 60 s: commits per second, p50 and p99 write latency, and the count of
@@ -5988,8 +6018,7 @@ generation keeps a newer record, also when no attachment uses the key.
 The exclusive blob lock of the daemon orders erasure against uploads.
 The counter is not an object generation. Passing object generations
 into `blob_states` and matching them with `ifGenerationMatch` is future
-work for the hosted Cloud Storage slice, when that backend is wired
-into `boardd`.
+work for the hosted Cloud Storage slice.
 
 The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
 traffic and automatic restarts, drain and close all workspace pools, and
@@ -6510,7 +6539,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 344,402 B (about 336.3 KB)
+  and the total JS and CSS stays at or below 345,288 B (about 337.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

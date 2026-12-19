@@ -74,9 +74,9 @@ pub use attachments::{
 mod comment_edits;
 pub use comment_edits::{
     comment_delete_contract, comment_edit_contract, comment_edit_participants_contract,
-    comment_edit_without_inbox_contract, comment_reactions_contract,
-    comment_reactions_without_inbox_contract, comment_threads_without_inbox_contract,
-    commit_generation_contract,
+    comment_edit_without_delete_contract, comment_edit_without_inbox_contract,
+    comment_reactions_contract, comment_reactions_without_inbox_contract,
+    comment_threads_without_inbox_contract, commit_generation_contract,
 };
 mod item_redaction;
 pub use item_redaction::{
@@ -91,8 +91,8 @@ pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
     inbox_direct_contract, inbox_keyed_replay_and_settings_patch_contract,
     inbox_notifications_contract, inbox_overflow_contract, inbox_races_contract,
-    inbox_retention_horizon_contract, settings_patch_contract,
-    structured_wait_answer_race_contract, structured_wait_contract,
+    inbox_retention_horizon_contract, send_message_expired_recipient_contract,
+    settings_patch_contract, structured_wait_answer_race_contract, structured_wait_contract,
     wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
     wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
     wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
@@ -133,8 +133,8 @@ pub use boards_items::{
 mod board_watches;
 pub use board_watches::{
     admin_on_behalf_of_event_and_self_notice_contract, board_watch_create_race_contract,
-    board_watch_deduplication_contract, board_watch_levels_and_membership_contract,
-    board_watch_membership_cleanup_contract,
+    board_watch_deduplication_contract, board_watch_expiry_boundary_contract,
+    board_watch_levels_and_membership_contract, board_watch_membership_cleanup_contract,
 };
 mod agents;
 pub use agents::{
@@ -147,7 +147,8 @@ pub use unified::unified_column_contract;
 mod query;
 pub use query::{
     filter_catalog_contract, filter_catalog_without_queries_contract, query_items_filter_contract,
-    query_items_order_contract, query_items_small_set_contract,
+    query_items_filter_without_groups_contract, query_items_order_contract,
+    query_items_small_set_contract,
 };
 mod group;
 pub use group::{
@@ -168,8 +169,8 @@ mod races;
 pub use races::{
     comment_edit_races_contract, comment_thread_races_contract, move_board_races_contract,
     open_child_count_races_contract, precondition_and_retry_races_contract,
-    query_items_paging_race_contract, query_items_scope_snapshot_contract,
-    snapshot_read_race_contract, wait_identity_contract,
+    query_items_paging_race_contract, query_items_paging_race_without_delete_contract,
+    query_items_scope_snapshot_contract, snapshot_read_race_contract, wait_identity_contract,
 };
 mod move_board;
 pub use move_board::{
@@ -186,6 +187,8 @@ pub use pull_requests::{
     pull_request_add_race_contract, pull_request_mutations_contract, pull_request_search_contract,
     waiting_on_search_contract,
 };
+mod event_scope;
+pub use event_scope::event_scope_scenario;
 mod updates;
 pub use updates::item_patch_and_timestamps_contract;
 mod dependencies;
@@ -3906,6 +3909,12 @@ macro_rules! __conformance_tests {
                 let $pattern = factory().await;
                 $crate::conformance::inbox_direct_contract($store).await
             }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn send_message_expired_recipient_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::send_message_expired_recipient_contract($store).await
+            }
 
             #[tokio::test(flavor = "multi_thread")]
             async fn inbox_notifications_contract() -> Result<(), $crate::StoreError> {
@@ -3954,6 +3963,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::board_watch_create_race_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_watch_expiry_boundary_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_watch_expiry_boundary_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

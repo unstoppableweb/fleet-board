@@ -135,17 +135,25 @@ fn text_of(value: &impl serde::Serialize) -> CaseResult<String> {
 /// Edits are author-only, keep revisions, re-index mentions, honour
 /// `if_revision`, and refuse a structured wait answer.
 pub async fn comment_edit_contract(store: Arc<dyn Store>) -> CaseResult {
-    Box::pin(edits(store, true)).await
+    Box::pin(edits(store, true, true)).await
+}
+
+/// The edit contract with inbox notices but without the final comment
+/// delete check, for a store that serves edits and inbox fan-out while
+/// comment deletion remains deferred.
+#[doc(hidden)]
+pub async fn comment_edit_without_delete_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(edits(store, true, false)).await
 }
 
 /// The edit contract without inbox notice, structured answer and delete
 /// checks, for a store that serves edits without inbox fan-out.
 #[doc(hidden)]
 pub async fn comment_edit_without_inbox_contract(store: Arc<dyn Store>) -> CaseResult {
-    Box::pin(edits(store, false)).await
+    Box::pin(edits(store, false, false)).await
 }
 
-async fn edits(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
+async fn edits(store: Arc<dyn Store>, inbox: bool, deletes: bool) -> CaseResult {
     let author = context_as(store.as_ref(), "edit-author", 100).await?;
     let member = context_as(store.as_ref(), "edit-member", 100).await?;
     let first = context_as(store.as_ref(), "edit-mention-x", 100).await?;
@@ -243,6 +251,17 @@ async fn edits(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
             1,
             "an added mention is notified once"
         );
+        // The newly auto-subscribed agent gets exactly the mention
+        // notice; the subscription change fires no additional notice.
+        assert_eq!(
+            store
+                .list_inbox(second_id, InboxFilter::default(), all()?)
+                .await?
+                .items
+                .len(),
+            1,
+            "one notice for the newly subscribed mention, no subscription duplicate"
+        );
     }
     assert_eq!(
         comment_mentions(store.as_ref(), first_id, comment.id).await?,
@@ -330,7 +349,7 @@ async fn edits(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
     assert_eq!(revisions.first().map(|revision| revision.revision), Some(4));
     assert_eq!(revisions.last().map(|revision| revision.revision), Some(23));
 
-    structured_answer_edit_contract(store.as_ref(), (board.id, item.id), inbox).await?;
+    structured_answer_edit_contract(store.as_ref(), (board.id, item.id), inbox, deletes).await?;
     Ok(())
 }
 
@@ -342,6 +361,7 @@ async fn structured_answer_edit_contract(
     store: &dyn Store,
     (board_id, item_id): (board_core::BoardId, ItemId),
     inbox: bool,
+    deletes: bool,
 ) -> CaseResult {
     // C10: a structured wait answer cannot be edited; its author can delete it.
     let asker = context_as(store, "structured-wait-asker", 300).await?;
@@ -411,6 +431,9 @@ async fn structured_answer_edit_contract(
         })
         .ok_or_else(|| StoreError::Internal("an inbox event copies the answer".into()))?;
     assert!(!answer_notice.redacted);
+    if !deletes {
+        return Ok(());
+    }
     let deleted = store
         .delete_comment(&target, answer.id)
         .await?

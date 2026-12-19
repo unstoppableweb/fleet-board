@@ -42,8 +42,8 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
-    hosted_board_scope_contract, hosted_inbox_board_filter_contract,
-    hosted_inbox_scope_direct_redaction, send_message_refuses_expired_recipient_atomically,
+    hosted_board_scope_contract, event_scope_index_contract, hosted_inbox_board_filter_contract,
+    hosted_inbox_scope_contract, send_message_refuses_expired_recipient_atomically,
     token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction,
@@ -60,6 +60,7 @@ cases! {
     close_ends_after_a_panicking_reconnect, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
     hosted_results_refuse_plain_readers, hosted_scans_resume_past_hidden_events,
+    expiry_marker_rollback_publishes_nothing,
     hosted_scan_issues_one_token,
     agents_contract, shared_board_members_contract, write_time_expiry_contract, member_board_reads_contract, released_alias_keyed_retry_contract, board_roles_last_admin_contract,
     board_watch_membership_cleanup_contract, label_catalog_contract, board_alias_release_contract, settings_patch_contract, membership_and_watches_across_pools,
@@ -159,6 +160,7 @@ mod items {
         // Direct inbox: send, list, read, mark, hook, ack, pagination,
         // idempotency replay and settings patch.
         inbox_direct_contract,
+        send_message_expired_recipient_contract,
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
         delivery_hook_ack_race_contract,
@@ -170,10 +172,31 @@ mod items {
         attachment_owner_activity_contract, attachment_permissions_contract,
         attachment_storage_full_contract, attachment_total_usage_contract,
         idempotency_method_contract, move_board_dependencies_and_quota_contract,
+        // Inbox notices of item, board and member events, the overflow
+        // digest and mentions. The cases that need push delivery or item
+        // or board deletes stay out.
+        inbox_overflow_contract, inbox_notifications_contract, inbox_races_contract,
+        wait_reactivate_contract,
+        structured_wait_answer_race_contract, dependency_notifications_contract,
+        duplicate_mark_and_reopen_contract, move_board_people_notifications_contract,
+        board_watch_levels_and_membership_contract, board_watch_deduplication_contract,
+        admin_on_behalf_of_event_and_self_notice_contract, board_watch_create_race_contract,
+        board_watch_expiry_boundary_contract,
+        creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
+        mentions_concurrent_subscriber_limit_contract,
+        mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
         // Comment threads, edits, revisions and reactions: the slices
-        // of these contracts that need no inbox or comment delete.
-        comment_edit_without_inbox_contract, comment_reactions_without_inbox_contract,
+        // of these contracts that need no comment delete.
+        comment_edit_without_delete_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
+        // Item queries, the unified column and stats. Not here: the
+        // group and facet steps of the filter case, and the deletes of
+        // the paging race case (they need `query_groups`,
+        // `facet_counts` and `delete_item`). The `without` cases hold
+        // the other steps.
+        query_items_filter_without_groups_contract, query_items_order_contract,
+        query_items_small_set_contract, query_items_paging_race_without_delete_contract,
+        query_items_scope_snapshot_contract, stats_contract, unified_column_contract,
     }
 }
 

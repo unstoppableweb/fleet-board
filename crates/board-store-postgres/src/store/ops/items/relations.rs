@@ -7,10 +7,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
     AgentId, AgentRef, BoardId, ClearedRelation, ConflictReason, DependencyTransfer, DuplicateOf,
-    EventBody, HandOffReason, ItemChange, ItemDetail, ItemId, ItemKind, ItemRelations, MoveReason,
-    NotSubscribedRelation, RelatedItem, Relation, RelationChangeReason as Why, RelationKind,
-    RelationRecord, RelationRecordKind, RelationSubscriberReason, Status, StatusCategory,
-    StatusRole, SubscriptionRef, input::MarkDuplicate, input::Position,
+    EventBody, EventKind, HandOffReason, ItemChange, ItemDetail, ItemId, ItemKind, ItemRelations,
+    MoveReason, NotSubscribedRelation, RelatedItem, Relation, RelationChangeReason as Why,
+    RelationKind, RelationRecord, RelationRecordKind, RelationSubscriberReason, Status,
+    StatusCategory, StatusRole, SubscriptionRef, input::MarkDuplicate, input::Position,
 };
 use board_store::{MarkDuplicateResult, StoreError};
 use serde::{Deserialize, Serialize};
@@ -22,6 +22,7 @@ use super::{
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, decode, encode, invalid},
+    notify::Notice,
     ops::{save_status, statuses},
 };
 
@@ -69,7 +70,7 @@ fn linked(c: &mut Conn<'_, '_>, ids: &str, item: ItemId) -> Result<Vec<RelatedIt
         .collect()
 }
 
-pub(super) fn related_item(c: &mut Conn<'_, '_>, item: ItemId) -> Result<RelatedItem> {
+pub(in crate::store) fn related_item(c: &mut Conn<'_, '_>, item: ItemId) -> Result<RelatedItem> {
     linked(c, "SELECT $1::text AS o", item)?
         .pop()
         .ok_or(StoreError::NotFound {
@@ -470,8 +471,11 @@ fn copy_subscribers(
             item: card.clone(), fields: vec!["subscribers".into()], changes: Some(changes),
             dependency_recount_boards: Vec::new(),
         };
+        // Both events read the canonical as it was before the copy.
+        m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
         emit(m, board, id, updated)?;
         let body = EventBody::SubscribersChanged { item: card.clone(), added: subscribed.clone(), removed: Vec::new() };
+        m.expect_notice((id, EventKind::SubscribersChanged), Notice::before(&before));
         emit(m, board, id, body)?;
     }
     Ok((subscribed, skipped))
@@ -570,7 +574,11 @@ pub(in crate::store) fn mark_duplicate(
     let old_card = duplicate.card.clone();
     let old_ref = old_id.map(|old| related_item(&mut m.c, old)).transpose()?;
     let new_ref = related_item(&mut m.c, of)?;
-    let applied = (options.repoint_deps && !dependents.is_empty())
+    let repointing = options.repoint_deps && !dependents.is_empty();
+    if repointing {
+        plan.remember_blockers(m)?;
+    }
+    let applied = repointing
         .then(|| deps::apply(&mut m.c, (id, of), &dependents, &plan))
         .transpose()?;
     let (repointed, transfers) = applied.as_ref().map_or_else(Default::default, |a| {
