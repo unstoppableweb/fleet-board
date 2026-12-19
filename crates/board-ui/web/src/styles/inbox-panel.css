@@ -34,17 +34,12 @@
 }
 
 .inbox-item:hover {
-  background: var(--bg-base);
+  background: var(--overlay-hover);
 }
 
 .inbox-item:focus-visible {
   outline: 2px solid var(--line-focus);
   outline-offset: -2px;
-}
-
-/* Unread is info, never the accent (docs/design/colors.md, "State colors"). */
-.inbox-item[data-unread="true"] {
-  background: var(--bg-info-subtle);
 }
 
 .inbox-line {
@@ -56,15 +51,8 @@
   color: var(--fg-secondary);
 }
 
-.inbox-dot {
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-}
-
-.inbox-item[data-unread="true"] .inbox-dot {
-  background: var(--fg-info);
+.inbox-item[data-unread="false"] .inbox-dot {
+  visibility: hidden;
 }
 
 .inbox-from {
@@ -88,16 +76,38 @@
 }
 
 .inbox-subject {
+  display: flex;
+  gap: var(--space-tight);
   padding-left: var(--space-group);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+}
+
+.inbox-subject-ref {
+  display: flex;
+  flex: none;
+  font-family: var(--font-mono);
+  color: var(--fg-tertiary);
+}
+
+.inbox-subject-ref > span {
+  max-width: 8ch;
+}
+
+.inbox-subject-ref > span,
+.inbox-subject-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.inbox-subject-text {
   color: var(--fg-secondary);
 }
 
-.inbox-item[data-unread="true"] .inbox-subject {
+.inbox-item[data-unread="true"] .inbox-subject-text {
   color: var(--fg-primary);
-  font-weight: var(--font-weight-bold);
+  font-weight: var(--font-weight-medium);
 }
 
 .inbox-more {
@@ -117,6 +127,7 @@
 .inbox-message-subject {
   margin: var(--space-item) 0 var(--space-tight);
   font-size: var(--text-s);
+  line-height: var(--text-s--line-height);
   overflow-wrap: anywhere;
 }
 
