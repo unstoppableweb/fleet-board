@@ -1,5 +1,3 @@
-// The item panel's "Pull requests" section (tasks only), loaded with the
-// panel; the chips it shows are `PullRequests.tsx`'s.
 import { createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { errorCode } from "../api/client";
 import { countEdits, registerDraft } from "../navGuard";
@@ -19,13 +17,14 @@ type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<u
  * message shows inline. Writes follow the
  * panel's rules (`write`, disabled while a reload is pending).
  */
-export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write }): JSX.Element {
+export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write; startAdding?: boolean }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [input, setInput] = createSignal("");
   // A pull request typed and not added asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a pull request", () => input().trim() !== ""));
   const [invalid, setInvalid] = createSignal<string | null>(null);
   const adder = addForm();
+  if (p.startAdding) adder.openPolitely();
   const frozen = (): boolean => {
     p.track();
     return p.controller.reloading;
