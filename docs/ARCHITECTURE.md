@@ -316,8 +316,9 @@ messages and enforces ownership.
   a page keeps every row it matched. On SQLite, the scoping read has its
   own 5 s time budget, not the `query_items` page budget, and an exhausted
   budget is the retryable `unavailable` (`details.reason` `query_budget`);
-  it takes a `query_items` permit, so behind slow pages it can wait and
-  then fail with `details.reason` `query_busy`. On PostgreSQL,
+  it takes its own dedicated permit pool, separate from `query_items`,
+  so a slow page does not delay it; a saturated pool fails fast with
+  `details.reason` `query_busy`. On PostgreSQL,
   `scope_inbox_items` and `list_inbox_for_member` run as read-only
   transactions bounded by PostgreSQL statement and lock timeouts, with no
   separate query-permit pool. A matched

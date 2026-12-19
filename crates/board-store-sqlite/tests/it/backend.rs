@@ -3831,6 +3831,94 @@ async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
     Ok(())
 }
 
+/// `scope_inbox_items` has its own permit pool, separate from `query_items`.
+/// When all query permits are held, a scoping read completes without delay.
+/// When the inbox scope pool itself is saturated, it fails fast as `QueryBusy`.
+#[tokio::test]
+async fn scope_inbox_items_has_its_own_permit_pool() -> TestResult {
+    use board_store::{SendMessage, Store};
+    use board_store_sqlite::test_support;
+    use std::time::Duration;
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let reader = fixture_actor(&store, "scope-pool-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "scope-pool-board").await?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Pool test task")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store
+        .send_message(
+            &admin,
+            SendMessage {
+                recipients: vec![reader],
+                subject: Some(board_core::MessageSubject::parse("pool test")?),
+                body: board_core::MessageBody::parse("body")?,
+                reference: Some(board_core::MessageRef {
+                    board: Some(board),
+                    item: Some(item),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let page = store
+        .list_inbox(
+            reader,
+            board_store::InboxFilter::default(),
+            board_core::PageRequest::first(),
+        )
+        .await?;
+    let row: board_core::MessageSummary = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .find(|r| r.kind == board_core::MessageKind::Direct)
+        .ok_or("missing direct message")?;
+
+    // Holding all query permits does not stop scope_inbox_items: it uses
+    // its own dedicated pool, not the query_items pool.
+    let held_query = test_support::hold_query_permits(&store).await?;
+    let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scope_inbox_items completes with all query permits held"
+    );
+    drop(held_query);
+
+    // The inbox scope pool is bounded: exhausting it and setting a zero
+    // budget gives QueryBusy at once (the acquire times out on the first
+    // poll because the deadline is already past).
+    test_support::set_scope_budget(&store, Duration::ZERO);
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    let busy = store.scope_inbox_items(reader, vec![row.clone()]).await;
+    assert!(
+        matches!(busy, Err(StoreError::QueryBusy(_))),
+        "scope pool saturated: {busy:?}"
+    );
+    drop(held_inbox);
+    test_support::set_scope_budget(&store, Duration::from_secs(60));
+    let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "succeeds after pool freed"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
     let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
