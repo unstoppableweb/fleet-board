@@ -16097,6 +16097,86 @@ fn runbook_48_to_47() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 48 → 47: drop the event actor index.")
 }
 
+fn runbook_49_to_48() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 49 → 48: drop the event board index.")
+}
+
+/// The board rows of the index, for each event with a scope.
+fn scope_rows(path: &std::path::Path) -> TestResult<std::collections::BTreeMap<i64, Vec<String>>> {
+    let connection = Connection::open(path)?;
+    let mut statement =
+        connection.prepare("SELECT seq,board_id FROM event_scope_boards ORDER BY seq,board_id")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut found = std::collections::BTreeMap::<i64, Vec<String>>::new();
+    for row in rows {
+        let (seq, board) = row?;
+        found.entry(seq).or_default().push(board);
+    }
+    Ok(found)
+}
+
+/// Rows that `Event::board_scope` names. An empty scope has none.
+fn expected_scope_rows(
+    events: &[Arc<board_core::Event>],
+) -> TestResult<std::collections::BTreeMap<i64, Vec<String>>> {
+    let mut expected = std::collections::BTreeMap::new();
+    for event in events {
+        let mut boards: Vec<String> = event
+            .board_scope()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        boards.sort();
+        boards.dedup();
+        if !boards.is_empty() {
+            expected.insert(i64::try_from(event.seq.0)?, boards);
+        }
+    }
+    Ok(expected)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_scope_index_matches_each_event_and_upgrade_rebuilds_it() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("scope.db");
+    let store = Arc::new(SqliteStore::open(&path)?);
+    let events = board_store::conformance::event_scope_scenario(store.clone()).await?;
+    let store = Arc::try_unwrap(store).map_err(|_| "the scenario kept the store")?;
+    store.close().await?;
+    let expected = expected_scope_rows(&events)?;
+    assert!(
+        events.iter().any(|event| event.board_scope().is_empty()),
+        "an event with an empty scope has no rows"
+    );
+    assert!(events.iter().any(|event| event.board_scope().len() > 2));
+    assert_eq!(scope_rows(&path)?, expected);
+
+    let step = runbook_49_to_48()?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 49", 48)?;
+    let present = |path: &std::path::Path| -> TestResult<bool> {
+        Ok(Connection::open(path)?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name='event_scope_boards')",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert!(!present(&path)?);
+    let upgraded = SqliteStore::open(&path)?;
+    upgraded.close().await?;
+    assert!(present(&path)?);
+    assert_eq!(scope_rows(&path)?, expected);
+
+    Connection::open(&path)?.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION) + 1)?;
+    let refused = SqliteStore::open(&path)
+        .err()
+        .ok_or("opened a newer schema")?;
+    assert!(matches!(refused, StoreError::Unavailable(_)), "{refused:?}");
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -16106,6 +16186,7 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     let head = store.head().await?;
     store.close().await?;
 
+    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
     let step = runbook_48_to_47()?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, "this step needs user_version 48", 47)?;
@@ -16127,6 +16208,7 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
 }
 
 fn downgrade_to_waits(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_49_to_48()?)?;
     run_in_sqlite3_shell(path, &runbook_48_to_47()?)?;
     run_in_sqlite3_shell(path, &favorites_downgrade()?)
 }
@@ -16150,6 +16232,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
     let private = store.inbox_head(agent).await?;
     store.close().await?;
     let step = favorites_downgrade()?;
+    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
     run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let version = 47_i64;
     let conn = Connection::open(&path)?;
@@ -16191,6 +16274,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
         .favorite(&keyed, board_core::ItemRef::Id(task.id))
         .await?;
     store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
     run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let conn = Connection::open(&path)?;
     conn.execute("DELETE FROM favorites", [])?;
@@ -18782,6 +18866,7 @@ const RENUMBERABLE_TABLES: &[&str] = &[
     "comment_reactions",
     "comments",
     "delivery_channels",
+    "event_scope_boards",
     "hook_cursors",
     "idempotency",
     "inbox_events",
