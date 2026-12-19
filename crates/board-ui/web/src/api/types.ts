@@ -959,6 +959,25 @@ export interface MutationAck {
   inbox_cursor?: Cursor;
 }
 
+export interface ItemGroup {
+  key: string;
+  name?: string;
+  total: number;
+  items?: ItemCard[];
+  next?: PageToken;
+  sub_groups?: ItemGroup[];
+}
+
+export type ItemQuery = ({ all_boards: true; boards?: never } | { boards: string[]; all_boards?: never }) & {
+  kind: ItemKind;
+  filter: string;
+  order: string;
+  limit?: number;
+  after?: PageToken;
+  group_by?: "status_category" | "board";
+  group?: string;
+};
+
 export interface Paged<T> {
   items: T[];
   next?: PageToken;
@@ -1404,8 +1423,16 @@ export interface Methods {
   list_items: { params: ListItemsParams; result: Paged<ItemCard> };
   /** Items across every board, ordered by `(board_id, number)`. */
   find_items: { params: FindItemsParams; result: Paged<ItemCard> };
-  /** Cards matching a filter across boards, in one order (manifest feature `query`); the web UI reads only waits with it. */
-  query_items: { params: { all_boards: true; kind: ItemKind; filter: string; order: string; limit?: number; after?: PageToken }; result: Paged<ItemCard> };
+  favorite: { params: { item: string }; result: MutationAck };
+  unfavorite: { params: { item: string }; result: MutationAck };
+  list_favorites: {
+    params: { item: ItemId; after?: never; limit?: never } | { item?: never; after?: PageToken; limit?: number };
+    result: { items: ItemId[]; next?: PageToken; inbox_cursor: Cursor };
+  };
+  query_items: {
+    params: ItemQuery;
+    result: Paged<ItemCard> & { groups?: ItemGroup[]; groups_truncated?: boolean; today?: string };
+  };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };

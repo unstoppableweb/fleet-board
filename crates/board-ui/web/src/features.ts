@@ -52,3 +52,12 @@ export function hasFindItems(manifest: Manifest | null): boolean {
 export function hasTitleSearch(manifest: Manifest | null): boolean {
   return (manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false) && hasFindItems(manifest);
 }
+
+export function hasFavorites(manifest: Manifest | null): boolean {
+  return !!manifest?.features.includes("favorites.v1") &&
+    ["list_favorites", "favorite", "unfavorite"].every((method) => manifest.methods.includes(method));
+}
+
+export function hasFavoritesView(manifest: Manifest | null): boolean {
+  return hasFavorites(manifest) && !!manifest?.features.includes("query") && manifest.methods.includes("query_items");
+}

@@ -29,6 +29,7 @@ const SERVER_TRIGGERS: Partial<Record<FilterField, readonly string[]>> = {
   // An item moved in from another board is new to a board-scoped list.
   title: ["item_created", "item_updated", "item_board_changed"],
   mentioned: ["item_created", "item_updated", "item_board_changed", "comment_added"],
+  favorite: ["favorites_changed"],
   stale: OWNER_CHANGES,
   owner_state: OWNER_CHANGES,
   created: ITEM_CHANGES,
