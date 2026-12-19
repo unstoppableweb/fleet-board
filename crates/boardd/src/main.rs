@@ -1306,10 +1306,20 @@ mod tests {
         assert!(!owner.home().join("run/daemon.json").exists());
         assert!(!owner.home().join("run/daemon.json.tmp").exists());
 
-        // Untripped fence commits discovery and runs on_commit.
+        // Untripped fence commits discovery and runs on_commit under guard.
         let staged2 = owner.stage_publish(&info)?;
         let pair2 = (Arc::new(Mutex::new(())), WriteFence::new());
+        let guard2 = Arc::clone(&pair2.0);
+        let owner_check = Arc::clone(&owner);
         let lost2 = publish_unless_lost(&owner, staged2, Some(&pair2), || {
+            assert!(
+                matches!(guard2.try_lock(), Err(std::sync::TryLockError::WouldBlock)),
+                "discovery guard must stay locked through commit and ready"
+            );
+            assert!(
+                owner_check.home().join("run/daemon.json").exists(),
+                "daemon.json must exist before readiness callback"
+            );
             ready.store(true, Ordering::SeqCst);
         })?;
         assert!(!lost2);

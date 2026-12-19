@@ -1495,7 +1495,8 @@ the daemon and the client can be built in parallel.
   that finds it taken exits with code 5 and a text that names the
   schema: code 3 keeps its one meaning for a spawner, that another
   boardd owns this data root. `boardd migrate` takes the same lock and
-  exits 3. The lock does not fence the store's writer (see section 6).
+  exits 3. The lock does not fence the writer through COMMIT (see
+  section 6); on loss the lock thread trips the shared `WriteFence`.
   The lock session checks its own `pg_locks` row every 5 seconds. A
   missing row or a closed session ends the lock in one check. A check
   that the server ends at 3 seconds is one failure, and 2 in a row end
@@ -1503,11 +1504,13 @@ the daemon and the client can be built in parallel.
   which ends the lock in one check. That makes 11 seconds from the
   loss to the detection for a server that stops answering, and about
   17 for two failed checks (an estimate: two ticks, two server timeouts
-  and up to 1 second of scheduling). The monitor starts with the lock.
-  On a loss it logs `daemon.workspace_lock_lost`, fences the store
-  (through the shared `WriteFence`, which also works while
-  the store closes), arms the exit watchdog and stops boardd as for a
-  signal, and boardd exits with code 1. A supervisor starts it again.
+  and up to 1 second of scheduling). On loss the lock thread trips the
+  shared `WriteFence` under the discovery guard (so no `daemon.json` or
+  readiness publishes after a loss) and arms the exit watchdog directly,
+  without waiting on Tokio. The monitor starts with the lock: it repeats
+  the guarded trip and watchdog arm if the lock thread panics, logs
+  `daemon.workspace_lock_lost`, and stops boardd as for a signal, and
+  boardd exits with code 1. A supervisor starts it again.
   The watchdog thread exists before the lock is taken. Its deadline is
   a hard `_exit` 10 seconds after the arm, with no exit handler: it is
   the one `unsafe` call, in `boardd`. A PostgreSQL start that fails
@@ -5748,17 +5751,16 @@ migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
 a proxy. The lock is not a fence through COMMIT: a boardd whose
-session ends keeps its writer to the moment the monitor sees it (about
-14 seconds at most). Then `WriteFence` stops every queued or new write.
-Every writer job, the telemetry write included, checks the fence in one
-place (`db::unfenced`) at the start of each attempt (also after a
-reconnect and before each retry) and before it sends COMMIT
-(`db::commit`), and a transaction that did not send COMMIT rolls back.
-Each check reads the flag at one moment: a loss between a check and the
-action that it guards can pass, and a write that waits for room in the
-queue can pass too. A write that passed the check, and a COMMIT already sent,
-can apply. One state of the loss for every decision point, and the
-enforcement through COMMIT, are follow-up work.
+session ends keeps its writer to the moment the lock thread detects it
+(about 14 seconds at most). Then the shared `WriteFence` stops queued,
+pending-capacity, reconnect, and new writes across every decision point:
+submission awaits `WriteFence::wait` in biased select while waiting on a
+full channel, the writer loop checks `is_tripped()` before running jobs
+and across cached or fresh reconnect failures, and `db::unfenced` checks
+at each retry attempt and before `db::commit` (rolling back any
+transaction that did not send COMMIT). A write between a check and its
+action, and a COMMIT already sent, can apply; enforcement through COMMIT
+is follow-up work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and

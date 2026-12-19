@@ -477,6 +477,13 @@ mod tests {
         // A subscriber arriving after trip resolves on the first poll.
         let mut late = Box::pin(fence.wait());
         assert!(matches!(late.as_mut().poll(&mut cx), Poll::Ready(())));
+        // Tripping with zero receivers retains true in the watch channel.
+        let zero_rx = WriteFence::new();
+        zero_rx.trip();
+        assert!(
+            *zero_rx.0.notify.borrow(),
+            "zero-receiver trip must retain true in watch channel"
+        );
     }
 
     #[test]
