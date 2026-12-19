@@ -103,6 +103,32 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(page.getByTestId("nav-open")).toBeFocused();
 });
 
+test("a released slug opens its new board from the drawer", async ({ page }) => {
+  const state = readState();
+  await page.setViewportSize({ width: 390, height: 844 });
+  for (const target of ["Tasks", "Settings"]) {
+    const original = await createBoard(state, "nav-reuse");
+    const renamed = uniqueSlug("nav-moved");
+    await openBoard(page, state, original);
+    await expect(page.locator(".topbar .board-slug")).toHaveText(original);
+    await page.getByTestId("nav-open").click();
+    await rpc(state, "update_board", { board: original, slug: renamed });
+    await expect(page).toHaveURL(boardUrl(state, renamed));
+    await rpc(state, "release_board_alias", { board: renamed, alias: original });
+    await rpc(state, "create_board", { slug: original, name: "Replacement board" });
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const nav = page.getByTestId("left-nav");
+    const replacement = nav.locator(`[data-slug="${original}"]`);
+    await expect(replacement).toHaveText("Replacement board");
+    await replacement.click();
+    await replacement.locator("..").getByRole("link", { name: target, exact: true }).click();
+    await expect(nav).toBeHidden();
+    await expect(page.locator(".nav-content[inert]")).toHaveCount(0);
+    if (target === "Settings") await expect(page.getByTestId("general-slug-current")).toHaveText(original);
+    else await expect(page.locator(".topbar h1")).toHaveText("Replacement board");
+  }
+});
+
 test("a direct task page takes focus from a drawer opened during loading", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "nav-loading");

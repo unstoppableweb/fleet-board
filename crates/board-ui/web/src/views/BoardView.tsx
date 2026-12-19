@@ -137,13 +137,14 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
 
 export function BoardView(props: {
   slug: string;
+  boardId?: string;
   kind: ItemKind;
   /** The number of the item whose detail panel the route opens, if any. */
   item: Accessor<number | null>;
   /** The settings section the route opens instead of the columns ("" for the first), null for none. */
   settings?: Accessor<string | null>;
   /** The board's slug differs from the route's (a rename, or an old slug resolved by its alias): App keeps this view's key for it. */
-  onSlug?: (slug: string) => void;
+  onSlug?: (slug: string, id: string) => void;
   client: ApiClient;
   /** Who the session is signed in as (`session.ts`). */
   identity: Identity;
@@ -162,7 +163,7 @@ export function BoardView(props: {
   const presence = props.presence ?? null;
   const section = (): string | null => props.settings?.() ?? null;
   const settingsOpen = (): boolean => section() !== null;
-  const controller = new BoardController(props.client.rpc, props.slug, {
+  const controller = new BoardController(props.client.rpc, props.boardId ?? props.slug, {
     kind,
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
@@ -492,9 +493,10 @@ export function BoardView(props: {
   // bar's slug current without re-routing (replaceState fires no hashchange).
   const slugsSeen = new Set([props.slug]);
   createEffect(() => {
-    const slug = board()?.slug;
+    const current = board();
     const item = props.item();
-    if (deleted() || slug === undefined) return;
+    if (deleted() || !current) return;
+    const { slug, id } = current;
     const open = section();
     // An attachment previewed over the item (`…/a/<att_…>`) stays in the address,
     // and so does the search (`?q=`), so a filtered board is linkable.
@@ -518,7 +520,7 @@ export function BoardView(props: {
     }
     // The address names the board's slug now (a rename, or an old slug that
     // resolved to it): routing to it keeps this view mounted.
-    props.onSlug?.(slug);
+    props.onSlug?.(slug, id);
   });
 
   // A filter naming a deleted label or project falls back to showing everything.

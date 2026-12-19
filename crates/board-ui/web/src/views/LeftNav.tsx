@@ -21,7 +21,7 @@ export default function LeftNav(props: {
   client: ApiClient;
   inbox: InboxUi | null;
   view: string | null;
-  route: { settings: string | null };
+  route: { board?: { id?: string }; settings: string | null };
   pageOpen?: boolean;
   wide: boolean;
   connection?: string;
@@ -48,7 +48,7 @@ export default function LeftNav(props: {
   if (hosted) createEffect(on(ids, (_ids, previous) => {
     if (previous?.some((id) => !byId().has(id))) resetSearch();
   }));
-  const current = createMemo(() => list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
+  const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
   let refresh: ReturnType<typeof setTimeout>;
   const reload = (): void => {
@@ -117,7 +117,7 @@ export default function LeftNav(props: {
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>
                         <For each={active(id) ? destinations : []}>{(target) => (
-                          <li><a class="nav-row" href={target === "settings" ? settingsHash(slug()) : boardHash(slug(), target)}
+                          <li><a class="nav-row" data-nav-board={id} href={target === "settings" ? settingsHash(slug()) : boardHash(slug(), target)}
                             data-testid={target === "settings" && current() === id ? "board-settings-open" : undefined}
                             aria-current={id === current() && kind() === target ? "page" : undefined}>
                             {target === "task" ? "Tasks" : target === "project" ? "Projects" : "Settings"}

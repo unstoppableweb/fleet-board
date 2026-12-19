@@ -38,7 +38,7 @@ export function Shell(props: {
   identity: Identity;
   inbox: InboxUi | null;
   waiting: WaitingUi | null;
-  route: { view: string | null; settings: string | null; item: number | null };
+  route: { view: string | null; board?: { id?: string }; settings: string | null; item: number | null };
   isCurrent: (hash: string) => boolean;
   alias?: string;
   onUnauthorized: () => void;
