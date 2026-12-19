@@ -2154,10 +2154,14 @@ number, and its old `board#n` keeps opening it.
   pages until the cursor ends), and the task's key there
   (`get_item` of `<slug>/<key>`). The status picker defaults to the
   category mapping (`moveBoard.ts`: the first task status by position in the
-  task's category; a task in the Duplicate-role status stays a duplicate,
-  so the dialog shows no status picker for it and never sends `status`,
-  which the daemon refuses for it; none is the "no status in this category" refusal until a status is
-  picked) and the project picker to "No project". The preview lists the
+  task's category; a linked Duplicate-role task (`duplicate_of` set) stays
+  a duplicate, so the dialog shows no status picker for it and never sends
+  `status`, which the daemon refuses for it; an orphaned local
+  Duplicate-role task maps by category and shows the status picker; in
+  hosted mode a Duplicate-role task without a visible `duplicate_of` uses
+  `duplicate_unknown` so default submit sends no `status` and picking a
+  status overrides it if unlinked; none is the "no status in this category"
+  refusal before a status is picked) and the project picker to "No project". The preview lists the
   board (the number is assigned on submit), the status, labels kept and
   dropped (by name, case-insensitively, onto labels that apply to tasks;
   of the mapped labels in one target label group only the first by folded

@@ -2866,6 +2866,124 @@ mod graph {
         Ok(())
     }
 
+    /// Runs the shared wait-context attachment move assertions against
+    /// PostgreSQL with SQL-seeded attachments, verifying attachment rows
+    /// stay intact on refusal and track the moved task on success.
+    #[test]
+    #[rustfmt::skip]
+    fn move_blocked_by_wait_context_sibling_attachment() -> TestResult {
+        type AttRows = Vec<(String, String, String)>;
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, waiter, (src, tgt), [task_own, task_cleared, sibling_id]) = rt.block_on(async {
+            let owner = agent(&store, "tc-owner", 191).await?;
+            let waiter = id(&agent(&store, "tc-waiter", 192).await?)?;
+            let (src, tgt) = (board(&store, &owner, "tc-src").await?, board(&store, &owner, "tc-tgt").await?);
+            let tasks = [
+                task(&store, &owner, src, "mover").await?,
+                task(&store, &owner, src, "mover2").await?,
+                task(&store, &owner, src, "sibling").await?,
+            ];
+            Ok::<_, Box<dyn Error>>((owner, waiter, (src, tgt), tasks))
+        })?;
+        let sib_att = board_core::AttachmentId::new();
+        let own_att = board_core::AttachmentId::new();
+        let sha = "0".repeat(64);
+        admin.batch_execute(&format!(
+            "INSERT INTO {schema}.blob_states(key,generation) VALUES('sha256/{sha}',1)"
+        ))?;
+        let insert_att = format!(
+            "INSERT INTO {schema}.attachments(id,board_id,item_id,blob_key,name,\
+             size,content_type,sha256,uploader,uploader_name,created_at) \
+             SELECT $1,$2,$3,'sha256/{sha}','f',1,'text/plain','{sha}',\
+             created_by,created_by_name,0 FROM {schema}.items WHERE id=$3"
+        );
+        admin.execute(&insert_att, &[&sib_att.to_string(), &src.to_string(), &sibling_id.to_string()])?;
+        admin.execute(&insert_att, &[&own_att.to_string(), &src.to_string(), &task_own.to_string()])?;
+        admin.execute(
+            &format!("UPDATE {schema}.boards SET attachment_bytes=attachment_bytes+2 WHERE id=$1"),
+            &[&src.to_string()],
+        )?;
+        let snapshot_atts = |admin: &mut postgres::Client| -> Result<AttRows, Box<dyn Error>> {
+            Ok(admin
+                .query(&format!("SELECT id,board_id,item_id FROM {schema}.attachments ORDER BY id"), &[])?
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
+        };
+        let atts_before = snapshot_atts(&mut admin)?;
+        let fixture = board_store::conformance::WaitContextMoveFixture {
+            waiter,
+            source: src,
+            target: tgt,
+            task_own,
+            task_cleared,
+            sibling_attachment: sib_att,
+            own_attachment: own_att,
+        };
+        rt.block_on(board_store::conformance::assert_wait_context_sibling_refusal(
+            store.as_ref(),
+            &owner,
+            &fixture,
+        ))?;
+        assert_eq!(snapshot_atts(&mut admin)?, atts_before, "attachments unchanged on refusal");
+        rt.block_on(board_store::conformance::assert_wait_context_attachment_positives(
+            store.as_ref(),
+            &owner,
+            &fixture,
+        ))?;
+        let board_of = |admin: &mut postgres::Client, att: board_core::AttachmentId| -> Result<String, Box<dyn Error>> {
+            Ok(admin.query_one(&format!("SELECT board_id FROM {schema}.attachments WHERE id=$1"), &[&att.to_string()])?.get(0))
+        };
+        assert_eq!(board_of(&mut admin, own_att)?, tgt.to_string(), "own attachment moved to target");
+        assert_eq!(board_of(&mut admin, sib_att)?, src.to_string(), "sibling attachment stayed on source");
+        Ok(())
+    }
+
+    /// Runs the shared orphaned Duplicate-role move assertions against
+    /// PostgreSQL after SQL-simulating canonical deletion.
+    #[test]
+    #[rustfmt::skip]
+    fn move_duplicate_status_no_relation_maps_to_done() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, tgt, [task_id, explicit_id]) = rt.block_on(async {
+            let owner = agent(&store, "td-owner", 193).await?;
+            let src = board(&store, &owner, "td-src").await?;
+            let tgt = board(&store, &owner, "td-tgt").await?;
+            let t = task(&store, &owner, src, "td-task").await?;
+            let e = task(&store, &owner, src, "td-explicit").await?;
+            let c = task(&store, &owner, src, "td-canon").await?;
+            store.mark_duplicate(&owner, t, c, mark()).await?;
+            store.mark_duplicate(&owner, e, c, mark()).await?;
+            Ok::<_, Box<dyn Error>>((owner, tgt, [t, e]))
+        })?;
+        // Simulate deletion of the canonical: remove the relation rows and
+        // strip duplicate_of from the JSON blobs.
+        for tid in [task_id, explicit_id] {
+            admin.execute(
+                &format!("DELETE FROM {schema}.item_relations \
+                    WHERE kind='duplicates' AND a=$1"),
+                &[&tid.to_string()],
+            )?;
+            admin.execute(
+                &format!("UPDATE {schema}.items \
+                    SET data=(data::jsonb-'duplicate_of')::text WHERE id=$1"),
+                &[&tid.to_string()],
+            )?;
+        }
+        rt.block_on(board_store::conformance::assert_orphaned_duplicate_move_contract(
+            store.as_ref(),
+            &owner,
+            tgt,
+            task_id,
+            explicit_id,
+        ))?;
+        Ok(())
+    }
+
     /// A refused status delete or category change leaves the statuses, the
     /// items and the event head as they were.
     #[test]

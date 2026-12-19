@@ -3412,6 +3412,10 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
         ),
         ("wait_cleared", ConflictReason::WaitCleared),
         (
+            "wait_context_other_item",
+            ConflictReason::WaitContextOtherItem,
+        ),
+        (
             "wait_exists",
             ConflictReason::WaitExists {
                 wait_id: wait_id(),
@@ -4768,6 +4772,23 @@ fn unknown_event_kinds_and_error_codes_are_forward_compatible() {
             .unwrap(),
         board_core::DeliveryFailureReason::Unknown
     );
+}
+
+#[test]
+fn unknown_conflict_reason_decodes_to_unknown_and_preserves_message() {
+    let wire = serde_json::json!({
+        "code": "conflict",
+        "message": "a future server error",
+        "retryable": false,
+        "details": { "reason": "future_conflict_reason" }
+    });
+    let error: ApiError = serde_json::from_value(wire).unwrap();
+    assert_eq!(
+        error.conflict_reason(),
+        Some(ConflictReason::Unknown),
+        "unknown reason must decode to Unknown"
+    );
+    assert_eq!(error.message, "a future server error");
 }
 
 #[test]

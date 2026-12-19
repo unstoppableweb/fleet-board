@@ -384,6 +384,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "the wait was already answered, cleared or replaced",
       "retryable": false
     },
+    "wait_context_other_item": {
+      "code": "conflict",
+      "details": {
+        "reason": "wait_context_other_item"
+      },
+      "message": "an active wait question context names an attachment on another item; clear or re-ask the wait first",
+      "retryable": false
+    },
     "wait_exists": {
       "code": "conflict",
       "details": {
@@ -8414,6 +8422,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "last_admin",
         "storage_full",
         "wait_cleared",
+        "wait_context_other_item",
         "wait_exists",
         "ambiguous_wait",
         "too_many_waits",
