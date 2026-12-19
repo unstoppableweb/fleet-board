@@ -28,7 +28,7 @@ import { createComputed, createEffect, createMemo, createResource, createSignal,
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
+import { allowsBoardSelfJoin, boardMembershipGuidance, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
@@ -316,6 +316,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         view.board();
         return statusNote(controller.store, card);
       },
+      titleSearch: hasTitleSearch(manifest),
     };
     return entry;
   };

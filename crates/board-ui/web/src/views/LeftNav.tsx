@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
-import { allowsBoardSelfJoin } from "../features";
+import { allowsBoardSelfJoin, hasFindItems } from "../features";
 import { boardHash, parseRouteKey, settingsHash } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
@@ -89,7 +89,7 @@ export default function LeftNav(props: {
   const kind = () => props.route.settings !== null ? "settings" : route()?.kind;
   return (
     <>
-      <Show when={hasPullRequests(client.manifest) && searchScope()} keyed>
+      <Show when={hasPullRequests(client.manifest) && hasFindItems(client.manifest) && searchScope()} keyed>
         {(_scope) => <FindPr rpc={client.rpc} remember={!hosted} onUnauthorized={props.onUnauthorized} />}
       </Show>
       <h2 class="nav-heading">
