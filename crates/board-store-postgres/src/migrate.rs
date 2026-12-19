@@ -12,8 +12,8 @@ use std::{
 };
 
 use board_core::{
-    Agent, AgentName, AgentRef, ItemCard, ItemDetail, StoreId, Timestamp, WaitCardEntry,
-    WaitQuestion, wait_question_preview,
+    Agent, AgentName, AgentRef, BoardId, EventBody, ItemCard, ItemDetail, StoreId, Timestamp,
+    WaitCardEntry, WaitQuestion, wait_question_preview,
 };
 use postgres::{
     CancelToken, Client, Config, IsolationLevel, Socket,
@@ -36,9 +36,14 @@ const FAVORITES_SQL: &str = include_str!("../migrations/0007_favorites.sql");
 const FAVORITES_VERSION: i64 = 7;
 const ITEM_WAITS_SQL: &str = include_str!("../migrations/0009_item_waits.sql");
 const ITEM_WAITS_VERSION: i64 = 9;
+const EVENT_SCOPE_SQL: &str = include_str!("../migrations/0010_event_scope_boards.sql");
+const EVENT_SCOPE_VERSION: i64 = 10;
+
+/// Events that one scope backfill step reads.
+const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = ITEM_WAITS_VERSION;
+pub const CURRENT_VERSION: i64 = EVENT_SCOPE_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1506,6 +1511,21 @@ index key|item_waits|item_waits_pkey|1|pg_catalog.C|pg_catalog|text_ops
 table|item_waits|r|p|false|false
 ";
 
+const EVENT_SCOPE_FACTS: &str = "\
+column|event_scope_boards|1|seq|bigint|true||||
+column|event_scope_boards|2|board_id|text|true||||pg_catalog.C
+constraint|event_scope_boards|event_scope_boards_pkey|p|{1,2}|true|false|false|||||||
+constraint|event_scope_boards|event_scope_boards_seq_fkey|f|{1}|true|false|false||events|true|{1}|a|c|s
+fk_triggers|event_scope_boards|event_scope_boards_seq_fkey|4|true
+index|event_scope_boards|event_scope_boards_board_seq|btree|false|false|true|2 1|0 3||
+index|event_scope_boards|event_scope_boards_pkey|btree|true|true|true|1 2|0 0||
+index key|event_scope_boards|event_scope_boards_board_seq|1|pg_catalog.C|pg_catalog|text_ops
+index key|event_scope_boards|event_scope_boards_board_seq|2||pg_catalog|int8_ops
+index key|event_scope_boards|event_scope_boards_pkey|1||pg_catalog|int8_ops
+index key|event_scope_boards|event_scope_boards_pkey|2|pg_catalog.C|pg_catalog|text_ops
+table|event_scope_boards|r|p|false|false
+";
+
 pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V1_FACTS,
     V2_FACTS,
@@ -1516,6 +1536,7 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     FAVORITES_FACTS,
     V8_FACTS,
     ITEM_WAITS_FACTS,
+    EVENT_SCOPE_FACTS,
 ];
 
 /// An error returned by the migrator. Errors before commit leave the schema
@@ -1879,14 +1900,20 @@ fn migrate_on(
         if version < 8 {
             transaction.batch_execute(&workspace_sql(V8_SQL, schema))?;
         }
-        transaction.batch_execute(&workspace_sql(ITEM_WAITS_SQL, schema))?;
+        if version < ITEM_WAITS_VERSION {
+            transaction.batch_execute(&workspace_sql(ITEM_WAITS_SQL, schema))?;
+        }
+        transaction.batch_execute(&workspace_sql(EVENT_SCOPE_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
-        if version >= 5 {
+        if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
             if !logging_is_safe(&transaction.query(LOG_SETTINGS, &[])?)? {
                 return Err(MigrateError::ParameterLogging);
             }
-            backfill_item_waits(&mut transaction, schema)?;
+            if version >= 5 && version < ITEM_WAITS_VERSION {
+                backfill_item_waits(&mut transaction, schema)?;
+            }
+            backfill_event_scope(&mut transaction, schema)?;
         }
         if version == 0 {
             transaction.execute(
@@ -2102,6 +2129,59 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
     Ok(())
 }
 
+/// The distinct boards of a stored event, in id order. An event that
+/// does not decode has none, so no read selects it.
+fn stored_scope(board: Option<&str>, kind: &str, data: &str) -> Vec<BoardId> {
+    let decode = || {
+        let board = board.map(str::parse::<BoardId>).transpose().ok()?;
+        let body = EventBody::decode(kind, serde_json::from_str(data).ok()?).ok()??;
+        Some(body.board_scope(board))
+    };
+    let mut scope = decode().unwrap_or_default();
+    scope.sort_unstable();
+    scope.dedup();
+    scope
+}
+
+/// Writes the `event_scope_boards` rows of every stored event, in `seq`
+/// order and in batches, so memory stays bounded. An event with an
+/// empty scope gets no row. A row that exists is kept.
+fn backfill_event_scope(transaction: &mut impl Sql, schema: &str) -> Result<(), MigrateError> {
+    let select = format!(
+        "SELECT seq, board_id, kind, data FROM \"{schema}\".events \
+         WHERE seq OPERATOR(pg_catalog.>) $1 ORDER BY seq LIMIT {EVENT_SCOPE_BATCH}"
+    );
+    let insert = format!(
+        "INSERT INTO \"{schema}\".event_scope_boards (seq, board_id) \
+         SELECT u.seq, u.board FROM ROWS FROM (\
+         pg_catalog.unnest($1::pg_catalog.int8[]), \
+         pg_catalog.unnest($2::pg_catalog.text[])) AS u (seq, board) ON CONFLICT DO NOTHING"
+    );
+    let mut after = 0_i64;
+    loop {
+        let rows = transaction.query(&select, &[&Hidden(&after)])?;
+        let Some(last) = rows.last() else {
+            return Ok(());
+        };
+        let last: i64 = last.try_get(0)?;
+        let (mut seqs, mut boards) = (Vec::new(), Vec::new());
+        for row in &rows {
+            let seq: i64 = row.try_get(0)?;
+            let board: Option<&str> = row.try_get(1)?;
+            let kind: &str = row.try_get(2)?;
+            let data: &str = row.try_get(3)?;
+            for board in stored_scope(board, kind, data) {
+                seqs.push(seq);
+                boards.push(board.to_string());
+            }
+        }
+        if !seqs.is_empty() {
+            transaction.query(&insert, &[&Hidden(&seqs), &Hidden(&boards)])?;
+        }
+        after = last;
+    }
+}
+
 pub(crate) fn check_server_settings(transaction: &mut impl Sql) -> Result<(), MigrateError> {
     let settings = transaction.query_one(
         "SELECT pg_catalog.current_setting('server_version_num'), \
@@ -2179,7 +2259,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let waits = version == ITEM_WAITS_VERSION.to_string();
+    let scope = version == EVENT_SCOPE_VERSION.to_string();
+    let waits = scope || version == ITEM_WAITS_VERSION.to_string();
     let favorites = waits || matches!(version, "7" | "8");
     let (query, facts) = match version {
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
@@ -2190,10 +2271,14 @@ pub(crate) fn verify_schema(
         "6" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..6]),
         "7" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
         "8" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..8]),
-        _ if waits => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        "9" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..9]),
+        _ if scope => (V4_CATALOG_FACTS, SCHEMA_FACTS),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
+    if scope {
+        rows.extend(transaction.query(catalog_facts!("'event_scope_boards'"), &[&schema])?);
+    }
     if waits {
         rows.extend(transaction.query(catalog_facts!("'item_waits'"), &[&schema])?);
     }
@@ -2257,6 +2342,7 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
+        _ if scope => "49",
         _ if waits || version == "8" => "48",
         "7" => "47",
         "6" => "45",
