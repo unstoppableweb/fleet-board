@@ -1,4 +1,4 @@
-import { createResource, For, Show, type JSX } from "solid-js";
+import { createComputed, createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
 import "../styles/picker.css";
@@ -29,27 +29,39 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
   return boards;
 }
 
-const pending = new WeakMap<ApiClient, Promise<BoardSummary[]>>();
+function inventory(client: ApiClient) {
+  const [request, publish] = createSignal<Promise<BoardSummary[]>>();
+  let pending: Promise<BoardSummary[]> | undefined;
+  const refresh = (): void => {
+    const next = allBoards(client).finally(() => {
+      if (pending === next) pending = undefined;
+    });
+    pending = next;
+    publish(next);
+  };
+  return { request, refresh, ensure: () => { if (!pending) refresh(); } };
+}
+
+const inventories = new WeakMap<ApiClient, ReturnType<typeof inventory>>();
 
 export function boardResource(props: { client: ApiClient; onUnauthorized: () => void }, enabled = () => true) {
-  return createResource(enabled, async () => {
-    const client = props.client;
+  const client = props.client;
+  const shared = inventories.get(client) ?? inventory(client);
+  inventories.set(client, shared);
+  createComputed(() => { if (enabled()) shared.ensure(); });
+  const [boards] = createResource<BoardSummary[], Promise<BoardSummary[]>>(shared.request, async (request) => {
     try {
-      let request = pending.get(client);
-      if (!request) {
-        request = allBoards(client).finally(() => pending.delete(client));
-        pending.set(client, request);
-      }
       return await request;
     } catch (error) {
       if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
       throw error;
     }
   });
+  return { boards, reload: () => { if (enabled()) shared.refresh(); } };
 }
 
 export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; onUnauthorized: () => void }): JSX.Element {
-  const [boards] = boardResource(props);
+  const { boards } = boardResource(props);
   return (
     <div class="app">
       <Topbar

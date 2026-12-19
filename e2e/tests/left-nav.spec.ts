@@ -109,6 +109,7 @@ test("a missing board task link still offers navigation", async ({ page }) => {
 test("losing access to an open task restores navigation without old Find PR results", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "nav-grant");
+  const other = await createBoard(state, "nav-other");
   const pr = `owner/${board}#1`;
   await createTask(state, board, "Restricted task", { pull_requests: [pr] });
   await page.route("**/api/v1/hello", async (route) => {
@@ -117,9 +118,25 @@ test("losing access to an open task restores navigation without old Find PR resu
     json.manifest.features.push("board.join_requires_grant");
     await route.fulfill({ response, json });
   });
-  const gap = await holdBoardStream(page);
   await authorize(page, state);
   await page.goto(boardUrl(state, board));
+  const cached = page.getByTestId("left-nav").locator(`[data-slug="${other}"]`);
+  await expect(cached).toBeVisible();
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug !== other);
+    await route.fulfill({ response, json });
+  });
+  await page.getByRole("link", { name: "Board list" }).click();
+  const picker = page.locator(".picker");
+  await expect(picker.locator(`[data-slug="${board}"]`)).toBeVisible();
+  await expect(picker.locator(`[data-slug="${other}"]`)).toHaveCount(0);
+  await expect(cached).toHaveCount(0);
+  const gap = await holdBoardStream(page);
+  await picker.locator(`[data-slug="${board}"]`).click();
+  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
   const find = page.getByTestId("find-pr-toggle");
   const field = page.getByTestId("find-pr-input");
   await find.click();

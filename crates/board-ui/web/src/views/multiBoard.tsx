@@ -296,7 +296,10 @@ export class MultiBoardStream<E extends BoardEntry> {
       const lost = [...previous].some((id) => !inventory.has(id));
       const changed = lost || inventory.size !== previous.size;
       if (changed || this.inventory === undefined) this.inventory = inventory;
-      if (changed) this.opts.onBoards?.(boards);
+      if (changed) {
+        this.opts.client.onBoardsChanged?.();
+        this.opts.onBoards?.(boards);
+      }
       for (const entry of entries) {
         if (entry.controller.isDisposed) continue;
         const unavailable = entry.controller.store.boardUnavailable;

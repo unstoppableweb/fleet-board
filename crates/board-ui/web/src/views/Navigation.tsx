@@ -141,7 +141,7 @@ export function Shell(props: {
             <a class="nav-row" href="#/unified" aria-current={view() === "unified" ? "page" : undefined}>All tasks</a>
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={loaded()}>
-              <LeftNav client={props.client} view={props.alias ?? view()} settings={props.route.settings !== null} wide={wide()}
+              <LeftNav client={props.client} view={props.alias ?? view()} route={props.route} wide={wide()}
                 connection={account()?.connection} reconnecting={props.identity === "reconnecting"}
                 width={width} onUnauthorized={props.onUnauthorized} />
             </Show>

@@ -20,7 +20,7 @@ export default function LeftNav(props: {
   width: Signal<number>;
   client: ApiClient;
   view: string | null;
-  settings: boolean;
+  route: { settings: string | null };
   wide: boolean;
   connection?: string;
   reconnecting: boolean;
@@ -34,13 +34,15 @@ export default function LeftNav(props: {
   const client = props.client;
   const hosted = !allowsBoardSelfJoin(client.manifest?.features);
   const [searchScope, resetSearch] = createSignal(1);
-  const [boards, { refetch }] = boardResource(props, open);
+  const { boards, reload } = boardResource(props, () => hosted || open());
   const list = () => boards.error ? undefined : boards();
   const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
   const ids = createMemo(() => [...byId().keys()]);
+  if (hosted) createEffect(on(ids, (_ids, previous) => {
+    if (previous?.some((id) => !byId().has(id))) resetSearch((scope) => scope + 1);
+  }));
   const current = createMemo(() => list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
-  const reload = (): void => { if (open() && !boards.loading) void refetch(); };
   let refresh: ReturnType<typeof setTimeout>;
   client.onBoardsChanged = (event) => {
     const kind = event?.kind;
@@ -50,11 +52,7 @@ export default function LeftNav(props: {
       resetSearch((scope) => scope + 1);
     }
     clearTimeout(refresh);
-    const retry = (): void => {
-      if (boards.loading) refresh = setTimeout(retry, 250);
-      else reload();
-    };
-    refresh = setTimeout(retry, 100);
+    refresh = setTimeout(reload, 100);
   };
   onCleanup(() => {
     clearTimeout(refresh);
@@ -65,8 +63,8 @@ export default function LeftNav(props: {
   }));
   window.addEventListener("focus", reload);
   onCleanup(() => window.removeEventListener("focus", reload));
-  createEffect(on(() => route()?.slug, (slug) => {
-    if (slug && !current()) reload();
+  createEffect(on([() => props.route, () => props.view], () => {
+    if (hosted || (route() && !current())) reload();
   }, { defer: true }));
   const store = (): void => {
     const selected = expanded();
@@ -79,7 +77,7 @@ export default function LeftNav(props: {
     setExpanded(next);
     store();
   };
-  const kind = () => props.settings ? "settings" : route()?.kind;
+  const kind = () => props.route.settings !== null ? "settings" : route()?.kind;
   return (
     <>
       <Show when={hasPullRequests(client.manifest) && searchScope()} keyed>
