@@ -8,6 +8,8 @@
 #   references, plus every file it preloads (<link rel="modulepreload">,
 #   <link rel="preload">), at most UI_BUDGET_KB (default 80). This cap is the
 #   owner's (2026-11-13), and only the owner changes it;
+# - docked landing: the first load plus navigation and its static imports,
+#   at most 87,037 B (the measured 85,331 B plus 2%, rounded down);
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
 #   160 KB. It is measured, not listed: the Playwright case "a typical task
@@ -23,7 +25,7 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 333,066 B, about 325.3 KB). This is only a growth alarm: it
+#   unset: 338,443 B, about 330.5 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
@@ -175,10 +177,11 @@ else
 fi
 
 limit=$((budget_kb * 1024))
+docked_limit=87037
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# The cap (333,066 B) is main's CI-measured total (330,403 B) plus 2,563 B
-# for the HTML report viewer (measured in the build) plus 100 B.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 333066))
+# The cap (338,443 B) is main's measured total (332,966 B) plus 5,377 B
+# for persistent navigation plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 338443))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"
@@ -195,7 +198,11 @@ if [[ ! -f "$manifest" ]]; then
 fi
 graph="$(node "$scripts/ui-graph.mjs" "$dist" "$task_panel" "$manifest" "${first_load[@]}")"
 docked=$(awk '$1 == "docked" { print $2 }' <<<"$graph")
-echo "UI docked landing: $docked B gzipped (first load + navigation and its static imports)"
+if [[ ! "$docked" =~ ^[0-9]+$ ]]; then
+  echo "check-ui-budget: missing or invalid docked landing size: '$docked'" >&2
+  exit 1
+fi
+echo "UI docked landing: $docked B gzipped (first load + navigation and its static imports; cap $docked_limit B)"
 task_open=$(awk '$1 == "open" { print $2 }' <<<"$graph")
 task_reach=$(awk '$1 == "reach" { print $2 }' <<<"$graph")
 echo "UI task panel static closure: $task_open B gzipped (first load + $task_panel and its static imports; not checked: the typical open is, in the e2e)"
@@ -204,6 +211,10 @@ echo "UI task panel reach: $task_reach B gzipped (with every lazy section, edito
 status=0
 if ((first_total > limit)); then
   echo "check-ui-budget: first load over budget by $((first_total - limit)) bytes" >&2
+  status=1
+fi
+if ((10#$docked > docked_limit)); then
+  echo "check-ui-budget: docked landing over the cap by $((10#$docked - docked_limit)) bytes" >&2
   status=1
 fi
 if ((all_total > total_limit)); then

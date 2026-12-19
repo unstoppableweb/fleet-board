@@ -166,11 +166,11 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Docked landing**: report the entry and its preloads plus the static
+- **Docked landing ≤ 87,037 B**: the entry and its preloads plus the static
   JS and CSS closure of `src/views/LeftNav.tsx`. `scripts/ui-graph.mjs`
   counts each asset once. Exclude the picker and optional panels. Check
-  against a cold board with Boards expanded. Pin the separate guard at
-  the accepted measurement plus 2% after measuring the first build.
+  against a cold board with Boards expanded. The cap is the measured
+  85,331 B plus 2%, rounded down.
 - **Task open ≤ 160 KB**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
@@ -185,19 +185,20 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load (the maintainers' 80 KB) and the task open (160 KB) are the
-user-facing guards. Two growth guards follow:
+These three budgets guard what a user loads. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 333,066 B** (about 325.3 KB) covers all JS and CSS in
+- **Total at most 338,443 B** (about 330.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's CI-measured total after the description editor font
+  current cap is main's measured total (332,966 B) plus 5,377 B for persistent
+  navigation plus 100 B of room.
+  An earlier cap was main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
   plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
