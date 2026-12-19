@@ -149,8 +149,10 @@ test("losing access to an open task restores navigation without old Find PR resu
   await page.goto(boardUrl(state, board));
   const cached = page.getByTestId("left-nav").locator(`[data-slug="${other}"]`);
   await expect(cached).toBeVisible();
+  let inventoryReads = 0;
   await page.route("**/api/v1/rpc", async (route) => {
     if (route.request().postDataJSON()?.method !== "list_boards") return route.fallback();
+    inventoryReads++;
     const response = await route.fetch();
     const json = await response.json();
     json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug !== other);
@@ -169,11 +171,13 @@ test("losing access to an open task restores navigation without old Find PR resu
   await find.click();
   await field.fill(pr);
   await field.press("Enter");
+  const beforeOpen = inventoryReads;
   await page.getByTestId("find-pr-result").click();
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-loaded", "true");
   const nav = page.getByTestId("left-nav");
   await expect(nav).toBeHidden();
+  expect(inventoryReads).toBe(beforeOpen);
   await page.route("**/api/v1/rpc", (route) => route.request().postDataJSON()?.method === "get_board_view"
     ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable", retryable: false } } })
     : route.fallback());

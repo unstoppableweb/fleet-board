@@ -20,6 +20,7 @@ export default function LeftNav(props: {
   client: ApiClient;
   view: string | null;
   route: { settings: string | null };
+  pageOpen?: boolean;
   wide: boolean;
   connection?: string;
   reconnecting: boolean;
@@ -62,8 +63,13 @@ export default function LeftNav(props: {
   }));
   window.addEventListener("focus", reload);
   onCleanup(() => window.removeEventListener("focus", reload));
-  createEffect(on([() => props.route, () => props.view], () => {
-    if (hosted || (route() && !current())) reload();
+  const destination = createMemo((previous: string | null) => {
+    if (props.pageOpen) return previous;
+    const board = route();
+    return board ? boardHash(board.slug, "task") : props.view;
+  }, null);
+  createEffect(on(destination, (next) => {
+    if (next && (hosted || (route() && !current()))) reload();
   }, { defer: true }));
   const store = (): void => {
     const selected = expanded();
