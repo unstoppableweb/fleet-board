@@ -13,6 +13,7 @@ import { minuteNow } from "./clock";
 import { redactText } from "../safeLinks";
 import { delegateText, PresenceDot, presenceText, type PresenceUi } from "./Presence";
 import { DeliveryMark } from "./DeliveryMark";
+import "./members.css";
 
 /** The loaded members, active first, re-ordered as presence frames change it (the daemon's order without presence). */
 export function presenceOrder(list: MembersList, ui: PresenceUi | null): Member[] {
