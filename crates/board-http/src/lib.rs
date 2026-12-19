@@ -2099,6 +2099,9 @@ async fn upload_attachment(
         Ok(request) => request,
         Err(error) => return api_error(error),
     };
+    if let Err(error) = request.validate_name() {
+        return attachment_upload_error(error);
+    }
     let actor = authentication.actor();
     let stream = body.into_data_stream().map_err(io::Error::other);
     let mut reader = StreamReader::new(stream);

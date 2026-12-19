@@ -944,14 +944,23 @@ async fn seed_flat_upload_digest(
     attachment: &Attachment,
     flat: &str,
 ) -> TestResult<board_core::Fingerprint> {
+    seed_upload_digest(home, attachment, b"board.attachment.add.v1\0", flat).await
+}
+
+async fn seed_upload_digest(
+    home: &TempDir,
+    attachment: &Attachment,
+    domain: &[u8],
+    name: &str,
+) -> TestResult<board_core::Fingerprint> {
     use sha2::{Digest as _, Sha256};
 
     let mut digest = Sha256::new();
-    digest.update(b"board.attachment.add.v1\0");
+    digest.update(domain);
     for field in [
         attachment.item_id.to_string().as_str(),
         "",
-        flat,
+        name,
         attachment.sha256.as_str(),
     ] {
         digest.update(u64::try_from(field.len())?.to_be_bytes());
@@ -1031,11 +1040,197 @@ async fn assert_flat_upload_retry(case: &str, raw: &str, flat: &str) -> TestResu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
     let folder = "x".repeat(198);
-    let leaf = format!("bat_{}", "a".repeat(53));
+    let leaf = format!("note{}", "a".repeat(53));
     let raw = format!("{folder}/{leaf}");
     let flat = format!("{folder}{leaf}");
     assert_eq!((raw.len(), flat.len()), (256, 255));
     assert_flat_upload_retry("255-byte edge", &raw, &flat).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_uploads_share_one_result_per_key() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    local.write_store_id(board.store().store_id()).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let upload = async |name: &str| {
+        let request = UploadRequest {
+            name: name.to_owned(),
+            content_type: None,
+            idempotency_key: Some(key.clone()),
+            ..upload_request(item, 1)
+        };
+        service
+            .upload(request, &actor, None, &mut Cursor::new(b"x"))
+            .await
+    };
+    let flat = "docsreport.txt";
+    let folder = "docs/report.txt";
+    let start = board.store().head().await?;
+    let (left, right) = tokio::join!(Box::pin(upload(flat)), Box::pin(upload(flat)));
+    let (left, right) = (left?, right?);
+    assert_ne!(left.replayed, right.replayed);
+    assert_eq!(left.attachment, right.attachment);
+    assert_eq!(left.cursor, right.cursor);
+    assert_eq!(left.cursor.seq.0, start.seq.0 + 1);
+    assert_eq!(board.store().head().await?, left.cursor);
+
+    for (domain, matching, different) in [
+        (None, flat, folder),
+        (Some(b"board.attachment.add.v2\0"), flat, folder),
+        (Some(b"board.attachment.add.v1\0"), folder, "other.txt"),
+    ] {
+        if let Some(domain) = domain {
+            seed_upload_digest(&home, &left.attachment, domain, flat).await?;
+        }
+        let (retry, change) = tokio::join!(Box::pin(upload(matching)), Box::pin(upload(different)));
+        let retry = retry?;
+        assert!(retry.replayed);
+        assert_eq!(retry.attachment, left.attachment);
+        assert_eq!(retry.cursor, left.cursor);
+        assert!(
+            matches!(change, Err(ApiError { code: ErrorCode::Conflict, details: Some(details), .. })
+            if details["reason"] == "idempotency_key_reused")
+        );
+        assert_eq!(board.store().head().await?, left.cursor);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_uses_the_name_rule_of_the_stored_digest() -> TestResult {
+    use board_core::AttachmentName;
+
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let folder = "x/".repeat(7);
+    let body = "a".repeat(53);
+    let original = format!("{folder}bat-{body}");
+    let folded = format!("{folder}bat/{body}");
+    assert_eq!(AttachmentName::sanitize(&folded).as_str(), original);
+    assert_ne!(AttachmentName::replay_path(&folded).as_str(), original);
+    let request = |name: &str| UploadRequest {
+        name: name.to_owned(),
+        content_type: None,
+        idempotency_key: Some(key.clone()),
+        ..upload_request(item, 1)
+    };
+    let saved = service
+        .upload(request(&original), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    let equivalent = service
+        .upload(request(&folded), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(equivalent.replayed);
+    assert_eq!(equivalent.attachment, saved.attachment);
+    assert_eq!(equivalent.cursor, saved.cursor);
+    seed_upload_digest(
+        &home,
+        &saved.attachment,
+        b"board.attachment.add.v2\0",
+        &original,
+    )
+    .await?;
+    let changed = service
+        .upload(request(&folded), &actor, None, &mut Cursor::new(b"x"))
+        .await;
+    assert!(
+        matches!(changed, Err(ApiError { code: ErrorCode::Conflict, details: Some(details), .. })
+        if details["reason"] == "idempotency_key_reused"),
+        "distinct stored paths require distinct keys"
+    );
+    assert_eq!(board.store().head().await?, saved.cursor);
+    let replay = service
+        .upload(request(&original), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.attachment, saved.attachment);
+    assert_eq!(replay.cursor, saved.cursor);
+    assert_eq!(board.store().head().await?, saved.cursor);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_replays_the_stored_path_and_cursor() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let folder = "x/".repeat(7);
+    let body = "a".repeat(53);
+    let raw = format!("{folder}bat/{body}");
+    let name = format!("{folder}bat_{body}").parse::<board_core::AttachmentName>()?;
+    assert!(!board_core::secret::holds_attachment_token(&raw));
+    assert_ne!(board_core::AttachmentName::sanitize(&raw), name);
+    let key = IdempotencyKey::parse("path-upload")?;
+    local.write_store_id(board.store().store_id()).await?;
+    let staged = local.stage(&mut Cursor::new(b"x"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let sha256 = board_core::Sha256Hex::parse(&blob.sha256)?;
+    let ctx = board_store::WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp::now(),
+        idempotency: Some(board_store::Idempotency {
+            key: key.clone(),
+            method: "attachment.add".to_owned(),
+            fingerprint: board_store::attachment_add_v2_fingerprint(
+                item, None, &name, None, &sha256, blob.size,
+            ),
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let new = board_store::NewAttachment {
+        item,
+        comment: None,
+        blob: board_core::BlobDigest {
+            key: blob.key.to_string(),
+            size: blob.size,
+            sha256,
+        },
+        name,
+        content_type: board_core::ContentType::parse("text/plain")?,
+        quota_bytes: 1024,
+        total_quota_bytes: 1024,
+        if_owner: None,
+    };
+    let saved = board.store().add_attachment(&ctx, new).await?;
+    let request = UploadRequest {
+        name: raw,
+        content_type: None,
+        idempotency_key: Some(key),
+        ..upload_request(item, 1)
+    };
+    let replay = service
+        .upload(request.clone(), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.attachment, saved.value);
+    assert_eq!(replay.cursor, saved.cursor);
+    let changed = service
+        .upload(request, &actor, None, &mut Cursor::new(b"y"))
+        .await;
+    assert!(
+        matches!(changed, Err(ApiError { code: ErrorCode::Conflict, details: Some(details), .. })
+        if details["reason"] == "idempotency_key_reused")
+    );
+    assert_eq!(board.store().head().await?, saved.cursor);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_checks_the_name_at_the_path_edge() -> TestResult {
+    let folder = "x".repeat(198);
+    let leaf = format!("bat_{}", "a".repeat(53));
+    let raw = format!("{folder}/{leaf}");
+    let flat = format!("{folder}{leaf}");
+    assert_eq!((raw.len(), flat.len()), (256, 255));
+    assert_upload_name_refused(&raw, Some(&flat)).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1049,25 +1244,74 @@ async fn keyed_upload_replays_across_a_segment_fold() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_attachment_token_is_refused_without_reading_the_body() -> TestResult {
+    assert_upload_name_refused(&format!("docs/bat_{}", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_folder_names() -> TestResult {
+    assert_upload_name_refused(&format!("item-bat_{}x/note", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_leaf_names() -> TestResult {
+    assert_upload_name_refused(&format!("docs/item-bat_{}9.txt", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_mixed_case_names() -> TestResult {
+    assert_upload_name_refused(&format!("BaT_{}Z", "aB27".repeat(13)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_percent_encoded_names() -> TestResult {
+    assert_upload_name_refused(&format!("bat%5F{}x", "a".repeat(52)), None).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn upload_checks_reference_encoded_names() -> TestResult {
+    assert_upload_name_refused(&format!("bat&#95;{}9", "a".repeat(52)), None).await
+}
+
+async fn assert_upload_name_refused(name: &str, flat: Option<&str>) -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let (_home, board, actor, item) = Box::pin(setup(local)).await?;
+    let (home, board, actor, item) = Box::pin(setup(local)).await?;
     let service = board.attachments().ok_or("attachments disabled")?;
-    let head = board.store().head().await?;
-    let request = UploadRequest {
-        name: format!("docs/bat_{}", "a".repeat(52)),
-        idempotency_key: Some(IdempotencyKey::parse("raw-name-control")?),
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let request = |name: &str| UploadRequest {
+        name: name.to_owned(),
+        content_type: None,
+        idempotency_key: Some(key.clone()),
         ..upload_request(item, 1)
     };
-    assert!(board_core::holds_token(&request.name));
+    if let Some(flat) = flat {
+        assert_eq!(
+            board_core::AttachmentName::legacy_upload_name(name).as_str(),
+            flat
+        );
+        let first = service
+            .upload(request("note.txt"), &actor, None, &mut Cursor::new(b"x"))
+            .await?;
+        seed_flat_upload_digest(&home, &first.attachment, flat).await?;
+    }
+    let head = board.store().head().await?;
     let mut body = Cursor::new(b"x");
-    let result = service.upload(request, &actor, None, &mut body).await;
-    assert!(matches!(result,
+    let result = service.upload(request(name), &actor, None, &mut body).await;
+    let replay = result.as_ref().is_ok_and(|reply| reply.replayed);
+    let refused = matches!(result,
         Err(ApiError { code: ErrorCode::InvalidRequest, details: Some(details), retryable: false, .. })
             if details["reason"] == "token_in_text" && details["field"] == "attachment.name"
-    ));
-    assert_eq!(body.position(), 0);
-    assert_eq!(board.store().head().await?, head);
+    );
+    assert_eq!(
+        (
+            refused,
+            replay,
+            body.position(),
+            board.store().head().await? == head
+        ),
+        (true, false, 0, true),
+        "upload name refusal must preserve the body and head"
+    );
     Ok(())
 }
 

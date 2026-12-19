@@ -1217,14 +1217,16 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   segments with `/`, folding segments past the eighth into it with `_`.
   It cuts the last segment first at a UTF-8 boundary to fit 255 bytes,
   keeping the final extension when possible. An empty name becomes
-  `attachment`. A cut or fold can form an agent token pattern (§9).
+  `attachment`. The daemon applies the attachment name rule (§9) to
+  each segment of the fitted path, including the file name.
   For each segment with a match, the daemon tries to replace the last
   literal `_` with `-`. If there is no `_` or the result matches a token
   pattern, the daemon replaces the entire segment with `attachment`.
   It checks all segments, including the file name, and the full path.
   If any match remains or the path exceeds 255 bytes, the daemon uses
   `attachment` with no folder. SQLite stores the result in the `name` column;
-  no migration is needed. Older flat names decode unchanged. The download
+  no migration is needed. Reads preserve stored names. Stored paths use
+  the general text rule for validation. The download
   header and the CLI's default terminal file name use only the sanitised
   last segment (`attachment` if nothing visible remains). The CLI replaces
   a leading dot with `_` and refuses to overwrite an existing file.
@@ -5520,12 +5522,12 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 - **Idempotency.** The add uses the existing ledger, method `attachment.add`,
   with fingerprint `(item, comment, full sanitised name, declared content type,
   sha256, size)`; the declared type is the request's value, before sniffing.
-  All new writes use the v2 digest domain, including flat names. A keyed retry
-  with the same fingerprint replays the stored result, even after deletion.
-  Only on `conflict/idempotency_key_reused` does the daemon check the v1
-  digest with the old flat rewrite under the same actor, key and method.
-  A live match returns the saved flat result and cursor without adding a
-  path or writing a new row. A mismatch remains a conflict.
+  Writes use the v3 digest for the upload name, including flat names.
+  Only on `conflict/idempotency_key_reused` does the daemon check the v2
+  digest for the path under the stored text rule, then the v1
+  digest for the flat name. Each lookup uses the same actor, key and method.
+  A live match returns the saved result and cursor without a write,
+  including for a deleted attachment. A mismatch remains a conflict.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
@@ -7634,9 +7636,14 @@ default is a later step.
     id). The HTTP upload refuses a token in the raw attachment name,
     `X-Board-Idempotency-Key` (field `idempotency_key`) or the declared
     `Content-Type` (field `content_type`, stored when the bytes are text).
-    The name rewrite checks and removes token patterns it creates (§4,
-    Attachments). Both checks precede any store call or byte written.
-  - **The shape** (`board_core::secret`): `bat_` and exactly 52 characters
+    **Attachment names** match `bat_` followed by at least 52 characters
+    of `[a-z2-7]` in any ASCII case. No word boundary is required. This
+    rule applies in every decoding and both readings to the raw name,
+    each rewritten segment and the full path (§4, Attachments). The
+    daemon checks both readings of the raw name on every upload, including
+    keyed retries. Request authentication comes first. Both checks precede
+    any upload store call, visibility watch, or byte written.
+  - **General text** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written
     (a letter or digit right after the 52nd character that starts what a
