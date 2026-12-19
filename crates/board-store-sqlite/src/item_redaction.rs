@@ -1369,12 +1369,12 @@ fn is_direct_message(map: &Map<String, Value>) -> bool {
 }
 
 /// Clears a notice's text: its subject, body, the copied answers and
-/// instructions, and a delivery message's item title.
+/// instructions, and a delivery message's item title and wait answerer.
 fn scrub_notice_object(map: &mut Map<String, Value>, text: &str) -> bool {
     let mut changed = set_string(map, "subject", text);
     changed |= set_string(map, "body", text);
     changed |= set_string(map, "item_title", DELETED_ITEM_TITLE);
-    for key in ["answers", "instructions"] {
+    for key in ["answers", "instructions", "wait_target"] {
         changed |= map.remove(key).is_some();
     }
     changed

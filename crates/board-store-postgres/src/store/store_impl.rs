@@ -22,12 +22,13 @@ use board_core::{
 };
 use board_store::{
     AgentListQuery, AttachmentAdmission, BlobErasure, BoardView, BoardWithStatuses, CatalogQuery,
-    ChannelExclusion, ChannelProbe, CommentAdded, CommentOptions, DeliveryBatch, DeliveryOutcome,
-    ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery, FindItemsQuery, GroupQuery,
-    GroupResolver, HookMessages, InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated,
-    ItemTransition, ItemUpdated, MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment,
-    ScopeCatalog, ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store,
-    StoreError, StoredResult, WaitAnswered, WriteCtx, Written,
+    ChannelExclusion, ChannelProbe, CommentAdded, CommentEdited, CommentOptions, DeliveryBatch,
+    DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery,
+    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, InboxCounts, InboxFeed, InboxFilter,
+    InboxPage, ItemCreated, ItemTransition, ItemUpdated, MarkDuplicateResult, MemberListQuery,
+    MessageSent, NewAttachment, ReactionTarget, ScopeCatalog, ScopeResolver, ScopedQueryError,
+    SendMessage, Snapshot, StatsQuery, Store, StoreError, StoredResult, ThreadChanged,
+    WaitAnswered, WriteCtx, Written,
 };
 
 use board_store::write_scope;
@@ -552,15 +553,18 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn remove_subscribers(&self, ctx: &WriteCtx, item: ItemId, agents: Vec<AgentId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agents, false, None, pre), items::change_subscribers).await }
     #[rustfmt::skip]    async fn set_subscription_level(&self, ctx: &WriteCtx, item: ItemId, agent: AgentId, level: board_core::SubscriptionLevel, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agent, level, pre), items::set_subscription_level).await }
     #[rustfmt::skip]    async fn add_comment_with_options(&self, ctx: &WriteCtx, item: ItemId, body: CommentBody, options: CommentOptions) -> Result<Written<CommentAdded>> { self.write(ctx, (item, body, options), items::add_comment).await }
-    #[rustfmt::skip]    async fn get_comment(&self, comment: CommentId) -> Result<Comment> { self.read(move |c, _| items::comment(c, comment)).await }
+    #[rustfmt::skip]    async fn get_comment(&self, comment: CommentId) -> Result<Comment> { self.read(move |c, _| { let mut found = items::comment(c, comment)?; items::hydrate_reactions(c, std::slice::from_mut(&mut found))?; Ok(found) }).await }
     #[rustfmt::skip]    async fn get_live_comment_body(&self, comment: CommentId) -> Result<Option<CommentBody>> { self.read(move |c, _| items::comment(c, comment).map(|comment| (!comment.is_deleted() && !comment.redacted).then_some(comment.body))).await }
     // A hosted reader reads the comment and checks its item's current board
     // in one snapshot; a comment on an item that it cannot see is missing.
     async fn get_comment_for_member(&self, comment: CommentId, member: AgentId) -> Result<Comment> {
         self.read(move |c, _| {
-            let found = items::comment(c, comment)?;
+            let mut found = items::comment(c, comment)?;
             match items::member_item(c, &ItemRef::Id(found.item_id), member) {
-                Ok(_) => Ok(found),
+                Ok(_) => {
+                    items::hydrate_reactions(c, std::slice::from_mut(&mut found))?;
+                    Ok(found)
+                }
                 Err(StoreError::NotFound { .. }) => Err(StoreError::NotFound { what: "comment" }),
                 Err(error) => Err(error),
             }
@@ -570,6 +574,23 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, false, None), &page)).await }
     #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, true, None), &page)).await }
     #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
+    // Threads, edits, revisions and reactions. A hosted reader checks
+    // the comment's item board in the same snapshot; an outsider sees a
+    // missing comment or item. A comment delete and a revision purge
+    // redact stored text in place (events, keyed results, notices),
+    // which the runtime role cannot do, so those two stay with the
+    // other deletes (see `gaps`).
+    #[rustfmt::skip]    async fn list_thread(&self, root: CommentId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::thread(c, store, (root, None), &page)).await }
+    #[rustfmt::skip]    async fn list_thread_for_member(&self, root: CommentId, page: PageRequest, member: AgentId) -> Result<Page<Comment>> { self.read(move |c, store| items::thread(c, store, (root, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn resolve_thread(&self, ctx: &WriteCtx, root: CommentId, answer: Option<CommentId>) -> Result<Written<ThreadChanged>> { self.write(ctx, (root, answer), items::resolve_thread).await }
+    #[rustfmt::skip]    async fn reopen_thread(&self, ctx: &WriteCtx, root: CommentId) -> Result<Written<ThreadChanged>> { self.write(ctx, root, items::reopen_thread).await }
+    #[rustfmt::skip]    async fn edit_comment(&self, ctx: &WriteCtx, comment: CommentId, body: CommentBody, if_revision: Option<u64>) -> Result<Written<CommentEdited>> { self.write(ctx, (comment, body, if_revision), items::edit_comment).await }
+    #[rustfmt::skip]    async fn list_comment_revisions(&self, comment: CommentId) -> Result<Snapshot<Vec<board_core::CommentRevision>>> { self.read(move |c, store| items::comment_revisions(c, store, comment)).await }
+    #[rustfmt::skip]    async fn list_comment_revisions_for_member(&self, comment: CommentId, member: AgentId) -> Result<Snapshot<Vec<board_core::CommentRevision>>> { self.read(move |c, store| { let found = items::comment(c, comment).map_err(|e| match e { StoreError::NotFound { .. } => StoreError::NotFound { what: "item" }, e => e })?; items::member_item(c, &ItemRef::Id(found.item_id), member)?; items::comment_revisions(c, store, comment) }).await }
+    #[rustfmt::skip]    async fn react(&self, ctx: &WriteCtx, target: ReactionTarget, name: board_core::ReactionName) -> Result<Written<Vec<board_core::ReactionSummary>>> { self.write(ctx, (target, name, true), items::react).await }
+    #[rustfmt::skip]    async fn unreact(&self, ctx: &WriteCtx, target: ReactionTarget, name: board_core::ReactionName) -> Result<Written<Vec<board_core::ReactionSummary>>> { self.write(ctx, (target, name, false), items::react).await }
+    #[rustfmt::skip]    async fn list_reactions(&self, target: ReactionTarget) -> Result<Snapshot<Vec<board_core::ReactionSummary>>> { self.read(move |c, store| items::list_reactions(c, store, target, false)).await }
+    #[rustfmt::skip]    async fn list_reactions_for_member(&self, item: &ItemRef, comment: Option<CommentId>, member: AgentId) -> Result<Snapshot<Vec<board_core::ReactionSummary>>> { let item = item.clone(); self.read(move |c, store| { let item = items::member_item(c, &item, member)?; items::list_reactions(c, store, ReactionTarget { item, comment }, true) }).await }
     #[rustfmt::skip]    async fn item_history(&self, item: ItemId, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, None, false, None), &page)).await }
     #[rustfmt::skip]    async fn item_history_since(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, false, None), &page)).await }
     #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }

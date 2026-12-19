@@ -79,7 +79,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd` does not open it yet. `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd --blob-store gcs` opens it, and `boardd` opens `LocalBlobStore` by default. `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -1507,6 +1507,10 @@ the daemon and the client can be built in parallel.
   `--database-sslmode`, `--database-ca-file` and `--database-store-id`
   (a pin). The home directory keeps the run directory, the socket and
   the logs; boardd opens no `board.db` and no blob store.
+  `--blob-store local|gcs` (`BOARD_BLOB_STORE`, default `local`) selects
+  the attachment backend. With `gcs` the daemon needs `--gcs-bucket`
+  and `--gcs-workspace`, and takes `--gcs-endpoint`, `--gcs-auth` and
+  `--gcs-staging-dir` as options (section 4, hosted object storage).
 - **Single instance**: `boardd` takes `run/boardd.lock` with
   `File::try_lock`. If another boardd has the lock, it exits with
   code 3 and the message `already running` (not an error for a spawner).
@@ -2120,7 +2124,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     lowercase hex digits. So a name cannot hold `.`, a control character or
     a path into another workspace. Each path segment is percent-encoded.
     Listing reads only the workspace prefix and skips names that are not in
-    the key form. Deduplication stays inside one workspace.
+    the key form. Deduplication stays inside one workspace. The
+    workspace owner marker is stored at `<workspace>/store_id` via
+    create-only upload (`ifGenerationMatch=0`), outside the `sha256/`
+    prefix, and checked through `pin_root` before writes and erasures.
   - **Replies.** Each JSON request names its `fields`, and the reply must
     match a strict type for exactly those fields: an unknown field (also
     `error` in a 200 reply), a `null`, a missing required field, a duplicate
@@ -2260,13 +2267,57 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     or the text of an I/O or transport error. The same holds for
     `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
     Redirects and proxies are off.
-  - **Current limits.** `presign_get` returns no URL, and the store identity
-    calls keep their defaults. The backend is not wired into `boardd` and
-    is not ready for production use. PostgreSQL migration 0005 provides the
-    per-digest blob state and pending-erasure tables. `PgStore` keeps
-    the state row locks, a publication counter and generation-bound
+  - **Daemon configuration.** `boardd --blob-store gcs`
+    (`BOARD_BLOB_STORE=gcs`) opens `GcsBlobStore` in place of
+    `LocalBlobStore`; the default is `local`. Each flag has an
+    environment variable, and `--help` shows no value. `--gcs-bucket`
+    (`BOARD_GCS_BUCKET`) and `--gcs-workspace` (`BOARD_GCS_WORKSPACE`)
+    are required. `--gcs-endpoint` (`BOARD_GCS_ENDPOINT`) is an HTTPS
+    URL or literal-IP loopback HTTP URL (with optional path prefix and
+    no userinfo, query, or fragment), and defaults to
+    `https://storage.googleapis.com`. `--gcs-auth` (`BOARD_GCS_AUTH`)
+    is `metadata` (the default) or `none`. `--gcs-staging-dir`
+    (`BOARD_GCS_STAGING_DIR`) names an existing directory for staged
+    uploads. No flag or variable takes a credential. `metadata` signs
+    each request with the default service account of the GCP metadata
+    server and requires HTTPS. `none` sends no `Authorization` header
+    and needs a literal-IP loopback HTTP endpoint, the same rule as
+    `--database-sslmode disable`: `none` with an HTTPS or a remote or
+    hostname endpoint is refused.
+  - **Startup order.** The options are raw text, and only a start with
+    `--blob-store gcs` reads them. A bad `BOARD_GCS_*` value does not
+    stop a start with local attachments, and one fixed warning names
+    the ignored options. `boardd migrate` reads none of them. A bad or
+    missing option (including an invalid bucket name) exits 2 before
+    the run directory is locked. The daemon opens the bucket after the
+    store is ready and before the listeners bind: a bucket that fails
+    the checks above exits 1 with the fixed text of the backend, and
+    publishes no discovery. A text names a flag, never a value, an
+    endpoint or the text of an I/O error. A store without the
+    attachments feature, started with `--blob-store gcs`, exits 2 with
+    a fixed text: the daemon never falls back to local files. A start
+    with `--blob-store gcs` never makes `$BOARD_HOME/attachments`.
+  - **Workspace identity.** `GcsBlobStore` implements `pin_root`,
+    `read_store_id`, `write_store_id`, and the pinned marker methods on
+    `<workspace>/store_id`. At startup, `boardd` reads the existing
+    `<workspace>/store_id` marker and compares it to the database
+    `store_id` after the bucket opens and before the listeners bind. An
+    absent marker is allowed (the first write claims the workspace). A
+    marker that belongs to a different store, or one that fails to read,
+    ends the start with exit 1 and a fixed diagnostic. `--gcs-auth none`
+    requires a literal loopback IP address over plain HTTP (IPv4
+    `127.0.0.0/8` or IPv6 `::1`, with optional path prefix and no
+    userinfo, query, or fragment; DNS names including `localhost` are
+    refused). `--gcs-auth metadata` requires HTTPS; a loopback HTTP
+    endpoint with `metadata` is refused. An invalid bucket name exits 2
+    before the run directory is locked.
+  - **Deferred.** `presign_get` returns no URL. `boardd --blob-store
+    gcs` opens the backend (see "Daemon configuration"), but it is not
+    ready for production use. PostgreSQL migration 0005 provides the
+    per-digest blob state and pending-erasure tables, and `PgStore`
+    keeps state row locks, a publication counter, and generation-bound
     acknowledgements. Production readiness requires object generation
-    matching (`ifGenerationMatch`) for reuse and removal, and
+    matching (`ifGenerationMatch`) for reuse and removal and
     conformance against a disposable Cloud Storage bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
@@ -2936,9 +2987,11 @@ generation right before they send:
   replay page (it reads every event from the store; its feed is only a
   wake). Each handoff carries the generation that the hub checked, and the
   HTTP SSE handler puts the formatted chunk with that tag in its egress
-  queue (up to 256 chunks for a slow client, and the producer holds up to
+  queue (up to 256 chunks for a slow client). The producer keeps up to
   100 more: the chunks of one page of a hosted inbox stream, one chunk on
-  any other stream). When a chunk leaves the queue, the handler compares the tag with
+  any other stream. It also keeps one hub item in the held slot: the
+  item that ended the page. When a chunk leaves the queue, the handler
+  compares the tag with
   `started` again: when they differ, the stream ends there and drops the
   queue, and the client resumes with `Last-Event-ID` and gets the redacted
   replay.
@@ -6310,8 +6363,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   either order; the item panel then opens on it. Nothing is created
   optimistically.
 - **Board settings** (`#/b/<slug>/settings[/<section>]`, a lazy page inside
-  the task view, sharing its controller and stream; the header's gear opens
-  it): General (name, description, move policy, the slug behind a typed
+  the task view, sharing its controller and stream). Open **Settings** under
+  the current board in the navigation rail or narrow drawer. Shared
+  navigation keeps Settings beside Tasks and Projects across views and
+  leaves the header for local actions. Sections: General (name,
+  description, move policy, the slug behind a typed
   confirmation, and board deletion), Instructions (the editor), Members
   (roles), Statuses (both kinds: create, edit, reorder, delete with a move)
   and Labels. Only a known admin edits; anyone else, and a viewer whose
@@ -6426,8 +6482,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     it displays report bytes only as text nodes.
     The network test counts browser requests and arrivals at the local
     listeners, but an IP literal cannot show a DNS lookup.
-    Reports are static. Guest scripts do not run. Chromium sent UDP from
-    the interactive test guest. Script support requires stronger isolation.
+    Both debug and release daemons serve only the static guest. Only the
+    Playwright harness reads `BOARD_REPORT_PROBE=1` for the opt-in test (§9).
     Source, tab changes and close destroy the current
     guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
@@ -6448,7 +6504,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 336,541 B (about 328.7 KB)
+  and the total JS and CSS stays at or below 343,543 B (about 335.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -6782,7 +6838,9 @@ mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch. Comment notices and mentions in
 comments use the author's `@name` in the Fleet text and in `sender_name`
-for exec and webhook payloads.
+for exec and webhook payloads. The Fleet text for an active wait names its
+answerer. The answerer's inbox subject names the answerer after "Waiting on
+you". Hooks and push summaries use that subject.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
@@ -7614,8 +7672,23 @@ default is a later step.
     window. Send only attachment text and approval to the shell on that
     channel. The guest gets the document alone. Ignore guest messages.
   - Require zero guest traffic, including API requests and remote HTTP.
-    Do not enable interactive mode until stronger
-    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    The loopback test proxy grants guest `allow-scripts` only for the test
+    page's shell request. Without `Connection-Allowlist: ()`, the control
+    must send a STUN binding request and gather a host candidate. Completed
+    ICE gathering and the final candidate event prove the observer works.
+    With the header, Chromium 158 accepted a local offer, filtered out the
+    ICE server and stayed in `gathering` with zero candidate events for at
+    least 50 seconds. Require gathering to start. Allow only host candidates
+    because the probe sets no remote description, so ICE runs no connectivity
+    checks. Loopback listeners cannot detect local network mDNS traffic.
+    After five seconds, record `gathering` without a final event or
+    `complete` with a final event. Require zero UDP datagrams, TCP connections,
+    remote HTTP requests and guest API calls at the loopback listeners. Require zero
+    other guest traffic, navigation escapes, popups, dialogs and downloads
+    in the browser. Measure through preview close and frame detachment.
+    Before interactive reports ship, the daemon itself must send
+    `Connection-Allowlist: ()`. Production scripts also require separate
+    owner review and reliable refusal on unsupported browsers.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
@@ -7971,7 +8044,7 @@ default is a later step.
 | MCP Tasks and durable operations | ADR 0002 | Phase 16 |
 | MCP webhooks (`events/subscribe`), OAuth, remote MCP | none: local-administrator-registered callbacks only, loopback only (ADR 0002) | owner-gated, unscheduled |
 | Postgres | trait + conformance suite | Phase 15 |
-| Cloud attachment storage (GCS) | local filesystem `BlobStore` only (§2, §6) | a later phase: one crate or module behind the same trait, plus one arm in `boardd` |
+| Cloud attachment storage (GCS) | `boardd --blob-store gcs` opens `GcsBlobStore` with metadata-server auth, or no auth on loopback HTTP; local files are the default (sections 2, 4 and 6) | production readiness: store integration and a conformance run on a disposable bucket (section 4, hosted object storage) |
 | Signed attachment URLs | `presign_get` is on the trait and returns `None`; downloads stay authenticated (§4) | with a cloud backend, once its downloads are designed |
 | Windows | not supported (UDS paths, file modes) | unscheduled |
 

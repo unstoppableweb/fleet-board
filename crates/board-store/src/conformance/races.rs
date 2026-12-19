@@ -2362,7 +2362,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     assert_eq!(notices.len(), 2);
     for (agent, wait, subject) in [
         (target, first_wait, "No longer waiting on you"),
-        (other, second_wait, "Waiting on you"),
+        (other, second_wait, "Waiting on you (@wait-identity-other)"),
     ] {
         assert!(notices.iter().any(|notice| notice.recipient == agent
             && notice.reference.wait == Some(wait)
