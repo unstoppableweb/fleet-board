@@ -2305,6 +2305,17 @@ fn small_segments(
     Ok((cards, next))
 }
 
+/// A board that the agent has not joined reads as a missing board: the same
+/// `NotFound`, with no board id.
+fn ungranted_board(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what: "board" }
+        }
+        error => error,
+    }
+}
+
 /// Reads a filter's catalog in one read transaction ([`board_store::Store::filter_catalog`]).
 ///
 /// It reads only the columns that the catalog holds. It decodes no board,
@@ -2345,7 +2356,8 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
                 // A board named two times (or by slug and id) is one board.
                 if catalog.boards.iter().all(|known| known.id != board.id) {
                     if let Some(member) = query.member {
-                        db::require_board_member(conn, board.id, member)?;
+                        db::require_board_member(conn, board.id, member)
+                            .map_err(ungranted_board)?;
                     }
                     catalog.boards.push(board);
                 }

@@ -14,7 +14,9 @@ use super::{
     db::{col, decode, encode, enum_text, integer, invalid, unsigned},
 };
 
-const UNREAD_LIMIT: u64 = 10_000;
+/// The unread notices that an inbox holds before notices fold into a digest
+/// and direct messages are refused.
+pub(super) const UNREAD_LIMIT: u64 = 10_000;
 
 pub(super) fn emit(
     mutation: &mut Mutation<'_, '_>,
@@ -407,7 +409,8 @@ pub(super) fn ack_hook(m: &mut Mutation<'_, '_>, session: String, through: Seq) 
     Ok(through)
 }
 
-fn regular_unread(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<u64> {
+/// The unread messages of an agent, except its overflow digest.
+pub(super) fn regular_unread(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<u64> {
     let has_digest = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.messages \
          WHERE recipient=$1 AND topic='overflow' AND read_at IS NULL)",
@@ -432,7 +435,9 @@ fn clear_overflow(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
-fn insert(m: &mut Mutation<'_, '_>, message: &mut Message) -> Result<()> {
+/// Stores a message and its `message_received` event. Push delivery of the
+/// message is not part of this backend: no outbox row is written.
+pub(super) fn insert(m: &mut Mutation<'_, '_>, message: &mut Message) -> Result<()> {
     let human = message.kind == MessageKind::Notification
         && message.topic != Some(Topic::Overflow)
         && actor_is_human(m)?;

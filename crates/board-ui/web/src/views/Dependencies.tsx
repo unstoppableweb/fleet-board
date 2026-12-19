@@ -58,6 +58,8 @@ export function DependenciesSection(p: {
   number: number;
   /** The daemon has `task.cross_board_dependencies`: other boards' tasks in the picker, and "Blocks". */
   crossBoard?: boolean;
+  /** The daemon has `item.title_search`: without it the picker takes typed references only. */
+  titleSearch?: boolean;
   rpc: Rpc;
   /** Rows a list shows before "Show N more" (the task page's gutter); none: every row. */
   cap?: number;
@@ -213,9 +215,9 @@ export function DependenciesSection(p: {
           {/* Search by title, or type #12 / ops#12 as before. */}
           <ItemPicker
             rpc={p.rpc}
-            titleSearch
-            label={p.crossBoard ? "Add a dependency: search by title, or a task number like #12 or ops#12" : "Add a dependency: search by title, or a task number like #12"}
-            placeholder={p.crossBoard ? "Search by title, #12 or board#12" : "Search by title or #12"}
+            titleSearch={p.titleSearch === true}
+            label={`Add a dependency: ${p.titleSearch ? "search by title, or " : ""}a task number like ${p.crossBoard ? "#12 or ops#12" : "#12"}`}
+            placeholder={`${p.titleSearch ? "Search by title, " : ""}${p.crossBoard ? "#12 or board#12" : "#12"}`}
             preferBoard={() => p.boardId}
             kind="task"
             exclude={(card) => (card.board_id === p.boardId && card.number === p.number) || (!p.crossBoard && card.board_id !== p.boardId) || deps().some((dep) => dep.id === card.id)}

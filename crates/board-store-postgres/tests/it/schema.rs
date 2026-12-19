@@ -24,7 +24,7 @@ use crate::{
 };
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 47] = [
+const PORTED: [&str; 48] = [
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -41,6 +41,7 @@ const PORTED: [&str; 47] = [
     "comments",
     "deliveries",
     "delivery_channels",
+    "event_scope_boards",
     "events",
     "favorites",
     "hook_cursors",
@@ -1425,6 +1426,11 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
 #[test]
 fn wait_upgrade_keeps_workspace_and_private_head() -> TestResult {
     check_private_head(8)
+}
+
+#[test]
+fn event_scope_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(9)
 }
 
 fn check_private_head(version: i64) -> TestResult {

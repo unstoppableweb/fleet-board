@@ -91,6 +91,7 @@ export function DependenciesShell(p: Props): JSX.Element {
         boardId={p.boardId}
         number={p.number}
         crossBoard={p.crossBoard}
+        titleSearch={p.titleSearch}
         rpc={p.rpc}
         cap={p.cap}
         startAdding={adding()}

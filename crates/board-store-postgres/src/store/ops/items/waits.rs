@@ -2,9 +2,9 @@
 
 use board_core::{
     AgentId, AgentRef, AnswerWait, BoardId, CommentBody, CommentId, ConflictReason, EventBody,
-    ItemCard, ItemChange, ItemDetail, ItemId, SetWaiting, StoreId, StructuredWaitAnswers,
-    Timestamp, WaitCardEntry, WaitClearKind, WaitId, WaitQuestion, WaitRead, WaitState, WaitView,
-    WaitingSnapshot, input::Precondition, wait_question_preview,
+    EventKind, ItemCard, ItemChange, ItemDetail, ItemId, SetWaiting, StoreId,
+    StructuredWaitAnswers, Timestamp, WaitCardEntry, WaitClearKind, WaitId, WaitQuestion, WaitRead,
+    WaitState, WaitView, WaitingSnapshot, input::Precondition, wait_question_preview,
 };
 use board_store::{ClearWaiting, EndedWait, ForbiddenReason, StoreError, WaitAnswered, WaitFilter};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,7 @@ use super::{
 use crate::store::{
     Conn, Mutation, Result,
     db::{EVENT_COLUMNS, col, decode, encode, event, head, integer, invalid},
+    notify::Notice,
     ops::join,
 };
 
@@ -665,6 +666,7 @@ pub(in crate::store) fn set_waiting(
     }
     precondition(&t.card, pre)?;
     let agent = active(m, waiting.agent)?;
+    let before = t.clone();
     join(m, t.card.board_id, agent.id, true)?;
     let from = if let Some(old) = &existing {
         mark_ended(
@@ -712,6 +714,7 @@ pub(in crate::store) fn set_waiting(
         from, to, comment: None, answers: None, reactivated: false, target_expired: false,
         forced: false, reason: None,
     };
+    m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
@@ -755,6 +758,7 @@ pub(in crate::store) fn clear_waiting(
     precondition(&t.card, pre)?;
     let forced = clear_kind == WaitClearKind::Forced;
     let stored_reason = reason.filter(|_| forced);
+    let before = t.clone();
     let from = Some(target.to_snapshot());
     mark_ended(
         &mut m.c,
@@ -773,6 +777,7 @@ pub(in crate::store) fn clear_waiting(
         from, to: None, comment: None, answers: None, reactivated: false, target_expired: false,
         clear_kind: Some(clear_kind), forced, reason: stored_reason,
     };
+    m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
@@ -862,6 +867,7 @@ pub(in crate::store) fn reactivate_wait(
     }
     precondition(&t.card, pre)?;
     let agent = active(m, snapshot.agent.id)?;
+    let before = t.clone();
     join(m, t.card.board_id, agent.id, true)?;
     let to_snap = WaitingSnapshot {
         agent: agent.clone(),
@@ -903,6 +909,7 @@ pub(in crate::store) fn reactivate_wait(
         from: None, to: Some(to_snap), comment: None, answers: None, reactivated: true,
         target_expired: false, clear_kind: None, forced: false, reason: None,
     };
+    m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
@@ -1083,6 +1090,10 @@ pub(in crate::store) fn mark_expired_waits(
             from: Some(snapshot.clone()), to: Some(snapshot), comment: None, answers: None,
             reactivated: false, target_expired: true, clear_kind: None, forced: false, reason: None,
         };
+        // The emit stages events in the write, beside its rows. A rollback
+        // to the savepoint cuts the staged events back, so a failed
+        // marker publishes nothing when the transaction commits.
+        let staged = m.staged_mark();
         m.c.exec("SAVEPOINT expiry_marker", &[])?;
         let marked = (|| -> Result<()> {
             m.c.exec(
@@ -1098,6 +1109,7 @@ pub(in crate::store) fn mark_expired_waits(
         if marked.is_err() {
             skips[2] += 1;
             m.c.exec("ROLLBACK TO SAVEPOINT expiry_marker", &[])?;
+            m.rollback_staged(staged);
         }
         m.c.exec("RELEASE SAVEPOINT expiry_marker", &[])?;
     }

@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -565,4 +565,90 @@ test("a refused Back or Forward keeps the history: after Keep editing and a save
   await expect(page).toHaveURL(new RegExp(`#/b/${board}/settings$`));
   await page.goBack();
   await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));
+});
+
+test("manifest gaps: hides delete_board, find-pr, and waiting controls on picker, board, and settings", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-manifest-gaps");
+  const findItemCalls: string[] = [];
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = (await response.json()) as {
+      manifest: { methods: string[]; features: string[] };
+    };
+    welcome.manifest.methods = welcome.manifest.methods.filter(
+      (m) => m !== "delete_board" && m !== "find_items",
+    );
+    welcome.manifest.features = welcome.manifest.features.filter(
+      (f) => f !== "item.title_search",
+    );
+    await route.fulfill({ json: welcome });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postDataJSON() as { method?: string } | null;
+    if (body?.method === "find_items") findItemCalls.push(body.method);
+    await route.continue();
+  });
+  await openBoard(page, state, board);
+  await expect(page.locator('[data-testid="find-pr-toggle"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveCount(0);
+  await page.goto(`${state.httpUrl}/#/`);
+  await expect(page.locator('[data-testid="unified-entry"]')).toBeVisible();
+  await expect(page.locator('[data-testid="find-pr-toggle"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveCount(0);
+  await openSettings(page, state, board);
+  await expect(page.locator('[data-testid="settings-danger"]')).toHaveCount(0);
+  expect(findItemCalls).toEqual([]);
+});
+
+test("manifest gaps: item.title_search without find_items turns title search off in the item panel and sends no find_items", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-title-gap");
+  await createTask(state, board, "Alpha task");
+  const created = await createTask(state, board, "Beta task");
+  const findItemCalls: string[] = [];
+  let featureKept = false;
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { methods: string[]; features: string[] } };
+    // Only the method goes: the feature stays advertised.
+    welcome.manifest.methods = welcome.manifest.methods.filter((m) => m !== "find_items");
+    featureKept = welcome.manifest.features.includes("item.title_search");
+    await route.fulfill({ json: welcome });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postDataJSON() as { method?: string } | null;
+    if (body?.method === "find_items") findItemCalls.push(body.method);
+    await route.continue();
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${created.item.number}`);
+  const panel = page.locator('[data-testid="item-panel"]');
+  await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  expect(featureKept).toBe(true);
+
+  // The dependency picker takes typed references only: no title hint, no search, "#1" still adds.
+  await panel.locator('[data-testid="dep-open"]').click();
+  const field = panel.locator('[data-testid="dep-input"]');
+  await expect(field).not.toHaveAttribute("placeholder", /Search by title/);
+  await field.click();
+  await field.pressSequentially("Alpha");
+  await expect(page.getByText("Type a task number, like #12.")).toBeVisible();
+  await expect(page.locator('[role="listbox"] [role="option"]')).toHaveCount(0);
+  await field.fill("#1");
+  await panel.locator('[data-testid="dep-add"]').click();
+  await expect(panel.locator('[data-testid="dep-entry"][data-ref="#1"]')).toBeVisible();
+
+  // The parent menu says so, lists no matches and sends no search.
+  await panel.getByTestId("parent-edit").click();
+  const menu = page.getByTestId("parent-menu");
+  await expect(menu).toBeVisible();
+  await page.keyboard.type("Alpha");
+  await expect(menu).toContainText("Title search is not supported by this store.");
+  await expect(page.getByTestId("parent-option")).toHaveCount(0);
+  // First Escape clears the filter query; second Escape closes the menu.
+  await page.keyboard.press("Escape");
+  await page.keyboard.press("Escape");
+  await expect(menu).toHaveCount(0);
+  expect(findItemCalls).toEqual([]);
 });

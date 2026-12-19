@@ -7,8 +7,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
     AgentId, AttachmentId, Board, BoardId, ClearedItemAssociations, ConflictReason, DuplicateOf,
-    EventBody, ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange, ItemId,
-    ItemKind, Label, ProjectId, Status, StatusCategory, StatusMessage, StatusRef, StatusRole,
+    EventBody, EventKind, ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange,
+    ItemId, ItemKind, Label, ProjectId, Status, StatusCategory, StatusMessage, StatusRef,
+    StatusRole,
     input::{Position, Precondition},
 };
 use board_store::{ForbiddenReason, StoreError};
@@ -21,6 +22,7 @@ use super::{
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, integer, invalid, unsigned},
+    notify::Notice,
     ops::{join, statuses},
 };
 
@@ -257,6 +259,11 @@ pub(in crate::store) fn move_item_board(
         join(m, to_board, agent, true)?;
         joined.push(board_core::AgentRef::from(&record));
     }
+    // A notice of a dependent that the move clears reads the boards of its
+    // blockers as they were before the move.
+    if let ItemId::Task(task) = id {
+        m.remember_dependent_boards(task)?;
+    }
     let sql = "UPDATE @.boards SET next_number=next_number+1 WHERE id=$1 RETURNING next_number-1";
     let number = unsigned(col(&m.c.row(sql, &[&to_board.to_string()])?, 0)?)?;
     let (item_text, source_text) = (id.to_string(), source.id.to_string());
@@ -398,6 +405,9 @@ pub(in crate::store) fn move_item_board(
     };
     let (leave, arrive) = (body(true, departure), body(false, arrival));
     emit_in(m, (source.id, id), leave, before.card.project_id)?;
+    // The arrival notices read the task as it was before the move; the
+    // departure has none.
+    m.expect_notice((id, EventKind::ItemBoardChanged), Notice::before(&before));
     emit(m, to_board, id, arrive)?;
     // The duplicates of the task name its new board and number.
     let rows = m.c.rows(

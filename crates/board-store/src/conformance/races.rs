@@ -2116,7 +2116,8 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         })
         .await;
     assert!(
-        matches!(scoped, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == board_id)
+        matches!(scoped, Err(StoreError::NotFound { what: "board" })),
+        "{scoped:?}"
     );
     Ok(())
 }
@@ -2361,7 +2362,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     assert_eq!(notices.len(), 2);
     for (agent, wait, subject) in [
         (target, first_wait, "No longer waiting on you"),
-        (other, second_wait, "Waiting on you"),
+        (other, second_wait, "Waiting on you (@wait-identity-other)"),
     ] {
         assert!(notices.iter().any(|notice| notice.recipient == agent
             && notice.reference.wait == Some(wait)

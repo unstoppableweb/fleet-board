@@ -33,36 +33,6 @@
   margin-right: -2px;
 }
 
-.members {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-}
-
-.member-row {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-  min-width: 0;
-  padding: var(--space-tight) 0;
-  border-bottom: 1px solid var(--line-primary);
-  font-size: var(--text-xs);
-}
-
-.member-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-weight: var(--font-weight-bold);
-}
-
-.member-status {
-  flex: none;
-  font-size: var(--text-xs);
-  color: var(--fg-quaternary);
-}
-
 /* Subscription levels: a compact picker inside a subscriber chip, and beside Subscribe. */
 .subscriber .level-select {
   font-size: 11.5px;

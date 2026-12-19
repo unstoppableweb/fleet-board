@@ -4520,8 +4520,7 @@ impl Store for SqliteStore {
         agent: AgentId,
         mut messages: Vec<board_core::MessageSummary>,
     ) -> Result<Vec<board_core::MessageSummary>> {
-        let budget = std::time::Duration::from_millis(self.scope_budget_ms.load(Ordering::Relaxed));
-        self.read_within(budget, move |conn, _, _| {
+        self.read_inbox_scope(move |conn, _, _| {
             crate::delivery::scope_inbox_names(conn, &mut messages, agent)?;
             Ok(messages)
         })
@@ -7617,7 +7616,11 @@ impl Store for SqliteStore {
         member: AgentId,
     ) -> Result<Snapshot<Vec<board_core::CommentRevision>>> {
         self.read(move |conn, store| {
-            let row: Comment = db::one(conn, "comments", comment, "comment")?;
+            let row: Comment =
+                db::one(conn, "comments", comment, "comment").map_err(|e| match e {
+                    StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
+                    e => e,
+                })?;
             queries::hosted_item(conn, &ItemRef::Id(row.item_id), member)?;
             crate::comment_edits::list_revisions(conn, store, comment)
         })
@@ -7945,7 +7948,8 @@ impl Store for SqliteStore {
         self.write(&ctx, move |m| {
             for erasure in &done {
                 match erasure {
-                    board_store::BlobErasure::Erased(key) => m
+                    board_store::BlobErasure::Erased(key)
+                    | board_store::BlobErasure::ErasedAt { key, .. } => m
                         .conn
                         .prepare_cached("DELETE FROM blob_erasures WHERE key=?")
                         .map_err(db::error)?

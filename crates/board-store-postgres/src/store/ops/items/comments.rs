@@ -1,14 +1,15 @@
 //! Item subscribers and comments, as in the SQLite store. Each write
 //! changes the item row and its subscriber rows only, in targeted
-//! statements. Inbox notices of these events come with the inbox.
+//! statements. The inbox notices of these events follow each event in the
+//! same transaction (see `notify`).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use board_core::{
-    AgentId, AgentRef, Comment, CommentBody, CommentId, EventBody, ItemCard, ItemChange,
-    ItemDetail, ItemId, MentionOccurrence, MentionOutcome, MentionSource, NotSubscribed,
-    NotSubscribedReason, Page, PageRequest, StoreId, SubscriptionLevel, SubscriptionRef,
-    UnresolvedMention, UnresolvedMentionReason as Reason, input::Precondition,
+    AgentId, AgentRef, BoardId, Comment, CommentBody, CommentId, EventBody, EventKind, ItemCard,
+    ItemChange, ItemDetail, ItemId, MentionOccurrence, MentionOutcome, MentionSource,
+    NotSubscribed, NotSubscribedReason, Page, PageRequest, StoreId, SubscriptionLevel,
+    SubscriptionRef, UnresolvedMention, UnresolvedMentionReason as Reason, input::Precondition,
 };
 use board_store::{CommentAdded, CommentOptions, StoreError};
 
@@ -18,11 +19,15 @@ use super::{
 };
 use crate::store::{
     Conn, Mutation, Result,
-    db::{col, decode, encode, head, integer, invalid},
+    db::{col, decode, encode, head, invalid},
+    notify::Notice,
     ops::{join, page, token},
 };
 
-use super::history::{NewestRead, newest, newest_token};
+use super::{
+    comment_edits::hydrate_reactions,
+    history::{NewestRead, newest, newest_token},
+};
 
 /// The agents of `ids` in that order, read in one statement.
 fn agent_refs(c: &mut Conn<'_, '_>, ids: &[AgentId]) -> Result<Vec<AgentRef>> {
@@ -104,7 +109,7 @@ pub(super) fn subscriber_changes(
 
 /// A new version of an item whose subscriber rows changed: the item row
 /// and those rows are written, and no other child row.
-fn bump(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool) -> Result<()> {
+pub(super) fn bump(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool) -> Result<()> {
     if activity {
         refresh_activity(m, &mut t.card);
     }
@@ -233,18 +238,18 @@ pub(in crate::store) fn set_subscription_level(
     Ok(item.card)
 }
 
-/// The resolved mentions of a new comment's text.
+/// The resolved mentions of a comment's text.
 #[derive(Default)]
-struct Mentions {
-    occurrences: Vec<MentionOccurrence>,
-    mentioned: Vec<AgentRef>,
-    unresolved: Vec<UnresolvedMention>,
+pub(super) struct Mentions {
+    pub(super) occurrences: Vec<MentionOccurrence>,
+    pub(super) mentioned: Vec<AgentRef>,
+    pub(super) unresolved: Vec<UnresolvedMention>,
 }
 
 /// Resolves the `@handles` of a text in one statement (the parser keeps at
 /// most 20 names). An unknown, disabled or expired handle is plain text
 /// and is reported once per name, and so is each name past the limit.
-fn resolve_mentions(m: &mut Mutation<'_, '_>, text: &str) -> Result<Mentions> {
+pub(super) fn resolve_mentions(m: &mut Mutation<'_, '_>, text: &str) -> Result<Mentions> {
     let parsed = board_core::parse_mentions(text).map_err(invalid)?;
     let mut names: Vec<String> = parsed
         .candidates
@@ -302,8 +307,170 @@ fn resolve_mentions(m: &mut Mutation<'_, '_>, text: &str) -> Result<Mentions> {
     Ok(out)
 }
 
+/// The mentions of a title or description against the occurrences that its
+/// source held before the save.
+pub(super) struct Reconciled {
+    pub(super) occurrences: Vec<MentionOccurrence>,
+    mentioned: Vec<AgentRef>,
+    pub(super) added: Vec<AgentRef>,
+    removed: Vec<AgentRef>,
+    unresolved: Vec<UnresolvedMention>,
+}
+
+/// Resolves the `@handles` of a title or description and tells which agents
+/// the save adds and removes against the stored occurrences `old`.
+pub(super) fn reconcile_mentions(
+    m: &mut Mutation<'_, '_>,
+    text: &str,
+    old: &[MentionOccurrence],
+) -> Result<Reconciled> {
+    let found = resolve_mentions(m, text)?;
+    let previous: BTreeMap<AgentId, AgentRef> = old
+        .iter()
+        .map(|occurrence| (occurrence.agent.id, occurrence.agent.clone()))
+        .collect();
+    let current: BTreeSet<AgentId> = found.mentioned.iter().map(|agent| agent.id).collect();
+    let added = found
+        .mentioned
+        .iter()
+        .filter(|agent| !previous.contains_key(&agent.id))
+        .cloned()
+        .collect();
+    let removed = previous
+        .into_iter()
+        .filter(|(id, _)| !current.contains(id))
+        .map(|(_, agent)| agent)
+        .collect();
+    Ok(Reconciled {
+        occurrences: found.occurrences,
+        mentioned: found.mentioned,
+        added,
+        removed,
+        unresolved: found.unresolved,
+    })
+}
+
+/// Adds one source's outcome to a write's (title and description together),
+/// each agent and each unresolved name one time.
+pub(super) fn merge_mention_outcome(outcome: &mut MentionOutcome, reconciled: &Reconciled) {
+    let mut known: HashSet<AgentId> = outcome.mentioned.iter().map(|agent| agent.id).collect();
+    for agent in &reconciled.mentioned {
+        if known.insert(agent.id) {
+            outcome.mentioned.push(agent.clone());
+        }
+    }
+    let mut reported: HashSet<_> = outcome
+        .unresolved_mentions
+        .iter()
+        .map(|mention| (mention.name.clone(), mention.reason))
+        .collect();
+    for mention in &reconciled.unresolved {
+        if reported.insert((mention.name.clone(), mention.reason)) {
+            outcome.unresolved_mentions.push(mention.clone());
+        }
+    }
+}
+
+/// Only a save that adds or removes an agent records a change: a typo fix
+/// around an unchanged mention is not mention history.
+pub(super) fn mention_change(source: MentionSource, reconciled: &Reconciled) -> Option<ItemChange> {
+    (!reconciled.added.is_empty() || !reconciled.removed.is_empty()).then(|| ItemChange::Mentions {
+        source,
+        added: reconciled.added.clone(),
+        removed: reconciled.removed.clone(),
+    })
+}
+
+/// Replaces the stored occurrences of one source of an item.
+pub(super) fn persist_source_mentions(
+    m: &mut Mutation<'_, '_>,
+    (item, kind, source): (ItemId, &str, &str),
+    occurrences: &[MentionOccurrence],
+) -> Result<()> {
+    let item = item.to_string();
+    m.c.exec(
+        "DELETE FROM @.mentions WHERE item=$1 AND source_kind=$2 AND source_id=$3",
+        &[&item, &kind, &source],
+    )?;
+    if occurrences.is_empty() {
+        return Ok(());
+    }
+    let offset = |value: usize| i64::try_from(value).map_err(invalid);
+    let starts = occurrences.iter().map(|o| offset(o.start));
+    let starts = starts.collect::<Result<Vec<_>>>()?;
+    let lens = occurrences.iter().map(|o| offset(o.len));
+    let lens = lens.collect::<Result<Vec<_>>>()?;
+    let agents: Vec<String> = occurrences.iter().map(|o| o.agent.id.to_string()).collect();
+    m.c.exec(
+        "INSERT INTO @.mentions(item,source_kind,source_id,start,len,agent,created_at) \
+         SELECT $1,$2,$3,s,l,a,$4 FROM unnest($5::int8[],$6::int8[],$7::text[]) AS u(s,l,a)",
+        &[&item, &kind, &source, &m.ctx.now.0, &starts, &lens, &agents],
+    )?;
+    Ok(())
+}
+
+/// The occurrences that a save of a title or description is diffed against:
+/// the stored ones, or, for a source never saved since mentions were
+/// introduced (no stored occurrences and no `mention_sources` row), the old
+/// text parsed and resolved at the save, so its first save does not
+/// announce old mentions as new.
+pub(super) fn source_baseline(
+    m: &mut Mutation<'_, '_>,
+    (item, kind): (ItemId, &str),
+    old_text: &str,
+) -> Result<Vec<MentionOccurrence>> {
+    let id = item.to_string();
+    let mut stored = Vec::new();
+    for row in m.c.rows(
+        "SELECT a.data,m.start,m.len FROM @.mentions m JOIN @.agents a ON a.id=m.agent \
+         WHERE m.item=$1 AND m.source_kind=$2 AND m.source_id=$3 ORDER BY m.start",
+        &[&id, &kind, &id],
+    )? {
+        let agent: board_core::Agent = decode(col(&row, 0)?)?;
+        stored.push(MentionOccurrence {
+            agent: AgentRef::from(&agent),
+            start: usize::try_from(col::<i64>(&row, 1)?).map_err(invalid)?,
+            len: usize::try_from(col::<i64>(&row, 2)?).map_err(invalid)?,
+        });
+    }
+    if !stored.is_empty() || !old_text.contains('@') {
+        return Ok(stored);
+    }
+    let saved_before = m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.mention_sources WHERE item=$1 AND source_kind=$2)",
+        &[&id, &kind],
+    )?;
+    if saved_before {
+        return Ok(stored);
+    }
+    Ok(reconcile_mentions(m, old_text, &[])?.occurrences)
+}
+
+/// Subscribes the agents that a title or description save mentions (see
+/// [`subscribe_mentioned`]).
+pub(super) fn apply_mention_subscriptions(
+    m: &mut Mutation<'_, '_>,
+    t: &mut ItemDetail,
+    added: &[AgentRef],
+    outcome: &mut MentionOutcome,
+) -> Result<()> {
+    if added.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = added.iter().map(|a| a.id.to_string()).collect();
+    let members: HashSet<AgentId> =
+        m.c.rows(
+            "SELECT agent_id FROM @.board_members WHERE board_id=$1 AND agent_id=ANY($2::text[])",
+            &[&t.card.board_id.to_string(), &ids],
+        )?
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect::<Result<_>>()?;
+    subscribe_mentioned(m, t, added, &members, outcome)
+}
+
 /// Whether a mention occurs in a blockquote line copied from the root.
-fn quotes_root_line(reply: &str, start: usize, root: &str) -> bool {
+pub(super) fn quotes_root_line(reply: &str, start: usize, root: &str) -> bool {
     let line_start = reply[..start].rfind('\n').map_or(0, |index| index + 1);
     let line_end = reply[start..]
         .find('\n')
@@ -317,6 +484,25 @@ fn quotes_root_line(reply: &str, start: usize, root: &str) -> bool {
     };
     let quoted = quoted.strip_prefix(' ').unwrap_or(quoted);
     root.lines().any(|line| line == quoted)
+}
+
+/// The agents of `added` that are members of `board`, in one statement.
+pub(super) fn members_among(
+    m: &mut Mutation<'_, '_>,
+    board: BoardId,
+    added: &[AgentRef],
+) -> Result<HashSet<AgentId>> {
+    if added.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<String> = added.iter().map(|a| a.id.to_string()).collect();
+    m.c.rows(
+        "SELECT agent_id FROM @.board_members WHERE board_id=$1 AND agent_id=ANY($2::text[])",
+        &[&board.to_string(), &ids],
+    )?
+    .iter()
+    .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+    .collect()
 }
 
 fn not_subscribed(outcome: &mut MentionOutcome, agent: &AgentRef, reason: NotSubscribedReason) {
@@ -333,7 +519,7 @@ fn not_subscribed(outcome: &mut MentionOutcome, agent: &AgentRef, reason: NotSub
 /// Subscribes newly mentioned agents at the status level, except the
 /// author, the owner and current subscribers. An agent outside the board
 /// joins it first; at the subscriber or member cap it is reported.
-fn subscribe_mentioned(
+pub(super) fn subscribe_mentioned(
     m: &mut Mutation<'_, '_>,
     t: &mut ItemDetail,
     added: &[AgentRef],
@@ -544,19 +730,16 @@ fn post_reply(
         }
     }
     let board = t.card.board_id;
-    let ids: Vec<String> = added.iter().map(|a| a.id.to_string()).collect();
-    let members: HashSet<AgentId> = if ids.is_empty() {
-        HashSet::new()
-    } else {
-        m.c.rows(
-            "SELECT agent_id FROM @.board_members WHERE board_id=$1 AND agent_id=ANY($2::text[])",
-            &[&board.to_string(), &ids],
-        )?
-        .iter()
-        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
-        .collect::<Result<_>>()?
-    };
+    let members = members_among(m, board, &added)?;
+    // A mention of an agent outside the board still counts as a mention in
+    // the event, but it sends no notice.
+    let mut suppressed_mentions = Vec::new();
     if mentions_members_only {
+        suppressed_mentions = added
+            .iter()
+            .filter(|agent| !members.contains(&agent.id))
+            .map(|agent| agent.id)
+            .collect();
         added.retain(|agent| members.contains(&agent.id));
     }
     subscribe_mentioned(m, &mut t, &added, &members, &mut outcome)?;
@@ -623,13 +806,26 @@ fn post_reply(
     let mut events = vec![(board, id, EventBody::CommentAdded {
         comment: comment.clone(), comment_count: count, reply_to, changes: changes.clone(),
     })];
+    // What the notices of the events read besides the events: the mentions
+    // that send no notice, the subscribers who get their own notice, and the
+    // item as it was before the wait ended.
+    m.expect_notice(
+        (id, EventKind::CommentAdded),
+        Notice::without_mentions(suppressed_mentions),
+    );
     if !added_subscribers.is_empty() || !removed_subscribers.is_empty() {
+        let subscribed = added_subscribers.iter().map(|agent| agent.id).collect();
+        m.expect_notice(
+            (id, EventKind::SubscribersChanged),
+            Notice::without(subscribed),
+        );
         #[rustfmt::skip]
         events.push((board, id, EventBody::SubscribersChanged {
             item: t.card.clone(), added: added_subscribers, removed: removed_subscribers,
         }));
     }
     if let Some(change) = waiting {
+        m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
         #[rustfmt::skip]
         events.push((board, id, EventBody::ItemUpdated {
             item: t.card.clone(), fields: vec!["waiting_on".into()], changes: Some(vec![change]),
@@ -647,18 +843,9 @@ fn post_reply(
         };
         events.push((board, id, body));
     }
-    let first = m.events.len();
+    let notice_start = m.mention_notices.len();
     emit_all(m, events)?;
-    if changes.is_some() {
-        // The activity filter for mentions reads this row.
-        let seq = m.events.get(first).map(|event| event.seq.0);
-        let seq = seq.ok_or_else(|| StoreError::Internal("comment event missing".into()))?;
-        let actor = m.ctx.actor.id().map(|a| a.to_string());
-        m.c.exec(
-            "INSERT INTO @.mention_events(seq,item,actor,at) VALUES($1,$2,$3,$4)",
-            &[&integer(seq)?, &id.to_string(), &actor, &m.ctx.now.0],
-        )?;
-    }
+    outcome.mention_notices = m.mention_notices[notice_start..].to_vec();
     let added = CommentAdded {
         comment,
         comment_count: count,
@@ -682,19 +869,8 @@ fn insert_comment(m: &mut Mutation<'_, '_>, comment: &Comment) -> Result<()> {
         params,
     )?;
     let mentions = &comment.mentions;
-    if !mentions.is_empty() {
-        let offset = |value: usize| i64::try_from(value).map_err(invalid);
-        let starts = mentions.iter().map(|o| offset(o.start));
-        let starts = starts.collect::<Result<Vec<_>>>()?;
-        let lens = mentions.iter().map(|o| offset(o.len));
-        let lens = lens.collect::<Result<Vec<_>>>()?;
-        let agents: Vec<String> = mentions.iter().map(|o| o.agent.id.to_string()).collect();
-        m.c.exec(
-            "INSERT INTO @.mentions(item,source_kind,source_id,start,len,agent,created_at) \
-             SELECT $1,'comment',$2,s,l,a,$3 FROM unnest($4::int8[],$5::int8[],$6::text[]) AS u(s,l,a)",
-            &[&item, &id, &comment.created_at.0, &starts, &lens, &agents],
-        )?;
-    }
+    let source = (item.as_str(), id.as_str());
+    insert_mentions(&mut m.c, source, comment.created_at.0, mentions)?;
     let mut participants: Vec<String> = std::iter::once(comment.author.id)
         .chain(mentions.iter().map(|o| o.agent.id))
         .map(|agent| agent.to_string())
@@ -710,9 +886,38 @@ fn insert_comment(m: &mut Mutation<'_, '_>, comment: &Comment) -> Result<()> {
     Ok(())
 }
 
-/// One comment by id; a deleted comment is its tombstone.
+/// The mention rows of the comment `id` of `item`, in one statement. A
+/// text with no mention writes none.
+pub(super) fn insert_mentions(
+    c: &mut Conn<'_, '_>,
+    (item, id): (&str, &str),
+    at: i64,
+    mentions: &[MentionOccurrence],
+) -> Result<()> {
+    if mentions.is_empty() {
+        return Ok(());
+    }
+    let offset = |value: usize| i64::try_from(value).map_err(invalid);
+    let starts = mentions.iter().map(|o| offset(o.start));
+    let starts = starts.collect::<Result<Vec<_>>>()?;
+    let lens = mentions.iter().map(|o| offset(o.len));
+    let lens = lens.collect::<Result<Vec<_>>>()?;
+    let agents: Vec<String> = mentions.iter().map(|o| o.agent.id.to_string()).collect();
+    c.exec(
+        "INSERT INTO @.mentions(item,source_kind,source_id,start,len,agent,created_at) \
+         SELECT $1,'comment',$2,s,l,a,$3 FROM unnest($4::int8[],$5::int8[],$6::text[]) AS u(s,l,a)",
+        &[&item, &id, &at, &starts, &lens, &agents],
+    )?;
+    Ok(())
+}
+
+/// One comment by id, with its attachments; a deleted comment is its
+/// tombstone, and reactions are hydrated separately (see
+/// `comment_edits::hydrate_reactions`).
 pub(in crate::store) fn comment(c: &mut Conn<'_, '_>, id: CommentId) -> Result<Comment> {
-    c.data("comments", id, "comment")
+    let mut comment: Comment = c.data("comments", id, "comment")?;
+    super::attachments::hydrate_comments(c, std::slice::from_mut(&mut comment))?;
+    Ok(comment)
 }
 
 /// An item's comments in creation order, or newest first, keyset-paged by
@@ -739,7 +944,7 @@ pub(in crate::store) fn comments(
         let before: Option<(i64, String)> =
             newest_token(request, NewestRead::Comments, item, None)?;
         let order = "ORDER BY created_at DESC,id DESC";
-        let rows: Vec<Comment> = match before {
+        let mut rows: Vec<Comment> = match before {
             Some((at, id)) => c.datas(
                 &format!(
                     "SELECT data FROM @.comments WHERE item_id=$1 \
@@ -752,6 +957,8 @@ pub(in crate::store) fn comments(
                 &[&item.to_string(), &limit],
             )?,
         };
+        super::attachments::hydrate_comments(c, &mut rows)?;
+        hydrate_reactions(c, &mut rows)?;
         let cursor = head(c, store)?;
         return page(rows, request, cursor, |comment| {
             newest(key(comment), NewestRead::Comments, item, None)
@@ -759,11 +966,13 @@ pub(in crate::store) fn comments(
     }
     let after: Option<(i64, String)> = token(request)?;
     let (at, id) = after.unwrap_or((i64::MIN, String::new()));
-    let rows: Vec<Comment> = c.datas(
+    let mut rows: Vec<Comment> = c.datas(
         "SELECT data FROM @.comments WHERE item_id=$1 AND (created_at,id)>($2::int8,$3::text) \
          ORDER BY created_at,id LIMIT $4",
         &[&item.to_string(), &at, &id, &limit],
     )?;
+    super::attachments::hydrate_comments(c, &mut rows)?;
+    hydrate_reactions(c, &mut rows)?;
     let cursor = head(c, store)?;
     page(rows, request, cursor, key)
 }

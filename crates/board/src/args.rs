@@ -8,7 +8,11 @@ use board_core::{
     LabelRef, Link, LinkFilter, MovePolicy, Priority, PullRequestRef, RepoRef, StatusCategory,
     StatusName, StatusRef, Timestamp, WaitId, id::WikiPageId,
 };
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{
+    Arg, ArgAction, ArgGroup, Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand,
+    ValueEnum,
+};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
@@ -23,7 +27,7 @@ pub(crate) struct Cli {
     /// Registered agent identity (otherwise use the only local credential).
     #[arg(long = "as", env = "BOARD_AGENT", global = true)]
     pub identity: Option<AgentName>,
-    /// Default board; repeat to filter several boards in watch.
+    /// Default board; repeat for watch or activity --all-boards.
     #[arg(short = 'b', long, env = "BOARD_SLUG", global = true)]
     pub board: Vec<BoardRef>,
     /// Retry key for a mutation (retained seven days).
@@ -31,6 +35,42 @@ pub(crate) struct Cli {
     pub idempotency_key: Option<IdempotencyKey>,
     #[command(subcommand)]
     pub command: Command,
+}
+
+impl Cli {
+    pub(crate) fn parse_with_board_source() -> Result<(Self, bool), clap::Error> {
+        let matches = Self::command().try_get_matches()?;
+        let explicit = matches.value_source("board") == Some(ValueSource::CommandLine);
+        if matches.subcommand_name() != Some("activity") || !explicit {
+            return Self::from_arg_matches(&matches).map(|cli| (cli, explicit));
+        }
+
+        // Clap keeps only the last scope's values for a global argument.
+        // Parse activity with a separate board option on each side.
+        let matches = Self::command()
+            .mut_arg("board", |arg| arg.global(false))
+            .mut_subcommand("activity", |command| {
+                command.arg(
+                    Arg::new("board")
+                        .short('b')
+                        .long("board")
+                        .action(ArgAction::Append)
+                        .value_parser(clap::value_parser!(BoardRef)),
+                )
+            })
+            .try_get_matches()?;
+        let mut cli = Self::from_arg_matches(&matches)?;
+        if let Some(boards) = matches
+            .subcommand_matches("activity")
+            .and_then(|activity| activity.get_many::<BoardRef>("board"))
+        {
+            if matches.value_source("board") == Some(ValueSource::EnvVariable) {
+                cli.board.clear();
+            }
+            cli.board.extend(boards.cloned());
+        }
+        Ok((cli, explicit))
+    }
 }
 
 /// Finds the command when Clap stops before it can record the subcommand.
@@ -163,10 +203,17 @@ pub(crate) enum Command {
         #[command(subcommand)]
         command: Option<Mcp>,
     },
-    /// Read task and project activity for exactly one board or project.
+    /// Read task and project activity.
     Activity {
+        /// Read activity across all readable boards. Repeat --board or --project to filter.
         #[arg(long)]
-        project: Option<String>,
+        all_boards: bool,
+        /// Select one project, or repeat with --all-boards to filter by project.
+        #[arg(long = "project", value_name = "PROJECT")]
+        projects: Vec<String>,
+        /// Select events from one agent by name or ID. Use me for the current agent.
+        #[arg(long, value_name = "AGENT")]
+        source: Option<String>,
         /// Filter by event group; repeat to include several groups.
         #[arg(long = "kind", value_parser = parse_activity_kind)]
         kinds: Vec<ActivityKind>,
