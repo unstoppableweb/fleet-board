@@ -1605,6 +1605,91 @@ fn board_crud_membership_and_instructions() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn board_update_instruction_replacement_guard() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    let original = "Café rules. ".repeat(14);
+    fs::write(&path, &original)?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    let cli = board.cli();
+    let replace = ["--json", "board", "update", "web", "--instructions", file];
+    for input in ["", " \t\r\n\u{2003}"] {
+        fs::write(&path, input)?;
+        let refused = cli.run(&replace)?;
+        assert_eq!(
+            refused.status.code(),
+            Some(64),
+            "empty --instructions must be refused: {input:?}"
+        );
+        assert_eq!(refused.stdout, b"");
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .context("message")?
+                .contains("--allow-empty")
+        );
+        let current = board.json(&["board", "show", "web"])?;
+        assert_eq!(current["board"]["instructions"], original);
+    }
+
+    let refused = board.output(&["--json", "board", "update", "web", "--allow-empty"], 64)?;
+    assert_eq!(refused.stdout, b"");
+    let error: Value = serde_json::from_slice(&refused.stderr)?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .context("message")?
+            .contains("--instructions")
+    );
+
+    fs::write(&path, "Read this.\n")?;
+    let shrunk = board.output(&replace, 0)?;
+    let updated: Value = serde_json::from_slice(&shrunk.stdout)?;
+    assert_eq!(updated["board"]["instructions"], "Read this.\n");
+    let warning = String::from_utf8(shrunk.stderr)?;
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    assert!(warning.contains("from 167 to 10 characters"), "{warning}");
+    assert!(warning.contains("rollback"), "{warning}");
+
+    fs::write(&path, "")?;
+    let allow_empty = [
+        "board",
+        "update",
+        "web",
+        "--instructions",
+        file,
+        "--allow-empty",
+    ];
+    let cleared = board.json(&allow_empty)?;
+    assert_eq!(cleared["board"]["instructions"], "");
+    assert_eq!(
+        board.json(&["board", "show", "web"])?["board"]["instructions"],
+        ""
+    );
+
+    let whitespace = " \t\n";
+    let allowed = board.json_with_stdin(
+        &[
+            "board",
+            "update",
+            "web",
+            "--instructions",
+            "-",
+            "--allow-empty",
+        ],
+        whitespace.as_bytes(),
+    )?;
+    assert_eq!(allowed["board"]["instructions"], whitespace);
+    Ok(())
+}
+
 /// `--estimate-scale`, `--estimate`, their `--json`
 /// output and exit codes, and the text labels: `est M` while the scale is
 /// on, the points for a value off the scale, nothing while it is off.

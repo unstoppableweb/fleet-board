@@ -1060,11 +1060,18 @@ async fn body(raw: String) -> Result<String> {
     .context("read stdin")
 }
 
-async fn instructions(source: Option<String>) -> Result<Option<Instructions>> {
+async fn instructions(source: Option<String>, allow_empty: bool) -> Result<Option<Instructions>> {
     let Some(source) = source else {
         return Ok(None);
     };
-    Ok(Some(Instructions::parse(&instruction_text(source).await?)?))
+    let text = instruction_text(source).await?;
+    if !allow_empty && text.trim().is_empty() {
+        return Err(ApiError::invalid_request(
+            "instructions are empty or whitespace-only. Pass --allow-empty to clear them intentionally.",
+        )
+        .into());
+    }
+    Ok(Some(Instructions::parse(&text)?))
 }
 
 /// Reads instruction text from a file, or stdin for `-`.
@@ -1221,7 +1228,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                         slug,
                         name,
                         description,
-                        instructions: instructions(source).await?,
+                        instructions: instructions(source, true).await?,
                         task_statuses: new_statuses(task_statuses)?,
                         project_statuses: new_statuses(project_statuses)?,
                     },
@@ -1275,6 +1282,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 name,
                 description,
                 instructions: source,
+                allow_empty,
                 append_instructions,
                 move_policy,
                 estimate_scale,
@@ -1292,6 +1300,23 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 if estimate_scale.is_some() {
                     require_item_estimate(client)?;
                 }
+                let instructions = instructions(source, allow_empty).await?;
+                if let Some(new) = &instructions
+                    && !new.as_str().trim().is_empty()
+                {
+                    let current = client
+                        .call::<GetBoardMethod>(GetBoardParams {
+                            board: board.clone(),
+                        })
+                        .await?;
+                    let old_len = current.board.instructions.as_str().trim().chars().count();
+                    let new_len = new.as_str().trim().chars().count();
+                    if old_len >= 100 && new_len * 4 < old_len {
+                        eprintln!(
+                            "board: warning: instructions would shrink from {old_len} to {new_len} characters. Revisions linked from inbox notifications can be used for rollback."
+                        );
+                    }
+                }
                 (
                     value::<UpdateBoardMethod>(
                         client,
@@ -1301,7 +1326,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                             slug,
                             name,
                             description,
-                            instructions: instructions(source).await?,
+                            instructions,
                             move_policy: move_policy.map(Into::into),
                             append_instructions,
                             if_instructions_version: None,

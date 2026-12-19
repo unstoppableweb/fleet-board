@@ -393,6 +393,9 @@ pub(crate) enum Board {
         /// Replace the instructions with a file's text, or '-' for stdin.
         #[arg(long, conflicts_with = "append_instructions")]
         instructions: Option<String>,
+        /// Allow empty or whitespace-only input to --instructions.
+        #[arg(long, requires = "instructions")]
+        allow_empty: bool,
         /// Append a file's text, or '-' for stdin, to the current
         /// instructions as a new paragraph (the daemon appends atomically).
         #[arg(long, value_name = "FILE")]
