@@ -13,66 +13,60 @@
 }
 
 .picker {
-  padding: 24px 16px;
+  padding: var(--space-section) var(--space-group);
   max-width: 760px;
   width: 100%;
   margin: 0 auto;
 }
 
-.board-list {
+.picker-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  display: grid;
-  gap: 8px;
 }
 
 .board-item {
   display: grid;
   /* The slug takes its width up to 40% and truncates past it; the name keeps the rest. */
   grid-template-columns: minmax(0, 1fr) fit-content(40%);
-  gap: 2px 12px;
-  padding: 12px 14px;
-  border-radius: var(--radius);
-  border: 1px solid var(--border);
-  background: var(--surface);
-  color: var(--text);
+  align-content: center;
+  column-gap: var(--space-item);
+  min-height: 40px;
+  padding: 0 var(--space-item);
+  color: var(--fg-tertiary);
   text-decoration: none;
-  box-shadow: var(--shadow);
 }
 
-.board-item:hover,
+.board-item:hover {
+  background: var(--overlay-hover);
+}
+
 .board-item:focus-visible {
-  border-color: var(--focus);
   outline: none;
+  box-shadow: var(--effect-ring-focus);
 }
 
-/* A long name ends in an ellipsis; its title shows it whole. */
-.board-item-name {
-  font-weight: 600;
-  min-width: 0;
+.board-item > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.board-item-name {
+  color: var(--fg-primary);
+  font-weight: var(--font-weight-medium);
 }
 
 .board-item-slug {
-  font-family: var(--mono);
-  font-size: 12px;
-  color: var(--muted);
-  min-width: 0;
+  font-family: var(--font-mono);
   text-align: end;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .board-item-desc {
   grid-column: 1 / -1;
-  color: var(--muted);
-  font-size: 13px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+}
+
+@media (max-width: 600px) {
+  .board-item { min-height: 44px; }
 }
 
