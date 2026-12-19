@@ -1,6 +1,6 @@
 import { createComputed, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import type { BoardSummary } from "../api/types";
+import type { BoardSummary, MessageSummary } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash } from "../route";
@@ -29,8 +29,10 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
   return boards;
 }
 
-function inventory(client: ApiClient) {
+function inventory(client: ApiClient, inbox: InboxUi | null) {
   const [request, publish] = createSignal<Promise<BoardSummary[]>>();
+  const [searchScope, setScope] = createSignal(1);
+  const resetSearch = (): void => { setScope((scope) => scope + 1); };
   let active: AbortController | undefined;
   let readers = 0;
   const scan = async (): Promise<BoardSummary[]> => {
@@ -52,22 +54,35 @@ function inventory(client: ApiClient) {
     if (active) active.abort();
     else publish(scan());
   };
+  const invalidate = (): void => {
+    resetSearch();
+    refresh();
+  };
+  const hostedInbox = allowsBoardSelfJoin(client.manifest?.features) ? null : inbox;
+  const offEvent = hostedInbox?.onEvent((event) => {
+    if (event.kind !== "message_received") return;
+    const topic = (event.data as { message?: MessageSummary } | null)?.message?.topic;
+    if (topic === "member_removed" || topic === "overflow") invalidate();
+  });
+  const offReset = hostedInbox?.onReset(invalidate);
   const subscribe = (): void => {
     readers++;
     onCleanup(() => {
       if (--readers) return;
+      offEvent?.();
+      offReset?.();
       active?.abort();
       inventories.delete(client);
     });
   };
-  return { request, refresh, subscribe, ensure: () => { if (!active) refresh(); } };
+  return { request, refresh, subscribe, searchScope, resetSearch, ensure: () => { if (!active) refresh(); } };
 }
 
 const inventories = new WeakMap<ApiClient, ReturnType<typeof inventory>>();
 
-export function boardResource(props: { client: ApiClient; onUnauthorized: () => void }, enabled = () => true) {
+export function boardResource(props: { client: ApiClient; inbox: InboxUi | null; onUnauthorized: () => void }, enabled = () => true) {
   const client = props.client;
-  const shared = inventories.get(client) ?? inventory(client);
+  const shared = inventories.get(client) ?? inventory(client, props.inbox);
   inventories.set(client, shared);
   shared.subscribe();
   createComputed(() => { if (enabled()) shared.ensure(); });
@@ -79,7 +94,7 @@ export function boardResource(props: { client: ApiClient; onUnauthorized: () => 
       throw error;
     }
   });
-  return { boards, reload: () => { if (enabled()) shared.refresh(); } };
+  return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }
 
 export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; onUnauthorized: () => void }): JSX.Element {

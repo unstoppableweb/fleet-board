@@ -9,6 +9,7 @@ import { ChevronDownIcon } from "../ui/icons";
 import { boardResource } from "./BoardPicker";
 import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
+import type { InboxUi } from "./Inbox";
 import { SettingsMenu, SignedOut } from "./NavAccount";
 import { hasPullRequests } from "./PullRequests";
 import "../styles/left-nav.css";
@@ -18,6 +19,7 @@ const SECTIONS = "board.nav.sections.v1";
 
 export default function LeftNav(props: {
   client: ApiClient;
+  inbox: InboxUi | null;
   view: string | null;
   route: { settings: string | null };
   pageOpen?: boolean;
@@ -33,13 +35,18 @@ export default function LeftNav(props: {
   const route = createMemo(() => props.view?.includes(" ") ? parseRouteKey(props.view) : null);
   const client = props.client;
   const hosted = !allowsBoardSelfJoin(client.manifest?.features);
-  const [searchScope, resetSearch] = createSignal(1);
-  const { boards, reload } = boardResource(props, () => hosted || open());
+  const destination = createMemo((previous: string | null | undefined) => {
+    if (props.pageOpen) return previous;
+    const board = route();
+    return board ? boardHash(board.slug, "task") : props.view;
+  });
+  const enabled = createMemo(() => destination() !== undefined && (hosted || open()));
+  const { boards, reload, searchScope, resetSearch } = boardResource(props, enabled);
   const list = () => boards.error ? undefined : boards();
   const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
   const ids = createMemo(() => [...byId().keys()]);
   if (hosted) createEffect(on(ids, (_ids, previous) => {
-    if (previous?.some((id) => !byId().has(id))) resetSearch((scope) => scope + 1);
+    if (previous?.some((id) => !byId().has(id))) resetSearch();
   }));
   const current = createMemo(() => list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
@@ -49,7 +56,7 @@ export default function LeftNav(props: {
     if (kind && kind !== "board_updated" && kind !== "board_deleted" && !kind.startsWith("member_")) return;
     if (!event || kind === "board_deleted" || (hosted && kind === "member_left" &&
       (event.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
-      resetSearch((scope) => scope + 1);
+      resetSearch();
     }
     clearTimeout(refresh);
     refresh = setTimeout(reload, 100);
@@ -63,14 +70,9 @@ export default function LeftNav(props: {
   }));
   window.addEventListener("focus", reload);
   onCleanup(() => window.removeEventListener("focus", reload));
-  const destination = createMemo((previous: string | null) => {
-    if (props.pageOpen) return previous;
-    const board = route();
-    return board ? boardHash(board.slug, "task") : props.view;
-  }, null);
-  createEffect(on(destination, (next) => {
-    if (next && (hosted || (route() && !current()))) reload();
-  }, { defer: true }));
+  createEffect(on(destination, (next, previous) => {
+    if (previous !== undefined && next && (hosted || (route() && !current()))) reload();
+  }));
   const store = (): void => {
     const selected = expanded();
     writePreference(SECTIONS, { boardsOpen: open(), expandedIds: selected && (list() ? ids().filter(active) : [...selected]) });

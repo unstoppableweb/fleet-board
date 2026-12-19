@@ -1,5 +1,5 @@
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, holdBoardStream, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
 
 test("resize the rail and navigate boards with the rail and drawer", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -137,27 +137,52 @@ test("losing access to an open task restores navigation without old Find PR resu
   const state = readState();
   const board = await createBoard(state, "nav-grant");
   const other = await createBoard(state, "nav-other");
+  const revoked = await createBoard(state, "nav-revoked");
+  const viewer = await newAgent(state, "nav-viewer", "human");
+  for (const slug of [board, other, revoked]) await joinBoard(state, slug, viewer);
   const pr = `owner/${board}#1`;
+  const privatePr = `owner/${revoked}#1`;
   await createTask(state, board, "Restricted task", { pull_requests: [pr] });
+  await createTask(state, revoked, "Private result", { pull_requests: [privatePr] });
   await page.route("**/api/v1/hello", async (route) => {
     const response = await route.fetch();
     const json = await response.json();
     json.manifest.features.push("board.join_requires_grant");
     await route.fulfill({ response, json });
   });
-  await authorize(page, state);
-  await page.goto(boardUrl(state, board));
-  const cached = page.getByTestId("left-nav").locator(`[data-slug="${other}"]`);
-  await expect(cached).toBeVisible();
+  await openBoard(page, state, board, viewer);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  const nav = page.getByTestId("left-nav");
+  const cached = nav.locator(`[data-slug="${other}"]`);
+  const removed = nav.locator(`[data-slug="${revoked}"]`);
+  await expect(removed).toBeVisible();
+  const find = page.getByTestId("find-pr-toggle");
+  const field = page.getByTestId("find-pr-input");
+  const result = page.getByTestId("find-pr-result");
+  await find.click();
+  await field.fill(privatePr);
+  await field.press("Enter");
+  await expect(result).toContainText("Private result");
+  await expect(result).toBeVisible();
+  const excluded = new Set([revoked]);
   let inventoryReads = 0;
   await page.route("**/api/v1/rpc", async (route) => {
     if (route.request().postDataJSON()?.method !== "list_boards") return route.fallback();
     inventoryReads++;
     const response = await route.fetch();
     const json = await response.json();
-    json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug !== other);
+    json.result.items = json.result.items.filter((entry: { slug: string }) => !excluded.has(entry.slug));
     await route.fulfill({ response, json });
   });
+  await rpc(state, "remove_member", { board: revoked, agent: viewer.agent.id });
+  await expect(removed).toHaveCount(0);
+  await expect(result).toHaveCount(0);
+  await expect(find).toHaveAttribute("aria-expanded", "false");
+  await find.click();
+  await expect(field).toHaveValue("");
+  await page.keyboard.press("Escape");
+  await expect(cached).toBeVisible();
+  excluded.add(other);
   await page.getByRole("link", { name: "Board list" }).click();
   const picker = page.locator(".picker");
   await expect(picker.locator(`[data-slug="${board}"]`)).toBeVisible();
@@ -166,16 +191,14 @@ test("losing access to an open task restores navigation without old Find PR resu
   const gap = await holdBoardStream(page);
   await picker.locator(`[data-slug="${board}"]`).click();
   await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
-  const find = page.getByTestId("find-pr-toggle");
-  const field = page.getByTestId("find-pr-input");
   await find.click();
   await field.fill(pr);
   await field.press("Enter");
+  await expect(result).toBeVisible();
   const beforeOpen = inventoryReads;
-  await page.getByTestId("find-pr-result").click();
+  await result.click();
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-loaded", "true");
-  const nav = page.getByTestId("left-nav");
   await expect(nav).toBeHidden();
   expect(inventoryReads).toBe(beforeOpen);
   await page.route("**/api/v1/rpc", (route) => route.request().postDataJSON()?.method === "get_board_view"
@@ -187,7 +210,7 @@ test("losing access to an open task restores navigation without old Find PR resu
   await expect(nav).toBeVisible();
   await find.click();
   await expect(field).toHaveValue("");
-  await expect(page.getByTestId("find-pr-result")).toHaveCount(0);
+  await expect(result).toHaveCount(0);
   await page.keyboard.press("Escape");
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByTestId("nav-open")).toBeVisible();
