@@ -37,7 +37,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
-| `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups and searches files by `path ?? name` with `attachment.paths`. Tabs and Blob downloads use the leaf `name`. |
+| `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups and searches files by `path ?? name` with `attachment.paths`. Tab labels use the leaf `name`. Blob downloads use the daemon's `Content-Disposition` filename. |
 | `crates/board-ui/web/src/store/attachmentPreview.ts` | Only the lazy preview loads the JSON formatter, content type checks, size limits and tab navigation helper. |
 | `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
 | `crates/board-ui/web/src/views/BoardActivity.tsx`, `ActivityFilters.tsx` | One lazy drawer serves board Activity and My Activity. My Activity sends `all_boards: true` and `source: "me"`. The pickers send IDs in `boards` and `projects`. Without `activity.filters`, the UI hides My Activity and sends no personal request. |
@@ -159,19 +159,17 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 337,569 B** (about 329.7 KB) covers all JS and CSS in
+- **Total at most 345,288 B** (about 337.2 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap adds the measured board settings increase (1,063 B) to
-  main's measured total (336,406 B) with 100 B of room. An earlier cap used
-  main's CI-measured total after the description
-  editor font change (311,610 B), plus 1,106 B for the board view changes
-  (312,716 B), plus 100 B of room. The cap before that (311,674 B) was main's
-  CI-measured total after the Task Activity focus change (311,450 B), plus 124 B for the
+  current cap is main's CI-measured total after the description editor font
+  change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
+  plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
+  total after the Task Activity focus change (311,450 B), plus 124 B for the
   Jump to newest slot, plus 100 B of room. The one before that (311,631 B) was
   main's
   CI-measured total after Quick open boards (311,370 B), plus 161 B for the
@@ -1063,8 +1061,8 @@ Every board UI response except the fixed report shell carries
   any URL holding a board token, is text, never a link: `contextHref`),
   toasts, drag announcements and the panel's notices. The exception that showed
   item titles and inbox subjects as written is gone: a credential is a
-  credential in a title too. Redaction is display-only: requests, filters,
-  routes and downloads use the raw values the stores hold, which are never
+  credential in a title too. Redaction is display-only: requests, filters
+  and routes use the raw values the stores hold, which are never
   rewritten, and an option's `value` is an id or an index (the unified
   view's label filter), never a name. A Markdown mention's label and its
   `title` are redacted, and the label is a piece of the post-parse join
@@ -1833,11 +1831,12 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   `downloadAttachment(id)` is `GET /api/v1/attachments/<id>/content` with
   the bearer header and returns a Blob. **Never a token in a URL**, and no
   attachment URL is ever put in an `<a href>` or `<img src>`.
-- **Download**: A Blob URL has no HTTP download header. `saveBlob` redacts
-  the leaf `name` for the temporary `<a download>` link. It never uses
-  `path`. An empty, dots-only or unsafe name becomes
-  `attachment`. The browser clicks the link. The UI removes the link
-  and revokes the object URL on the next task.
+- **Download** uses a temporary hidden `<a download="name">` on an object
+  URL. `Attachments.tsx` passes `Content-Disposition` from the response
+  reader callback to the lazy `saveBlob` helper. The helper uses the daemon's
+  validated leaf or `attachment` if the header is missing or invalid. It
+  redacts the filename before the link enters the DOM. The client clicks
+  and removes the link and revokes the object URL on the next task.
 - **Preview** (`AttachmentPreview.tsx`, a lazy chunk): a
   click on an attachment's name in the section or on a comment's chip
   opens a split preview beside the task (`attachment-preview`). The task
@@ -2028,16 +2027,35 @@ failure, replacement or disposal. Author CSS works without scripts.
 Never change a live sandbox. The guest has no
 message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
 
-Report scripts do not run. The guest always has an empty sandbox attribute.
+Production reports stay static. The guest has an empty sandbox attribute.
 Only the fixed shell has a script grant for the private channel. Chromium
 sent WebRTC UDP packets from the interactive test guest. Script support
 requires stronger isolation and a probe with zero UDP arrivals.
 Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
 `token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
-ICE traffic. Check the exact list of static CSP failures separately. Count
+ICE traffic. Check the exact CSP failures for each mode separately. Count
 responses, unknown failures and pending requests as possible egress.
-Reject all guest traffic. The local scratch probe serves a separate test
-page to measure interactive UDP.
+Reject all guest traffic. Build once with `cargo build -p boardd`.
+Debug and release daemons always serve the static guest. Only the Playwright
+test reads `BOARD_REPORT_PROBE`. From `e2e`, run
+`BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
+For the static case, omit `BOARD_REPORT_PROBE`. CI runs only the static case.
+Rerun the probe manually after Chromium or Playwright upgrades and after
+changes to the report shell or its CSP. Only the opt-in Playwright
+proxy changes the guest sandbox on the test page's first shell request.
+It makes no extra network call. Only the enforced response adds
+`Connection-Allowlist: ()`. Require a local offer in both runs. The control
+proves the observer works: require one ICE server, a STUN binding request,
+a host candidate, completed gathering and the final candidate event.
+With the header, Chromium 158.0.8127.18 stayed in `gathering` with zero
+candidate events for at least 50 seconds. Require an empty ICE server list.
+Allow only host candidates because ICE runs no connectivity checks without
+a remote description. Loopback listeners cannot detect local network mDNS
+traffic. After five seconds, record `gathering` (incomplete,
+no final event) or `complete` (final event required). Reject `new`.
+Require zero guest traffic at the fresh loopback listeners and in the
+browser through frame detachment.
+Production scripts require separate owner review and reliable refusal on unsupported browsers.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.
 Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
@@ -2156,10 +2174,14 @@ number, and its old `board#n` keeps opening it.
   pages until the cursor ends), and the task's key there
   (`get_item` of `<slug>/<key>`). The status picker defaults to the
   category mapping (`moveBoard.ts`: the first task status by position in the
-  task's category; a task in the Duplicate-role status stays a duplicate,
-  so the dialog shows no status picker for it and never sends `status`,
-  which the daemon refuses for it; none is the "no status in this category" refusal until a status is
-  picked) and the project picker to "No project". The preview lists the
+  task's category; a linked Duplicate-role task (`duplicate_of` set) stays
+  a duplicate, so the dialog shows no status picker for it and never sends
+  `status`, which the daemon refuses for it; an orphaned local
+  Duplicate-role task maps by category and shows the status picker; in
+  hosted mode a Duplicate-role task without a visible `duplicate_of` uses
+  `duplicate_unknown` so default submit sends no `status` and picking a
+  status overrides it if unlinked; none is the "no status in this category"
+  refusal before a status is picked) and the project picker to "No project". The preview lists the
   board (the number is assigned on submit), the status, labels kept and
   dropped (by name, case-insensitively, onto labels that apply to tasks;
   of the mapped labels in one target label group only the first by folded

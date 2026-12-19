@@ -50,8 +50,8 @@ export interface MenuItem {
   groupLabel?: string;
   /** A leading glyph: a StatusGlyph, a PriorityIcon, a presence dot, an avatar. */
   icon?: () => JSX.Element;
-  /** A trailing count (`Backlog · 49`). */
-  count?: number | string;
+  /** A trailing count (`Backlog · 49`) or result detail. */
+  count?: JSX.Element;
   /** A shortcut id or key, shown at the end. */
   shortcut?: string;
   /** Nested rows: opens beside this row (a property's values). */

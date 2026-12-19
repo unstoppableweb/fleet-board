@@ -785,7 +785,7 @@ impl AttachmentService {
 
     pub(crate) async fn erase_pass(&self) -> Result<EraseReport, ErasePassError> {
         let mut guard = self.lock.exclusive().await;
-        let records = match self.store.checked_blob_erasures().await {
+        let records = match self.store.checked_blob_erasures_with_generation().await {
             Ok(records) => records,
             Err(error) => {
                 if let Ok(pinned) = self.blobs.pin_root().await {
@@ -823,7 +823,7 @@ impl AttachmentService {
             proof => return Err(ErasePassError::Owner(refuse(proof, Gate::Erase))),
         }
         let mut done = Vec::with_capacity(records.len());
-        for (key, in_use) in records {
+        for (key, in_use, generation) in records {
             if in_use {
                 done.push(BlobErasure::InUse(key));
                 continue;
@@ -842,12 +842,16 @@ impl AttachmentService {
                         ErasePassError::Other(ApiError::internal("attachment erase task failed"))
                     })?;
             guard = next_guard;
+            let erased = match generation {
+                Some(generation) => BlobErasure::ErasedAt { key, generation },
+                None => BlobErasure::Erased(key),
+            };
             match deleted {
                 Ok(()) => {
                     report.erased = report.erased.saturating_add(1);
-                    done.push(BlobErasure::Erased(key));
+                    done.push(erased);
                 }
-                Err(BlobError::NotFound) => done.push(BlobErasure::Erased(key)),
+                Err(BlobError::NotFound) => done.push(erased),
                 Err(error) => {
                     report.failed = report.failed.saturating_add(1);
                     tracing::error!(

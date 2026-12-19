@@ -3,6 +3,7 @@
 
 use std::{
     error::Error,
+    future::Future,
     io::{Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
@@ -454,4 +455,58 @@ fn the_lock_key_is_stable_and_positive() {
     for name in ["a", "workspace", "fbt_1_2_3", "zz_99"] {
         assert!(lock_key(name) >= 0, "{name}: the key is not negative");
     }
+}
+
+/// Lock loss trips the write fence and arms the exit watchdog.
+#[test]
+fn lock_loss_trips_the_fence_and_arms_the_watchdog() -> TestResult {
+    let workspace = Workspace::new()?;
+    let tick = Duration::from_millis(100);
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let lock = runtime.lock_workspace_with_tick(&workspace.schema, tick)?;
+    let fence = lock.fence().clone();
+    let fence_wait = fence.clone();
+    let (arm, armed) = mpsc::channel::<()>();
+    lock.attach_arm(arm);
+    let mut admin = workspace.admin()?;
+    let pid = lock_pid(&mut admin, &workspace.schema)?;
+    let (sub_tx, sub_rx) = mpsc::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    thread::spawn(move || {
+        tokio.block_on(async move {
+            let mut fut = std::pin::pin!(fence_wait.wait());
+            let mut signalled = false;
+            std::future::poll_fn(|cx| {
+                let poll = fut.as_mut().poll(cx);
+                if poll.is_pending() && !signalled {
+                    signalled = true;
+                    let _ = sub_tx.send(());
+                }
+                poll
+            })
+            .await;
+            let _ = done_tx.send(());
+        });
+    });
+    assert!(
+        sub_rx.recv_timeout(Duration::from_secs(5)).is_ok(),
+        "fence waiter did not reach Pending"
+    );
+    admin.execute("SELECT pg_terminate_backend($1)", &[&pid])?;
+    let fence_ok = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+    assert!(fence_ok, "fence waiter not unblocked");
+    assert!(fence.is_tripped(), "fence not tripped after lock loss");
+    let arm_ok = armed.recv_timeout(Duration::from_secs(5)).is_ok();
+    assert!(arm_ok, "watchdog not armed");
+    // Late attach on an already-tripped lock fires immediately.
+    let (late_arm, late_armed) = mpsc::channel::<()>();
+    lock.attach_arm(late_arm);
+    assert!(
+        late_armed.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "late arm did not fire"
+    );
+    Ok(())
 }

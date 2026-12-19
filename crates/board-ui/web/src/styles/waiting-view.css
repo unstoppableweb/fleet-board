@@ -155,7 +155,11 @@
   z-index: auto;
 }
 
-@media (max-width: 767px) {
+.waiting-app {
+  container-type: inline-size;
+}
+
+@container (width < 768px) {
   .waiting-gutter {
     flex: 1 1 auto;
     border-right: 0;

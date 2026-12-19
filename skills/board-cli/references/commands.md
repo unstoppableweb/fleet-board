@@ -190,13 +190,18 @@ history and key. The destination allocates its next number; the old
 moves back. The old `board/key` also resolves and stays reserved on the source
 board; the key resolves on the destination board. Moving that same task back
 onto its own key alias is allowed.
-Projects cannot move, and a task with children is refused (`has_children`).
+Projects do not move, a task with children is refused (`has_children`),
+and a task with an active wait whose question context names another
+item's attachment is refused with `conflict/wait_context_other_item`
+(exit 4; clear or re-ask the wait first).
 The status defaults to the first destination task status in the source
 category; choose `--status` to override it. A missing category is
-`no_status_in_category` (exit 4). A task already in the protected Duplicate
-role moves to the destination's seeded Duplicate role and keeps its relation;
-passing `--status` is refused with `a duplicate task keeps its Duplicate
-status when it moves; move it out of Duplicate first`.
+`no_status_in_category` (exit 4). A task in the protected Duplicate role
+with a live canonical target moves to the destination's seeded Duplicate
+role and keeps its relation; passing `--status` is refused with `a
+duplicate task keeps its Duplicate status when it moves; move it out of
+Duplicate first`. An orphaned Duplicate-role task with no canonical
+target maps by category to Done and allows a non-Duplicate `--status`.
 The mover must belong to the destination (local: `conflict/not_a_member`, exit 8;
 hosted: generic `not_found`) and must be a source-board admin, creator or owner (`forbidden/move_board_source`,
 exit 7).
@@ -298,7 +303,8 @@ board comment purge-revisions <comment> [--admin]
 board comment react <item> <name> [--comment C]
 board comment unreact <item> <name> [--comment C]
 board comment reactions <item> [--comment C]
-board activity [-b BOARD|--project PROJECT] [--kind handoff|status|edits|comments|subscribers|attachments|deps|waiting|fields|mentions]... [--since CURSOR|TIME] [--limit N] [--after TOKEN]
+board activity [-b BOARD|--project PROJECT] [--source AGENT|me] [--kind KIND]... [--since CURSOR|TIME] [--limit N] [--after TOKEN]
+board activity --all-boards [--board BOARD]... [--project PROJECT]... [--source AGENT|me] [--kind KIND]... [--since CURSOR|TIME] [--limit N] [--after TOKEN]
 board view [<b>] [--projects] [--per-status N]
 board watch [--board B]... [--item I] [--after CURSOR]
 ```
@@ -319,11 +325,26 @@ replies under their roots and warns above the page when newer comments exist.
 
 There is one kind of comment. The `comment.threads` feature enables `--reply-to`, `resolve` and `reopen`. A reply must name a root comment on the same item. The default `comment list` text view groups replies under their roots and marks resolved roots. `--json` returns the flat creation-ordered page with optional `reply_to`, `resolved_at`, `resolved_by` and `resolved_by_comment` fields. `resolve` accepts a root and optional `--answer` reply. `reopen` accepts a root. Both mutations accept the global `--idempotency-key`. Their JSON results include the resulting `root` and `changed` flag, plus `cursor`, `replayed` and optional `inbox_cursor`. A no-op keeps the original answer and returns `changed: false`. Keyed replay preserves that outcome. Resolve and reopen retry rows written before schema 35 contain no `changed`. Replay returns the saved root and omits `changed` from the client result. The client cannot infer whether the original call changed the root. Resolve and reopen send no notices. Participant reply notices reach only current board members. Mention routing stays unchanged. View shows task columns by default, project columns with `--projects`, using an explicit board or the default board. `--per-status` bounds cards per column. Watch filters repeatable boards and an optional item and runs until Ctrl-C. Its `--after` is an event cursor, not a page token. It replays then follows live events and retains resolved IDs across reconnects. After a reset notice, re-read the snapshot. New event kinds must be skipped safely by scripts that do not understand them.
 
-Activity requires exactly one board or project scope; `-b` accepts one board here. Repeat `--kind` to combine filters. `handoff` includes claims, releases and owner changes; `status`, `edits`, `comments`, `subscribers` and `deps` filter their corresponding event groups; `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`. Board `edits` includes `board_updated` policy values; `subscribers` includes board membership and role changes, and subscription level changes in `item_updated`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change). `fields` remains reserved. Activity is newest-first and uses `--after TOKEN` for keyset paging. `--since` accepts a cursor or Unix timestamp in milliseconds. `--json` returns `items`, `next` and `cursor`.
+Without `--all-boards`, select one board or one project. The CLI exits 64 if
+you combine or repeat these scope flags. `BOARD_SLUG` supplies the default
+board scope. With `--all-boards`, explicit `-b` or `--board` values on either
+side of `activity` restrict the boards. Repeat `--project` to restrict the
+projects. Use project IDs or references that include their board. An event must match each filter
+you supply. One value in each repeated filter is sufficient. Use `--source me`
+for your events, or give an agent name or ID.
+
+Repeat `--kind` to combine filters. `handoff` includes claims, releases and owner changes; `status`, `edits`, `comments`, `subscribers`, `attachments` and `deps` filter their corresponding event groups; `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`. Board `edits` includes `board_updated` policy values; `subscribers` includes board membership and role changes, and subscription level changes in `item_updated`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change). `fields` remains reserved. Activity is newest-first and uses `--after TOKEN` for keyset paging. `--since` accepts a cursor or Unix timestamp in milliseconds. `--json` returns `items`, `next` and `cursor`.
 A registered agent can read local activity without joining the board.
-Hosted activity requires current board membership. Keep the same identity,
+Hosted activity requires current board membership.
+Hosted daemons refuse `--all-boards` and `--source` with `unsupported` (exit 1).
+The CLI returns the same code if a local daemon lacks `activity.filters`.
+If a hosted daemon without this feature returns a page, the CLI discards it
+and returns `unsupported`.
+The CLI also returns `unsupported` if an older hosted daemon asks for a
+single scope in response to `--all-boards`.
+Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
-`snapshot_required`, start again without `--after`. A subscriber add or remove is written as two events (a `subscribers_changed` event and an `item_updated` with `subscribers` and `subscription_level` changes); text output shows it once, keeping an existing subscriber's level change made by the same request, while `--json` returns both, so a JSON reader of `--kind edits` should skip an `item_updated` whose only changes are `subscribers` and `subscription_level` entries that add or remove an agent (`from` or `to` null). A comment mention's auto-subscription (at `status`) is written once, as `subscribers_changed`; the `comment_added` event carries only its `mentions` change. `BOARD_SLUG` supplies the board scope unless `--project` is used.
+`snapshot_required`, start again without `--after`. A subscriber add or remove is written as two events (a `subscribers_changed` event and an `item_updated` with `subscribers` and `subscription_level` changes); text output shows it once, keeping an existing subscriber's level change made by the same request, while `--json` returns both, so a JSON reader of `--kind edits` should skip an `item_updated` whose only changes are `subscribers` and `subscription_level` entries that add or remove an agent (`from` or `to` null). A comment mention's auto-subscription (at `status`) is written once, as `subscribers_changed`; the `comment_added` event carries only its `mentions` change.
 
 ## Wiki pages
 
@@ -369,10 +390,11 @@ With a parent `--idempotency-key K`, `comment add --attach` uses `K/c` for the c
 Use `--name docs/notes.txt` for a folder. The daemon rewrites the name on upload: `/` and `\` separate segments, controls and Unicode default-ignorable characters drop out, empty segments and path steps (`.` and `..`) drop out, and `CON.txt` becomes `_CON.txt`. The stored name fits eight segments and 255 UTF-8 bytes. With `attachment.paths`, `path` includes the folders and the file name. Without the feature or for a flat file, use only `name`.
 
 The daemon checks the raw name on every upload, including a retry with an idempotency key. It refuses a name that contains `bat_` followed by at least 52 characters from `[a-z2-7]`, in any ASCII case. The rule applies to folder and file names in every decoding.
+The Markdown reading can rarely mistake a long `snake_case` file name for a token.
 
 The daemon checks each rewritten segment. For a match, it tries `-` for the last `_` in that segment. If this change is not possible or the segment has a match, the daemon uses `attachment` for that segment. If any segment or the full path fails the final check, the daemon uses `attachment` with no folder.
 
-`attach get` with no `-o` on a terminal saves only the last segment in the current directory. For example, `docs/.notes.txt` becomes `./_notes.txt`. It replaces the leading dot and refuses to overwrite an existing file. A pipe or `-o -` sends bytes to stdout. Every download is checked against the attachment's SHA-256, and a mismatch removes the partial file and fails.
+`attach get` with no `-o` on a terminal saves the file in the current directory using the last segment. For example, `docs/.notes.txt` becomes `./_notes.txt`. If the segment is invisible or unsafe as a portable file name, it uses `attachment`. It refuses to overwrite an existing file. A pipe or `-o -` sends bytes to stdout. Every download is checked against the attachment's SHA-256, and a mismatch removes the partial file and fails.
 
 `attach rm`: Every delete (`task`, `project`, `board`, `comment` and `attach rm`) waits up to 10 seconds for a free delete slot; if none frees, it answers a retryable `unavailable` "delete capacity is busy; retry later" and deletes nothing, so run the same command again. After the delete commits, the file erase can fail. Without `--idempotency-key`, `attach rm` sends the fixed key `attach-rm:<attachment>`, so after a retryable `unavailable` the same command replays the remove and finishes the erase. Within seven days, a second `attach rm` of the same attachment with other options (for example another `--if-owner`) answers `conflict/idempotency_key_reused`: the default key names the first remove. If the item or the comment of the attachment is gone, the answer has placeholder file metadata (`deleted-attachment`). The daemon tries the pending erase again at its next start and at each collector pass. If the owner of the blob root refuses the erase, the answer is non-retryable, and the file and its pending record stay until the operator resolves the owner or follows the restore guide.
 

@@ -51,8 +51,7 @@ import type { WaitingUi } from "./Waiting";
 import "../styles/waiting-view.css";
 
 /** One column below this width (docs/design/layout.md). */
-const NARROW = "(max-width: 767px)";
-const narrow = (): boolean => matchMedia(NARROW).matches;
+const narrow = (): boolean => (document.querySelector(".waiting-view")?.clientWidth ?? window.innerWidth) < 768;
 /** An item selected in the view: `#/waiting/b/<board>/i/<number>`. */
 const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${encodeURIComponent(board)}/i/${item}`;
 /**
@@ -103,9 +102,9 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     props.waiting.tick();
     return feed;
   };
-  const slugOf = (card: ItemCard): string => {
+  const slugOf = (board: string): string | undefined => {
     props.waiting.tick();
-    return feed.slug(card.board_id) ?? card.board_id;
+    return feed.slug(board);
   };
   // The view's pages once read; the feed's page until then (disabled during resets).
   const [pagesTick, setPagesTick] = createSignal(0, { equals: false });
@@ -641,6 +640,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       const controller = new BoardController(props.client.rpc, id, {
         kind: "task", self: props.client.agent?.id ?? null, roles,
         onUnavailable: selfJoinAllowed ? undefined : () => {
+          props.client.onBoardsChanged?.();
           stream.queueRestart();
           rereadAll();
         },
@@ -704,7 +704,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
 
   return (
     <div class="app waiting-app">
-      <Topbar client={props.client} identity={props.identity} title="Waiting on you" waiting={props.waiting} inbox={props.inbox} connection={connection()} />
+      <Topbar client={props.client} identity={props.identity} title="Waiting on you" inbox={props.inbox} connection={connection()} />
       <div class="waiting-view" data-testid="waiting-view" data-open={props.item() !== null ? "true" : undefined}>
         <section class="waiting-gutter" aria-label="Waiting on you">
           <div class="waiting-gutter-head">
@@ -768,7 +768,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                       const questions = row().card.waiting_questions?.length ?? 0;
                       return mark() ?? (questions > 0 ? questionCount(questions) : undefined);
                     };
-                    const slug = createMemo(() => redactText(slugOf(row().card)));
+                    const slug = createMemo(() => redactText(slugOf(row().card.board_id) ?? ""));
                     return (
                       <li
                         id={`waiting-row-${row().card.id}`}
@@ -869,10 +869,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   kind={opened.kind}
                   addressBoard={opened.boardId}
                   waitingSlug={waitingSlug}
-                  slug={() => {
-                    props.waiting.tick();
-                    return feed.slug(opened.boardId) ?? opened.boardId;
-                  }}
+                  slug={() => slugOf(opened.boardId) ?? opened.boardId}
                   boardSlug={(bid) => feed.slug(bid)}
                   rpc={paneRpc}
                   agents={agents}

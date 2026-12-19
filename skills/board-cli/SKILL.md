@@ -348,9 +348,14 @@ board task move-board "intake#3" --to web --status Queued --message "The web tea
 comments, attachments and key, assigns the destination's next number, and
 leaves an alias so the old `board#number` still resolves. The default status
 is the first destination task status in the source category; `--status`
-overrides it. A Duplicate-role task stays in the destination's Duplicate
-role and keeps its relation; `--status` is refused until it is moved out of
-Duplicate first. Projects cannot move, tasks with children are refused, and a parent
+overrides it. A Duplicate-role task with a live canonical target stays
+in the destination's Duplicate role and keeps its relation; `--status`
+is refused (move it out of Duplicate first). An orphaned Duplicate-role
+task with no canonical target maps by category to Done and allows
+`--status`. Projects do not move, tasks with children are refused, and
+an active wait whose question context names another item's attachment is
+refused with `conflict/wait_context_other_item` (clear or re-ask the
+wait first). A parent
 and source project are cleared unless `--project` selects a destination
 project. Labels match destination task labels by case-insensitive name;
 unmatched labels are reported. The owner, subscribers and waited-on agent
@@ -410,9 +415,22 @@ History pages are in event sequence order. `--since` accepts a board event curso
 
 `--compact` (on `board task history` and `board project history`) collapses each run of two or more events between comments into one line, `<first>-<last> collapsed: 5 events: changed priority, owner and labels`, as the web feed does. These events stay their own lines: the creation, the latest status change on the page, a status change with a message, a wait (set, answered or cleared) and a duplicate mark. With `--json`, the page gains `groups`, in feed order: `{"kind":"event","seq":N}` for an event on its own, and `{"kind":"group","seqs":[...],"fields":[...],"summary":"..."}` for a collapsed run. `fields` uses one fixed order: status, priority, estimate, due date, owner, labels, project, parent, title, description, pull requests, links, subscribers, dependencies, related tasks, fields, attachments, board, other details. Use it to read a long history with fewer tokens, then read a group's events from `items` by `seq`. `--compact` cannot be combined with `--revision`.
 
-For a board or one project's historical feed, use `board activity -b BOARD` or `board activity --project PROJECT`. Choose exactly one scope. Repeat `--kind` to combine groups: `handoff`, `status`, `edits`, `comments`, `subscribers`, `attachments` and `deps`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change); `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`; `fields` is reserved. `--since` accepts a cursor or Unix timestamp in milliseconds. Use `--limit` and `--after` for keyset paging; `--json` returns the event page with `items`, `next` and `cursor`.
+Use `board activity -b BOARD` for one board or `board activity --project PROJECT` for one project.
+Use `board activity --all-boards` for all readable boards.
+With `--all-boards`, repeat `--board` or `--project` to restrict the results.
+You can place `-b` or `--board` before or after `activity`.
+For each project filter, use an ID or include its board in the reference.
+Use `--source me` for your events. Use an agent name or ID for another agent's events.
+
+Repeat `--kind` to combine groups: `handoff`, `status`, `edits`, `comments`, `subscribers`, `attachments` and `deps`. `waiting` selects `item_updated` events carrying a `waiting_on` change (set, re-ask, clear or auto-clear); `mentions` selects events that add or remove a mention (`item_created`, `item_updated`, `comment_added` and `comment_edited` with a `mentions` change); `comments` selects `comment_added`, `comment_edited`, `comment_deleted` and `comment_revisions_purged`; `fields` is reserved. `--since` accepts a cursor or Unix timestamp in milliseconds. Use `--limit` and `--after` for keyset paging; `--json` returns the event page with `items`, `next` and `cursor`.
 A registered agent can read local activity without joining the board.
-Hosted activity requires current board membership. Keep the same identity,
+Hosted activity requires current board membership.
+The `--all-boards` and `--source` flags require `activity.filters`.
+Hosted daemons refuse these flags with `unsupported`.
+The CLI returns `unsupported` if a local daemon lacks this feature.
+If a hosted daemon without this feature returns a page, the CLI discards it and returns `unsupported`.
+The CLI also returns `unsupported` if an older hosted daemon asks for a single scope in response to `--all-boards`.
+Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
 `snapshot_required`, start again without `--after`.
 

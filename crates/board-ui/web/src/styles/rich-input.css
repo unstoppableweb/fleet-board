@@ -125,33 +125,12 @@
 
 .waiting-menu {
   width: 440px;
-  max-width: calc(100vw - 32px);
-  display: grid;
-  gap: var(--space-inline);
-}
-
-.waiting-menu > p {
-  margin: 0;
-}
-
-/* The split entry in the top bar (`.topbar .tool` sets flex alignment and gap). */
-.waiting-link {
-  text-decoration: none;
-  border-radius: var(--radius-sm) 0 0 var(--radius-sm);
-}
-
-.waiting-link + .waiting-toggle {
-  padding: 0 var(--space-tight);
-  border-left: 0;
-  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 
 .waiting-list {
   list-style: none;
   margin: 0;
   padding: 0;
-  max-height: 420px;
-  overflow-y: auto;
   display: grid;
   gap: var(--space-tight);
 }

@@ -621,6 +621,7 @@ id: `inbox read --unread` can't take a key.
 | `too_many_relations` | A relation fan-out reached its limit | Reduce the related items or dependencies before retrying |
 | `too_many_aliases` (exit 8) | A rename would keep more than 32 former slugs (`details.limit`) | Release a former slug with `board board alias release`, then rename again |
 | `mark_duplicate_required` | A task is being moved directly into the protected Duplicate status | Use `board task duplicate <task> --of <canonical>` |
+| `wait_context_other_item` | An active wait's question context names another item's attachment on a board move | Clear or re-ask the wait first |
 | `last_admin` | Demoting or removing the last admin | Make another member an admin first |
 | `version_mismatch`, `status_mismatch` | `--if-version` / `--if-status` didn't hold | Re-read and decide again |
 | `key_exists` | The item key is in use with different parameters | Use the existing item or a new key |

@@ -1,7 +1,7 @@
 // Shared pieces of the board settings page (a lazy chunk with
 // `BoardSettings.tsx` and `SettingsCatalog.tsx`): the section context, the
 // confirmation dialog, the colour field and the swatch.
-import { wrapTab } from "../ui/Popover";
+import { FIELDS, wrapTab } from "../ui/layers";
 import { createEffect, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import type { Cursor, ItemKind, MethodName, ParamsOf, ResultOf } from "../api/types";
 import type { BoardStore } from "../store/board";
@@ -93,8 +93,6 @@ export function onReadOnly(ctx: SettingsCtx, close: () => void): void {
 
 export const KIND_NAME: Record<ItemKind, string> = { task: "Tasks", project: "Projects" };
 
-const SETTINGS_FOCUSABLE = "a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled])";
-
 /**
  * A modal confirmation: focus moves in (to its first field, else Cancel),
  * Tab wraps inside, Escape cancels (not while busy), and focus goes back to
@@ -129,7 +127,7 @@ export function Confirm(props: {
       e.stopPropagation();
       if (!props.busy) props.cancel();
     } else if (e.key === "Tab" && dialog !== undefined) {
-      wrapTab(e, dialog, SETTINGS_FOCUSABLE);
+      wrapTab(e, dialog, FIELDS);
     }
   };
   return (

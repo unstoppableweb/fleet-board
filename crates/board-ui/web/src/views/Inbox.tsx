@@ -99,7 +99,7 @@ export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
   return (
     <button
       type="button"
-      class="tool inbox-toggle"
+      class="nav-row inbox-toggle"
       data-testid="inbox-toggle"
       data-unread={unread()}
       data-stream={props.inbox.stream()}
@@ -109,10 +109,7 @@ export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
       title={unread() > 0 ? `Inbox, ${unread()} unread` : "Inbox"}
       onClick={() => props.inbox.setOpen(!props.inbox.open())}
     >
-      <span class="topbar-icon" aria-hidden="true">
-        <InboxIcon />
-      </span>
-      <span class="topbar-label">Inbox</span>
+      <InboxIcon />Inbox
       <Show when={unread() > 0}>
         <Count variant="capsule" tone="info" value={unread()} testid="inbox-badge" />
       </Show>
