@@ -294,10 +294,17 @@ impl PgStore {
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
                     let open = writer.take().filter(|client| !client.is_closed());
+                    let classify_reconnect = |error: RuntimeOpenError| {
+                        if fenced.is_tripped() {
+                            Err(StoreError::Unavailable(FENCED.into()))
+                        } else {
+                            Err(lost(error))
+                        }
+                    };
                     if let Some((when, error)) = failed
                         && when.elapsed() < WRITER_RECONNECT_PAUSE
                     {
-                        let _ = job.reply.send(Err(lost(error)));
+                        let _ = job.reply.send(classify_reconnect(error));
                         continue;
                     }
                     let mut client = match open {
@@ -309,12 +316,7 @@ impl PgStore {
                             }
                             Err(error) => {
                                 failed = Some((Instant::now(), error));
-                                let reply = if fenced.is_tripped() {
-                                    Err(StoreError::Unavailable(FENCED.into()))
-                                } else {
-                                    Err(lost(error))
-                                };
-                                let _ = job.reply.send(reply);
+                                let _ = job.reply.send(classify_reconnect(error));
                                 continue;
                             }
                         },

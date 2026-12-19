@@ -517,9 +517,9 @@ pub(super) fn commit(tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()
     tx.commit().map_err(error)
 }
 
-/// The one check of the fence. A fenced store gives the fixed text and
-/// writes nothing. It runs when a write is submitted, when a job starts
-/// and before each retry (`retried`), and before each COMMIT.
+/// Checks the write fence. A fenced store returns the fixed text and
+/// writes nothing. Called at each retry attempt and before COMMIT
+/// (submission awaits [`WriteFence::wait`] in biased select).
 pub(super) fn unfenced(fence: &WriteFence) -> Result<()> {
     if fence.is_tripped() {
         return Err(StoreError::Unavailable(super::FENCED.into()));

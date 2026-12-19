@@ -1505,7 +1505,7 @@ the daemon and the client can be built in parallel.
   17 for two failed checks (an estimate: two ticks, two server timeouts
   and up to 1 second of scheduling). The monitor starts with the lock.
   On a loss it logs `daemon.workspace_lock_lost`, fences the store
-  (through the flag of `PgStore::fence_handle`, which also works while
+  (through the shared `WriteFence`, which also works while
   the store closes), arms the exit watchdog and stops boardd as for a
   signal, and boardd exits with code 1. A supervisor starts it again.
   The watchdog thread exists before the lock is taken. Its deadline is
@@ -5749,7 +5749,7 @@ sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
 a proxy. The lock is not a fence through COMMIT: a boardd whose
 session ends keeps its writer to the moment the monitor sees it (about
-14 seconds at most). Then `PgStore::fence` stops every queued or new write.
+14 seconds at most). Then `WriteFence` stops every queued or new write.
 Every writer job, the telemetry write included, checks the fence in one
 place (`db::unfenced`) at the start of each attempt (also after a
 reconnect and before each retry) and before it sends COMMIT

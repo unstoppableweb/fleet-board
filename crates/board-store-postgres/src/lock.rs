@@ -19,7 +19,7 @@
 use std::{
     fmt,
     sync::{
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -144,20 +144,39 @@ impl std::error::Error for LockError {}
 /// Trips on lock loss, stopping writes in the paired store.
 /// One fence is shared between a workspace lock and its store.
 #[derive(Clone)]
-#[allow(missing_debug_implementations, reason = "inner wraps a watch Sender")]
 pub struct WriteFence(Arc<WriteFenceInner>);
+
+impl fmt::Debug for WriteFence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WriteFence")
+            .field("tripped", &self.is_tripped())
+            .finish()
+    }
+}
+
+struct ArmState {
+    tripped: bool,
+    arm: Option<mpsc::Sender<()>>,
+}
 
 struct WriteFenceInner {
     tripped: AtomicBool,
     notify: tokio::sync::watch::Sender<bool>,
+    arm_state: Mutex<ArmState>,
 }
 
 impl WriteFence {
-    pub(crate) fn new() -> Self {
+    /// Creates an untripped write fence.
+    #[must_use]
+    pub fn new() -> Self {
         let (notify, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(WriteFenceInner {
             tripped: AtomicBool::new(false),
             notify,
+            arm_state: Mutex::new(ArmState {
+                tripped: false,
+                arm: None,
+            }),
         }))
     }
 
@@ -178,9 +197,45 @@ impl WriteFence {
         let _ = rx.wait_for(|v| *v).await;
     }
 
+    /// Trips the fence, wakes waiters, and fires any attached arm.
     pub fn trip(&self) {
-        self.0.tripped.store(true, Ordering::SeqCst);
-        let _ = self.0.notify.send(true);
+        let arm = {
+            let mut state = self
+                .0
+                .arm_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            state.tripped = true;
+            self.0.tripped.store(true, Ordering::SeqCst);
+            self.0.notify.send_replace(true);
+            state.arm.clone()
+        };
+        if let Some(tx) = arm {
+            let _ = tx.send(());
+        }
+    }
+
+    /// Arms `arm` to fire on trip; fires immediately if already tripped.
+    pub fn attach_arm(&self, arm: mpsc::Sender<()>) {
+        let fire = {
+            let mut state = self
+                .0
+                .arm_state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let send = state.tripped.then(|| arm.clone());
+            state.arm = Some(arm);
+            send
+        };
+        if let Some(tx) = fire {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Default for WriteFence {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -195,10 +250,8 @@ pub struct WorkspaceLock {
     gone: watch::Receiver<bool>,
     /// The fence shared with the store opened on this lock.
     fence: WriteFence,
-    /// Set to true on lock loss to gate discovery publish.
-    discovery_guard: Arc<Mutex<bool>>,
-    /// Sends one message to the exit watchdog on lock loss.
-    arm: Arc<OnceLock<mpsc::Sender<()>>>,
+    /// Serializes lock-loss fence trip against discovery commit.
+    discovery_guard: Arc<Mutex<()>>,
 }
 
 impl fmt::Debug for WorkspaceLock {
@@ -213,21 +266,15 @@ impl WorkspaceLock {
         &self.fence
     }
 
-    /// Set to true on lock loss to gate discovery publish.
+    /// Serializes lock-loss fence trip against discovery commit.
     #[must_use]
-    pub fn discovery_guard(&self) -> Arc<Mutex<bool>> {
+    pub fn discovery_guard(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.discovery_guard)
     }
 
-    /// Arms `arm` to fire on lock loss. If the lock is already gone,
-    /// fires immediately. `SeqCst` ordering ensures no loss is missed.
+    /// Arms `arm` to fire on lock loss; fires immediately if already gone.
     pub fn attach_arm(&self, arm: mpsc::Sender<()>) {
-        let _ = self.arm.set(arm);
-        if self.fence.is_tripped()
-            && let Some(a) = self.arm.get()
-        {
-            let _ = a.send(());
-        }
+        self.fence.attach_arm(arm);
     }
 
     /// Takes the lock of `schema` on a new session of `config`, and
@@ -282,8 +329,7 @@ impl WorkspaceLock {
             return Err(LockError::Held);
         }
         let fence = WriteFence::new();
-        let discovery_guard: Arc<Mutex<bool>> = Arc::default();
-        let arm: Arc<OnceLock<mpsc::Sender<()>>> = Arc::default();
+        let discovery_guard: Arc<Mutex<()>> = Arc::default();
         let (stop, wait) = mpsc::channel();
         let (done, closed) = oneshot::channel();
         let (sender, gone) = watch::channel(false);
@@ -291,7 +337,6 @@ impl WorkspaceLock {
         let probe = probe.unwrap_or_else(|| Arc::new(move |_| sql.clone()));
         let fence_th = fence.clone();
         let guard_th = Arc::clone(&discovery_guard);
-        let arm_th = Arc::clone(&arm);
         thread::Builder::new()
             .name("board-postgres-lock".into())
             .spawn(move || {
@@ -303,7 +348,6 @@ impl WorkspaceLock {
                     &sender,
                     &fence_th,
                     &guard_th,
-                    &arm_th,
                 ));
             })
             .map_err(|_| LockError::Database)?;
@@ -313,7 +357,6 @@ impl WorkspaceLock {
             gone,
             fence,
             discovery_guard,
-            arm,
         })
     }
 
@@ -368,12 +411,10 @@ fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Option<u32> {
 
 /// Checks the lock row at each tick, up to a stop message (or a dropped
 /// lock) or the end of the lock. A stop frees the lock and closes the
-/// session. Lock end sets `guard`, trips `fence`, arms `arm`,
-/// sets `gone`, closes the socket; each call has deadline [`CALL`]
-/// on the client. Returns true when the lock ended, or when the unlock
-/// fails or says that the session did not have the lock.
-#[allow(clippy::too_many_arguments, reason = "8 signal args")]
-#[allow(clippy::redundant_closure_for_method_calls, reason = "fmt expand")]
+/// session. Lock end trips `fence` under `guard`, sets `gone`, and
+/// closes the socket; each call has deadline [`CALL`] on the client.
+/// Returns true when the lock ended, or when the unlock fails or says
+/// that the session did not have the lock.
 fn watch_session(
     mut client: PgClient,
     wait: &mpsc::Receiver<()>,
@@ -381,8 +422,7 @@ fn watch_session(
     tick: Duration,
     gone: &watch::Sender<bool>,
     fence: &WriteFence,
-    guard: &Mutex<bool>,
-    arm: &OnceLock<mpsc::Sender<()>>,
+    guard: &Mutex<()>,
 ) -> bool {
     let mut failures = 0;
     let mut checks = 0;
@@ -400,10 +440,9 @@ fn watch_session(
             .and_then(|text| text.parse::<i64>().ok());
         client.ready();
         let Some(count) = verdict(rows, client.is_closed(), failures) else {
-            let mut g = guard.lock().unwrap_or_else(|e| e.into_inner());
-            *g = true;
+            let g = guard.lock().unwrap_or_else(PoisonError::into_inner);
             fence.trip();
-            let _ = arm.get().map(|a| a.send(()));
+            drop(g);
             gone.send_replace(true);
             client.abort();
             return true;
@@ -420,7 +459,62 @@ fn watch_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{FAILURES, verdict};
+    use super::{FAILURES, WriteFence, verdict};
+    use std::future::Future;
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::task::{Context, Poll, Waker};
+    use std::time::Duration;
+
+    #[test]
+    fn write_fence_wakes_pending_waiter_and_late_subscriber() {
+        let fence = WriteFence::new();
+        let mut fut = Box::pin(fence.wait());
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
+        fence.trip();
+        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(())));
+        // A subscriber arriving after trip resolves on the first poll.
+        let mut late = Box::pin(fence.wait());
+        assert!(matches!(late.as_mut().poll(&mut cx), Poll::Ready(())));
+    }
+
+    #[test]
+    fn write_fence_attach_arm_before_after_and_concurrent() -> Result<(), Box<dyn std::error::Error>>
+    {
+        // Attach before trip fires when tripped.
+        let f1 = WriteFence::new();
+        let (tx1, rx1) = mpsc::channel();
+        f1.attach_arm(tx1);
+        assert!(rx1.try_recv().is_err());
+        f1.trip();
+        assert!(rx1.recv_timeout(Duration::from_secs(1)).is_ok());
+
+        // Attach after trip fires immediately.
+        let f2 = WriteFence::new();
+        f2.trip();
+        let (tx2, rx2) = mpsc::channel();
+        f2.attach_arm(tx2);
+        assert!(rx2.try_recv().is_ok());
+
+        // Concurrent attach and trip always fires the arm.
+        for _ in 0..64 {
+            let f = WriteFence::new();
+            let f_trip = f.clone();
+            let b = Arc::new(Barrier::new(2));
+            let b2 = Arc::clone(&b);
+            let (tx, rx) = mpsc::channel();
+            let t = std::thread::spawn(move || {
+                b2.wait();
+                f_trip.trip();
+            });
+            b.wait();
+            f.attach_arm(tx);
+            t.join().map_err(|_| "trip thread panicked")?;
+            assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        }
+        Ok(())
+    }
 
     #[test]
     fn the_verdict_follows_the_probe_and_the_failure_count() {

@@ -564,8 +564,9 @@ impl Endpoint {
         schema: &str,
         lock: &WorkspaceLock,
     ) -> Result<MigrateOutcome, MigrateError> {
+        let fence = lock.fence().clone();
         let watch = lock.lost();
-        let ended = std::sync::Arc::new(move || *watch.borrow() || watch.has_changed().is_err());
+        let ended = std::sync::Arc::new(move || fence.is_tripped() || watch.has_changed().is_err());
         let ended: Arc<dyn Fn() -> bool + Send + Sync> = ended;
         migrate::migrate_with(
             &self.url.config,
