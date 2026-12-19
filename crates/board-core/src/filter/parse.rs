@@ -73,6 +73,7 @@ const FIELDS: &[(&str, FilterField)] = &[
     ("subscriber", FilterField::Subscriber),
     ("waiting", FilterField::WaitingOn),
     ("mentioned", FilterField::Mentioned),
+    ("favorite", FilterField::Favorite),
     ("project", FilterField::Project),
     ("parent", FilterField::Parent),
     ("board", FilterField::Board),
@@ -707,6 +708,19 @@ fn finish(
             format!("A condition has at most {MAX_FILTER_VALUES} values."),
         ));
     }
+    if field == FilterField::Favorite {
+        let condition = Condition {
+            field,
+            key,
+            op: FilterOp::Is,
+            values,
+        };
+        return if !negated && condition.is_favorite_me() {
+            Ok(condition)
+        } else {
+            Err(favorite_error(position))
+        };
+    }
     let none = values.len() == 1 && values[0].eq_ignore_ascii_case("none");
     let empty_ok = !matches!(
         field,
@@ -811,6 +825,14 @@ fn finish(
         op,
         values,
     })
+}
+
+fn favorite_error(position: usize) -> FilterParseError {
+    error(
+        position,
+        "favorite:me",
+        "Favorites accept only favorite:me.",
+    )
 }
 
 fn field_is_time(field: FilterField) -> bool {
@@ -1080,6 +1102,12 @@ pub fn print(expr: &FilterExpr) -> String {
 /// one-value `any_of` is the same filter as `is`. The result is the parsed,
 /// canonical structure.
 pub fn from_structure(expr: &FilterExpr) -> Result<FilterExpr, FilterParseError> {
+    if expr
+        .conditions()
+        .any(|condition| condition.field == FilterField::Favorite && !condition.is_favorite_me())
+    {
+        return Err(favorite_error(0));
+    }
     let text = print(expr);
     let parsed = parse(&text)?;
     if shape(expr) != shape(&parsed) {

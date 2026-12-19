@@ -89,8 +89,20 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
     )
     .await?;
     let agent = agent();
-    let mut payload = DeliveryPayload::test(agent.clone(), DeliveryContent::Notice);
+    let message = serde_json::from_value(serde_json::json!({
+        "id": board_core::MessageId::new(),
+        "recipient": agent.id,
+        "sender": "system",
+        "kind": "notification",
+        "topic": "waiting_on",
+        "body": "Which option?",
+        "created_at": 1,
+    }))?;
+    let mut payload =
+        DeliveryPayload::from_messages(agent.clone(), &[message], 1, DeliveryContent::Notice);
     payload.session = "session_123".to_owned();
+    let expected = serde_json::to_value(&payload)?;
+    payload.messages[0].wait_target = Some(AgentName::parse("test-answerer")?);
     let channel = registration(
         serde_json::json!({"kind":"exec","argv":[path,output,"{agent}","{count}","{session}"],"timeout_secs":30}),
     );
@@ -101,7 +113,7 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
         Attempt::Delivered
     );
     let recorded: serde_json::Value = serde_json::from_slice(&tokio::fs::read(&output).await?)?;
-    assert_eq!(recorded, serde_json::to_value(&payload)?);
+    assert_eq!(recorded, expected);
     let args = tokio::fs::read_to_string(format!("{}.args", output.display())).await?;
     assert_eq!(
         args,

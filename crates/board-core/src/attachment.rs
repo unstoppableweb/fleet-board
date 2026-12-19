@@ -3,7 +3,11 @@
 
 use std::{fmt, str::FromStr};
 
-use icu_properties::{CodePointSetData, props::DefaultIgnorableCodePoint};
+use icu_normalizer::ComposingNormalizerBorrowed;
+use icu_properties::{
+    CodePointMapData, CodePointSetData,
+    props::{DefaultIgnorableCodePoint, GeneralCategory},
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{AgentRef, AttachmentId, BoardId, CommentId, CoreError, ItemId, Timestamp};
@@ -19,6 +23,10 @@ impl AttachmentName {
     /// Rewrites an upload name into at most eight slash-separated segments.
     /// The result always parses back and sanitises to itself.
     pub fn sanitize(raw: &str) -> Self {
+        Self::rewrite(raw, crate::secret::holds_attachment_token)
+    }
+
+    fn rewrite(raw: &str, matches_token: fn(&str) -> bool) -> Self {
         let ignorable = CodePointSetData::new::<DefaultIgnorableCodePoint>();
         let cleaned: String = raw
             .chars()
@@ -47,12 +55,12 @@ impl AttachmentName {
         }
         fit_name(&mut parts);
         for part in &mut parts {
-            if !crate::holds_token(part) {
+            if !matches_token(part) {
                 continue;
             }
             if let Some(index) = part.rfind('_') {
                 part.replace_range(index..=index, "-");
-                if !crate::holds_token(part) {
+                if !matches_token(part) {
                     continue;
                 }
             }
@@ -60,8 +68,8 @@ impl AttachmentName {
         }
         let path = parts.join("/");
         if path.len() > MAX_NAME_BYTES
-            || parts.iter().any(|part| crate::holds_token(part))
-            || crate::holds_token(&path)
+            || parts.iter().any(|part| matches_token(part))
+            || matches_token(&path)
         {
             return Self("attachment".into());
         }
@@ -80,9 +88,20 @@ impl AttachmentName {
             .map_or(self.as_str(), |(_, leaf)| leaf)
     }
 
+    /// A portable leaf for saving the downloaded bytes.
     #[must_use]
     pub fn download_name(&self) -> Self {
-        Self::sanitize(self.file_name())
+        let leaf = Self::sanitize(self.file_name());
+        if is_portable_leaf(leaf.as_str()) {
+            leaf
+        } else {
+            Self("attachment".into())
+        }
+    }
+
+    /// The path for a replay lookup under the stored text rule.
+    pub fn replay_path(raw: &str) -> Self {
+        Self::rewrite(raw, crate::holds_token)
     }
 
     pub fn legacy_upload_name(raw: &str) -> Self {
@@ -116,11 +135,47 @@ fn trim_segment(part: &str) -> &str {
         .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
 }
 
-fn is_device(part: &str) -> bool {
-    let stem = part
-        .split_once('.')
+fn is_portable_leaf(leaf: &str) -> bool {
+    if !is_portable_spelling(leaf) {
+        return false;
+    }
+    let normalized: String = ComposingNormalizerBorrowed::new_nfkc()
+        .normalize_iter(leaf.chars())
+        .collect();
+    normalized == leaf || is_portable_spelling(&normalized)
+}
+
+fn is_portable_spelling(leaf: &str) -> bool {
+    let categories = CodePointMapData::<GeneralCategory>::new();
+    let visible = leaf.chars().any(|ch| {
+        !ch.is_whitespace()
+            && !matches!(ch, '\u{2800}' | '\u{fffc}')
+            && !matches!(
+                categories.get(ch),
+                GeneralCategory::Format
+                    | GeneralCategory::NonspacingMark
+                    | GeneralCategory::EnclosingMark
+            )
+    });
+    let stem = device_stem(leaf);
+    visible
+        && trim_segment(leaf) == leaf
+        && !leaf.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '/' | '\\' | ':' | '"' | '<' | '>' | '|' | '?' | '*')
+        })
+        && !is_device(leaf)
+        && !stem.eq_ignore_ascii_case("CONIN$")
+        && !stem.eq_ignore_ascii_case("CONOUT$")
+}
+
+fn device_stem(part: &str) -> &str {
+    part.split_once('.')
         .map_or(part, |(stem, _)| stem)
-        .trim_end();
+        .trim_end()
+}
+
+fn is_device(part: &str) -> bool {
+    let stem = device_stem(part);
     match stem.as_bytes() {
         [prefix @ .., b'1'..=b'9'] => {
             prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
@@ -201,7 +256,7 @@ impl TryFrom<String> for AttachmentName {
         let valid = if value.len() > MAX_NAME_BYTES {
             false
         } else if value.contains('/') {
-            Self::sanitize(&value).as_str() == value
+            Self::rewrite(&value, crate::holds_token).as_str() == value
         } else {
             value.trim() == value
                 && !value.chars().all(|ch| ch == '.')
@@ -568,6 +623,99 @@ mod tests {
         let safe = AttachmentName::sanitize(&extra);
         assert_eq!(safe.as_str(), "x/x/x/x/x/x/x/attachment");
         assert_eq!(AttachmentName::sanitize(safe.as_str()), safe);
+    }
+
+    #[test]
+    fn folded_attachment_names_have_stable_segments() {
+        let folder = "x/".repeat(7);
+        let body = "a".repeat(53);
+        let raw = format!("{folder}bat/{body}");
+        let leaf = format!("bat-{body}");
+        let extra = format!("{raw}.other_name");
+        let canonical = [
+            (raw, leaf.as_str()),
+            (extra, "attachment"),
+            (format!("{folder}bat%5F{body}"), "attachment"),
+        ]
+        .map(|(input, expected)| {
+            let stored = AttachmentName::sanitize(&input);
+            let path = format!("{folder}{expected}");
+            stored.file_name() == expected
+                && stored.as_str() == path
+                && AttachmentName::sanitize(stored.as_str()) == stored
+                && stored.download_name().as_str() == expected
+                && stored
+                    .as_str()
+                    .parse::<AttachmentName>()
+                    .is_ok_and(|name| name == stored)
+        });
+        assert_eq!(
+            canonical, [true; 3],
+            "fold and fixed segments must give stable leaves and paths"
+        );
+    }
+
+    #[test]
+    fn stored_attachment_paths_decode_verbatim() {
+        let segment = format!("bat_{}", "a".repeat(53));
+        for path in [format!("{segment}/note"), format!("docs/{segment}")] {
+            let wire = serde_json::to_string(&path).unwrap();
+            let name: AttachmentName = serde_json::from_str(&wire).unwrap();
+            assert_eq!(name.as_str(), path);
+        }
+    }
+
+    #[test]
+    fn attachment_download_names_are_portable() {
+        for (stored, expected) in [
+            ("docs/Résumé.txt", "Résumé.txt"),
+            ("e\u{301}.txt", "e\u{301}.txt"),
+            ("CON.txt", "_CON.txt"),
+            ("\u{034f}\u{00ad}", "attachment"),
+            ("\u{2800}\u{fffc}", "attachment"),
+            ("docs/report／notes.txt", "attachment"),
+            ("report＼notes.txt", "attachment"),
+            ("C:notes.txt", "attachment"),
+            ("Ｃ﹕notes.txt", "attachment"),
+            ("COM¹.log", "attachment"),
+            ("CONOUT$.log", "attachment"),
+            ("notes．", "attachment"),
+            ("notes?.txt", "attachment"),
+        ] {
+            let wire = serde_json::to_string(stored).unwrap();
+            let decoded: AttachmentName = serde_json::from_str(&wire).unwrap();
+            assert_eq!(decoded.as_str(), stored);
+            assert_eq!(
+                decoded.download_name().as_str(),
+                expected,
+                "portable download leaf for {stored:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_download_rejects_forbidden_original_characters() {
+        for stored in ["<\u{0338}", "a<\u{0338}.txt"] {
+            let name: AttachmentName = stored.parse().unwrap();
+            assert_eq!(name.as_str(), stored);
+            assert_eq!(
+                name.download_name().as_str(),
+                "attachment",
+                "forbidden character in the original download leaf"
+            );
+        }
+    }
+
+    #[test]
+    fn attachment_download_rejects_invisible_normalized_leaf() {
+        let stored = "\u{ff9e}";
+        let name: AttachmentName = stored.parse().unwrap();
+        assert_eq!(name.as_str(), stored);
+        assert_eq!(
+            name.download_name().as_str(),
+            "attachment",
+            "no visible character in the normalized download leaf"
+        );
     }
 
     #[test]

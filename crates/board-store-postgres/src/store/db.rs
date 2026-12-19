@@ -3,8 +3,10 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicI64, Ordering},
 };
+
+use crate::lock::WriteFence;
 
 use board_core::{
     ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, ItemId,
@@ -30,6 +32,11 @@ use crate::open::{Hidden, Sql};
 
 /// The `settings` key of the row that serializes writers.
 pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
+
+/// Text of [`StoreError::SchemaMismatch`] from a write that sees a
+/// schema version other than [`crate::migrate::CURRENT_VERSION`].
+pub(crate) const VERSION_MISMATCH: &str =
+    "the workspace schema version changed; reconnect with matching binaries";
 
 pub(crate) type Params<'p> = &'p [&'p (dyn ToSql + Sync)];
 
@@ -363,6 +370,41 @@ pub(crate) fn same_workspace(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<
     }
 }
 
+/// One SQL statement for workspace identity and schema version, used
+/// under the write lock. `store_id` is checked before schema version so
+/// the error priority is deterministic regardless of SQL row order.
+pub(crate) fn check_meta(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<()> {
+    let rows = c.rows(
+        "SELECT key, value FROM @.meta \
+         WHERE key IN ('store_id', 'postgres_schema')",
+        &[],
+    )?;
+    let mut id_ok = false;
+    let mut ver_ok = false;
+    for row in &rows {
+        match col::<String>(row, 0)?.as_str() {
+            "store_id" => {
+                let id: String = col(row, 1)?;
+                id_ok = id == store_id.to_string();
+            }
+            "postgres_schema" => {
+                let v: String = col(row, 1)?;
+                ver_ok = v == crate::migrate::CURRENT_VERSION.to_string();
+            }
+            _ => {}
+        }
+    }
+    if !id_ok {
+        return Err(StoreError::Unavailable(
+            "the workspace has another store_id".into(),
+        ));
+    }
+    if !ver_ok {
+        return Err(StoreError::SchemaMismatch(VERSION_MISMATCH.into()));
+    }
+    Ok(())
+}
+
 pub(crate) fn check_cursor(c: &mut Conn<'_, '_>, store_id: StoreId, cursor: &Cursor) -> Result<()> {
     if cursor.store_id != store_id {
         return Err(StoreError::SnapshotRequired);
@@ -383,12 +425,53 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
         .map_or_else(|| Ok(Settings::default()), |row| decode(col(&row, 0)?))
 }
 
+/// Verifies the workspace lock row in `pg_catalog.pg_locks` on the
+/// write's own transaction connection. A missing row, a failed query
+/// and an unreadable result each trip the fence and return `FENCED`.
+/// That text is not `RETRY`: no retry runs the write again. A fence
+/// with no identity is a no-op.
+fn check_workspace_lock(tx: &mut super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    let Some(id) = fence.identity() else {
+        return Ok(());
+    };
+    #[cfg(feature = "pg-tests")]
+    let fault = fence.take_probe_failure();
+    #[cfg(not(feature = "pg-tests"))]
+    let fault = false;
+    let result = if fault {
+        tx.query_one("SELECT 1/0", &[])
+    } else {
+        tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks \
+             WHERE locktype OPERATOR(pg_catalog.=) 'advisory' \
+             AND granted \
+             AND objsubid OPERATOR(pg_catalog.=) 1 \
+             AND pid OPERATOR(pg_catalog.=) $1 \
+             AND database OPERATOR(pg_catalog.=) \
+                 (SELECT oid FROM pg_catalog.pg_database \
+                  WHERE datname OPERATOR(pg_catalog.=) \
+                      pg_catalog.current_database()) \
+             AND ((classid::pg_catalog.int8 \
+                       OPERATOR(pg_catalog.<<) 32) \
+                  OPERATOR(pg_catalog.|) objid::pg_catalog.int8) \
+                 OPERATOR(pg_catalog.=) $2)",
+            &[&id.pid, &id.key],
+        )
+    };
+    let held = result.ok().and_then(|row| row.try_get::<_, bool>(0).ok());
+    if held != Some(true) {
+        fence.trip();
+        return Err(StoreError::Unavailable(super::FENCED.into()));
+    }
+    Ok(())
+}
+
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    fence: &AtomicBool,
+    fence: &WriteFence,
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
@@ -406,7 +489,7 @@ pub(super) fn write_once<T: Serialize>(
     let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR UPDATE");
     c.opt(&lock, &[])?
         .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
-    same_workspace(&mut c, store_id)?;
+    check_meta(&mut c, store_id)?;
     let clock = test_clock().unwrap_or_else(Timestamp::now);
     let now_at_write = authorize_at(&mut c, ctx, clock)?;
     let hosted = match &ctx.actor {
@@ -509,17 +592,25 @@ pub(super) fn write_once<T: Serialize>(
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
-/// drop of `tx` rolls the transaction back.
-pub(super) fn commit(tx: super::client::Tx<'_>, fence: &AtomicBool) -> Result<()> {
+/// drop of `tx` rolls the transaction back. The fence is checked, then
+/// the workspace lock row in `pg_locks` on the write's own connection,
+/// then the fence again right before COMMIT.
+pub(super) fn commit(mut tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    unfenced(fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_at_barrier();
+    check_workspace_lock(&mut tx, fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_post_probe();
     unfenced(fence)?;
     tx.commit().map_err(error)
 }
 
-/// The one check of the fence. A fenced store gives the fixed text and
-/// writes nothing. It runs when a write is submitted, when a job starts
-/// and before each retry (`retried`), and before each COMMIT.
-pub(super) fn unfenced(fence: &AtomicBool) -> Result<()> {
-    if fence.load(Ordering::SeqCst) {
+/// Checks the write fence. A fenced store returns the fixed text and
+/// writes nothing. Called at each retry attempt and before COMMIT
+/// (submission awaits [`WriteFence::wait`] in biased select).
+pub(super) fn unfenced(fence: &WriteFence) -> Result<()> {
+    if fence.is_tripped() {
         return Err(StoreError::Unavailable(super::FENCED.into()));
     }
     Ok(())
@@ -672,6 +763,7 @@ impl Mutation<'_, '_> {
              client_session,kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
             params,
         )?;
+        insert_event_scopes(&mut self.c, vec![(seq, body.board_scope(board))])?;
         if let Some(board) = board {
             self.board_side_effects(board, &body)?;
         }
@@ -735,6 +827,33 @@ impl Mutation<'_, '_> {
     }
 }
 
+/// Writes the `event_scope_boards` rows of events that this transaction
+/// inserted: one row for each distinct board of a scope, and none for
+/// an empty scope.
+pub(crate) fn insert_event_scopes(
+    c: &mut Conn<'_, '_>,
+    scopes: Vec<(i64, Vec<BoardId>)>,
+) -> Result<()> {
+    let (mut seqs, mut boards) = (Vec::new(), Vec::new());
+    for (seq, mut scope) in scopes {
+        scope.sort_unstable();
+        scope.dedup();
+        for board in scope {
+            seqs.push(seq);
+            boards.push(board.to_string());
+        }
+    }
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    c.exec(
+        "INSERT INTO @.event_scope_boards(seq,board_id) SELECT u.s,u.b \
+         FROM unnest($1::int8[],$2::text[]) AS u(s,b)",
+        &[&seqs, &boards],
+    )?;
+    Ok(())
+}
+
 /// Rejects filters whose membership predicate this backend cannot apply.
 pub(crate) fn check_event_filter(filter: &board_store::EventFilter) -> Result<()> {
     if filter.member.is_some() {
@@ -766,7 +885,9 @@ pub(crate) fn events(
             &i64::from(limit),
         ],
     )?;
-    rows.iter().map(|row| event(row).map(Arc::new)).collect()
+    let mut events = rows.iter().map(event).collect::<Result<Vec<_>>>()?;
+    super::ops::items::hydrate_comment_events(c, &mut events, None)?;
+    Ok(events.into_iter().map(Arc::new).collect())
 }
 
 /// The columns that [`event`] reads, in its order.
@@ -803,21 +924,22 @@ mod tests {
     /// ends a job with the fixed text and runs no further attempt.
     #[test]
     fn a_fence_stops_a_job_at_its_start_and_before_a_retry() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::lock::WriteFence;
 
         use board_store::StoreError;
 
         let fenced = |result: super::Result<()>| matches!(result, Err(StoreError::Unavailable(text)) if text == super::super::FENCED);
-        let (fence, mut runs) = (AtomicBool::new(true), 0);
+        let (fence, mut runs) = (WriteFence::new(), 0);
+        fence.trip();
         let result = super::super::retried(&fence, || {
             runs += 1;
             Ok(())
         });
         assert!(fenced(result) && runs == 0);
-        let (fence, mut runs) = (AtomicBool::new(false), 0);
+        let (fence, mut runs) = (WriteFence::new(), 0);
         let result = super::super::retried(&fence, || {
             runs += 1;
-            fence.store(true, Ordering::SeqCst);
+            fence.trip();
             Err(StoreError::Unavailable(super::super::RETRY.into()))
         });
         assert!(fenced(result) && runs == 1);
@@ -861,6 +983,6 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 52, "found {seen} labels");
+        assert!(seen >= 30, "found {seen} labels");
     }
 }

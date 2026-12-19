@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 102] = [
+pub const METHOD_NAMES: [&str; 105] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -112,6 +112,9 @@ pub const METHOD_NAMES: [&str; 102] = [
     "create_item",
     "get_item",
     "resolve_items",
+    "favorite",
+    "unfavorite",
+    "list_favorites",
     "list_items",
     "find_items",
     "mentions_of",
@@ -821,6 +824,29 @@ pub struct ResolveItemsParams {
     /// text here: one that does not parse or is too long is left out of the
     /// result, not refused.
     pub refs: Vec<String>,
+}
+
+/// Parameters for `favorite` and `unfavorite` (feature `favorites.v1`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FavoriteParams {
+    /// A readable task or project.
+    pub item: ItemRef,
+}
+
+/// Parameters for `list_favorites` (feature `favorites.v1`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListFavoritesParams {
+    /// Exact lookup, mutually exclusive with both page controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<board_core::ItemId>,
+    /// Page size, 1 to 200, default 50.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// Continue after the preceding page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<PageToken>,
 }
 
 /// Parameters for `list_items`.
@@ -2631,6 +2657,18 @@ pub struct ItemInfo {
     pub cursor: Cursor,
 }
 
+/// The caller's visible favorites and private stream head in one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListFavoritesResult {
+    /// Stable task and project IDs in ascending order.
+    pub items: Vec<board_core::ItemId>,
+    /// Continuation when another page exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next: Option<PageToken>,
+    /// Resume the caller's private stream here.
+    pub inbox_cursor: Cursor,
+}
+
 /// The items that a `resolve_items` batch names, read from one snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveItemsResult {
@@ -3111,6 +3149,27 @@ method!(
     false,
     ResolveItemsParams,
     ResolveItemsResult
+);
+method!(
+    FavoriteMethod,
+    "favorite",
+    true,
+    FavoriteParams,
+    MutationAck
+);
+method!(
+    UnfavoriteMethod,
+    "unfavorite",
+    true,
+    FavoriteParams,
+    MutationAck
+);
+method!(
+    ListFavoritesMethod,
+    "list_favorites",
+    false,
+    ListFavoritesParams,
+    ListFavoritesResult
 );
 method!(
     ListItemsMethod,
@@ -3618,6 +3677,12 @@ pub enum RequestBody {
     GetItem(GetItemParams),
     /// Resolve a batch of item references to their current display data.
     ResolveItems(ResolveItemsParams),
+    /// Add a favorite for the authenticated agent.
+    Favorite(FavoriteParams),
+    /// Remove a favorite for the authenticated agent.
+    Unfavorite(FavoriteParams),
+    /// List or check the authenticated agent's favorites.
+    ListFavorites(ListFavoritesParams),
     /// List item cards with server-side filters.
     ListItems(ListItemsParams),
     /// Find item cards by pull request or repository across every board.
@@ -3790,6 +3855,9 @@ impl RequestBody {
             Self::CreateItem(_) => "create_item",
             Self::GetItem(_) => "get_item",
             Self::ResolveItems(_) => "resolve_items",
+            Self::Favorite(_) => "favorite",
+            Self::Unfavorite(_) => "unfavorite",
+            Self::ListFavorites(_) => "list_favorites",
             Self::ListItems(_) => "list_items",
             Self::FindItems(_) => "find_items",
             Self::MentionsOf(_) => "mentions_of",
@@ -3885,6 +3953,8 @@ impl RequestBody {
                 | Self::UpdateLabel(_)
                 | Self::DeleteLabel(_)
                 | Self::CreateItem(_)
+                | Self::Favorite(_)
+                | Self::Unfavorite(_)
                 | Self::UpdateItem(_)
                 | Self::MoveItem(_)
                 | Self::MoveItemBoard(_)

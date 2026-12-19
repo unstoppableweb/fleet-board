@@ -44,6 +44,8 @@ export interface RelationsProps {
   number: number;
   /** The daemon has `task.cross_board_dependencies`: dependents may move to another board's canonical. */
   crossBoard?: boolean;
+  /** The daemon has `item.title_search`: without it the pickers take typed references only. */
+  titleSearch?: boolean;
   /** For the pickers' title search. */
   rpc: Rpc;
   /** Rows a list shows before "Show N more" (the task page's gutter); none: every row. */
@@ -496,9 +498,9 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         <form class="link-form rel-form" data-testid="mark-form" onSubmit={(e) => mark(e)}>
           <Picker
             rpc={p.rpc}
-            titleSearch
-            label="The task this one duplicates: search by title, or #12 or board#12"
-            placeholder="Search by title, #12 or board#12"
+            titleSearch={p.titleSearch === true}
+            label={`The task this one duplicates: ${p.titleSearch ? "search by title, or " : ""}#12 or board#12`}
+            placeholder={`${p.titleSearch ? "Search by title, " : ""}#12 or board#12`}
             preferBoard={() => p.boardId}
             kind="task"
             exclude={notSelf}
@@ -557,9 +559,9 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
         <form class="link-form rel-form" data-testid="relate-form" data-draft ref={adder.form} onSubmit={relate} onKeyDown={(e) => adder.onKeyDown(e)}>
           <Picker
             rpc={p.rpc}
-            titleSearch
-            label="Relate a task: search by title, or #12 or board#12"
-            placeholder="Search by title, #12 or board#12"
+            titleSearch={p.titleSearch === true}
+            label={`Relate a task: ${p.titleSearch ? "search by title, or " : ""}#12 or board#12`}
+            placeholder={`${p.titleSearch ? "Search by title, " : ""}#12 or board#12`}
             preferBoard={() => p.boardId}
             kind="task"
             exclude={(task) => notSelf(task) || relations().related.some((item) => item.id === task.id)}

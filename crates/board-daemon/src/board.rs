@@ -1049,12 +1049,21 @@ impl Board {
                 .retain(|name| *name != feature::ITEM_RESOLVE_REFS);
             manifest.methods.retain(|name| name != "resolve_items");
         }
+        if !self.store.supports_favorites() {
+            manifest.features.retain(|name| name != feature::FAVORITES);
+            manifest.methods.retain(|name| {
+                !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
+            });
+        }
         manifest
             .methods
             .retain(|name| !self.gaps.methods.contains(&name.as_str()));
         manifest
             .features
             .retain(|name| !self.gaps.features.contains(&name.as_str()));
+        if !manifest.has_feature(feature::FAVORITES) {
+            manifest.events.retain(|kind| kind != "favorites_changed");
+        }
         if !manifest.has_feature(feature::ATTACHMENTS) {
             manifest
                 .features
@@ -1313,6 +1322,7 @@ impl Board {
                     | StoreError::Invalid(_)
                     | StoreError::Forbidden(_)
                     | StoreError::Unsupported(_)
+                    | StoreError::SchemaMismatch(_)
                     | StoreError::LocalAdminRequired),
                 ) => {
                     // Flags clear before the lock goes, so no frame decides
@@ -1724,6 +1734,18 @@ impl Board {
                 .and_then(|value| board_core::parse_client_session(&value)),
         };
 
+        // Bind the original reference for the reply watch on ledger hits as well as writes.
+        if let RequestBody::Favorite(params) | RequestBody::Unfavorite(params) = &mut body
+            && !matches!(params.item, ItemRef::Id(_))
+            && board_store::write_scope::agent().is_some()
+        {
+            let id = self
+                .store
+                .resolve_item(&params.item)
+                .await
+                .map_err(map_store_error)?;
+            params.item = ItemRef::Id(id);
+        }
         let stored = match again {
             // A read again answers only the ledger row of the first answer.
             Some((_, Some(row))) => Some(self.read_own_row(&ctx, Some(row)).await?),
@@ -2337,6 +2359,13 @@ impl Board {
     }
 
     async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
+        if matches!(
+            body,
+            RequestBody::Favorite(_) | RequestBody::Unfavorite(_) | RequestBody::ListFavorites(_)
+        ) {
+            board_store::favorite_owner(actor).map_err(map_store_error)?;
+            return self.require_favorites();
+        }
         if actor.is_local_admin() {
             if matches!(body.name(), "get_settings" | "set_settings") {
                 return Ok(());
@@ -2492,6 +2521,16 @@ impl Board {
             cursor: written.cursor,
             replayed: written.replayed,
         })
+    }
+
+    fn require_favorites(&self) -> Result<(), ApiError> {
+        if self.store.supports_favorites() {
+            Ok(())
+        } else {
+            Err(ApiError::unsupported(
+                "favorites are not supported by this store",
+            ))
+        }
     }
 
     async fn dispatch_body(
@@ -3808,6 +3847,41 @@ impl Board {
                     cursor: snapshot.cursor,
                 })
             }
+            RequestBody::Favorite(params) => favorite_ack(
+                &self
+                    .store
+                    .favorite(ctx, params.item)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            RequestBody::Unfavorite(params) => favorite_ack(
+                &self
+                    .store
+                    .unfavorite(ctx, params.item)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            RequestBody::ListFavorites(params) => {
+                let page = if params.limit.is_some() || params.after.is_some() {
+                    Some(PageRequest {
+                        limit: params.limit.unwrap_or(50),
+                        after: params.after,
+                    })
+                } else {
+                    None
+                };
+                let members_only = self.hosted_read_member(&ctx.actor).is_some();
+                let favorites = self
+                    .store
+                    .list_favorites(&ctx.actor, members_only, params.item, page)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::ListFavoritesResult {
+                    items: favorites.items,
+                    next: favorites.next,
+                    inbox_cursor: favorites.inbox_cursor,
+                })
+            }
             RequestBody::ListItems(params) => {
                 if params.kind == ItemKind::Project
                     && (params.project.is_some()
@@ -5027,6 +5101,7 @@ impl Board {
             params.filter.as_deref(),
             filter_expr,
         )?;
+        self.check_filter_features(&expr)?;
         let limit = params.limit.unwrap_or(limits::DEFAULT_BOARD_PER_STATUS);
         if !(1..=limits::MAX_BOARD_PER_STATUS).contains(&limit) {
             return Err(ApiError::invalid_request(format!(
@@ -5238,6 +5313,7 @@ impl Board {
             params.filter.as_deref(),
             params.filter_expr,
         )?;
+        self.check_filter_features(&expr)?;
         let shape = QueryShape {
             method: "facet_counts",
             order: None,
@@ -5374,6 +5450,16 @@ impl Board {
         self.filter_names(expr, default_board.as_ref(), true).await
     }
 
+    fn check_filter_features(&self, expr: &board_core::filter::FilterExpr) -> Result<(), ApiError> {
+        if expr
+            .conditions()
+            .any(|condition| condition.field == board_core::filter::FilterField::Favorite)
+        {
+            self.require_favorites()?;
+        }
+        Ok(())
+    }
+
     /// `parse_filter`: the filter language's one parser.
     async fn parse_filter(
         &self,
@@ -5383,6 +5469,7 @@ impl Board {
         // Syntax first, then (with a scope) names resolved against the
         // scope's catalog.
         let expr = board_core::filter::parse(&params.text).map_err(filter_parse_error)?;
+        self.check_filter_features(&expr)?;
         let resolved = if params.all_boards || !params.boards.is_empty() {
             let catalog = self
                 .filter_catalog(ctx, &params.boards, params.all_boards, &expr)
@@ -6006,6 +6093,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
+        StoreError::SchemaMismatch(_) => "schema_mismatch",
         StoreError::Unsupported(_) => "unsupported",
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
@@ -6053,6 +6141,7 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         RequestBody::ResolveThread(params) => return Target::Comment(params.root, params.answer),
         RequestBody::ReopenThread(params) => return Target::Comment(params.root, None),
         RequestBody::DeleteAttachment(params) => return Target::Attachment(params.attachment),
+        RequestBody::Favorite(params) | RequestBody::Unfavorite(params) => &params.item,
         RequestBody::UpdateItem(params) => &params.item,
         RequestBody::MoveItem(params) => &params.item,
         RequestBody::MoveItemBoard(params) => {
@@ -6101,6 +6190,7 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         | RequestBody::GetBoard(_)
         | RequestBody::GetItem(_)
         | RequestBody::ResolveItems(_)
+        | RequestBody::ListFavorites(_)
         | RequestBody::ListComments(_)
         | RequestBody::GetComment(_)
         | RequestBody::ListBoardWatches(_)
@@ -6178,6 +6268,7 @@ fn gap_label(method: &str) -> &'static str {
         "inbox_hook" | "ack_inbox_hook" => "inbox hooks",
         "send_message" | "list_inbox" | "read_messages" | "mark_read" | "inbox_counts"
         | "inbox_after" => "inbox",
+        "favorite" | "unfavorite" | "list_favorites" => "the favorites API",
         "repoint_fleet_channel" => "fleet repoint",
         "resolve_items" => "item reference resolution",
         "find_items" | "query_items" | "get_unified_column" | "parse_filter" => "item queries",
@@ -6211,6 +6302,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         StoreError::SnapshotRequired => {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }
+        StoreError::SchemaMismatch(message) => ApiError::unavailable(message, false),
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
         StoreError::Unsupported(what) => ApiError::store_unsupported(what),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
@@ -6842,6 +6934,14 @@ fn claimed_written(
     })
 }
 
+fn favorite_ack(written: &Written<()>) -> Result<Value, ApiError> {
+    value(&rpc::MutationAck {
+        cursor: written.cursor,
+        replayed: written.replayed,
+        inbox_cursor: written.inbox_cursor,
+    })
+}
+
 fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> {
     if matches!(
         method,
@@ -6904,6 +7004,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
             })
         }
         "create_label" | "update_label" => label_written(restored(stored)?),
+        "favorite" | "unfavorite" => favorite_ack(&restored(stored)?),
         "delete_label" | "leave_board" => {
             let written = restored::<()>(stored)?;
             value(&serde_json::json!({"cursor":written.cursor,"replayed":true}))
@@ -7225,6 +7326,15 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn schema_mismatch_maps_to_non_retryable_unavailable() {
+        let err = StoreError::SchemaMismatch("mismatch".into());
+        assert_eq!(store_error_class(&err), "schema_mismatch");
+        let mapped = map_store_error(err);
+        assert_eq!(mapped.code, board_protocol::ErrorCode::Unavailable);
+        assert!(!mapped.retryable);
+    }
+
     /// `query_items`' `today` is the daemon's UTC
     /// date or one day before or after it; anything else is refused, and no
     /// `today` means the UTC date. The bounds hold at both ends of a UTC day.
@@ -7532,6 +7642,26 @@ mod tests {
         assert!(
             !*kept.revoked.borrow(),
             "the refused disable left a flag set"
+        );
+        board.still_valid(&kept).await.unwrap();
+        crate::test_support::refuse_next_credential_change_with(
+            &board,
+            StoreError::SchemaMismatch("schema version changed".into()),
+        );
+        let request2: Request = serde_json::from_value(serde_json::json!({
+            "method": "disable_agent",
+            "params": { "agent": "kept" },
+        }))
+        .unwrap();
+        let error2 = board
+            .dispatch(request2, &ActorRef::LocalAdmin)
+            .await
+            .unwrap_err();
+        assert_eq!(error2.code, board_protocol::ErrorCode::Unavailable);
+        assert!(!error2.retryable);
+        assert!(
+            !*kept.revoked.borrow(),
+            "the schema-refused disable left a flag set"
         );
         board.still_valid(&kept).await.unwrap();
     }

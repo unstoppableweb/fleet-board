@@ -9,9 +9,9 @@
 // URLs are revoked right after the download starts and when a preview
 // unmounts. Names are agent-written: text only.
 import { createSignal, For, Show, type Accessor, type JSX } from "solid-js";
-import type { Attachment } from "../api/types";
+import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, formatBytes, uploadSummary } from "../store/attachments";
-import type { ItemController, UploadFile, UploadOutcome } from "../store/itemController";
+import type { ItemController, UploadOutcome } from "../store/itemController";
 import { PaperclipIcon } from "./Card";
 import { lazyPanel } from "./lazy";
 import { redactText } from "../safeLinks";
@@ -22,37 +22,15 @@ import { Button } from "../ui/Button";
 /** Files a comment can carry (`ATTACHMENTS_PER_COMMENT`). */
 export const MAX_COMMENT_FILES = 20;
 
-/** Hands a Blob to the browser as a download named `name`; the object URL is revoked right after. */
-export function saveBlob(blob: Blob, name: string): void {
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement("a");
-  link.href = url;
-  // The suggested name is agent-written: no token in the DOM (PR #106 gate).
-  link.download = redactText(name);
-  link.rel = "noopener";
-  link.hidden = true;
-  document.body.append(link);
-  try {
-    link.click();
-  } finally {
-    link.remove();
-    // The click has started the download; the next task may drop the URL.
-    setTimeout(() => URL.revokeObjectURL(url), 0);
-  }
-}
-
 /** Whether a drag carries files (not text or a card). */
 export function dragHasFiles(e: DragEvent): boolean {
-  return Array.from(e.dataTransfer?.types ?? []).includes("Files");
-}
-
-export function toUploads(files: Iterable<File>): UploadFile[] {
-  return Array.from(files, (file) => ({ name: file.name, blob: file }));
+  return e.dataTransfer?.types.includes("Files") ?? false;
 }
 
 /** What the section and the comment form need from the panel. */
 export interface AttachmentsEnv {
   controller: ItemController;
+  paths?: boolean;
   track: () => void;
   now: Accessor<number>;
   self: string | null;
@@ -67,6 +45,8 @@ export interface AttachmentsEnv {
   handled: (error: unknown) => boolean;
   /** Opens the preview of `attachment` from the clicked control. */
   preview: (attachment: Attachment, opener?: HTMLElement) => void;
+  dismissPreview: () => boolean;
+  clearSearch?: () => boolean;
 }
 
 /** Shows an upload's outcome: nothing when every file attached. */
@@ -78,18 +58,38 @@ export function reportUpload(env: AttachmentsEnv, outcome: UploadOutcome, prefix
   env.setNotice(`${prefix}${uploadSummary(outcome)}`);
 }
 
+export async function uploadFiles(env: AttachmentsEnv, files: Iterable<File>, comment?: string): Promise<void> {
+  const prefix = comment === undefined ? "" : "Posted the comment. ";
+  try {
+    const uploads = Array.from(files, file => ({ name: file.name, blob: file }));
+    reportUpload(env, await env.controller.uploadAttachments(uploads, comment), prefix);
+  } catch (error) {
+    if (!env.handled(error)) env.setNotice(`${prefix}Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
+  }
+}
+
+export function reportFileError(env: AttachmentsEnv, action: string, error: unknown, name?: string): void {
+  if (!env.handled(error)) env.setNotice(redactText(`Could not ${action}: ${attachmentErrorText(error, name)}`));
+}
+
 /** Downloads an attachment to a file, reporting a failure on the panel. */
 export function download(env: AttachmentsEnv, attachment: Attachment, busy: (value: boolean) => void): void {
   busy(true);
-  env.controller.downloadAttachment(attachment.id).then(
-    (blob) => {
+  let headers: Headers | undefined;
+  Promise.all([
+    env.controller.downloadAttachment(attachment.id, undefined, response => {
+      headers = response.headers;
+      return response.blob();
+    }),
+    import("./attachmentName"),
+  ]).then(
+    ([blob, { saveBlob }]) => {
       busy(false);
-      saveBlob(blob, attachment.name);
+      if (!env.controller.isDisposed) saveBlob(blob, headers);
     },
     (error: unknown) => {
       busy(false);
-      if (env.controller.isDisposed || env.handled(error)) return;
-      env.setNotice(redactText(`Could not download ${attachment.name}: ${attachmentErrorText(error) ?? (error instanceof Error ? error.message : "error")}`));
+      if (!env.controller.isDisposed) reportFileError(env, `download ${attachment.name}`, error);
     },
   );
 }
@@ -113,13 +113,16 @@ export function AttachmentChips(p: { env: AttachmentsEnv; comment: string }): JS
     <Show when={list().length > 0}>
       <div class="attachment-chips" data-testid="comment-attachments">
         <For each={list()}>
-          {(a) => (
-            <button type="button" class="file-chip attachment-chip" data-testid="attachment-chip" data-id={a.id} title={redactText(`Open ${a.name} (${formatBytes(a.size)})`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
-              <PaperclipIcon />
-              <span class="file-chip-name">{redactText(a.name)}</span>
-              <span class="muted">{formatBytes(a.size)}</span>
-            </button>
-          )}
+          {(a) => {
+            const path = attachmentPath(a, p.env.paths) ?? a.name;
+            return (
+              <button type="button" class="file-chip attachment-chip" data-testid="attachment-chip" data-id={a.id} title={redactText(`Open ${path} (${formatBytes(a.size)})`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
+                <PaperclipIcon />
+                <span class="file-chip-name">{redactText(path)}</span>
+                <span class="muted">{formatBytes(a.size)}</span>
+              </button>
+            );
+          }}
         </For>
       </div>
     </Show>

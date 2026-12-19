@@ -780,12 +780,17 @@ export interface Attachment {
   comment_id?: CommentId;
   /** Sanitised by the daemon; agent-written text all the same. */
   name: string;
+  path?: string;
   size: number;
   /** As stored (sniffed by the daemon), never the name's extension. */
   content_type: string;
   sha256: string;
   uploader: AgentRef;
   created_at: Timestamp;
+}
+
+export function attachmentPath(file: Attachment, paths?: boolean): string | undefined {
+  if (paths && typeof file.path === "string" && file.path.includes("/")) return file.path;
 }
 
 /** `PUT /api/v1/attachments`'s result (inside the usual `{ ok, result }` envelope). */

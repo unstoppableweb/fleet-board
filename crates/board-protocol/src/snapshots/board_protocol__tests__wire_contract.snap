@@ -384,6 +384,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "the wait was already answered, cleared or replaced",
       "retryable": false
     },
+    "wait_context_other_item": {
+      "code": "conflict",
+      "details": {
+        "reason": "wait_context_other_item"
+      },
+      "message": "an active wait question context names an attachment on another item; clear or re-ask the wait first",
+      "retryable": false
+    },
     "wait_exists": {
       "code": "conflict",
       "details": {
@@ -535,6 +543,13 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         ]
       },
       "kind": "delivery_maybe_started"
+    },
+    "favorites_changed": {
+      "at": 1800000000123,
+      "cursor": "dbs_00000000000000000000000000.9.01020304",
+      "data": {},
+      "kind": "favorites_changed",
+      "seq": 9
     },
     "hook_acknowledged": {
       "data": {
@@ -3203,6 +3218,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "today": "2026-11-16"
       }
     },
+    "favorite": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "favorite",
+      "params": {
+        "item": "web#42"
+      }
+    },
     "find_items": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -3518,6 +3542,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "params": {
         "item": "web#42",
         "limit": 20
+      }
+    },
+    "list_favorites": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "list_favorites",
+      "params": {
+        "after": "prj_00000000000000000000000000",
+        "limit": 1
       }
     },
     "list_inbox": {
@@ -4118,6 +4152,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "test_delivery",
       "params": {
         "channel": "chn-test"
+      }
+    },
+    "unfavorite": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "unfavorite",
+      "params": {
+        "item": "tsk_0000000000000000000000000g"
       }
     },
     "unreact": {
@@ -5252,6 +5295,14 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "key": "none"
           }
         ]
+      }
+    },
+    "favorite": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "inbox_cursor": "dbs_00000000000000000000000000.9.01020304",
+        "replayed": false
       }
     },
     "find_items": {
@@ -6456,6 +6507,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "surface": "web"
           }
         ]
+      }
+    },
+    "list_favorites": {
+      "ok": true,
+      "result": {
+        "inbox_cursor": "dbs_00000000000000000000000000.9.01020304",
+        "items": [
+          "prj_00000000000000000000000000"
+        ],
+        "next": "prj_00000000000000000000000000"
       }
     },
     "list_inbox": {
@@ -8029,6 +8090,13 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "replayed": false
       }
     },
+    "unfavorite": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "replayed": true
+      }
+    },
     "unreact": {
       "ok": true,
       "result": {
@@ -8354,6 +8422,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "last_admin",
         "storage_full",
         "wait_cleared",
+        "wait_context_other_item",
         "wait_exists",
         "ambiguous_wait",
         "too_many_waits",
@@ -8412,6 +8481,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "delivery_failed",
         "delivery_maybe_started",
         "hook_acknowledged",
+        "favorites_changed",
         "presence",
         "presence_resync"
       ],
@@ -8485,7 +8555,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "delivery.lanes",
         "list.newest_first",
         "wait.target_expired",
-        "item.resolve_refs"
+        "item.resolve_refs",
+        "favorites.v1"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,
@@ -8550,6 +8621,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "create_item",
         "get_item",
         "resolve_items",
+        "favorite",
+        "unfavorite",
+        "list_favorites",
         "list_items",
         "find_items",
         "mentions_of",

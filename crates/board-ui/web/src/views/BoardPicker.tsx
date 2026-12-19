@@ -1,12 +1,12 @@
-import { createResource, For, Show, type JSX } from "solid-js";
+import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import type { BoardSummary } from "../api/types";
+import type { BoardSummary, MessageSummary } from "../api/types";
+import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
+import { boardHash } from "../route";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
-import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
-import { FindPr, hasPullRequests } from "./PullRequests";
 import { Topbar } from "./Topbar";
 
 const MAX_PAGES = 20;
@@ -29,70 +29,146 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
   return boards;
 }
 
-export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; waiting?: WaitingUi | null; onUnauthorized: () => void }): JSX.Element {
-  const [boards] = createResource(async () => {
+function inventory(client: ApiClient, inbox: InboxUi | null) {
+  const [request, publish] = createSignal<Promise<BoardSummary[]>>();
+  const [searchScope, setScope] = createSignal(1);
+  const resetSearch = (): void => { setScope((scope) => scope + 1); };
+  let active: AbortController | undefined;
+  let readers = 0;
+  const scan = async (): Promise<BoardSummary[]> => {
+    while (readers) {
+      const controller = new AbortController();
+      active = controller;
+      try {
+        const list = await allBoards(client, controller.signal);
+        if (!controller.signal.aborted) return list;
+      } catch (error) {
+        if (!controller.signal.aborted) throw error;
+      } finally {
+        active = undefined;
+      }
+    }
+    return [];
+  };
+  const refresh = (): void => {
+    if (active) active.abort();
+    else publish(scan());
+  };
+  const invalidate = (): void => {
+    resetSearch();
+    refresh();
+  };
+  const hostedInbox = allowsBoardSelfJoin(client.manifest?.features) ? null : inbox;
+  const offEvent = hostedInbox?.onEvent((event) => {
+    if (event.kind !== "message_received") return;
+    const topic = (event.data as { message?: MessageSummary } | null)?.message?.topic;
+    if (topic === "member_removed" || topic === "overflow") invalidate();
+  });
+  const offReset = hostedInbox?.onReset(resetSearch);
+  let hasCursor = !!hostedInbox?.controller.store.cursor;
+  let interrupted = false;
+  const offReload = hostedInbox?.controller.onReloaded(() => {
+    if (hasCursor || request()) invalidate();
+    else resetSearch();
+    hasCursor = true;
+    interrupted = false;
+  });
+  const subscribe = (): void => {
+    readers++;
+    if (hostedInbox) createComputed(() => {
+      const state = hostedInbox.stream();
+      if (state === "offline" || state === "reconnecting") interrupted = true;
+      if (state === "live" && interrupted) {
+        interrupted = false;
+        invalidate();
+      }
+    });
+    onCleanup(() => {
+      if (--readers) return;
+      offEvent?.();
+      offReset?.();
+      offReload?.();
+      active?.abort();
+      inventories.delete(client);
+    });
+  };
+  return { request, refresh, subscribe, searchScope, resetSearch, ensure: () => { if (!active) refresh(); } };
+}
+
+const inventories = new WeakMap<ApiClient, ReturnType<typeof inventory>>();
+
+export function boardResource(props: { client: ApiClient; inbox: InboxUi | null; onUnauthorized: () => void }, enabled = () => true) {
+  const client = props.client;
+  const shared = inventories.get(client) ?? inventory(client, props.inbox);
+  inventories.set(client, shared);
+  shared.subscribe();
+  createComputed(() => { if (enabled()) shared.ensure(); });
+  const [boards] = createResource<BoardSummary[], Promise<BoardSummary[]>>(shared.request, async (request) => {
     try {
-      return await allBoards(props.client);
-    } catch (e) {
-      if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-      throw e;
+      return await request;
+    } catch (error) {
+      if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
+      throw error;
     }
   });
+  return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
+}
+
+export function boardRows(boards: Resource<BoardSummary[]>) {
+  const list = () => boards.error ? undefined : boards();
+  const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
+  const ids = createMemo(() => [...byId().keys()]);
+  return { list, byId, ids };
+}
+
+export function BoardPicker(props: { client: ApiClient; identity: Identity; inbox: InboxUi | null; onUnauthorized: () => void }): JSX.Element {
+  const { boards } = boardResource(props);
+  const { list, byId, ids } = boardRows(boards);
   return (
     <div class="app">
       <Topbar
         client={props.client}
         identity={props.identity}
         title="Boards"
-        actions={
-          <Show when={hasPullRequests(props.client.manifest)}>
-            <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-          </Show>
-        }
-        waiting={props.waiting}
         inbox={props.inbox}
       />
       <main class="picker">
         <Show when={!boards.error} fallback={<p class="notice error">Could not load boards.</p>}>
-          <Show when={boards()} fallback={<p class="muted">Loading…</p>}>
-            {(list) => (
-              <Show
-                when={list().length > 0}
-                fallback={
-                  <p class="muted">
-                    <Show when={allowsBoardSelfJoin(props.client.manifest?.features)} fallback="You don’t have access to any boards. Ask a board administrator for access.">
-                      No boards yet. Create one with <code>board board create &lt;slug&gt;</code>.
-                    </Show>
-                  </p>
-                }
-              >
-                <ul class="picker-list">
-                  <li>
-                    <a class="board-item unified-item" href="#/unified" data-testid="unified-entry">
-                      <span class="board-item-name">Unified</span>
-                      <span class="board-item-desc">Every board's tasks in one view</span>
-                    </a>
-                  </li>
-                  <For each={list()}>
-                    {(b) => (
+          <Show when={list()} fallback={<p class="muted">Loading…</p>}>
+            <Show when={ids().length} fallback={
+              <p class="muted">
+                <Show when={allowsBoardSelfJoin(props.client.manifest?.features)} fallback="You don’t have access to any boards. Ask a board administrator for access.">
+                  No boards yet. Create one with <code>board board create &lt;slug&gt;</code>.
+                </Show>
+              </p>
+            }>
+              <ul class="picker-list">
+                <li>
+                  <a class="board-item" href="#/unified" data-testid="unified-entry">
+                    <span class="board-item-name">Unified</span>
+                    <span class="board-item-desc">Every board's tasks in one view</span>
+                  </a>
+                </li>
+                <For each={ids()}>
+                  {(id) => {
+                    const board = () => byId().get(id);
+                    const slug = () => board()?.slug ?? "";
+                    const name = () => redactText(board()?.name ?? "");
+                    return (
                       <li>
-                        <a class="board-item" href={`#/b/${encodeURIComponent(b.slug)}`} data-slug={b.slug}>
-                          <span class="board-item-name" title={redactText(b.name)}>
-                            {redactText(b.name)}
-                          </span>
-                          <span class="board-item-slug" title={b.slug}>
-                            {b.slug}
-                          </span>
-                          <Show when={b.description}>
-                            <span class="board-item-desc">{redactText(b.description ?? "")}</span>
+                        <a class="board-item" href={boardHash(slug(), "task")} data-slug={slug()}>
+                          <span class="board-item-name" title={name()}>{name()}</span>
+                          <span class="board-item-slug" title={slug()}>{slug()}</span>
+                          <Show when={board()?.description}>
+                            {(description) => <span class="board-item-desc">{redactText(description())}</span>}
                           </Show>
                         </a>
                       </li>
-                    )}
-                  </For>
-                </ul>
-              </Show>
-            )}
+                    );
+                  }}
+                </For>
+              </ul>
+            </Show>
           </Show>
         </Show>
       </main>

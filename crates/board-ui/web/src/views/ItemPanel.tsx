@@ -26,7 +26,7 @@ import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, I
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
-import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
+import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
 import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
@@ -136,6 +136,8 @@ export interface ItemPanelProps {
    * board…" in the header, and the dialog reads its own.
    */
   features?: readonly string[] | undefined;
+  /** Title search works: the manifest has `item.title_search` and `find_items` (`hasTitleSearch`); without it the pickers take typed references only. */
+  titleSearch?: boolean;
   /** The per-board attachment quota (manifest `limits.attachment_board_quota_bytes`), for the move's preview. */
   attachmentQuota?: number | undefined;
   /**
@@ -625,6 +627,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** The attachment views' needs: the notice, and the panel's own wording of refusals. */
   const attachEnv: AttachmentsEnv = {
     controller,
+    paths: props.features?.includes("attachment.paths"),
     track,
     now,
     self: props.self,
@@ -648,6 +651,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       opener = button ?? (document.activeElement instanceof HTMLElement ? document.activeElement : panel);
       clicks.set(attachment.id, attachment);
       setRequest(attachment.id);
+    },
+    dismissPreview: () => {
+      if (!request()) return false;
+      closePreview(true);
+      return true;
     },
   };
   /** A file dropped outside the Attachments section is not opened in place of the board. */
@@ -689,7 +697,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     // title or description editor's Save or Cancel (`data-draft`): closing would lose its draft.
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input, select, [contenteditable], [data-draft]") !== null)) return;
     e.preventDefault();
-    if (request()) return closePreview(true);
+    if (attachEnv.dismissPreview() || attachEnv.clearSearch?.()) return;
     props.close();
   };
 
@@ -858,6 +866,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <PullRequestsSection controller={controller} track={track} write={write} />
                 </Show>
               );
+              const titleSearch = props.titleSearch === true;
               const deps = (
                 <Show when={props.dependencies && c().kind === "task"}>
                   <DependenciesShell
@@ -869,6 +878,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     boardId={props.boardId}
                     number={props.number}
                     crossBoard={props.crossBoardDependencies ?? false}
+                    titleSearch={titleSearch}
                     rpc={props.rpc}
                     cap={page() ? GUTTER_LIST_CAP : undefined}
                   />
@@ -878,7 +888,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const relateAdder = addForm();
               const relations = (
                 <Show when={props.relations && c().kind === "task"}>
-                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -1739,6 +1749,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={() => setMenu(null)}
+              titleSearch={props.titleSearch === true}
             />
           );
         }}
@@ -2255,11 +2266,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         setFiles([]);
         if (chosen.length === 0 || env === undefined) return;
         // The comment first, then each file on it; the notice names what did not attach.
-        try {
-          reportUpload(env, await p.controller.uploadAttachments(toUploads(chosen), result.comment.id), "Posted the comment. ");
-        } catch (error) {
-          if (!env.handled(error)) env.setNotice(`Posted the comment. Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
-        }
+        await uploadFiles(env, chosen, result.comment.id);
       })
       .then((ok) => {
         // The notes' code loads only when there is something to say.

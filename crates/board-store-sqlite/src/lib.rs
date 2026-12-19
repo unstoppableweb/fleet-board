@@ -1,7 +1,8 @@
 //! SQLite persistence: a bounded single-writer queue, transactional outbox,
 //! group commit, and five read-only snapshot connections ([`READERS`]), of
-//! which `query_items` pages can hold at most two ([`QUERY_READERS`]) and
-//! `stats` reads one ([`STATS_READERS`]).
+//! which `query_items` pages can hold at most two ([`QUERY_READERS`]),
+//! `stats` reads one ([`STATS_READERS`]), and inbox scoping reads one
+//! ([`INBOX_SCOPE_READERS`]).
 
 mod attachments;
 mod budget;
@@ -9,6 +10,7 @@ mod comment_edits;
 mod continuations;
 mod db;
 mod delivery;
+mod event_scope;
 mod favorites;
 mod group;
 mod hosted;
@@ -50,14 +52,18 @@ const READERS: usize = 5;
 
 /// The read connections that budgeted pages (`query_items`) can hold at one
 /// time. The other connections stay free for the other reads: the board
-/// view, `get_item` and the inbox always get a connection. The hosted inbox
-/// scoping read (`scope_inbox_items`) takes one of these permits.
+/// view, `get_item` and the inbox always get a connection.
 const QUERY_READERS: usize = 2;
 
 /// The read connections that `stats` reads can hold at one time. They never
 /// take a [`QUERY_READERS`] permit, so a long `stats` read leaves the
 /// `query_items` capacity as it is.
 const STATS_READERS: usize = 1;
+
+/// Admission permits for inbox scoping reads (`scope_inbox_items`).
+/// Separate from [`QUERY_READERS`], so query permits do not block
+/// scoping; both draw from the shared [`READERS`] connection pool.
+const INBOX_SCOPE_READERS: usize = 1;
 
 /// The time budget of a hosted inbox scoping read (`scope_inbox_items`).
 const HOSTED_SCOPE_BUDGET: Duration = Duration::from_secs(5);
@@ -640,6 +646,9 @@ pub struct SqliteStore {
     query_permits: Arc<Semaphore>,
     /// A `stats` read holds one of these and one of `permits`.
     stats_permits: Arc<Semaphore>,
+    /// An inbox scoping read holds one of these and one of `permits`.
+    /// It never takes a `query_permits` permit.
+    inbox_scope_permits: Arc<Semaphore>,
     /// The time budget of one `query_items` page, in milliseconds
     /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]; tests can change it).
     query_budget_ms: AtomicU64,
@@ -674,6 +683,8 @@ pub struct SqliteStore {
     /// failure for the next one (`test_support::move_watch_calls`).
     #[cfg(feature = "test-support")]
     move_watch: MoveWatchProbe,
+    #[cfg(feature = "test-support")]
+    write_watch_calls: AtomicUsize,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
     pub(crate) wal: Arc<WalFile>,
@@ -819,6 +830,7 @@ impl SqliteStore {
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
+            inbox_scope_permits: Arc::new(Semaphore::new(INBOX_SCOPE_READERS)),
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
             scope_budget_ms: AtomicU64::new(
                 u64::try_from(HOSTED_SCOPE_BUDGET.as_millis()).unwrap_or(u64::MAX),
@@ -837,6 +849,8 @@ impl SqliteStore {
             next_delete_blob_erasures_error: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             move_watch: MoveWatchProbe::default(),
+            #[cfg(feature = "test-support")]
+            write_watch_calls: AtomicUsize::new(0),
             redaction,
             wal,
             read_watches,
@@ -916,6 +930,25 @@ impl SqliteStore {
             .wait(Arc::clone(&self.stats_permits).acquire_owned())
             .await?;
         self.lease(deadline, Some(stats_permit), f).await
+    }
+
+    /// A read with the hosted inbox scoping budget ([`HOSTED_SCOPE_BUDGET`]),
+    /// on a dedicated inbox scope permit ([`INBOX_SCOPE_READERS`]). The
+    /// deadline starts before the waits.
+    async fn read_inbox_scope<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let budget = Duration::from_millis(self.scope_budget_ms.load(Ordering::Relaxed));
+        #[cfg(feature = "test-support")]
+        let probe = self.query_probe.get()?;
+        #[cfg(not(feature = "test-support"))]
+        let probe = None;
+        let deadline = budget::Deadline::start(budget, probe);
+        let inbox_scope_permit = deadline
+            .wait(Arc::clone(&self.inbox_scope_permits).acquire_owned())
+            .await?;
+        self.lease(deadline, Some(inbox_scope_permit), f).await
     }
 
     /// The cap of the small-set path of a `query_items` page.
@@ -2146,6 +2179,12 @@ pub mod test_support {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn write_watch_calls(store: &crate::SqliteStore) -> usize {
+        store
+            .write_watch_calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// Sets or clears a failure for the next delete erasure lookup.
     pub fn fail_next_delete_blob_erasures(store: &crate::SqliteStore, fail: bool) {
         store
@@ -2600,15 +2639,39 @@ pub mod test_support {
         Arc::strong_count(&store.query_permits) - 1
     }
 
-    /// Takes every query permit, so a budgeted page waits for one until its
-    /// deadline. Drop the result to give the permits back.
+    /// Takes every query permit, bounded by a 5 s timeout so a leaked
+    /// permit fails cleanly. Drop the result to give the permits back.
     pub async fn hold_query_permits(
         store: &crate::SqliteStore,
     ) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
-        Arc::clone(&store.query_permits)
-            .acquire_many_owned(u32::try_from(crate::QUERY_READERS).unwrap_or(u32::MAX))
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Arc::clone(&store.query_permits)
+                .acquire_many_owned(u32::try_from(crate::QUERY_READERS).unwrap_or(u32::MAX)),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable("timed out waiting for query permits".into()))?
+        .map_err(|e| StoreError::Unavailable(e.to_string()))
+    }
+
+    /// The holders of the inbox scope permits' semaphore other than the store.
+    pub fn inbox_scope_permit_users(store: &crate::SqliteStore) -> usize {
+        Arc::strong_count(&store.inbox_scope_permits) - 1
+    }
+
+    /// Takes every inbox scope permit, bounded by a 5 s timeout so a
+    /// leaked permit fails cleanly. Drop the result to give them back.
+    pub async fn hold_inbox_scope_permits(
+        store: &crate::SqliteStore,
+    ) -> Result<tokio::sync::OwnedSemaphorePermit, StoreError> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            Arc::clone(&store.inbox_scope_permits)
+                .acquire_many_owned(u32::try_from(crate::INBOX_SCOPE_READERS).unwrap_or(u32::MAX)),
+        )
+        .await
+        .map_err(|_| StoreError::Unavailable("timed out waiting for inbox scope permits".into()))?
+        .map_err(|e| StoreError::Unavailable(e.to_string()))
     }
 
     /// Runs `f` on every pooled read connection, with every read permit

@@ -10,9 +10,6 @@
       "fleet/token-vars": 9,
       "function-disallowed-list": 1
     },
-    "crates/board-ui/web/src/styles/picker.css": {
-      "declaration-property-value-allowed-list": 3
-    },
     "crates/board-ui/web/src/styles/presence.css": {
       "declaration-property-value-allowed-list": 6,
       "fleet/token-vars": 9

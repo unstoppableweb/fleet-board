@@ -125,14 +125,15 @@ impl Workspace {
                      {schema}.blob_states, {schema}.item_waits, {schema}.mention_events, {schema}.mention_sources,
                      {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};
                  GRANT SELECT, INSERT, DELETE ON
-                     {schema}.favorites, {schema}.comment_reaction_notices, {schema}.comment_reactions,
+                     {schema}.favorites,
+                     {schema}.comment_reaction_notices, {schema}.comment_reactions,
                      {schema}.comment_revisions, {schema}.comment_thread_participants,
                      {schema}.item_description_revisions, {schema}.item_fields, {schema}.item_labels,
                      {schema}.item_links, {schema}.item_pull_requests, {schema}.mentions,
                      {schema}.task_deps, {schema}.wiki_revisions TO {runtime};
                  GRANT SELECT, INSERT ON
-                     {schema}.blob_erasure_sources, {schema}.item_aliases,
-                     {schema}.item_key_aliases TO {runtime};",
+                     {schema}.blob_erasure_sources, {schema}.event_scope_boards,
+                     {schema}.item_aliases, {schema}.item_key_aliases TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
             ))
@@ -167,7 +168,9 @@ impl Workspace {
                      {schema}.messages, {schema}.inbox_events, {schema}.boards, \
                      {schema}.board_aliases FROM {runtime}; \
                  GRANT INSERT ON {schema}.events, {schema}.inbox_events, {schema}.instruction_revisions TO {runtime}; \
-                 GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings \
+                 GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
+                     {schema}.messages, {schema}.hook_cursors TO {runtime}; \
+                 GRANT DELETE ON {schema}.inbox_overflow_topics, {schema}.inbox_overflow_items \
                      TO {runtime}; \
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
                  GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \

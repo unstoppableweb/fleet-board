@@ -5,8 +5,8 @@ use crate::{
 };
 use async_trait::async_trait;
 use board_core::{
-    AgentId, AgentRef, AnswerWait, Board, BoardChange, BoardId, BoardRef, BoardRole, BoardWatch,
-    BoardWatchLevel, ClaimNextOwner, ClearedItemAssociations, ClearedRelation, Comment,
+    AgentId, AgentRef, AnswerWait, AttachmentId, Board, BoardChange, BoardId, BoardRef, BoardRole,
+    BoardWatch, BoardWatchLevel, ClaimNextOwner, ClearedItemAssociations, ClearedRelation, Comment,
     CommentBody, CommentId, CommentKind, ConflictReason, Cursor, DeliveryReach, DependencyTransfer,
     Description, DuplicateOf, Event, EventBody, Fingerprint, HandOffReason, IdempotencyKey,
     ItemBoard, ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange,
@@ -2833,7 +2833,7 @@ fn board_move_status(
     explicit: Option<StatusRef>,
     item: &ItemCard,
 ) -> Result<Status> {
-    if source.role == Some(StatusRole::Duplicate) {
+    if source.role == Some(StatusRole::Duplicate) && item.duplicate_of.is_some() {
         return match explicit {
             Some(_) => Err(StoreError::Invalid(
                 "a duplicate task keeps its Duplicate status when it moves; move it out of Duplicate first"
@@ -2940,6 +2940,28 @@ fn move_item_board(
         return Err(StoreError::Conflict(ConflictReason::HasChildren {
             count: child_count,
         }));
+    }
+    for wait in crate::waits::active_for_item(m.conn, id)? {
+        if let Some(questions) = wait.data.questions {
+            for question in questions {
+                if let Some(ctx) = question.context
+                    && let Ok(att_id) = ctx.parse::<AttachmentId>()
+                {
+                    let count: u64 = m
+                        .conn
+                        .query_row(
+                            "SELECT count(*) FROM attachments \
+                             WHERE id=?1 AND item_id<>?2",
+                            [att_id.to_string(), id.to_string()],
+                            |row| db::unsigned(row, 0),
+                        )
+                        .map_err(db::error)?;
+                    if count > 0 {
+                        return Err(StoreError::Conflict(ConflictReason::WaitContextOtherItem));
+                    }
+                }
+            }
+        }
     }
 
     project_check(m, target_board, target_project)?;
@@ -4450,6 +4472,17 @@ impl Store for SqliteStore {
         if matches!(
             &scope,
             board_store::VisibilityScope::Hosted {
+                items: board_store::ItemVisibility::WriteReply,
+                ..
+            }
+        ) {
+            self.write_watch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(feature = "test-support")]
+        if matches!(
+            &scope,
+            board_store::VisibilityScope::Hosted {
                 boards,
                 items: board_store::ItemVisibility::AllItemMoves,
                 ..
@@ -4487,8 +4520,7 @@ impl Store for SqliteStore {
         agent: AgentId,
         mut messages: Vec<board_core::MessageSummary>,
     ) -> Result<Vec<board_core::MessageSummary>> {
-        let budget = std::time::Duration::from_millis(self.scope_budget_ms.load(Ordering::Relaxed));
-        self.read_within(budget, move |conn, _, _| {
+        self.read_inbox_scope(move |conn, _, _| {
             crate::delivery::scope_inbox_names(conn, &mut messages, agent)?;
             Ok(messages)
         })
@@ -7584,7 +7616,11 @@ impl Store for SqliteStore {
         member: AgentId,
     ) -> Result<Snapshot<Vec<board_core::CommentRevision>>> {
         self.read(move |conn, store| {
-            let row: Comment = db::one(conn, "comments", comment, "comment")?;
+            let row: Comment =
+                db::one(conn, "comments", comment, "comment").map_err(|e| match e {
+                    StoreError::NotFound { .. } => StoreError::NotFound { what: "item" },
+                    e => e,
+                })?;
             queries::hosted_item(conn, &ItemRef::Id(row.item_id), member)?;
             crate::comment_edits::list_revisions(conn, store, comment)
         })
@@ -7912,7 +7948,8 @@ impl Store for SqliteStore {
         self.write(&ctx, move |m| {
             for erasure in &done {
                 match erasure {
-                    board_store::BlobErasure::Erased(key) => m
+                    board_store::BlobErasure::Erased(key)
+                    | board_store::BlobErasure::ErasedAt { key, .. } => m
                         .conn
                         .prepare_cached("DELETE FROM blob_erasures WHERE key=?")
                         .map_err(db::error)?
