@@ -158,6 +158,63 @@ mod tests {
         }
     }
 
+    #[test]
+    fn favorite_filter_uses_only_the_signed_in_caller() {
+        let expression = parse("favorite:me").expect("favorite:me must parse");
+        let structure = |op: &str, values: &[&str]| -> FilterExpr {
+            serde_json::from_value(serde_json::json!({
+                "all":[{"field":"favorite", "op":op, "values":values}]
+            }))
+            .unwrap()
+        };
+        let valid = structure("is", &["me"]);
+        assert_eq!(expression, valid);
+        assert_eq!(print(&from_structure(&valid).unwrap()), "favorite:me");
+        let mut catalog = Catalog::new(None, Timestamp(0));
+        let other = AgentId::new();
+        catalog.agents.insert("me".into(), other);
+        catalog.agents.insert("@other".into(), other);
+        assert!(resolve(&valid, &catalog).is_err());
+        let caller = AgentId::new();
+        catalog.me = Some(caller);
+        let resolved = resolve(&valid, &catalog).unwrap();
+        let [ResolvedTerm::Condition(condition)] = resolved.all.as_slice() else {
+            panic!("expected one condition");
+        };
+        assert_eq!(condition.class, PredicateClass::Server);
+        assert_eq!(condition.values, ResolvedValues::Agents(vec![caller]));
+
+        for text in [
+            "favorite:@me",
+            "favorite:other",
+            "favorite:@other",
+            "favorite:ME",
+            "favorite:none",
+            "-favorite:me",
+            "favorite:me,me",
+            "favorite:me,@other",
+            "favorite>=me",
+            "favorite:",
+            "(favorite:other OR priority:high)",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+        assert!(parse(&format!("favorite:{other}")).is_err());
+        for invalid in [
+            structure("is", &["@other"]),
+            structure("is", &[&other.to_string()]),
+            structure("is", &["me", "me"]),
+            structure("is", &[]),
+            structure("empty", &[]),
+            structure("is_not", &["me"]),
+            structure("any_of", &["me"]),
+            structure("any_of", &["me", "@other"]),
+        ] {
+            assert!(from_structure(&invalid).is_err(), "{invalid:?}");
+            assert!(resolve(&invalid, &catalog).is_err(), "{invalid:?}");
+        }
+    }
+
     /// A structure goes through the one grammar: one that the text form can't
     /// express is refused, never run as a weaker filter (`filter_expr`).
     #[test]

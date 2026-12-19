@@ -1217,14 +1217,16 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   segments with `/`, folding segments past the eighth into it with `_`.
   It cuts the last segment first at a UTF-8 boundary to fit 255 bytes,
   keeping the final extension when possible. An empty name becomes
-  `attachment`. A cut or fold can form an agent token pattern (§9).
+  `attachment`. The daemon applies the attachment name rule (§9) to
+  each segment of the fitted path, including the file name.
   For each segment with a match, the daemon tries to replace the last
   literal `_` with `-`. If there is no `_` or the result matches a token
   pattern, the daemon replaces the entire segment with `attachment`.
   It checks all segments, including the file name, and the full path.
   If any match remains or the path exceeds 255 bytes, the daemon uses
   `attachment` with no folder. SQLite stores the result in the `name` column;
-  no migration is needed. Older flat names decode unchanged. The download
+  no migration is needed. Reads preserve stored names. Stored paths use
+  the general text rule for validation. The download
   header and the CLI's default terminal file name use only the sanitised
   last segment (`attachment` if nothing visible remains). The CLI replaces
   a leading dot with `_` and refuses to overwrite an existing file.
@@ -1785,6 +1787,7 @@ unauthenticated local-administrator Unix socket.
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
 | Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Favorites | `favorite`, `unfavorite`, `list_favorites` (feature `favorites.v1`; the authenticated agent's task and project IDs) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1883,6 +1886,26 @@ agent reads all boards in local mode, and with hosted read scoping enabled
 both the referenced board (including aliases) and the item's current board
 must grant membership to the caller. The transport re-checks the credential
 before replying (§9). The method is a read and writes no event.
+
+### Private favorites
+
+`favorites.v1` announces all three methods, `favorite:me` and the private
+`favorites_changed` event. A store without `supports_favorites()` omits the
+feature, methods and event kind. Direct calls and filters using the field
+return `unsupported` on that store. PostgreSQL implements favorites at the
+store layer only. The daemon omits the feature, methods and event kind
+because PostgreSQL lacks inbox event pruning and filter queries.
+
+- `favorite` and `unfavorite` take `{item: ItemRef}`. They return
+  `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
+  advance for a favorite. A changed row supplies the private cursor.
+- `list_favorites {item?: ItemId, limit?: u32, after?: PageToken}` returns
+  `{items: ItemId[], next?: PageToken, inbox_cursor: Cursor}`. The IDs
+  distinguish tasks from projects. An exact ID returns zero or one match
+  and excludes both paging parameters. Otherwise the page is in ID order
+  (default 50, range 1 through 200). Pass `next` as `after` to continue.
+  Each read shares the `query_items` permit pool and page budget, including
+  the `query_busy` and `query_budget` errors.
 
 ### Wiki write transport
 
@@ -2266,6 +2289,9 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `owner-state:active|disabled` is the owner's stored agent state. Presence (`inactive`) is not a value; `stale:` covers it.
   - `is:blocked`, `has:pr`, `has:attachments` and `has:subtasks`, each negatable.
   - `field.KEY:value` matches a free-form field.
+  - `favorite:me` is exactly `{field:"favorite", op:"is", values:["me"]}`.
+    The literal resolves only to the signed-in caller. No name, ID, `@me`,
+    list, negation or other operator is valid. Resolution requires an identity.
   - A bare word or quoted phrase matches title text.
   - `(a OR b)` is an OR group.
 - **Canonical text:** the printer writes canonical text (field names, keyword case, minimal quoting), and text, then structure, then text round-trips.
@@ -2279,7 +2305,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
 - **Errors** are `invalid_request`: a syntax error with `details.position` (a byte offset) and `details.expected`; a name the scope doesn't have with `details.field` and `details.value`.
 - **Limits:** 32 conditions (counting those in groups), 50 values per condition and 2 KB of text (`limits::MAX_FILTER_*`), announced in the manifest as `filter_max_conditions`, `filter_max_values` and `filter_max_text_bytes`. The text limit holds for the input and for its canonical text, because printing can add bytes (an `@` before each agent name). So a text that parses always prints to a text that parses again, and its structure is accepted as `filter_expr`. A date or a time takes digits only: a signed part (`T-1:00Z`) is `invalid_request`. A grouped result lists at most 100 groups and 400 sub-groups (`limits::MAX_QUERY_GROUPS` and `MAX_QUERY_SUB_GROUPS`), announced as `query_max_groups` and `query_max_sub_groups`.
 - **Methods:** `parse_filter` (above), `query_items` and `facet_counts` (below) all parse and resolve a filter the same way.
-- **Classes:** each condition is **card-evaluable** (decided from an item card alone) or **server-only** (mentions, relative times, `due:overdue` and `due:soon`, staleness, owner state, title text).
+- **Classes:** each condition is **card-evaluable** (decided from an item card alone) or **server-only** (favorites, mentions, relative times, `due:overdue` and `due:soon`, staleness, owner state, title text).
   - The Rust evaluator (`filter::eval`) and the web UI's (`src/query/evaluate.ts`) must agree on the shared vectors in `crates/board-core/tests/vectors/filter-eval.json`. An event can then add or drop a card without a re-query.
   - Server-only conditions re-query on the events in `src/query/live.ts`, and on a clock tick of at most once a minute for time, presence and `due:overdue` and `due:soon` (they change at the reader's midnight).
 
@@ -2423,6 +2449,9 @@ stores check current board membership. Local stores do not. The writer publishes
 only after commit. No-op writes and keyed retries send nothing. A retry
 returns the stored private cursor. No message, unread count, shared event
 or item version changes when an agent adds or removes a favorite.
+Only the recipient's sessions receive the invalidation, through live SSE,
+replay or `inbox_after`. The empty payload describes neither the operation
+nor the target. Clients refresh from the current readable scope.
 
 **Rule: every state change emits an event, whoever caused it** (CLI, web UI,
 MCP, the daemon itself). Clients **pull on open** (`get_board_view`,
@@ -3011,8 +3040,9 @@ generation right before they send:
   does not withhold its reply. A delete that commits after the request's
   commit and before the check does. A first-run attachment delete whose
   answer has the placeholder metadata holds no removable text: only the
-  credential check and a hosted watch decide its release. The global check
-  includes deletes
+  credential check and a hosted watch decide its release. The same applies
+  to first-run `favorite` and `unfavorite` replies, which carry only cursors
+  and a replay flag. The global check includes deletes
   of other text. For a hosted write or replay that watches the items in
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes
@@ -3923,7 +3953,13 @@ Local administrators cannot act for a favorite owner, even on a retry.
 private head in one snapshot.
 It takes an exact ID or a page in ID order. Pages default to 50 items.
 The limit is 1 through 200. A page token names the last returned ID.
-These are store operations only. The manifest does not advertise them.
+The store applies visibility before the limit. Missing and hidden exact
+matches both yield an empty list. SQLite checks `(agent,item)` in the
+normal scoped filter for pages, group totals and facets. A mandatory
+`favorite:me` can drive a bounded small-set read from that agent's index
+range. A term inside an OR group cannot drive the page. Both paths use
+the same ordering, page tokens and deadline.
+
 PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. The cascade must remove hidden favorites without
@@ -5486,12 +5522,12 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 - **Idempotency.** The add uses the existing ledger, method `attachment.add`,
   with fingerprint `(item, comment, full sanitised name, declared content type,
   sha256, size)`; the declared type is the request's value, before sniffing.
-  All new writes use the v2 digest domain, including flat names. A keyed retry
-  with the same fingerprint replays the stored result, even after deletion.
-  Only on `conflict/idempotency_key_reused` does the daemon check the v1
-  digest with the old flat rewrite under the same actor, key and method.
-  A live match returns the saved flat result and cursor without adding a
-  path or writing a new row. A mismatch remains a conflict.
+  Writes use the v3 digest for the upload name, including flat names.
+  Only on `conflict/idempotency_key_reused` does the daemon check the v2
+  digest for the path under the stored text rule, then the v1
+  digest for the flat name. Each lookup uses the same actor, key and method.
+  A live match returns the saved result and cursor without a write,
+  including for a deleted attachment. A mismatch remains a conflict.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
@@ -5600,6 +5636,8 @@ under the lock.
      which verifies each copy's SHA-256 against its key, and check each size;
   4. rename `<dir>.partial` to `<dir>` only on success; on failure, remove
      `<dir>.partial`.
+  After the backup acquires the blob lock, it continues if the client
+  disconnects. Graceful shutdown waits for that lock.
   The result is `{ dir, attachments, bytes }`. The snapshot `board.db` is
   written 0600. The local backend hard-links blobs into the backup when both
   are on one filesystem: the copies share inodes with the live store (blobs
@@ -6027,6 +6065,7 @@ board admin backup <dir>                                # local administrator: a
     default, at most 24 h: `board mcp` retries a keyed change once after a
     lost or stalled reply, and the whole call must stay inside the 7-day
     idempotency key retention, so the retry replays; longer is exit 64).
+    `board admin backup` defaults to 5 minutes for each request.
     `board mcp` also records when a change's first attempt started, and
     does not retry a change that may have applied once 6 days (the
     retention less a margin of the 24 h cap, the longest the retry itself
@@ -6137,6 +6176,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   accept it instead of a balanced tree); counts adjust from `from_status`.
   Only the windowed slice of a column is rendered, so the DOM work per event
   is O(1).
+- **Favorites client contract** (`favorites.v1`): use `list_favorites`
+  with the stable item ID for a star and `query_items` with `favorite:me`
+  for cards and group totals. Each session of the recipient should refresh
+  the active star and view on `favorites_changed`, not count a message.
+  Combine bursts and defer a refresh until any pending write settles.
+  Board moves and membership changes also invalidate the readable set.
 - **Reconciliation of pages with the live stream.** Later pages (scrolling
   a column) are requested while events keep arriving. A page's cards are
   merged with the same rules as events (§5): a card replaces the held one
@@ -6318,14 +6363,15 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 333,580 B (about 325.8 KB)
+  and the total JS and CSS stays at or below 337,020 B (about 329.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's measured total (332,966 B), plus 514 B for the
-  Quick Open and Members changes, plus 100 B. An earlier cap used main's
+  The current cap is main's measured total (336,406 B), plus 514 B for the
+  Quick Open and Members changes, plus 100 B. The attachment folders
+  change used a cap of 336,541 B. An earlier cap used main's
   CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
   B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
@@ -7327,6 +7373,9 @@ default is a later step.
 ## 9. Security
 
 - A favorite grants no access. Only the authenticated agent owns the row.
+  The session supplies the identity for reads, writes and filters. The
+  methods reject agent selectors. Neither the local administrator nor
+  `on_behalf_of` can select an owner.
   A local reader need not join the board. Hosted writes check membership
   in the writer transaction, including on replay. Hosted reads check the
   current board before paging. A row is hidden while the reader has no
@@ -7590,9 +7639,14 @@ default is a later step.
     id). The HTTP upload refuses a token in the raw attachment name,
     `X-Board-Idempotency-Key` (field `idempotency_key`) or the declared
     `Content-Type` (field `content_type`, stored when the bytes are text).
-    The name rewrite checks and removes token patterns it creates (§4,
-    Attachments). Both checks precede any store call or byte written.
-  - **The shape** (`board_core::secret`): `bat_` and exactly 52 characters
+    **Attachment names** match `bat_` followed by at least 52 characters
+    of `[a-z2-7]` in any ASCII case. No word boundary is required. This
+    rule applies in every decoding and both readings to the raw name,
+    each rewritten segment and the full path (§4, Attachments). The
+    daemon checks both readings of the raw name on every upload, including
+    keyed retries. Request authentication comes first. Both checks precede
+    any upload store call, visibility watch, or byte written.
+  - **General text** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written
     (a letter or digit right after the 52nd character that starts what a

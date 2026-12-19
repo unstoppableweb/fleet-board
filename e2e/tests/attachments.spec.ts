@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openFeedGroups, readState, rpc, TINY_PNG, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, holdBoardStream, joinBoard, newAgent, openFeedGroups, readState, rpc, TINY_PNG, upload } from "../helpers";
 
 // File attachments in the item panel (phase 13): upload through the panel,
 // list and card count, the preview (an image from a `blob:` URL), a download with
@@ -185,6 +185,136 @@ test("uploads, previews, downloads and removes attachments, live across actors",
   await expect(panel(page).locator('[data-testid="history-entry"][data-kind="attachment_removed"]')).toContainText("removed the attachment pixel.png");
 
   expect(errors).toEqual([]);
+});
+
+test("attachment folders keep equal file names separate in search, tabs and downloads", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "folders");
+  await createTask(state, board, "Compare reports");
+  const item = `${board}#1`;
+  const path = "a/b/name.txt";
+  const nested = await upload(state, { item, name: path, type: "text/plain" }, Buffer.from("nested report"));
+  const flat = await upload(state, { item, name: "name.txt", type: "text/plain" }, Buffer.from("root report"));
+  await authorize(page, state);
+  const address = `${boardUrl(state, board)}/i/1`;
+  await page.goto(address);
+  const files = section(page);
+  await expect(files).toHaveAttribute("data-count", "2");
+  const folder = files.getByRole("treeitem", { name: "a", exact: true });
+  await expect(folder, "Missing attachment folders").toHaveAttribute("aria-expanded", "false");
+  expect(nested.attachment).toMatchObject({ name: "name.txt", path });
+  expect(flat.attachment.name).toBe("name.txt");
+  expect(flat.attachment).not.toHaveProperty("path");
+  await folder.press("ArrowRight");
+  await folder.press("ArrowRight");
+  const child = files.getByRole("treeitem", { name: "a/b", exact: true });
+  await expect(child).toBeFocused();
+  await child.press("Enter");
+  const leaf = files.getByRole("treeitem", { name: path, exact: true });
+  await expect(leaf).toBeVisible();
+  await child.press("ArrowLeft");
+  await expect(leaf).toHaveCount(0);
+
+  const search = files.getByRole("searchbox", { name: "Search attachments" });
+  await search.fill("NAME");
+  await expect(leaf).toContainText(path);
+  const opener = leaf.getByTestId("attachment-open");
+  await leaf.press("Enter");
+  const preview = page.getByTestId("attachment-preview");
+  const selected = preview.getByRole("tab", { selected: true });
+  await expect(selected).toBeFocused();
+  await expect(selected).toHaveText("name.txt");
+  await expect(selected).toHaveAttribute("title", path);
+  await expect(page).toHaveURL(`${address}/a/${nested.attachment.id}`);
+  await files.getByRole("treeitem", { name: "name.txt", exact: true }).getByTestId("attachment-open").click();
+  await expect(selected).toHaveText("name.txt");
+  await expect(selected).toHaveAttribute("title", "name.txt");
+  await expect(page).toHaveURL(`${address}/a/${flat.attachment.id}`);
+  await opener.click();
+  await expect(preview.getByRole("tab")).toHaveCount(2);
+  await expect(selected).toHaveAttribute("title", path);
+  const [download] = await Promise.all([page.waitForEvent("download"), preview.getByTestId("preview-download").click()]);
+  expect(download.suggestedFilename()).toBe("name.txt");
+  expect(readFileSync(await download.path(), "utf8")).toBe("nested report");
+  await page.keyboard.press("Escape");
+  await expect(opener).toBeFocused();
+  await expect(page).toHaveURL(address);
+  await expect(search).toHaveValue("NAME");
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(child).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Escape");
+  await expect(panel(page)).toHaveCount(0);
+});
+
+test("a stream reset keeps the attachment search and open folders", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "refresh");
+  await createTask(state, board, "Read reports");
+  const add = (name: string) => upload(state, { item: `${board}#1`, name, type: "text/plain" }, Buffer.from(name));
+  await add("reports/one.txt");
+  const gap = await holdBoardStream(page);
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  const folder = files.getByRole("treeitem", { name: "reports", exact: true });
+  const search = files.getByRole("searchbox");
+  await folder.press("ArrowRight");
+  await search.fill("txt");
+  const mount = await panel(page).getAttribute("data-mount");
+  const timeline = Number(await panel(page).getAttribute("data-timeline"));
+  await add("reports/two.txt");
+  gap.end();
+  await expect.poll(async () => Number(await panel(page).getAttribute("data-timeline")), { timeout: 15000 }).toBeGreaterThan(timeline);
+  await expect(panel(page)).toHaveAttribute("data-mount", mount!);
+  await expect(files.getByTestId("attachment-open")).toHaveText(["one.txt", "two.txt"], { timeout: 15000 });
+  await expect(search).toHaveValue("txt");
+  await expect(search).toBeFocused();
+  await search.press("Escape");
+  await expect(folder).toHaveAttribute("aria-expanded", "true");
+});
+
+test("attachment search finds a path on the next page", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "pages");
+  await createTask(state, board, "Read reports");
+  for (const name of ["first.txt", "reports/second.txt"]) {
+    await upload(state, { item: `${board}#1`, name, type: "text/plain" }, Buffer.from(name));
+  }
+  await page.route("**/api/v1/rpc", route => {
+    const request = route.request().postDataJSON();
+    if (request.method !== "list_attachments") return route.fallback();
+    request.params.limit = 1;
+    return route.continue({ postData: JSON.stringify(request) });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  await expect(files.getByTestId("attachments-more")).toBeVisible();
+  await expect(files.getByTestId("attachment-open")).toHaveText("first.txt");
+  await files.getByRole("searchbox").fill("reports/");
+  await expect(files.getByTestId("attachment-open")).toHaveText("second.txt");
+});
+
+test("without attachment.paths a nested file uses only its name", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "flat");
+  await createTask(state, board, "Read reports");
+  await upload(state, { item: `${board}#1`, name: "reports/one.txt", type: "text/plain" }, Buffer.from("one"));
+  await page.route("**/api/v1/hello", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features = json.manifest.features.filter((name: string) => name !== "attachment.paths");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  await expect(files.getByTestId("attachment-open")).toHaveText("one.txt");
+  await expect(files.getByRole("tree")).toHaveCount(0);
+  await expect(files.getByRole("searchbox")).toHaveCount(0);
+  await files.getByTestId("attachment-open").click();
+  await expect(page.getByRole("tab", { selected: true })).toHaveAttribute("title", "one.txt");
 });
 
 test("the preview renders files in tabs, caps large files and reopens from a copied link", async ({ page }) => {

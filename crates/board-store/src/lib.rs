@@ -146,6 +146,25 @@ pub fn attachment_add_fingerprint(
     size: u64,
 ) -> Fingerprint {
     attachment_fingerprint(
+        b"board.attachment.add.v3\0",
+        item,
+        comment,
+        name,
+        declared_type,
+        sha256,
+        size,
+    )
+}
+
+pub fn attachment_add_v2_fingerprint(
+    item: ItemId,
+    comment: Option<CommentId>,
+    name: &AttachmentName,
+    declared_type: Option<&ContentType>,
+    sha256: &Sha256Hex,
+    size: u64,
+) -> Fingerprint {
+    attachment_fingerprint(
         b"board.attachment.add.v2\0",
         item,
         comment,

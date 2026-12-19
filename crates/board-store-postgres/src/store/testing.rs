@@ -938,9 +938,12 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
             );
             assert!(back, "{table} (warm {warm}): the permits did not come back");
         }
+        let reader = agent(&store, "favorites-reader").await?;
         let _held = store.hold_query_permits().await?;
         let busy = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(busy, Err(StoreError::QueryBusy(_)));
+        let favorites = store.list_favorites(&reader.actor, true, None, None).await;
+        expect!(favorites, Err(StoreError::QueryBusy(_)));
         let recipient = board_core::AgentId::new();
         let query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
             waiting_on: Some(recipient),

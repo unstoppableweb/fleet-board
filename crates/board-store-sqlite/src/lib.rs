@@ -674,6 +674,8 @@ pub struct SqliteStore {
     /// failure for the next one (`test_support::move_watch_calls`).
     #[cfg(feature = "test-support")]
     move_watch: MoveWatchProbe,
+    #[cfg(feature = "test-support")]
+    write_watch_calls: AtomicUsize,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
     pub(crate) wal: Arc<WalFile>,
@@ -837,6 +839,8 @@ impl SqliteStore {
             next_delete_blob_erasures_error: AtomicBool::new(false),
             #[cfg(feature = "test-support")]
             move_watch: MoveWatchProbe::default(),
+            #[cfg(feature = "test-support")]
+            write_watch_calls: AtomicUsize::new(0),
             redaction,
             wal,
             read_watches,
@@ -2143,6 +2147,12 @@ pub mod test_support {
         store
             .move_watch
             .calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn write_watch_calls(store: &crate::SqliteStore) -> usize {
+        store
+            .write_watch_calls
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 

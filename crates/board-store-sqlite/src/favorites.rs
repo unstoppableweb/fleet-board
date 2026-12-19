@@ -48,11 +48,12 @@ impl SqliteStore {
         let clock = self.writer_clock.clone();
         let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;
         let scoped = members_only || self.admin_grants_only();
-        self.read(move |conn, store| {
+        self.read_budgeted(move |conn, store, deadline| {
             db::authorize_actor(conn, &actor, clock.now())?;
             let cursor = inbox::head(conn, store, agent)?;
             let predicate = if item.is_some() { "=" } else { ">" };
             let key = item.or(after).map(|id| id.to_string()).unwrap_or_default();
+            deadline.check(crate::budget::Step::Keyed, conn)?;
             let items = db::rows(
                 conn,
                 &format!(

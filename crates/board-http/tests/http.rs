@@ -6937,6 +6937,215 @@ async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorites_follow_the_session_and_private_stream() -> TestResult {
+    let harness = Harness::start().await?;
+    let task = create_item(&harness, "stars").await?;
+    let (reader, token) = harness.fixture_agent("star-reader").await?;
+    let (_, other_token) = harness.fixture_agent("other-reader").await?;
+    let call = |request| harness.fixture_ok(Some(&token), request);
+    let list = json!({"method":"list_favorites","params":{}});
+    let add = json!({"method":"favorite","params":{"item":"stars#1"}});
+    let remove = json!({"method":"unfavorite","params":{"item":task}});
+    let (status, initial) = harness.rpc_as(true, Some(&token), list.clone()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list_favorites requires a registered reader, not membership"
+    );
+    assert_eq!(initial["result"]["items"], json!([]));
+    let before = &initial["result"]["inbox_cursor"];
+    let other = harness.fixture_ok(Some(&other_token), list.clone()).await?;
+    for request in [&add, &remove, &list] {
+        for tcp in [true, false] {
+            let (status, _) = harness.rpc_as(tcp, None, request.clone()).await?;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let mut attributed = request.clone();
+        attributed["meta"] = json!({"on_behalf_of":reader});
+        let (status, _) = harness.rpc_as(false, None, attributed).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let added = call(add.clone()).await?;
+    let cursor = &added["result"]["inbox_cursor"];
+    assert!(cursor.is_string());
+    assert_ne!(cursor, before);
+    assert_eq!(added["result"]["replayed"], false);
+    assert_eq!(
+        harness.fixture_ok(Some(&other_token), list.clone()).await?,
+        other
+    );
+    let noop = call(add).await?;
+    assert!(noop["result"].get("inbox_cursor").is_none());
+    assert_eq!(noop["result"]["cursor"], added["result"]["cursor"]);
+    let exact = call(json!({"method":"list_favorites","params":{"item":task}})).await?;
+    assert_eq!(
+        exact["result"],
+        json!({"items":[task],"inbox_cursor":cursor})
+    );
+    for params in [
+        json!({"item":task,"limit":1}),
+        json!({"item":task,"after":task}),
+        json!({"limit":201}),
+        json!({"limit":0}),
+    ] {
+        let request = json!({"method":"list_favorites","params":params});
+        let (status, _) = harness.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let mut stream = open_inbox_stream(&harness, &token, Some(before)).await?;
+    let mut parser = SseParser::new();
+    let replay = next_message(&mut stream, &mut parser).await?;
+    assert_eq!(replay.id.as_deref(), cursor.as_str());
+    let event: Value = serde_json::from_str(&replay.data)?;
+    assert_eq!(event["kind"], "favorites_changed");
+    assert_eq!(event["data"], json!({}));
+    assert_eq!(&event["cursor"], cursor);
+    let removed = call(remove).await?;
+    assert_eq!(removed["result"]["cursor"], added["result"]["cursor"]);
+    let live = next_message(&mut stream, &mut parser).await?;
+    assert_eq!(
+        live.id.as_deref(),
+        removed["result"]["inbox_cursor"].as_str()
+    );
+    let event: Value = serde_json::from_str(&live.data)?;
+    assert_eq!(event["kind"], "favorites_changed");
+    assert_eq!(event["data"], json!({}));
+    assert_eq!(event["cursor"], removed["result"]["inbox_cursor"]);
+    drop(stream);
+    assert_eq!(call(list.clone()).await?["result"]["items"], json!([]));
+    assert_eq!(harness.fixture_ok(Some(&other_token), list).await?, other);
+    let poll = json!({"method":"inbox_after","params":{"after":other["result"]["inbox_cursor"]}});
+    let batch = harness.fixture_ok(Some(&other_token), poll).await?;
+    assert_eq!(batch["result"]["events"], json!([]));
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorites_recheck_hosted_grants_on_replay() -> TestResult {
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (reader, token) = harness.fixture_agent("project-reader").await?;
+    harness.create_fixture_board("projects").await?;
+    harness
+        .fixture_membership("add_member", "projects", &reader)
+        .await?;
+    let created = harness
+        .fixture_rpc(
+            "create_item",
+            json!({"board":"projects","kind":"project","title":"Release"}),
+        )
+        .await?;
+    let project = &created["result"]["item"]["id"];
+    let add = json!({"method":"favorite","params":{"item":project},"meta":{"idempotency_key":"project-star"}});
+    let call = |request| harness.fixture_ok(Some(&token), request);
+    let page = json!({"method":"list_favorites","params":{"limit":1}});
+    let saved = call(add.clone()).await?;
+    assert_eq!(
+        call(page.clone()).await?["result"]["items"],
+        json!([project])
+    );
+    harness
+        .fixture_membership("remove_member", "projects", &reader)
+        .await?;
+    let (status, _) = harness.rpc_as(true, Some(&token), add.clone()).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let hidden = call(page).await?;
+    assert_eq!(hidden["result"]["items"], json!([]));
+    assert!(hidden["result"].get("next").is_none());
+    let exact = call(json!({"method":"list_favorites","params":{"item":project}})).await?;
+    assert_eq!(exact, hidden);
+    harness
+        .fixture_membership("add_member", "projects", &reader)
+        .await?;
+    let replay = call(add).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    for field in ["cursor", "inbox_cursor"] {
+        assert_eq!(replay["result"][field], saved["result"][field]);
+    }
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorite_filters_use_the_session_on_every_page() -> TestResult {
+    let harness = Harness::start().await?;
+    let first = create_item(&harness, "saved").await?;
+    let (reader, token) = harness.fixture_agent("saved-reader").await?;
+    let call = |request| harness.fixture_ok(Some(&token), request);
+    let create = |title| {
+        harness.fixture_rpc(
+            "create_item",
+            json!({"board":"saved","kind":"task","title":title}),
+        )
+    };
+    let middle = create("Between").await?;
+    let middle_id = middle["result"]["item"]["id"].as_str().ok_or("item")?;
+    harness
+        .fixture_rpc("favorite", json!({"item":middle_id}))
+        .await?;
+    let last = create("Last").await?;
+    let last = last["result"]["item"]["id"].as_str().ok_or("item")?;
+    let add = |item: &str| json!({"method":"favorite","params":{"item":item}});
+    call(add(last)).await?;
+    call(add(&first)).await?;
+    let mut expected = [first.as_str(), last];
+    expected.sort_unstable();
+    let page = call(json!({"method":"list_favorites","params":{"limit":1}})).await?;
+    let head = &page["result"]["inbox_cursor"];
+    assert_eq!(page["result"]["items"], json!([expected[0]]));
+    let next = &page["result"]["next"];
+    assert_eq!(next.as_str(), Some(expected[0]));
+    let end = call(json!({"method":"list_favorites","params":{"after":next}})).await?;
+    assert_eq!(
+        end["result"],
+        json!({"items":[expected[1]],"inbox_cursor":head})
+    );
+
+    let parsed = call(json!({"method":"parse_filter","params":{
+        "all_boards":true,"text":"favorite:me"
+    }}))
+    .await?;
+    assert_eq!(parsed["result"]["classes"], json!(["server"]));
+    assert_eq!(
+        parsed["result"]["resolved"]["all"][0]["values"]["values"],
+        json!([reader])
+    );
+    let structure = &parsed["result"]["filter"];
+    let query = json!({"method":"query_items","params":{
+        "all_boards":true,"kind":"task","filter_expr":structure,
+        "order":"title","group_by":"board","limit":1
+    }});
+    let grouped = call(query.clone()).await?;
+    let group = &grouped["result"]["groups"][0];
+    assert_eq!(group["total"], 2);
+    assert_eq!(group["items"][0]["id"], first);
+    let mut continuation = query.clone();
+    continuation["params"]["group"].clone_from(&group["key"]);
+    continuation["params"]["after"].clone_from(&group["next"]);
+    let end = call(continuation).await?;
+    assert_eq!(end["result"]["items"][0]["id"], last);
+    assert!(end["result"].get("next").is_none());
+    let facet = json!({"method":"facet_counts","params":{
+        "all_boards":true,"kind":"task","property":"board","filter":"favorite:me"
+    }});
+    assert_eq!(call(facet.clone()).await?["result"]["total"], 2);
+    let owner = harness.fixture_ok(Some(&harness.token), facet).await?;
+    assert_eq!(owner["result"]["total"], 1);
+    for name in [reader.as_str(), "@saved-reader", "@me"] {
+        let mut invalid = query.clone();
+        invalid["params"]["filter_expr"]["all"][0]["values"] = json!([name]);
+        let text = json!({"method":"query_items","params":{
+            "all_boards":true,"kind":"task","filter":format!("favorite:{name}")
+        }});
+        for request in [invalid, text] {
+            let (status, _) = harness.rpc_as(true, Some(&token), request).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let (setup_agent, setup_token) = h.fixture_agent("resolve-setup").await?;
@@ -10679,6 +10888,33 @@ async fn hosted_writes_across_item_moves_and_deletes() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorite_replies_across_comment_deletion_follow_board_membership() -> TestResult {
+    let (harness, gate, token) = start_hosted_guard().await?;
+    event_test_write(&harness, "other").await?;
+    let send = |method: &str| {
+        let request = json!({"method":method,"params":{"item":"granted#1"}});
+        harness.rpc_as(true, Some(&token), request)
+    };
+    for method in ["favorite", "unfavorite"] {
+        let comment = add_comment(&harness, "other#1", "Note").await?;
+        let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+        let ((status, reply), changed) = at_guard(&harness, &gate, send(method), delete).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(reply["result"]["replayed"], false);
+        assert!(reply["result"]["cursor"].is_string());
+        assert!(reply["result"]["inbox_cursor"].is_string());
+    }
+    assert_eq!(gate.first_run_withheld_count(), 0);
+    let leave = reader_grant("remove_member");
+    let ((status, reply), changed) = at_guard(&harness, &gate, send("favorite"), leave).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     h.fixture_agent("peer").await?;
@@ -10695,6 +10931,35 @@ async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestRes
             json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}})
         })
     };
+    let task = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?;
+    let params = json!({"kind":"project","board":"granted","title":"Release","key":"release"});
+    let project = h.fixture_rpc("create_item", params).await?;
+    for (reference, target, key) in [
+        ("granted#1", task, "star-task"),
+        ("granted/release", project, "star-project"),
+    ] {
+        let id = &target["result"]["item"]["id"];
+        let add =
+            json!({"method":"favorite","params":{"item":reference},"meta":{"idempotency_key":key}});
+        let remove = json!({"method":"unfavorite","params":{"item":reference}});
+        for (request, delete, replayed, expected) in [
+            (add.clone(), false, false, json!([id])),
+            (add, true, true, json!([id])),
+            (remove, true, false, json!([])),
+        ] {
+            let call = h.rpc_as(true, Some(&token), request);
+            let ((status, reply), changed) =
+                at_guard(&h, &gate, call, unrelated(delete).await?).await?;
+            assert_eq!(changed, StatusCode::OK);
+            assert_eq!(status, StatusCode::OK, "{reference}: {reply}");
+            assert_eq!(reply["result"]["replayed"], replayed);
+            let list = json!({"method":"list_favorites","params":{}});
+            let page = h.fixture_ok(Some(&token), list).await?;
+            assert_eq!(page["result"]["items"], expected);
+        }
+    }
     // A reaction names its item as `board#number`, and a role change names
     // its board by slug: neither reply holds the id.
     let react = |name| json!({"method":"react","params":{"item":"granted#1","name":name}});
@@ -10712,6 +10977,14 @@ async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestRes
         assert_eq!(status, StatusCode::OK, "{}: {reply}", request["method"]);
     }
     assert_eq!(gate.first_run_withheld_count(), 0);
+    let add = json!({"method":"favorite","params":{"item":"granted#1"}});
+    let call = h.rpc_as(true, Some(&token), add);
+    let move_target =
+        json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"other"}});
+    let ((status, reply), changed) = at_guard(&h, &gate, call, move_target).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["details"]["read_first"], true);
     h.finish().await
 }
 
@@ -10817,6 +11090,26 @@ async fn hosted_write_with_a_cross_board_dependency_ends_with_that_grant() -> Te
     assert_eq!(changed, StatusCode::OK);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
     assert_eq!(reply["error"]["details"]["read_first"], true);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_upload_reserves_a_watch_only_for_valid_names() -> TestResult {
+    use board_store_sqlite::test_support::write_watch_calls;
+
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let item = "granted#1";
+    let calls = write_watch_calls(&h.sqlite);
+    let name = format!("docs%2F{}x", guard_token("plain"));
+    let response = h.fixture_upload(&token, item, &name).await?;
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_token_refused(status, &body, "attachment.name", "hosted upload");
+    assert_eq!(write_watch_calls(&h.sqlite), calls);
+    let accepted = h.fixture_upload(&token, item, "note.txt").await?;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let _ = accepted.into_body().collect().await?;
+    assert_eq!(write_watch_calls(&h.sqlite), calls + 1);
     h.finish().await
 }
 

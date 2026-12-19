@@ -73,6 +73,10 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 - `board_admin`: board, member, status and label administration (board admins only).
 - `agents`: the agent directory, presence, your display name and delivery preferences (`board_agent_update` `delivery_prefs`: let routine notices wait for one digest batch), settings, daemon status.
 
+The protocol methods `resolve_items`, `favorite`, `unfavorite` and
+`list_favorites` are not MCP tools. Use `board_item_query` with
+`favorite:me` for favorite filtering.
+
 `--toolsets all` lists everything. The full list, with each tool's method, is in [references/tools.md](references/tools.md).
 
 ## Ground rules
