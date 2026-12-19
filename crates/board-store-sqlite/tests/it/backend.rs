@@ -3933,6 +3933,147 @@ async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
     Ok(())
 }
 
+/// `scope_inbox_items` uses its own 1-permit pool, separate from
+/// `query_items`:
+/// 1. With all query permits held, a scoping read completes under a
+///    bounded watchdog.
+/// 2. With the inbox scope permit held and a positive budget, a competing
+///    scoping read blocks on the dedicated semaphore (observed via
+///    `inbox_scope_permit_users == 2`) and completes after release.
+/// 3. With a positive budget (150 ms) and the inbox scope permit held,
+///    a competing read times out as `QueryBusy`, whereas the same budget
+///    succeeds after the permit is released.
+#[tokio::test]
+async fn scope_inbox_items_has_its_own_permit_pool() -> TestResult {
+    use board_store::{SendMessage, Store};
+    use board_store_sqlite::test_support;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "scope-pool-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "scope-pool-board").await?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Pool test task")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store
+        .send_message(
+            &admin,
+            SendMessage {
+                recipients: vec![reader],
+                subject: Some(board_core::MessageSubject::parse("pool test")?),
+                body: board_core::MessageBody::parse("body")?,
+                reference: Some(board_core::MessageRef {
+                    board: Some(board),
+                    item: Some(item),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let page = store
+        .list_inbox(
+            reader,
+            board_store::InboxFilter::default(),
+            board_core::PageRequest::first(),
+        )
+        .await?;
+    let row: board_core::MessageSummary = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .find(|r| r.kind == board_core::MessageKind::Direct)
+        .ok_or("missing direct message")?;
+
+    // 1. Holding all query permits does not block scope_inbox_items.
+    let held_query = test_support::hold_query_permits(&store).await?;
+    let scoped = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "scope_inbox_items timed out with query permits held")??;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scope_inbox_items completes with all query permits held"
+    );
+    drop(held_query);
+
+    // 2. Two-sync-point handshake on the dedicated semaphore with a
+    //    positive budget: observe the waiter, verify it stays blocked,
+    //    then release and observe completion.
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 1);
+    let store_task = Arc::clone(&store);
+    let row_task = row.clone();
+    let waiter =
+        tokio::spawn(async move { store_task.scope_inbox_items(reader, vec![row_task]).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while test_support::inbox_scope_permit_users(&store) < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .map_err(|_| "scoping read never reached inbox_scope_permits wait")?;
+    assert!(
+        !waiter.is_finished(),
+        "scoping read must wait while inbox_scope_permits is saturated"
+    );
+    drop(held_inbox);
+    let scoped = tokio::time::timeout(Duration::from_secs(5), waiter)
+        .await
+        .map_err(|_| "scoping read timed out after permit release")???;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "scoping read succeeds after dedicated permit release"
+    );
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 0);
+
+    // 3. Positive-budget saturation returns QueryBusy; releasing the
+    //    permit lets the same positive budget succeed.
+    test_support::set_scope_budget(&store, Duration::from_millis(150));
+    let held_inbox = test_support::hold_inbox_scope_permits(&store).await?;
+    let busy = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "saturated scope_inbox_items hung past watchdog")?;
+    assert!(
+        matches!(busy, Err(StoreError::QueryBusy(_))),
+        "positive-budget saturation: {busy:?}"
+    );
+    drop(held_inbox);
+    let scoped = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.scope_inbox_items(reader, vec![row.clone()]),
+    )
+    .await
+    .map_err(|_| "scope_inbox_items hung after permit release")??;
+    assert_eq!(
+        scoped,
+        std::slice::from_ref(&row),
+        "same positive budget succeeds after permit release"
+    );
+    assert_eq!(test_support::inbox_scope_permit_users(&store), 0);
+    Ok(())
+}
+
 #[tokio::test]
 async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
     let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
