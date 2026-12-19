@@ -74,7 +74,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
           number: item.number,
           title: redactText(item.title),
           status: redactText(status?.name ?? "…"),
-          category: status?.role === "duplicate" ? "duplicate" : status?.category ?? item.status_category ?? "unknown",
+          category: status?.role === "duplicate" ? "duplicate" : item.status_category ?? status?.category ?? "unknown",
           color: status?.color,
         };
       }),
@@ -159,13 +159,14 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
               <For each={result().rows}>
                 {({ slug, number, title, status, category, color }) => {
                   const href = itemHash(slug, "task", number);
-                  const ref = `${slug}#${number}`;
+                  const suffix = `#${number}`;
+                  const ref = slug + suffix;
                   return (
                     <li>
                       <a href={href} data-testid="find-pr-result" data-ref={ref} onClick={props.close}>
                         <StatusGlyph category={category} color={color} />
                         <span class="find-status" title={status}>{status}</span>{" "}
-                        <span class="find-ref">{ref}</span>{" "}
+                        <span class="find-ref" title={ref}><span>{slug}</span><span>{suffix}</span></span>{" "}
                         <span class="find-title" title={title}>{title}</span>
                       </a>
                     </li>

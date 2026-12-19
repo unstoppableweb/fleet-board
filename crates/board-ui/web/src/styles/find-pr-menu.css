@@ -45,9 +45,27 @@
   white-space: nowrap;
 }
 
-.find-pr-results a > span {
+.find-status,
+.find-title,
+.find-pr-results .find-ref > :first-child {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.find-pr-results .find-ref {
+  display: flex;
+  flex: none;
+  /* Leave room for the status and title on narrow screens. */
+  max-width: 50%;
+  white-space: nowrap;
+}
+
+.find-pr-results .find-ref > :first-child {
+  min-width: 0;
+}
+
+.find-pr-results .find-ref > :last-child {
+  flex: none;
 }
 
 .find-title {
@@ -56,12 +74,12 @@
 
 .find-pr-results a:hover,
 .find-pr-results a:focus-visible {
-  background: var(--chip-bg);
+  background: var(--bg-primary);
   outline: none;
 }
 
 .find-status {
-  color: var(--fg-secondary);
+  color: var(--fg-tertiary);
 }
 
 .find-pr-form input:focus-visible {
