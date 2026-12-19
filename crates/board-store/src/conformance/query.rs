@@ -153,7 +153,10 @@ fn fields(pairs: &[(&str, &str)]) -> CaseResult<ItemFields> {
 
 /// Three boards (`qf-web`, `qf-api`, `zz-ops`), three people, labels with a
 /// group, and tasks that between them set every filtered property.
-async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
+async fn filter_fixture(
+    store: Arc<dyn Store>,
+    comment_mention_fallback: bool,
+) -> CaseResult<FilterFixture> {
     let me_ctx = context(store.as_ref(), MINUTE).await?;
     let me = me_ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let statuses = || -> CaseResult<_> {
@@ -268,7 +271,26 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
     w1.pull_requests = vec![PullRequestRef::parse("acme/web#1")?];
     w1.fields = fields(&[("env", "prod")])?;
     w1.description = Description::parse("ping @qf-bob")?;
-    let w1 = create(&store, &context(store.as_ref(), tick()).await?, w1).await?;
+    let w1_ctx = context(store.as_ref(), tick()).await?;
+    let w1 = match store.create_item(&w1_ctx, w1.clone(), None).await {
+        Ok(written) => written.value.item,
+        Err(StoreError::Unsupported(_)) if comment_mention_fallback => {
+            w1.description = Description::default();
+            let item = create(&store, &w1_ctx, w1).await?;
+            store
+                .add_comment(
+                    &w1_ctx,
+                    item.id,
+                    board_core::CommentBody::parse("ping @qf-bob")?,
+                    board_core::CommentKind::Comment,
+                    None,
+                    board_core::Precondition::default(),
+                )
+                .await?;
+            store.get_item(item.id).await?.value.card
+        }
+        Err(error) => return Err(error),
+    };
 
     let mut w2 = task(web, 1, "Signup flow", Priority::Urgent)?;
     w2.owner = Some(alice);
@@ -506,7 +528,18 @@ const OPS: [FilterOp; 18] = [
 ///   owner state) selects the expected tasks.
 /// - Together the cases use every field and every operator.
 pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
-    let fx = Box::pin(filter_fixture(store)).await?;
+    filter_cases(store, true).await
+}
+
+/// The filter cases without the `query_groups` and `facet_counts`
+/// assertions, for a store that serves `query_items` before them.
+#[doc(hidden)]
+pub async fn query_items_filter_without_groups_contract(store: Arc<dyn Store>) -> CaseResult {
+    filter_cases(store, false).await
+}
+
+async fn filter_cases(store: Arc<dyn Store>, include_groups: bool) -> CaseResult {
+    let fx = Box::pin(filter_fixture(store, !include_groups)).await?;
     let task_ref = |title: &str| -> CaseResult<String> {
         fx.tasks
             .get(title)
@@ -880,11 +913,11 @@ pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
         titles(&read_all(&fx.store, &projects, 50).await?),
         vec!["Project one".to_owned()]
     );
-    Box::pin(favorite_queries(&fx)).await?;
+    Box::pin(favorite_queries(&fx, include_groups)).await?;
     Ok(())
 }
 
-async fn favorite_queries(fixture: &FilterFixture) -> CaseResult {
+async fn favorite_queries(fixture: &FilterFixture, include_groups: bool) -> CaseResult {
     use board_core::filter::Grouping;
     let store = &fixture.store;
     let filter = resolve(&fixture.catalog, "favorite:me")?;
@@ -948,6 +981,9 @@ async fn favorite_queries(fixture: &FilterFixture) -> CaseResult {
         assert_eq!(pages, pages_of(store, &[&walk], 1).await?);
         assert_eq!(pages, pages_of(store, &[&page, &walk], 1).await?);
         assert_eq!(pages, pages_of(store, &[&walk, &page], 1).await?);
+    }
+    if !include_groups {
+        return Ok(());
     }
 
     let groups = store
