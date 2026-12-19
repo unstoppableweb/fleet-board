@@ -336,7 +336,10 @@ export function BoardView(props: {
             try { tap(envelope); } catch { /* A panel cannot interrupt the board's stream. */ }
           }
         },
-        reset: () => void controller.reset().catch(fail),
+        reset: () => {
+          props.client.onBoardsChanged?.();
+          void controller.reset().catch(fail);
+        },
         state: setConn,
         unauthorized: props.onUnauthorized,
       },

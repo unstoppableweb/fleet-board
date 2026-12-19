@@ -251,6 +251,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.stream = null;
           this.position = null;
           this.fresh.clear();
+          this.opts.client.onBoardsChanged?.();
           for (const entry of this.opts.entries.values()) {
             if (!entry.controller.store.boardUnavailable || this.awaiting.has(entry)) this.refresh(entry, true);
           }

@@ -58,6 +58,7 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(current).toHaveAttribute("href", `#/b/${alias}`);
   await current.click();
   await expect(page.getByTestId("nav-open")).toBeFocused();
+  const gap = await holdBoardStream(page);
   await page.getByTestId("nav-open").click();
   await drawer.getByRole("link", { name: "All tasks" }).click();
   await expect(page).toHaveURL(/#\/unified$/);
@@ -67,6 +68,11 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(nav).toBeVisible();
   await expect(page.getByTestId("unified")).toBeVisible();
   await expect(page.getByTestId("unified-loading")).toHaveCount(0, { timeout: 15_000 });
+  const missed = uniqueSlug("nav-reset");
+  await expect(nav.locator(`[data-slug="${first}"]`)).toHaveCount(1);
+  await rpc(state, "update_board", { board: first, slug: missed });
+  gap.end();
+  await expect(nav.locator(`[data-slug="${missed}"]`)).toHaveCount(1, { timeout: 15_000 });
   await expect(nav.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 15_000 });
   const renamed = uniqueSlug("nav-renamed");
   await rpc(state, "update_board", { board: alias, slug: renamed, name: "New board name" });
