@@ -74,9 +74,9 @@ pub use attachments::{
 mod comment_edits;
 pub use comment_edits::{
     comment_delete_contract, comment_edit_contract, comment_edit_participants_contract,
-    comment_edit_without_inbox_contract, comment_reactions_contract,
-    comment_reactions_without_inbox_contract, comment_threads_without_inbox_contract,
-    commit_generation_contract,
+    comment_edit_without_delete_contract, comment_edit_without_inbox_contract,
+    comment_reactions_contract, comment_reactions_without_inbox_contract,
+    comment_threads_without_inbox_contract, commit_generation_contract,
 };
 mod item_redaction;
 pub use item_redaction::{

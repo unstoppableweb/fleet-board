@@ -354,7 +354,7 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
         recipients: mut mention_recipients,
     } = mention_context(&mut m.c, &event.body)?;
     let thread_participants = thread_participants(&mut m.c, &event.body)?;
-    let reaction_recipient = super::ops::items::comment_edits::reaction_recipient(m, &event.body)?;
+    let reaction_recipient = super::ops::items::reaction_recipient(m, &event.body)?;
     if let Some(actor) = event.actor {
         mention_recipients.remove(&actor);
     }
