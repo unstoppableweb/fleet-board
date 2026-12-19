@@ -1129,7 +1129,7 @@ describe("ItemController: replies and resolutions", () => {
     const noop = () => undefined;
     const env: ThreadEnv = {
       controller, frozen: () => frozen, track: noop, now: () => 9,
-      attach: { controller, track: noop, now: () => 9, self: human.id, admin: () => false, setNotice: noop, handled: () => false, preview: noop },
+      attach: { controller, track: noop, now: () => 9, self: human.id, admin: () => false, setNotice: noop, handled: () => false, preview: noop, dismissPreview: () => false },
       write: async () => false, mayResolve: () => false, presence: null, directory: undefined,
       waitingOn: noop, self: () => human, ui: () => ui, body: (entry) => entry.body, namer: (agent) => agent.name, agent: noop,
     };
