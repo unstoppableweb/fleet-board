@@ -1338,10 +1338,13 @@ async fn attachment_authentication_and_size_limits_cover_both_transports() -> Te
 async fn fixed_report_shell() -> TestResult {
     const PATH: &str = "/attachment-viewer/v1";
     const SHELL: &[u8] = include_bytes!("../src/attachment-viewer.html");
+    const POLICY: &str = "connection-allowlist";
     let harness = Harness::start().await?;
     let direct = harness.tcp(PATH, &[]).await?;
     assert_eq!(direct.status(), StatusCode::OK);
     let headers = direct.headers();
+    assert_eq!(headers["content-length"], SHELL.len().to_string());
+    assert!(!headers.contains_key(POLICY));
     assert_eq!(headers["x-frame-options"], "SAMEORIGIN");
     assert_eq!(headers["content-type"], "text/html; charset=utf-8");
     assert_eq!(headers["cache-control"], "no-store");
@@ -1377,6 +1380,7 @@ async fn fixed_report_shell() -> TestResult {
             .header("If-None-Match", "*")
             .body(Full::new(Bytes::new()))?;
         let reply = send(TcpStream::connect(harness.address).await?, request).await?;
+        assert!(!reply.headers().contains_key(POLICY));
         for (name, value) in headers {
             if name != "date" && name != "content-length" {
                 assert_eq!(&reply.headers()[name], value);
@@ -1406,10 +1410,12 @@ async fn fixed_report_shell() -> TestResult {
     let refused = send(TcpStream::connect(harness.address).await?, bad).await?;
     assert_eq!(refused.status(), StatusCode::MISDIRECTED_REQUEST);
     let near = harness.tcp("/attachment-viewer/v1/extra", &[]).await?;
+    assert!(!near.headers().contains_key(POLICY));
     assert_eq!(near.headers()["x-frame-options"], "DENY");
     let body = direct.into_body().collect().await?.to_bytes();
     assert_eq!(body.as_ref(), SHELL);
     let shell = std::str::from_utf8(&body)?;
+    assert!(shell.contains(r#"guest.setAttribute("sandbox", "");"#));
     assert!(shell.contains("\"complex\""));
     assert!(shell.contains("\"limit\""));
     harness.finish().await

@@ -11,7 +11,7 @@ import { createMemo, createResource, createSignal, For, Match, onCleanup, Show, 
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
+import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
 import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member } from "../api/types";
 import { scaleOf } from "../estimate";
 import { countEdits, navigateAnyway, registerDraft } from "../navGuard";
@@ -1040,7 +1040,9 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
                   <Show when={formerSlugs}>
                     {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
                   </Show>
-                  <Danger ctx={ctx} board={b} />
+                  <Show when={hasDeleteBoard(props.client.manifest)}>
+                    <Danger ctx={ctx} board={b} />
+                  </Show>
                 </Match>
                 <Match when={section() === "instructions"}>
                   <Instructions ctx={ctx} board={b} controller={controller} guarded={features.includes("board.instructions_edit")} onUnauthorized={props.onUnauthorized} refs={props.refs} />

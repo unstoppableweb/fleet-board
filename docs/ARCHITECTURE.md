@@ -316,8 +316,10 @@ messages and enforces ownership.
   a page keeps every row it matched. On SQLite, the scoping read has its
   own 5 s time budget, not the `query_items` page budget, and an exhausted
   budget is the retryable `unavailable` (`details.reason` `query_budget`);
-  it takes a `query_items` permit, so behind slow pages it can wait and
-  then fail with `details.reason` `query_busy`. On PostgreSQL,
+  it takes its own 1-permit admission pool, separate from `query_items`,
+  so query permits do not block it (it shares the 5 read connections);
+  when full, a call waits up to its budget and returns `query_busy`. On
+  PostgreSQL,
   `scope_inbox_items` and `list_inbox_for_member` run as read-only
   transactions bounded by PostgreSQL statement and lock timeouts, with no
   separate query-permit pool. A matched
@@ -2452,7 +2454,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
     - `query_busy`: the page waited for a query permit or a read connection until its deadline, and never ran. Other pages held the connections. A client sends the same request again, as it is, after a short wait (for example 250 ms, then 1 s, with jitter).
   - **The stop log**: the daemon logs each `query_budget` and `query_busy` stop of `query_items`, `facet_counts` and `get_unified_column` as a `query.stopped` warning. The fields are the method, the reason, the order, `group_by`, `sub_group_by`, whether it is a later page of one group, the board count, `all_boards` and the filter's shape. The shape lists the fields and operators only (for example `owner:is,priority:at_least`). The log never holds a filter value, a label group's name or a free-form field's key, because these are untrusted text from the caller. The daemon writes at most one such warning in each 10 seconds, so a burst of stops cannot fill the disk through a log that has no size limit. The next warning has a `skipped` field: the count of the stops since the last warning that wrote no line.
   - The member list (`list_members`) and the board-sharing check of `get_agent` and `list_agents` run under the same budget. The Rust client (`board-client`, so the CLI and the stdio MCP adapter `board mcp`) and the web client send these three reads again by themselves after a `query_busy` (up to 3 times, about 250 ms, 1 s and 2.5 s) or a `query_budget` (1 time, about 1 s), with 50 % to 150 % jitter. The caller sees the error only after the last retry. The HTTP MCP backend (`crates/board-http/src/mcp.rs`) does not retry: an HTTP MCP client handles these reasons itself, as the board-mcp skill says.
-  - Budgeted pages can hold at most 2 of the store's 5 read connections, and a `stats` read 1 more. So the other reads (the board view, `get_item`, the inbox) always get a connection.
+  - Budgeted pages can use at most 2 of the store's 5 read connections, a `stats` read 1 more, and an inbox scoping read 1 more (4 of 5 total). At least 1 read connection stays free for other reads (the board view, `get_item`, the inbox).
   - The budget also applies to `get_unified_column`, which runs on the same engine. At 10,000 tasks × 10 boards, the expected p95 is less than 50 milliseconds. Only an expensive filter reaches the budget, for example a very selective filter on a large scope that no small set serves (see "The small set" below). The web UI's unified view keeps at most 2 of its column pages in flight, and it retries a retryable `unavailable` by itself (`docs/agents/web.md`, "Unified view").
 - **Catalog:** the daemon makes one store call for a page, `Store::query_items_in_scope`. The store reads the scope's catalog: the boards, and their statuses and labels only when the filter names some. Then it calls the daemon's resolver with that catalog, then it runs the page. All three steps use one read transaction and one budget. The catalog read reads only the ids, slugs, names and groups, and decodes no board, status or label record. The daemon looks up only the agents and items that the filter names, before the store call. `parse_filter` reads the same catalog with `Store::filter_catalog`.
 - **Store:** `Store::query_items(FilterQuery {boards, kind, filter: ResolvedFilter, order, now}, page)` runs a page. `Store::query_items_in_scope(CatalogQuery, resolver, page)` runs the catalog read, the resolver and `query_items` in one snapshot. Names are already ids and relative times are already absolute. `now` is the time `stale` counts back from, because a backend never reads the clock. A page that uses all of its budget during its work is `StoreError::QueryBudget`. A page that waits for the backend's capacity until its deadline, and does not start, is `StoreError::QueryBusy`. The conformance suite covers every field and operator, OR groups, `@me`, slug prefixes and priority ranges. It also covers every order in both directions across boards and paging under concurrent writes. It covers the bulk catalog read (also by a former slug) and one snapshot for the catalog and the page. It also covers selective filters (`query_items_small_set_contract`): in each order, each page and each token must be the same as for the same filter in an OR group. **An agreed exception to the conformance rule:** the time budget (`QueryBudget`) and the capacity wait (`QueryBusy`) depend on a backend's clock, pool and lock behavior, and no backend-neutral case can force them. Each backend tests them with its own test hooks (the SQLite budget, permit and lock-wait tests in `crates/board-store-sqlite/tests/it/backend.rs`), and the daemon test checks their `details.reason`. A new backend adds the same backend tests.
@@ -6475,8 +6477,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     it displays report bytes only as text nodes.
     The network test counts browser requests and arrivals at the local
     listeners, but an IP literal cannot show a DNS lookup.
-    Reports are static. Guest scripts do not run. Chromium sent UDP from
-    the interactive test guest. Script support requires stronger isolation.
+    Both debug and release daemons serve only the static guest. Only the
+    Playwright harness reads `BOARD_REPORT_PROBE=1` for the opt-in test (§9).
     Source, tab changes and close destroy the current
     guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
@@ -6497,7 +6499,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 344,782 B (about 336.7 KB)
+  and the total JS and CSS stays at or below 343,785 B (about 335.7 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -6831,7 +6833,9 @@ mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch. Comment notices and mentions in
 comments use the author's `@name` in the Fleet text and in `sender_name`
-for exec and webhook payloads.
+for exec and webhook payloads. The Fleet text for an active wait names its
+answerer. The answerer's inbox subject names the answerer after "Waiting on
+you". Hooks and push summaries use that subject.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
@@ -7663,8 +7667,23 @@ default is a later step.
     window. Send only attachment text and approval to the shell on that
     channel. The guest gets the document alone. Ignore guest messages.
   - Require zero guest traffic, including API requests and remote HTTP.
-    Do not enable interactive mode until stronger
-    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    The loopback test proxy grants guest `allow-scripts` only for the test
+    page's shell request. Without `Connection-Allowlist: ()`, the control
+    must send a STUN binding request and gather a host candidate. Completed
+    ICE gathering and the final candidate event prove the observer works.
+    With the header, Chromium 158 accepted a local offer, filtered out the
+    ICE server and stayed in `gathering` with zero candidate events for at
+    least 50 seconds. Require gathering to start. Allow only host candidates
+    because the probe sets no remote description, so ICE runs no connectivity
+    checks. Loopback listeners cannot detect local network mDNS traffic.
+    After five seconds, record `gathering` without a final event or
+    `complete` with a final event. Require zero UDP datagrams, TCP connections,
+    remote HTTP requests and guest API calls at the loopback listeners. Require zero
+    other guest traffic, navigation escapes, popups, dialogs and downloads
+    in the browser. Measure through preview close and frame detachment.
+    Before interactive reports ship, the daemon itself must send
+    `Connection-Allowlist: ()`. Production scripts also require separate
+    owner review and reliable refusal on unsupported browsers.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
