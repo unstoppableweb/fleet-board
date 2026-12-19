@@ -38,6 +38,18 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await page.keyboard.press("[");
   const drawer = page.getByRole("dialog", { name: "Navigation" });
   await expect(current).toBeFocused();
+  await drawer.getByTestId("inbox-toggle").click();
+  await expect(page.getByTestId("inbox-panel")).toBeVisible();
+  await page.keyboard.press("[");
+  await expect(page.getByTestId("inbox-panel")).toHaveCount(0);
+  await drawer.getByRole("button", { name: "Close navigation" }).focus();
+  await page.setViewportSize({ width: 900, height: 844 });
+  await expect(current).toBeFocused();
+  await expect(page.locator(".nav-content[inert]")).toHaveCount(0);
+  await page.setViewportSize({ width: 899, height: 844 });
+  await expect(page.getByTestId("nav-open")).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.keyboard.press("[");
   await drawer.getByTestId("settings-toggle").click();
   await page.keyboard.press("Escape");
   await expect(drawer.getByTestId("settings-toggle")).toBeFocused();

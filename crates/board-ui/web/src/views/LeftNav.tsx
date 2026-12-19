@@ -41,7 +41,7 @@ export default function LeftNav(props: {
     return board ? boardHash(board.slug, "task") : props.view;
   });
   const enabled = createMemo(() => destination() !== undefined && (hosted || open()));
-  const { boards, reload, searchScope, resetSearch } = boardResource(props, enabled);
+  const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
   const list = () => boards.error ? undefined : boards();
   const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
   const ids = createMemo(() => [...byId().keys()]);
@@ -51,6 +51,10 @@ export default function LeftNav(props: {
   const current = createMemo(() => list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
   let refresh: ReturnType<typeof setTimeout>;
+  const reload = (): void => {
+    clearTimeout(refresh);
+    read();
+  };
   client.onBoardsChanged = (event) => {
     const kind = event?.kind;
     if (kind && kind !== "board_updated" && kind !== "board_deleted" && !kind.startsWith("member_")) return;
@@ -71,7 +75,7 @@ export default function LeftNav(props: {
   window.addEventListener("focus", reload);
   onCleanup(() => window.removeEventListener("focus", reload));
   createEffect(on(destination, (next, previous) => {
-    if (previous !== undefined && next && (hosted || (route() && !current()))) reload();
+    if (previous !== undefined && next && next !== "unified" && (hosted || (route() && !current()))) reload();
   }));
   const store = (): void => {
     const selected = expanded();

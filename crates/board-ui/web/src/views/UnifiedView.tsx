@@ -45,7 +45,7 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
-import { allBoards } from "./BoardPicker";
+import { boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { DropMessage, type PendingDrop } from "./BoardView";
@@ -166,22 +166,16 @@ export interface UnifiedViewProps {
 
 /** Loads the board list, then shows the view over it. */
 export function UnifiedView(props: UnifiedViewProps): JSX.Element {
-  const [boards] = createResource(async () => {
-    try {
-      return await allBoards(props.client);
-    } catch (e) {
-      if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-      throw e;
-    }
-  });
+  const { boards } = boardResource(props);
+  const initial = createMemo((list: BoardSummary[] | undefined) => list ?? (boards.error ? undefined : boards()));
   return (
-    <Show when={!boards.error} fallback={
+    <Show when={initial() || !boards.error} fallback={
       <div class="app">
         <Topbar client={props.client} identity={props.identity} title="Unified" inbox={props.inbox} />
         <p class="notice error">Could not load boards.</p>
       </div>
     }>
-      <Show when={boards()} keyed fallback={<p class="muted unified-loading">Loading…</p>}>
+      <Show when={initial()} keyed fallback={<p class="muted unified-loading">Loading…</p>}>
         {/* Props passed one by one: a spread would pull Solid's mergeProps into the entry. */}
         {(list) => (
           <Unified

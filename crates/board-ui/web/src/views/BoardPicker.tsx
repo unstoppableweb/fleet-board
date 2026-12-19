@@ -64,13 +64,29 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     const topic = (event.data as { message?: MessageSummary } | null)?.message?.topic;
     if (topic === "member_removed" || topic === "overflow") invalidate();
   });
-  const offReset = hostedInbox?.onReset(invalidate);
+  const offReset = hostedInbox?.onReset(resetSearch);
+  let hasCursor = !!hostedInbox?.controller.store.cursor;
+  let interrupted = false;
+  const offReload = hostedInbox?.controller.onReloaded(() => {
+    if (hasCursor) invalidate();
+    hasCursor = true;
+    interrupted = false;
+  });
   const subscribe = (): void => {
     readers++;
+    if (hostedInbox) createComputed(() => {
+      const state = hostedInbox.stream();
+      if (state === "offline" || state === "reconnecting") interrupted = true;
+      if (state === "live" && interrupted) {
+        interrupted = false;
+        invalidate();
+      }
+    });
     onCleanup(() => {
       if (--readers) return;
       offEvent?.();
       offReset?.();
+      offReload?.();
       active?.abort();
       inventories.delete(client);
     });

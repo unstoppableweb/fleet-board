@@ -63,7 +63,11 @@ export function Shell(props: {
     queueMicrotask(() => opener?.focus());
   };
   const enter = (): void => {
-    if (!wide()) setDrawer(true);
+    if (!wide()) {
+      props.inbox?.setOpen(false);
+      if (account()?.activity) account()?.toggle();
+      setDrawer(true);
+    }
     queueMicrotask(() => {
       if (!wide() && !drawer()) return;
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current]');
@@ -71,10 +75,15 @@ export function Shell(props: {
     });
   };
   const resize = (): void => {
-    const inside = nav.contains(document.activeElement);
+    const active = document.activeElement;
+    const inside = nav.contains(active);
     setWide(desktop.matches);
     setDrawer(false);
-    if (inside && !desktop.matches) queueMicrotask(() => opener?.focus());
+    if (!wide() && inside) close();
+    if (wide() && (active === opener || (inside && !active?.isConnected))) {
+      if (loaded()) enter();
+      else skip();
+    }
   };
   desktop.addEventListener("change", resize);
   onCleanup(() => desktop.removeEventListener("change", resize));
