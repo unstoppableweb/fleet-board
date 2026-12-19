@@ -66,7 +66,7 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                   </p>
                 }
               >
-                <ul class="board-list">
+                <ul class="picker-list">
                   <li>
                     <a class="board-item unified-item" href="#/unified" data-testid="unified-entry">
                       <span class="board-item-name">Unified</span>
