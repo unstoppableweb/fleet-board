@@ -1604,14 +1604,24 @@ impl RacePages {
 ///   touched, so a client reconciles them in one stream catch-up.
 pub async fn query_items_paging_race_contract(store: Arc<dyn Store>) -> Result {
     for mode in RacePages::ALL {
-        Box::pin(paging_race_walks(&store, mode)).await?;
+        Box::pin(paging_race_walks(&store, mode, true)).await?;
+    }
+    Ok(())
+}
+
+/// [`query_items_paging_race_contract`] with no deletion in its
+/// batches, for a store that serves `query_items` before `delete_item`.
+#[doc(hidden)]
+pub async fn query_items_paging_race_without_delete_contract(store: Arc<dyn Store>) -> Result {
+    for mode in RacePages::ALL {
+        Box::pin(paging_race_walks(&store, mode, false)).await?;
     }
     Ok(())
 }
 
 /// The walks of [`query_items_paging_race_contract`] in one mode, on two new
-/// boards.
-async fn paging_race_walks(store: &Arc<dyn Store>, mode: RacePages) -> Result {
+/// boards. With `deletes` false, no batch deletes a card.
+async fn paging_race_walks(store: &Arc<dyn Store>, mode: RacePages, deletes: bool) -> Result {
     use board_core::filter::{Direction, QueryOrder};
     use board_core::{BoardId, ItemId};
     use std::collections::HashMap;
@@ -1793,7 +1803,7 @@ async fn paging_race_walks(store: &Arc<dyn Store>, mode: RacePages) -> Result {
             } else {
                 ahead.get(3).copied()
             };
-            if let Some(item) = doomed {
+            if let Some(item) = doomed.filter(|_| deletes) {
                 batch.push(RaceWrite::Delete(item));
             }
             let target = home.unwrap_or(boards[boundary % 2].board.id);
@@ -1846,7 +1856,7 @@ async fn paging_race_walks(store: &Arc<dyn Store>, mode: RacePages) -> Result {
             .zip(kinds)
         {
             assert!(
-                count >= 2,
+                count >= 2 || (!deletes && *kind == "delete"),
                 "{mode:?} {order}: the batches hold {kind} writes"
             );
         }
