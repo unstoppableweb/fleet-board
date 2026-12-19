@@ -2,7 +2,6 @@ import { createContext, createEffect, createMemo, createSignal, on, onCleanup, S
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
-import { readPreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -11,7 +10,6 @@ import { InboxButton, type InboxUi } from "./Inbox";
 import { SignedIn } from "./SignedIn";
 import { WaitingEntry, type WaitingUi } from "./Waiting";
 import { lazyPanel } from "./lazy";
-import { navWidth, WIDTH_KEY } from "./navWidth";
 
 const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation");
 
@@ -51,7 +49,6 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const pageOpen = () => account()?.pageOpen?.();
-  const width = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (props.route.item === null || !!account()?.unavailable)), false);
   const view = () => props.route.view;
   let nav!: HTMLElement;
@@ -126,7 +123,7 @@ export function Shell(props: {
       opener: () => <Show when={!wide() && !pageOpen()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
     }}>
-      <div class="shell" style={{ "--nav-width": `${width[0]()}px` }}>
+      <div class="shell">
         <div class="nav-slot" hidden={pageOpen() || (!drawer() && (!wide() || !loaded()))} role={drawer() ? "dialog" : undefined}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={(event) => {
@@ -148,7 +145,7 @@ export function Shell(props: {
             <Show when={loaded()}>
               <LeftNav client={props.client} view={props.alias ?? view()} route={props.route} wide={wide()}
                 connection={account()?.connection} reconnecting={props.identity === "reconnecting"}
-                width={width} onUnauthorized={props.onUnauthorized} />
+                onUnauthorized={props.onUnauthorized} />
             </Show>
             <Show when={props.client.agent}>
               {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}

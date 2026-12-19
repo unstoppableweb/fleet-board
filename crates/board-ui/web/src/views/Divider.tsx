@@ -1,11 +1,11 @@
-import { createSignal, onCleanup, onMount, type JSX, type Signal } from "solid-js";
+import { createSignal, onCleanup, onMount, type JSX } from "solid-js";
 import { readPreference, writePreference } from "../settings";
 import { navWidth, WIDTH_KEY } from "./navWidth";
 
-export function Divider(props: { controls: string; rail?: Signal<number> }): JSX.Element {
+export function Divider(props: { controls: string; rail?: boolean }): JSX.Element {
   const rail = props.rail;
   const key = rail ? WIDTH_KEY : "fleet-board.attachment-preview-width";
-  const saved = rail ? rail[0]() : readPreference(key).width;
+  const saved = rail ? navWidth(readPreference(key).widthPx, Infinity) : readPreference(key).width;
   let width = typeof saved === "number" && Number.isFinite(saved) && saved > 0 ? saved : undefined;
   let height: number | undefined;
   const [vertical, setVertical] = createSignal(true);
@@ -33,7 +33,7 @@ export function Divider(props: { controls: string; rail?: Signal<number> }): JSX
     if (rail) {
       const next = navWidth(value, window.innerWidth);
       setSize(next);
-      rail[1](next);
+      host.style.setProperty("--nav-width", `${next}px`);
     } else {
       const span = vertical() ? host.clientWidth : host.clientHeight;
       const initial = span - 12 - Math.round(span * (vertical() ? 0.48 : 0.56));
@@ -51,7 +51,7 @@ export function Divider(props: { controls: string; rail?: Signal<number> }): JSX
     } else height = next;
   }
   onMount(() => {
-    host = handle.parentElement!;
+    host = rail ? handle.closest<HTMLElement>(".nav-slot")! : handle.parentElement!;
     const measure = (): void => {
       release();
       if (rail) {
@@ -72,7 +72,7 @@ export function Divider(props: { controls: string; rail?: Signal<number> }): JSX
     onCleanup(() => {
       release();
       observer.disconnect();
-      if (rail) rail[1](width ?? 240);
+      if (rail) host.style.removeProperty("--nav-width");
       else {
         delete host.dataset.split;
         host.style.removeProperty("--preview-size");

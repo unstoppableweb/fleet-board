@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX, type Signal } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash, parseRouteKey, settingsHash } from "../route";
@@ -17,7 +17,6 @@ const destinations = ["task", "project", "settings"] as const;
 const SECTIONS = "board.nav.sections.v1";
 
 export default function LeftNav(props: {
-  width: Signal<number>;
   client: ApiClient;
   view: string | null;
   route: { settings: string | null };
@@ -123,7 +122,7 @@ export default function LeftNav(props: {
       </div>
       <SettingsMenu />
       <Show when={!client.agent}><SignedOut reconnecting={props.reconnecting} /></Show>
-      <Show when={props.wide}><Divider controls="left-nav" rail={props.width} /></Show>
+      <Show when={props.wide}><Divider controls="left-nav" rail /></Show>
     </>
   );
 }
