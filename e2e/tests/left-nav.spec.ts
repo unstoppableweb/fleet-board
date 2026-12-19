@@ -271,3 +271,35 @@ test("losing access to an open task restores navigation without old Find PR resu
   await page.keyboard.press("[");
   await expect(nav).toBeVisible();
 });
+
+test("My tasks opens an owned task on another board and returns to the same scope", async ({ page }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const state = readState();
+  const first = await createBoard(state, "nav-start");
+  const second = await createBoard(state, "nav-mine");
+  const other = await createTask(state, second, "Unassigned task", { priority: "urgent" });
+  const { item } = await createTask(state, second, "My task", { owner: state.agent.name, priority: "high" });
+  await openBoard(page, state, first);
+  const nav = page.getByTestId("left-nav");
+  const mine = nav.getByRole("link", { name: "My tasks" });
+  await mine.click();
+  await expect(page).toHaveURL(/#\/mine$/);
+  await page.getByTestId("board-filter-toggle").click();
+  await page.locator(`[data-testid="board-filter-menu"] [data-board="${second}"]`).click();
+  await page.keyboard.press("Escape");
+  const card = page.locator(`article.card[data-ref="${second}#${item.number}"]`);
+  await expect(card).toBeVisible();
+  await expect(page.locator(`article.card[data-ref="${second}#${other.item.number}"]`)).toHaveCount(0);
+  await page.getByTestId("priority-filter").selectOption("urgent");
+  await expect(card).toHaveCount(0);
+  await page.getByTestId("clear-filters").click();
+  await expect(page.getByTestId("unified")).toHaveAttribute("data-boards", "1");
+  await card.locator(".card-title").click();
+  await expect(page).toHaveURL(new RegExp(`#/mine/b/${second}/i/${item.number}$`));
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
+  await expect(nav).toBeHidden();
+  await page.keyboard.press("Escape");
+  await expect(page).toHaveURL(/#\/mine$/);
+  await expect(mine).toHaveAttribute("aria-current", "page");
+  await expect(card).toBeVisible();
+});
