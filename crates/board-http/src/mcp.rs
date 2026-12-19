@@ -898,6 +898,9 @@ impl EgressGate {
                         // of the budget ends the stream; a rollback lets the
                         // frame go on to a new decision.
                         drop(decision);
+                        if let Some(hold) = &checkpoint {
+                            hold.waits_at_pending_end();
+                        }
                         let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
                         if !matches!(settled, Ok(false)) {
                             return (frame, Verdict::End);
@@ -2355,16 +2358,20 @@ pub async fn recheck<T>(
 }
 
 impl HttpBackend {
-    /// Registers the watch of a hosted stream that reads the inbox, once,
-    /// before the stream's first inbox read. A failed registration leaves
-    /// the cell empty, so the next read tries again.
+    /// Registers the watch of a hosted stream that reads the inbox.
+    /// The registration comes before the first inbox read of the
+    /// stream. One call fills the cell. A call that fails leaves the
+    /// cell empty. The next call registers again.
     async fn ensure_stream_watch(&self) -> Result<(), ApiError> {
         let actor = self.auth.actor();
         let by = release_deadline();
-        let watch = self
-            .calls
-            .stream_watch
-            .get_or_try_init(|| super::watch_hosted(&self.board, &actor, false, None));
+        let (board, actor, hold) = (&self.board, &actor, self.hold.as_ref());
+        let watch = self.calls.stream_watch.get_or_try_init(|| async move {
+            if let Some(hold) = hold {
+                hold.at_stream_watch().await;
+            }
+            super::watch_hosted(board, actor, false, None).await
+        });
         match tokio::time::timeout_at(by, watch).await {
             Ok(Ok(_)) if tokio::time::Instant::now() < by => Ok(()),
             Ok(Err(error)) => Err(super::stream_start_error(error)),

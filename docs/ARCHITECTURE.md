@@ -2980,9 +2980,11 @@ generation right before they send:
   replay page (it reads every event from the store; its feed is only a
   wake). Each handoff carries the generation that the hub checked, and the
   HTTP SSE handler puts the formatted chunk with that tag in its egress
-  queue (up to 256 chunks for a slow client, and the producer holds up to
+  queue (up to 256 chunks for a slow client). The producer keeps up to
   100 more: the chunks of one page of a hosted inbox stream, one chunk on
-  any other stream). When a chunk leaves the queue, the handler compares the tag with
+  any other stream. It also keeps one hub item in the held slot: the
+  item that ended the page. When a chunk leaves the queue, the handler
+  compares the tag with
   `started` again: when they differ, the stream ends there and drops the
   queue, and the client resumes with `Last-Event-ID` and gets the redacted
   replay.
