@@ -8,19 +8,26 @@
 // (see `Attachments.tsx`); names are agent-written: text only.
 import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { attachmentPath, type Attachment } from "../api/types";
-import { attachmentErrorText, canRemoveAttachment, formatBytes } from "../store/attachments";
-import { download, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
+import { canRemoveAttachment, formatBytes } from "../store/attachments";
+import { download, dragHasFiles, reportFileError, uploadFiles, type AttachmentsEnv } from "./Attachments";
 import { ago } from "./Inbox";
 import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
+import { dismissOutside } from "../ui/dismiss";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
 import { lazyPanel } from "./lazy";
-import type { AttachmentFocus } from "./files/AttachmentTree";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
 
 type SectionProps = { env: AttachmentsEnv; frozen: () => boolean };
+
+// The section owns one handoff. Departing rows or search save real focus;
+// either layout consumes it once. Outside focus cancels it. Controls are
+// search (-2), row (-1), then the file buttons in order: Open, Download, Remove.
+export interface AttachmentFocus {
+  pending?: { id?: string; control: number };
+}
 
 /** One attachment in the section: name (download), size, type, uploader, time; preview and remove. */
 function attachmentRow(p: SectionProps, a: Attachment, removing: Accessor<string | null>, remove: (file: Attachment) => void): JSX.Element {
@@ -74,19 +81,20 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
   const [over, setOver] = createSignal(false);
   const [removing, setRemoving] = createSignal<string | null>(null);
   let input: HTMLInputElement | undefined;
-  let lost: AttachmentFocus | undefined;
+  const focus: AttachmentFocus = {};
+  const cancel = () => { focus.pending = undefined; };
   const row = (file: Attachment) => {
     const node = attachmentRow(p, file, removing, remove) as HTMLElement;
-    if (!tree()) onCleanup(() => {
-      if (node.contains(document.activeElement)) lost = { id: file.id, button: 0 };
+    const buttons = () => node.querySelectorAll("button");
+    onCleanup(() => {
+      const owner = document.activeElement;
+      if (node.parentElement?.contains(owner)) focus.pending = { id: file.id, control: [...buttons()].findIndex(button => button === owner) };
     });
     onMount(() => {
-      if (!lost) return;
-      const same = lost.id === file.id;
-      if (!same && tree()) return;
-      const buttons = node.querySelectorAll("button");
-      if (document.activeElement === document.body) (buttons[same ? lost.button : 0] ?? buttons[0])?.focus();
-      lost = undefined;
+      const target = focus.pending;
+      if (target?.id !== file.id) return;
+      cancel();
+      (buttons()[target.control] ?? (tree() ? node.parentElement : buttons()[0]))?.focus();
     });
     return node;
   };
@@ -118,13 +126,8 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     if (p.frozen() || removing() !== null) return;
     p.env.setNotice(null);
     setRemoving(a.id);
-    controller.deleteAttachment(a.id).then(
-      () => setRemoving(null),
-      (error: unknown) => {
-        setRemoving(null);
-        if (!p.env.handled(error)) p.env.setNotice(redactText(`Could not remove ${a.name}: ${attachmentErrorText(error, a.name) ?? (error instanceof Error ? error.message : "error")}`));
-      },
-    );
+    void controller.deleteAttachment(a.id).catch((error: unknown) => reportFileError(p.env, `remove ${a.name}`, error, a.name))
+      .finally(() => setRemoving(null));
   };
   const onDragOver = (e: DragEvent): void => {
     if (!dragHasFiles(e)) return;
@@ -147,6 +150,8 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
   };
   return (
     <section
+      ref={root => dismissOutside(root, cancel)}
+      onFocusIn={() => { if (!document.activeElement?.matches("input,.more")) cancel(); }}
       class="item-section attachments-section"
       classList={{ over: over() }}
       aria-labelledby="item-attachments-head"
@@ -182,7 +187,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
           {file => <ul class="attachments" data-testid="attachments"><li>{row(file)}</li></ul>}
         </Show>
       }>
-        <AttachmentTree env={p.env} files={pages().all} row={row} leave={target => { lost = target; }} />
+        <AttachmentTree env={p.env} files={pages().all} row={row} focus={focus} />
       </Show>
       <Show
         when={failed()}

@@ -68,6 +68,10 @@ export async function uploadFiles(env: AttachmentsEnv, files: Iterable<File>, co
   }
 }
 
+export function reportFileError(env: AttachmentsEnv, action: string, error: unknown, name?: string): void {
+  if (!env.handled(error)) env.setNotice(redactText(`Could not ${action}: ${attachmentErrorText(error, name)}`));
+}
+
 /** Downloads an attachment to a file, reporting a failure on the panel. */
 export function download(env: AttachmentsEnv, attachment: Attachment, busy: (value: boolean) => void): void {
   busy(true);
@@ -78,8 +82,7 @@ export function download(env: AttachmentsEnv, attachment: Attachment, busy: (val
     },
     (error: unknown) => {
       busy(false);
-      if (env.controller.isDisposed || env.handled(error)) return;
-      env.setNotice(redactText(`Could not download ${attachment.name}: ${attachmentErrorText(error) ?? (error instanceof Error ? error.message : "error")}`));
+      if (!env.controller.isDisposed) reportFileError(env, `download ${attachment.name}`, error);
     },
   );
 }
