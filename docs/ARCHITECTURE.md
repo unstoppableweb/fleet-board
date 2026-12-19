@@ -1512,7 +1512,7 @@ the daemon and the client can be built in parallel.
   runtime URL from the environment and, as options,
   `--database-sslmode`, `--database-ca-file` and `--database-store-id`
   (a pin). The home directory keeps the run directory, the socket and
-  the logs; boardd opens no `board.db` and no blob store.
+  the logs; boardd opens no `board.db`.
   `--blob-store local|gcs` (`BOARD_BLOB_STORE`, default `local`) selects
   the attachment backend. With `gcs` the daemon needs `--gcs-bucket`
   and `--gcs-workspace`, and takes `--gcs-endpoint`, `--gcs-auth` and
@@ -2208,8 +2208,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     locks one state row for each key, counts the publications of the key
     and ties an erasure acknowledgement to the generation that the
     daemon checked. It does not pass object generations into that state.
-    So such objects are not reconciled before the hosted storage slice
-    wires the backend into the daemon.
+    The PostgreSQL store does not reconcile these objects against
+    stored object generations.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
     So after each delete the backend lists the object name with
     `versions=true`, then with `softDeleted=true`, each for at most 1,000
@@ -2317,14 +2317,13 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     refused). `--gcs-auth metadata` requires HTTPS; a loopback HTTP
     endpoint with `metadata` is refused. An invalid bucket name exits 2
     before the run directory is locked.
-  - **Deferred.** `presign_get` returns no URL. `boardd --blob-store
-    gcs` opens the backend (see "Daemon configuration"), but it is not
-    ready for production use. PostgreSQL migration 0005 provides the
-    per-digest blob state and pending-erasure tables, and `PgStore`
-    keeps state row locks, a publication counter, and generation-bound
-    acknowledgements. Production readiness requires object generation
-    matching (`ifGenerationMatch`) for reuse and removal and
-    conformance against a disposable Cloud Storage bucket under the
+  - **Deferred.** `presign_get` returns no URL. PostgreSQL migration
+    0005 provides the per-digest blob state and pending-erasure tables,
+    and `PgStore` keeps state row locks, a publication counter, and
+    generation-bound acknowledgements. Full production readiness
+    requires object generation matching (`ifGenerationMatch`) for reuse
+    and removal and conformance against a disposable Cloud Storage
+    bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
@@ -5964,7 +5963,7 @@ A writer session that fails its health check closes before the reply.
 The next write opens a new session. The feed carries only the events of the
 same handle until `LISTEN/NOTIFY` is added.
 
-Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
+Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and
 measure (1) 50 concurrent writers, each creating boards with idempotency keys
 for 60 s: commits per second, p50 and p99 write latency, and the count of
@@ -6019,8 +6018,7 @@ generation keeps a newer record, also when no attachment uses the key.
 The exclusive blob lock of the daemon orders erasure against uploads.
 The counter is not an object generation. Passing object generations
 into `blob_states` and matching them with `ifGenerationMatch` is future
-work for the hosted Cloud Storage slice, when that backend is wired
-into `boardd`.
+work for the hosted Cloud Storage slice.
 
 The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
 traffic and automatic restarts, drain and close all workspace pools, and
