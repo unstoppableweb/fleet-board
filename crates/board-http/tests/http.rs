@@ -2243,39 +2243,90 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
 }
 
 /// A hosted token on the Unix socket must pass the hosted release check to
-/// call `shutdown`. TCP is refused in all modes; a revoked credential is
-/// refused; local admin is unaffected by hosted mode.
+/// call `shutdown`. TCP is refused in all modes; a credential revoked at
+/// the release guard is refused without triggering shutdown; local admin is
+/// unaffected by hosted mode.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_unix_shutdown_requires_valid_credential() -> TestResult {
     let shutdown_rpc = || json!({"method": "shutdown", "params": {}});
-    // TCP is refused in hosted mode.
+    // TCP is refused in hosted mode with a forbidden error body.
     {
         let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
-        let (status, _) = h.rpc_as(true, Some(&h.token), shutdown_rpc()).await?;
+        assert!(
+            h.board.store().admin_grants_only(),
+            "harness must be hosted"
+        );
+        let (status, body) = h.rpc_as(true, Some(&h.token), shutdown_rpc()).await?;
         assert_eq!(
             status,
             StatusCode::FORBIDDEN,
             "hosted TCP shutdown must be refused"
         );
+        assert_eq!(body["error"]["code"], "forbidden");
+        assert!(body.get("result").is_none());
+        assert!(!*h.board.shutdown_receiver().borrow());
         h.finish().await?;
     }
-    // A revoked hosted credential on the Unix socket is refused.
+    // A hosted credential revoked after authentication while held at the
+    // release guard is refused with 401 and does not trigger shutdown.
     {
-        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
-        h.fixture_admin(json!({"method": "disable_agent", "params": {"agent": "test-agent"}}))
-            .await?;
-        let (status, _) = h.rpc_as(false, Some(&h.token), shutdown_rpc()).await?;
+        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Off,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        assert!(
+            h.board.store().admin_grants_only(),
+            "harness must be hosted"
+        );
+        let (held, release) = gate.hold_next_guard();
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(10), held).await??;
+            h.fixture_admin(json!({"method": "disable_agent", "params": {"agent": "test-agent"}}))
+                .await?;
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (reply, revoked) =
+            tokio::join!(h.rpc_as(false, Some(&h.token), shutdown_rpc()), revoke);
+        revoked?;
+        let (status, body) = reply?;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
-            "revoked hosted credential must be refused"
+            "release-time revoked hosted credential must be refused"
         );
-        assert!(!h.server.is_finished());
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert!(body.get("result").is_none());
+        assert!(
+            !*h.board.shutdown_receiver().borrow(),
+            "refused shutdown must not arm shutdown_receiver"
+        );
+        // Confirm the server stays up and serves subsequent requests.
+        let (probe_status, probe_body) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method": "daemon_status", "params": {}}),
+            )
+            .await?;
+        assert_eq!(probe_status, StatusCode::OK);
+        assert_eq!(probe_body["ok"], true);
         h.finish().await?;
     }
     // A valid hosted credential on the Unix socket succeeds and triggers shutdown.
     {
         let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        assert!(
+            h.board.store().admin_grants_only(),
+            "harness must be hosted"
+        );
         let (status, ack) = h.rpc_as(false, Some(&h.token), shutdown_rpc()).await?;
         assert_eq!(
             status,
