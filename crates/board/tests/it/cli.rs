@@ -1761,17 +1761,81 @@ fn board_update_instruction_refused_shrink_is_json() -> Result<()> {
 }
 
 #[test]
-fn board_update_instruction_concurrent_edit_warns() -> Result<()> {
+fn board_update_instruction_blank_is_refused_before_auth() -> Result<()> {
     let board = Board::new()?;
-    let created = board.board()?;
-    let version = created["board"]["instructions_version"]
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    for input in ["", " \t\n"] {
+        fs::write(&path, input)?;
+        let refused = board.cli().with_identity(
+            &["--json", "board", "update", "web", "--instructions", file],
+            None,
+            None,
+            64,
+        )?;
+        assert_eq!(refused.stdout, b"");
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .context("message")?
+                .contains("--allow-empty")
+        );
+        assert!(!board.home.path().join("run/daemon.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_clear_warns() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    fs::write(&path, "Review workflow.\n".repeat(10))?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    fs::write(&path, "")?;
+    let cleared = board.output(
+        &[
+            "--json",
+            "board",
+            "update",
+            "web",
+            "--instructions",
+            file,
+            "--allow-empty",
+        ],
+        0,
+    )?;
+    let updated: Value = serde_json::from_slice(&cleared.stdout)?;
+    assert_eq!(updated["board"]["instructions"], "");
+    let warning = String::from_utf8(cleared.stderr)?;
+    assert!(
+        warning.contains("shrank from 169 to 0 characters"),
+        "clearing long instructions must warn: {warning}"
+    );
+    assert_eq!(warning.lines().count(), 1, "{warning}");
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let before = board.json_with_stdin(
+        &["board", "update", "web", "--instructions", "-"],
+        "Review workflow.\n".repeat(10).as_bytes(),
+    )?;
+    let version = before["board"]["instructions_version"]
         .as_u64()
         .context("initial version")?;
     let path = board.home.path().join("instructions.md");
-    let replacement = "Replacement instructions.\n";
+    let replacement = "Read this checklist.\n";
     fs::write(&path, replacement)?;
     let side_update = json!({"method":"update_board", "params":{
-        "board":"web", "instructions":"Concurrent instructions.\n"
+        "board":"web", "instructions":"Read first.\n"
     }});
     let proxy = TestProxy::start(
         board.home.path(),
@@ -1795,10 +1859,11 @@ fn board_update_instruction_concurrent_edit_warns() -> Result<()> {
     let warning = String::from_utf8(out.stderr)?;
     assert!(
         warning.contains("changed concurrently"),
-        "instructions version gap must warn after success: {warning}"
+        "concurrent edit must warn instead of a stale shrink: {warning}"
     );
     assert_eq!(warning.lines().count(), 1, "{warning}");
     assert!(warning.contains("rollback"), "{warning}");
+    assert!(!warning.contains("shrank"), "{warning}");
     Ok(())
 }
 
