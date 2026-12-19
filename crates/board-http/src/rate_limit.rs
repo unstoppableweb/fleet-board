@@ -10,17 +10,17 @@ use board_core::AgentId;
 
 /// Configuration for the per-agent token bucket.
 #[derive(Clone, Copy, Debug)]
-pub struct RpcLimitsConfig {
+pub(crate) struct RpcLimitsConfig {
     /// Token bucket capacity (burst ceiling).
-    pub burst: u32,
+    pub(crate) burst: u32,
     /// Token refill rate, in tokens per second.
-    pub refill_per_sec: f64,
+    pub(crate) refill_per_sec: f64,
     /// Maximum tracked agents; excess entries are evicted on each
     /// refusal after full buckets are removed first.
-    pub max_agents: usize,
+    pub(crate) max_agents: usize,
     /// Maximum serialized reply body byte size for `/api/v1/rpc`.
     /// A reply that exceeds this size is refused as `unavailable`.
-    pub max_response_bytes: usize,
+    pub(crate) max_response_bytes: usize,
 }
 
 impl Default for RpcLimitsConfig {
@@ -81,7 +81,7 @@ pub struct RpcLimits {
 
 impl RpcLimits {
     /// Creates a limiter with `config`.
-    pub fn new(config: RpcLimitsConfig) -> Self {
+    pub(crate) fn new(config: RpcLimitsConfig) -> Self {
         Self {
             config,
             buckets: Mutex::new(HashMap::new()),
@@ -89,7 +89,7 @@ impl RpcLimits {
     }
 
     /// Maximum serialized reply byte size for `/api/v1/rpc`.
-    pub fn max_response_bytes(&self) -> usize {
+    pub(crate) fn max_response_bytes(&self) -> usize {
         self.config.max_response_bytes
     }
 
@@ -97,7 +97,7 @@ impl RpcLimits {
     ///
     /// Returns `Ok(())` when a token is available, or `Err(wait)` when
     /// the bucket is empty: `wait` is how long until the next token.
-    pub fn check(&self, agent: AgentId) -> Result<(), Duration> {
+    pub(crate) fn check(&self, agent: AgentId) -> Result<(), Duration> {
         let capacity = f64::from(self.config.burst);
         let rate = self.config.refill_per_sec;
         let max = self.config.max_agents;

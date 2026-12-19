@@ -10,6 +10,10 @@ compile_error!(
 
 mod assets;
 mod deadline;
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(unreachable_pub, reason = "pub for test_support's re-exports")
+)]
 mod rate_limit;
 mod wiki;
 // Some `mcp` items are `pub` only so `test_support` can re-export them; a
@@ -3748,6 +3752,8 @@ pub mod test_support {
         )
         .await
     }
+
+    pub use super::rate_limit::RpcLimits;
 
     /// A per-agent limiter with burst 2 and refill 1 per second: the
     /// third call within a second returns 429, and the third call after
