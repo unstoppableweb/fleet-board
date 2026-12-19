@@ -70,10 +70,12 @@ Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
 by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
-`INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
-locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
-`idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
-`board_watches`, `labels` and `statuses`.
+`INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
+locking on the write-lock row), `messages` and `hook_cursors`; `DELETE`
+on `inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
+`DELETE` on `board_aliases`, `idempotency` and `favorites`; and
+`INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
+`labels` and `statuses`.
 
 For the runtime role and the migrator role, pin
 `log_parameter_max_length = 0` and `debug_print_plan = off`

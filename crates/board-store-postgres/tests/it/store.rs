@@ -42,7 +42,9 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
-    hosted_board_scope_contract, token_rotation_contract, sole_admin_departure_contract,
+    hosted_board_scope_contract, hosted_inbox_board_filter_contract,
+    hosted_inbox_scope_direct_redaction,
+    token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction,
     writer_fence_refuses_a_mismatched_schema_version,
@@ -147,6 +149,12 @@ mod items {
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
+        // Direct inbox: send, list, read, mark, hook, ack, pagination,
+        // idempotency replay and settings patch.
+        inbox_direct_contract,
+        inbox_keyed_replay_and_settings_patch_contract,
+        delivery_hook_contract,
+        delivery_hook_ack_race_contract,
     }
 }
 

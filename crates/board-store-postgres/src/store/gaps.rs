@@ -7,9 +7,8 @@ use board_store::StoreGaps;
 #[rustfmt::skip]
 pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &[
-        "delete_item", "delete_board", "test_delivery", "delivery_report", "inbox_hook",
-        "ack_inbox_hook", "send_message", "list_inbox", "read_messages", "mark_read",
-        "inbox_counts", "inbox_after", "favorite", "unfavorite", "list_favorites",
+        "delete_item", "delete_board", "test_delivery", "delivery_report",
+        "favorite", "unfavorite", "list_favorites",
         "repoint_fleet_channel", "resolve_items", "find_items",
         "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
         "list_attachments", "get_attachment", "delete_attachment", "backup", "list_thread",
@@ -18,8 +17,8 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
     ],
     features: &[
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
-        "delivery.lanes", "delivery.maybe_started", "delivery.status", "inbox.hook", "inbox",
-        "inbox.stream", "inbox.more", "query", "query.due", "query.waiting_order", "stats",
+        "delivery.lanes", "delivery.maybe_started", "delivery.status",
+        "query", "query.due", "query.waiting_order", "stats",
         "favorites.v1", "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
         "attachment.paths",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
@@ -60,21 +59,10 @@ mod tests {
                 "delivery.lanes", "delivery.maybe_started", "delivery.status",
             ],
         },
-        Group { // hooks
-            store_fns: &["inbox_hook", "ack_inbox_hook"],
-            methods: &["inbox_hook", "ack_inbox_hook"],
-            features: &["inbox.hook"],
-        },
-        Group { // inbox
-            store_fns: &[
-                "send_message", "list_inbox", "read_messages", "mark_read", "unread_count",
-                "inbox_counts", "list_inbox_for_member", "scope_inbox_items",
-            ],
-            methods: &[
-                "send_message", "list_inbox", "read_messages", "mark_read", "inbox_counts",
-                "inbox_after",
-            ],
-            features: &["inbox", "inbox.stream", "inbox.more", "wait.target_expired"],
+        Group { // wait expiry notifications not wired into PG item writes
+            store_fns: &[],
+            methods: &[],
+            features: &["wait.target_expired"],
         },
         Group {
             store_fns: &[],

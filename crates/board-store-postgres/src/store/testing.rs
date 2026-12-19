@@ -301,6 +301,143 @@ pub fn hosted_board_scope_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::hosted_board_scope_contract)
 }
 
+pub fn hosted_inbox_board_filter_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::hosted_inbox_board_filter_contract)
+}
+
+/// Hosted `scope_inbox_items` redacts ungranted item and board refs on
+/// direct messages while keeping granted refs, plain messages and direct
+/// subjects, and brings the names back with a new grant.
+pub fn hosted_inbox_scope_direct_redaction(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async move {
+        let owner = agent(&store, "scope-owner").await?;
+        let reader = agent(&store, "scope-reader").await?;
+        let reader_id = reader.actor.id().ok_or("no reader id")?;
+        let kept = store
+            .create_board(&owner, board("sc-kept")?)
+            .await?
+            .value
+            .board
+            .id;
+        let closed = store
+            .create_board(&owner, board("sc-closed")?)
+            .await?
+            .value
+            .board
+            .id;
+        let new_task = |board| -> Result<board_core::input::NewItem, Box<dyn Error>> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "board": board,
+                "kind": "task",
+                "title": "t",
+                "creator_level": "none"
+            }))?)
+        };
+        let mut items = Vec::new();
+        for b in [kept, closed] {
+            store
+                .add_member(
+                    &admin(1),
+                    b,
+                    board_core::AgentLookup::Id(reader_id),
+                    Some(board_core::BoardRole::Member),
+                )
+                .await?;
+            let item = store
+                .create_item(&owner, new_task(b)?, None)
+                .await?
+                .value
+                .item
+                .id;
+            items.push(item);
+            let msg = board_store::SendMessage {
+                recipients: vec![reader_id],
+                subject: Some(board_core::MessageSubject::parse("Direct note")?),
+                body: board_core::MessageBody::parse("body")?,
+                reference: Some(board_core::MessageRef {
+                    board: Some(b),
+                    item: Some(item),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            };
+            store.send_message(&reader, msg).await?;
+        }
+        let [kept_item, closed_item] = items[..] else {
+            return Err("two items expected".into());
+        };
+        let plain = board_store::SendMessage {
+            recipients: vec![reader_id],
+            subject: Some(board_core::MessageSubject::parse("Plain note")?),
+            body: board_core::MessageBody::parse("no item")?,
+            reference: None,
+            urgent: false,
+        };
+        store.send_message(&reader, plain).await?;
+        store.set_admin_grants_only(true);
+        store
+            .remove_member(
+                &admin(1),
+                closed,
+                board_core::AgentLookup::Id(reader_id),
+                false,
+            )
+            .await?;
+        let page = store
+            .list_inbox(
+                reader_id,
+                board_store::InboxFilter::default(),
+                board_core::PageRequest::first(),
+            )
+            .await?;
+        let summaries: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .collect();
+        let scoped = store
+            .scope_inbox_items(reader_id, summaries.clone())
+            .await?;
+        assert_eq!(scoped.len(), 3);
+        let kept_row = scoped.iter().find(|m| {
+            m.reference.as_ref().and_then(|r| r.board) == Some(kept)
+                && m.reference.as_ref().and_then(|r| r.item) == Some(kept_item)
+        });
+        assert!(kept_row.is_some(), "granted item ref must stay");
+        let redacted_row = scoped.iter().find(|m| {
+            m.subject.as_ref().map(board_core::MessageSubject::as_str) == Some("Direct note")
+                && m.reference.as_ref().and_then(|r| r.item).is_none()
+        });
+        assert!(redacted_row.is_some(), "ungranted item ref must redact");
+        assert!(
+            redacted_row.is_some_and(|m| m.reference.as_ref().and_then(|r| r.board).is_none()),
+            "ungranted board ref must clear alongside item ref"
+        );
+        let plain_row = scoped.iter().find(|m| {
+            m.subject.as_ref().map(board_core::MessageSubject::as_str) == Some("Plain note")
+        });
+        assert!(plain_row.is_some_and(|m| m.reference.is_none()));
+        store
+            .add_member(
+                &admin(2),
+                closed,
+                board_core::AgentLookup::Id(reader_id),
+                Some(board_core::BoardRole::Member),
+            )
+            .await?;
+        let after_grant = store.scope_inbox_items(reader_id, summaries).await?;
+        assert!(
+            after_grant.iter().any(|m| {
+                m.reference.as_ref().and_then(|r| r.board) == Some(closed)
+                    && m.reference.as_ref().and_then(|r| r.item) == Some(closed_item)
+            }),
+            "names must return after a new grant"
+        );
+        Ok(())
+    })
+}
+
 pub fn token_rotation_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::token_rotation_contract)
 }

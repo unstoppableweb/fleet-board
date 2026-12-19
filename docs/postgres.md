@@ -87,7 +87,10 @@ GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
     SCHEMA.messages, SCHEMA.meta, SCHEMA.settings, SCHEMA.statuses TO RUNTIME;
 GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
     SCHEMA.instruction_revisions TO RUNTIME;
-GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings TO RUNTIME;
+GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
+    SCHEMA.messages, SCHEMA.hook_cursors TO RUNTIME;
+GRANT DELETE ON SCHEMA.inbox_overflow_topics,
+    SCHEMA.inbox_overflow_items TO RUNTIME;
 GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
 GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
     SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;

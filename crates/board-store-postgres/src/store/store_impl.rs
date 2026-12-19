@@ -600,18 +600,88 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>> { Err(deferred("message delivery")) }
     #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
     #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages> { Err(deferred("inbox hooks")) }
-    #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>> { Err(deferred("inbox hooks")) }
+    async fn inbox_hook(&self, agent: AgentId, session: &str, limit: u32) -> Result<HookMessages> {
+        let session = session.to_owned();
+        self.read(move |conn, _store| inbox::hook(conn, agent, &session, limit))
+            .await
+    }
+    async fn ack_inbox_hook(
+        &self,
+        ctx: &WriteCtx,
+        session: String,
+        through: board_core::Seq,
+    ) -> Result<Written<board_core::Seq>> {
+        self.write(ctx, (session, through), |m, (session, through)| {
+            inbox::ack_hook(m, session, through)
+        })
+        .await
+    }
     async fn inbox_head(&self, agent: AgentId) -> Result<Cursor> {
         self.read(move |conn, store| inbox::head(conn, store, agent))
             .await
     }
-    #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox")) }
+    async fn send_message(
+        &self,
+        ctx: &WriteCtx,
+        message: SendMessage,
+    ) -> Result<Written<MessageSent>> {
+        self.write(ctx, message, inbox::send).await
+    }
+    async fn list_inbox(
+        &self,
+        agent: AgentId,
+        filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage> {
+        self.read(move |conn, store| inbox::list(conn, store, agent, &filter, &page))
+            .await
+    }
+    async fn list_inbox_for_member(
+        &self,
+        agent: AgentId,
+        board: BoardRef,
+        mut filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage> {
+        self.read(move |c, store| {
+            filter.board = Some(hosted::board(c, &board, agent)?);
+            inbox::list(c, store, agent, &filter, &page)
+        })
+        .await
+    }
+    async fn scope_inbox_items(
+        &self,
+        agent: AgentId,
+        mut messages: Vec<board_core::MessageSummary>,
+    ) -> Result<Vec<board_core::MessageSummary>> {
+        self.read(move |c, _store| {
+            inbox::scope_names(c, &mut messages, agent)?;
+            Ok(messages)
+        })
+        .await
+    }
+    async fn read_messages(
+        &self,
+        ctx: &WriteCtx,
+        ids: Vec<board_core::MessageId>,
+    ) -> Result<Written<Vec<board_core::Message>>> {
+        self.write(ctx, ids, inbox::read_messages).await
+    }
+    async fn mark_read(
+        &self,
+        ctx: &WriteCtx,
+        ids: Option<Vec<board_core::MessageId>>,
+    ) -> Result<Written<Vec<board_core::MessageId>>> {
+        self.write(ctx, ids, inbox::mark).await
+    }
+    async fn unread_count(&self, agent: AgentId) -> Result<u64> {
+        self.read(move |conn, _store| inbox::unread(conn, agent))
+            .await
+    }
+    async fn inbox_counts(&self, agent: AgentId) -> Result<InboxCounts> {
+        self.read(move |conn, _store| inbox::counts(conn, agent))
+            .await
+    }
     async fn inbox_after(
         &self,
         agent: AgentId,
