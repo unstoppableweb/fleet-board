@@ -770,11 +770,34 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn resolve_items(&self, refs: &[String], member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { let refs = refs.to_vec(); self.read(move |c, store| items::resolve_items(c, store, &refs, member)).await }
     #[rustfmt::skip]    async fn find_items(&self, query: FindItemsQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, None)).await }
     #[rustfmt::skip]    async fn find_items_for_member(&self, query: FindItemsQuery, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::find_items(c, store, &query, &page, Some(member))).await }
-    #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("item queries")) }
+    #[rustfmt::skip]    async fn query_items(&self, query: FilterQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::query_items(c, store, &query, &page, None)).await }
     #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("item queries")) }
     #[rustfmt::skip]    async fn facet_counts(&self, _query: FilterQuery, _property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts> { Err(deferred("item facets")) }
-    #[rustfmt::skip]    async fn stats(&self, _query: StatsQuery) -> Result<board_core::Stats> { Err(deferred("stats")) }
-    #[rustfmt::skip]    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("item queries").into()) }
+    // No one-at-a-time `stats` permit here (the SQLite store has one):
+    // a `stats` read takes a query read share, with its own budget.
+    #[rustfmt::skip]    async fn stats(&self, query: StatsQuery) -> Result<board_core::Stats> { let budget = Duration::from_millis(board_core::limits::STATS_BUDGET_MS); self.lease(Some(budget), move |c, store| items::stats(c, store, &query)).await }
+    // The catalog, the resolution and the page read one snapshot, under
+    // one time budget. The resolver runs once, in the read transaction.
+    async fn query_items_in_scope(
+        &self,
+        scope: CatalogQuery,
+        resolve: ScopeResolver,
+        page: PageRequest,
+    ) -> Result<Page<ItemCard>, ScopedQueryError> {
+        scope.validate()?;
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let member = scope.member;
+        self.lease(Some(budget), move |c, store| {
+            let catalog = ops::filter_catalog(c, &scope)?;
+            let query = match resolve(catalog) {
+                Ok(query) => query,
+                Err(ScopedQueryError::Store(error)) => return Err(error),
+                Err(refused) => return Ok(Err(refused)),
+            };
+            items::query_items(c, store, &query, &page, member).map(Ok)
+        })
+        .await?
+    }
     #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("item queries").into()) }
     #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("item facets").into()) }
     #[rustfmt::skip]    async fn filter_catalog(&self, query: CatalogQuery) -> Result<ScopeCatalog> { self.read(move |c, _| ops::filter_catalog(c, &query)).await }

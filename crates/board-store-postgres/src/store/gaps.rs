@@ -10,14 +10,14 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "delete_item", "delete_board", "test_delivery", "delivery_report",
         "favorite", "unfavorite", "list_favorites",
         "repoint_fleet_channel",
-        "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
+        "facet_counts", "parse_filter",
         "backup", "delete_comment", "purge_comment_revisions",
     ],
     features: &[
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status",
-        "query", "query.due", "query.waiting_order", "stats",
-        "favorites.v1", "board.unified_column",
+        "query", "query.due", "query.waiting_order",
+        "favorites.v1",
         "comment.delete", "wiki.write", "wiki.read", "wait.target_expired",
     ],
 };
@@ -70,19 +70,13 @@ mod tests {
             methods: &["repoint_fleet_channel"],
             features: &[],
         },
-        Group { // query engine
+        Group { // groups, facets and filter parsing
             store_fns: &[
-                "query_items", "query_groups", "facet_counts",
-                "stats", "query_items_in_scope", "query_groups_in_scope",
+                "query_groups", "facet_counts", "query_groups_in_scope",
                 "facet_counts_in_scope",
             ],
-            methods: &[
-                "query_items", "facet_counts", "stats",
-                "get_unified_column", "parse_filter",
-            ],
-            features: &[
-                "query", "query.due", "query.waiting_order", "stats", "board.unified_column",
-            ],
+            methods: &["facet_counts", "parse_filter"],
+            features: &["query", "query.due", "query.waiting_order"],
         },
         Group { // backup
             store_fns: &["backup"],

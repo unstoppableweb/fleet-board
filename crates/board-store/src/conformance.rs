@@ -147,7 +147,8 @@ pub use unified::unified_column_contract;
 mod query;
 pub use query::{
     filter_catalog_contract, filter_catalog_without_queries_contract, query_items_filter_contract,
-    query_items_order_contract, query_items_small_set_contract,
+    query_items_filter_without_groups_contract, query_items_order_contract,
+    query_items_small_set_contract,
 };
 mod group;
 pub use group::{
@@ -168,8 +169,8 @@ mod races;
 pub use races::{
     comment_edit_races_contract, comment_thread_races_contract, move_board_races_contract,
     open_child_count_races_contract, precondition_and_retry_races_contract,
-    query_items_paging_race_contract, query_items_scope_snapshot_contract,
-    snapshot_read_race_contract, wait_identity_contract,
+    query_items_paging_race_contract, query_items_paging_race_without_delete_contract,
+    query_items_scope_snapshot_contract, snapshot_read_race_contract, wait_identity_contract,
 };
 mod move_board;
 pub use move_board::{

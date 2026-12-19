@@ -2022,7 +2022,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
         assert!(manifest.methods.iter().any(|name| name == "send_message"));
         assert!(manifest.methods.iter().any(|name| name == "list_attachments"));
-        for name in ["delete_board", "query_items", "delete_comment"] {
+        for name in ["query_items", "stats", "get_unified_column"] {
+            assert!(manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        for name in ["stats", "board.unified_column"] {
+            assert!(manifest.has_feature(name), "{name}");
+        }
+        for name in ["delete_board", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
@@ -2062,7 +2068,6 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         facets["property"] = json!("board");
         for (method, params) in [
             ("parse_filter", json!({"text":"favorite:me"})),
-            ("query_items", query),
             ("facet_counts", facets),
         ] {
             assert!(!manifest.has_method(method), "{method}");

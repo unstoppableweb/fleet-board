@@ -189,6 +189,14 @@ mod items {
         // of these contracts that need no comment delete.
         comment_edit_without_delete_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
+        // Item queries, the unified column and stats. Not here: the
+        // group and facet steps of the filter case, and the deletes of
+        // the paging race case (they need `query_groups`,
+        // `facet_counts` and `delete_item`). The `without` cases hold
+        // the other steps.
+        query_items_filter_without_groups_contract, query_items_order_contract,
+        query_items_small_set_contract, query_items_paging_race_without_delete_contract,
+        query_items_scope_snapshot_contract, stats_contract, unified_column_contract,
     }
 }
 

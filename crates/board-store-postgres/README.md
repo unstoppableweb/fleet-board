@@ -39,15 +39,20 @@ writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
 off). Push delivery (no outbox row is written), read-message and 30-day
-inbox-event retention pruning, and scoped item queries remain deferred.
+inbox-event retention pruning, and item groups, facets and filter
+parsing remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
 does not serve PostgreSQL. The store serves `find_items` (also by title
-and for one member), `resolve_items` and `filter_catalog` to direct
-callers. A member-scoped catalog read that names an ungranted board gets
-`NotFound`, as for a missing board. Expiry records a board event. The
-store sends the private wait notices of a write, and the feature list
-omits `wait.target_expired`.
+and for one member), `resolve_items`, `filter_catalog`, `query_items`
+(also in a scope), the unified column and `stats` to direct callers.
+A member-scoped catalog read that names an ungranted board gets
+`NotFound`, as for a missing board. A `stats` read takes a query read
+share, with no permit of its own. The title filter lowercases both the
+stored title and the search text in the database, so letters beyond
+ASCII follow its locale. Expiry records a board event. The store sends
+the private wait notices of a write, and the feature list omits
+`wait.target_expired`.
 
 Comment threads, edits, revision reads and reactions are store
 operations with their events. An edit sends reply, mention and
