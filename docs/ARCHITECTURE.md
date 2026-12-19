@@ -1497,7 +1497,7 @@ the daemon and the client can be built in parallel.
   that finds it taken exits with code 5 and a text that names the
   schema: code 3 keeps its one meaning for a spawner, that another
   boardd owns this data root. `boardd migrate` takes the same lock and
-  exits 3. The lock does not fence the writer through COMMIT (see
+  exits 3. The lock is checked at the COMMIT boundary (see
   section 6); on loss the lock thread trips the shared `WriteFence`.
   The lock session checks its own `pg_locks` row every 5 seconds. A
   missing row or a closed session ends the lock in one check. A check
@@ -5753,24 +5753,25 @@ it to the end of the process (the daemon's `KeptLock`). `boardd
 migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
-a proxy. The lock is not a fence through COMMIT: a boardd whose
-session ends keeps its writer to the moment the lock thread detects it
-(about 14 seconds at most). Then the shared `WriteFence` stops queued,
-pending-capacity, reconnect, and new writes across every decision point:
-submission awaits `WriteFence::wait` in biased select while waiting on a
-full channel, the writer loop checks `is_tripped()` before running jobs
-and across cached or fresh reconnect failures, and `db::unfenced` checks
-at each retry attempt and before `db::commit` (rolling back any
-transaction that did not send COMMIT). A write between a check and its
-action, and a COMMIT already sent, can apply; enforcement through COMMIT
-is follow-up work.
+a proxy. The store checks the lock at the COMMIT boundary: on an idle
+daemon the lock thread detects a missing lock row in about 14 seconds at
+most, while any active write checks `pg_catalog.pg_locks` on its own
+transaction connection right before COMMIT (matching the lock session's
+exact backend PID, current database OID, and advisory lock key). A
+missing row trips the shared `WriteFence` immediately (waking waiters
+and arming the exit watchdog) and rolls back the transaction. Across
+every decision point, `WriteFence` stops queued, pending-capacity,
+reconnect, and new writes: submission awaits `WriteFence::wait` in
+biased select while waiting on a full channel, the writer loop checks
+`is_tripped()` before running jobs and across cached or fresh reconnect
+failures, and `db::unfenced` checks at each retry attempt. Only a
+COMMIT already sent on the wire after the pre-commit check can apply.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
 `PgStore::close` ends its writer thread and readers. `boardd --store
 postgres` opens it as the runtime role, with hosted mode off. The start
-is for internal use only: the writer is not fenced through COMMIT (see
-above). The store's gaps
+is for internal use only. The store's gaps
 (`Store::gaps`) leave the delivery worker off, drop the gap methods and
 features from the manifest, and answer a gap method with `unsupported`
 and no write. The daemon opens no blob store: it has no attachments and

@@ -4,19 +4,16 @@
 `boardd --store postgres` serves it. The crate needs PostgreSQL 17 and a
 UTF8 database.
 
-**PostgreSQL mode is an internal milestone.** A boardd detects the loss
-of its workspace lock in about 14 seconds at most (an estimate: see "The
-workspace lock"). The fence is set after the detection, and boardd stops
-without a drain of the queued writes. A COMMIT already sent can land,
-even after another boardd takes the lock. The writer is not fenced
-beyond this. Open gaps are tracked in the lock-loss gaps task: one
-state of the loss that every decision point reads (a loss between a
-check and the action it guards can pass), discovery published after a
-loss, a write that waits for room in the queue when the fence is set,
-the exit watchdog armed from the lock thread with no runtime, and a
-test of a loss during the start. The writer fence task tracks the fence
-through COMMIT. Use the PostgreSQL store for internal testing only: the
-tasks block any other use.
+**PostgreSQL mode is an internal milestone.** A quiet boardd detects the
+loss of its workspace lock in about 14 seconds at most (an estimate: see
+"The workspace lock"), and every write also checks `pg_catalog.pg_locks`
+on its own transaction connection right before COMMIT (matching the lock
+session's backend PID, current database OID, and advisory lock key). A
+missing lock row trips the shared `WriteFence`, arms the exit watchdog,
+and rolls back the transaction; boardd stops without a drain of queued
+writes. Only a COMMIT already sent on the wire after the pre-commit
+check can land. Use the PostgreSQL store for internal testing while
+remaining store gaps are completed.
 
 ## Two roles
 
@@ -227,24 +224,21 @@ exits 3. The lock does not replace the offline upgrade.
   from the moment the lock exists, also during the start. The arm runs
   on a Tokio task, and the discovery file is checked before it is
   written: both are open gaps (see the top of this file).
-- **Not a fence through COMMIT:** the store writer uses a separate
-  session. After the fence, every write path (the ordinary write and the
-  telemetry write) checks it in one place at the start of each attempt
-  (also after a reconnect and before each retry) and before it sends
-  COMMIT, and a queued job gets an error in that call. Each check reads
-  the flag at one moment: a loss between a check and the action that it
-  guards can pass. A fence set while the store closes works the same.
-  A transaction that did not send COMMIT rolls back. A write that
-  passed the check, and a COMMIT already sent, can apply, also after
-  another boardd took the lock.
-  Enforcement through COMMIT (the writer holds the lock on its own
-  session, or checks it in the transaction) is a separate task.
-  `boardd migrate` keeps its lock watched. It checks the lock before it
-  connects and right before its COMMIT, and it cancels the running
-  statement when the lock ends. If the lock ended before the migration
-  returned, it prints `the workspace lock was lost during the
-  migration` and exits with code 1. A loss that no check has seen
-  yet, in the last seconds before the commit, is not found.
+- **Pre-commit lock check:** the store writer uses a separate session
+  paired with `WorkspaceLock`'s shared `WriteFence` (which carries the
+  lock session's backend PID and advisory key). Every write path checks
+  `WriteFence` at submission (biased `select!` when waiting for queue
+  capacity), before each attempt, across reconnect failures, and before
+  `db::commit`. Right before sending COMMIT, `db::commit` queries
+  `pg_catalog.pg_locks` on the write connection for the lock session's
+  exact PID, current database OID, and advisory key; a missing row
+  (even if a successor boardd took the same key on another PID) trips
+  `WriteFence`, arms the exit watchdog, and rolls back the transaction.
+  Only a COMMIT already sent on the wire after that check can apply.
+  `boardd migrate` keeps its lock watched, checks the lock before it
+  connects and right before its COMMIT, and cancels the running
+  statement when the lock ends (exiting with code 1 and printing
+  `the workspace lock was lost during the migration`).
 - **One writable server:** the lock session uses the same URL as the
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that
@@ -264,9 +258,8 @@ exits 3. The lock does not replace the offline upgrade.
 
 ## Start the daemon
 
-This is an internal milestone: the writer is not fenced (see "The
-workspace lock"). Make the schema first (`boardd migrate`). Then
-start boardd as the runtime role:
+This is an internal milestone (see "The workspace lock"). Make the
+schema first (`boardd migrate`). Then start boardd as the runtime role:
 
 ```sh
 export BOARD_DATABASE_URL_FILE=/run/secrets/board-runtime-url

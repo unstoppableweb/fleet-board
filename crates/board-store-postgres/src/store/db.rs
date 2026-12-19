@@ -425,6 +425,39 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
         .map_or_else(|| Ok(Settings::default()), |row| decode(col(&row, 0)?))
 }
 
+/// Verifies the workspace lock row in `pg_catalog.pg_locks` on the
+/// write's own transaction connection. A missing row trips the fence
+/// and returns `FENCED`. A fence with no identity is a no-op.
+fn check_workspace_lock(tx: &mut super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    let Some(id) = fence.identity() else {
+        return Ok(());
+    };
+    let row = tx
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks \
+             WHERE locktype OPERATOR(pg_catalog.=) 'advisory' \
+             AND granted \
+             AND objsubid OPERATOR(pg_catalog.=) 1 \
+             AND pid OPERATOR(pg_catalog.=) $1 \
+             AND database OPERATOR(pg_catalog.=) \
+                 (SELECT oid FROM pg_catalog.pg_database \
+                  WHERE datname OPERATOR(pg_catalog.=) \
+                      pg_catalog.current_database()) \
+             AND ((classid::pg_catalog.int8 \
+                       OPERATOR(pg_catalog.<<) 32) \
+                  OPERATOR(pg_catalog.|) objid::pg_catalog.int8) \
+                 OPERATOR(pg_catalog.=) $2)",
+            &[&id.pid, &id.key],
+        )
+        .map_err(error)?;
+    let held: bool = row.try_get(0).map_err(error)?;
+    if !held {
+        fence.trip();
+        return Err(StoreError::Unavailable(super::FENCED.into()));
+    }
+    Ok(())
+}
+
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
@@ -551,9 +584,13 @@ pub(super) fn write_once<T: Serialize>(
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
-/// drop of `tx` rolls the transaction back.
-pub(super) fn commit(tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+/// drop of `tx` rolls the transaction back. Checks the workspace lock
+/// row in `pg_locks` on the write's own connection before committing.
+pub(super) fn commit(mut tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
     unfenced(fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_at_barrier();
+    check_workspace_lock(&mut tx, fence)?;
     tx.commit().map_err(error)
 }
 

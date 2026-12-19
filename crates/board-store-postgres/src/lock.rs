@@ -13,8 +13,10 @@
 //! for longer.
 //!
 //! When the lock ends, the lock thread trips the write fence and
-//! arms the exit watchdog. A COMMIT that the server already has
-//! can apply.
+//! arms the exit watchdog. Every store write also checks the lock
+//! session's `pg_locks` row on its own transaction connection right
+//! before COMMIT, tripping the fence and rolling back on loss. Only a
+//! COMMIT already sent on the wire after that check can apply.
 
 use std::{
     fmt,
@@ -39,6 +41,31 @@ use crate::{
         client::{self, PgClient},
     },
 };
+
+/// The PID and advisory key of the workspace lock session.
+/// Carried by the write fence when a workspace lock is paired
+/// with the store; absent for direct-open stores.
+pub(crate) struct LockIdentity {
+    pub(crate) pid: i32,
+    pub(crate) key: i64,
+}
+
+/// Channels stored in the fence for the pre-commit barrier hook.
+/// The writer sends on `signal` to announce it is at the barrier,
+/// then blocks on `gate` for the test to release it.
+#[cfg(feature = "pg-tests")]
+struct BarrierSlot {
+    signal: mpsc::SyncSender<()>,
+    gate: mpsc::Receiver<()>,
+}
+
+/// The test side of the pre-commit barrier. `signal` receives the
+/// announcement from the writer; `gate` releases it.
+#[cfg(feature = "pg-tests")]
+pub(crate) struct BarrierGuard {
+    pub(crate) signal: mpsc::Receiver<()>,
+    pub(crate) gate: mpsc::SyncSender<()>,
+}
 
 /// The time between two checks of the lock row.
 pub(crate) const TICK: Duration = Duration::from_secs(5);
@@ -163,12 +190,19 @@ struct WriteFenceInner {
     tripped: AtomicBool,
     notify: tokio::sync::watch::Sender<bool>,
     arm_state: Mutex<ArmState>,
+    identity: Option<LockIdentity>,
+    #[cfg(feature = "pg-tests")]
+    barrier: std::sync::Mutex<Option<BarrierSlot>>,
 }
 
 impl WriteFence {
     /// Creates an untripped write fence.
     #[must_use]
     pub fn new() -> Self {
+        Self::with_identity(None)
+    }
+
+    pub(crate) fn with_identity(identity: Option<LockIdentity>) -> Self {
         let (notify, _) = tokio::sync::watch::channel(false);
         Self(Arc::new(WriteFenceInner {
             tripped: AtomicBool::new(false),
@@ -177,7 +211,15 @@ impl WriteFence {
                 tripped: false,
                 arm: None,
             }),
+            identity,
+            #[cfg(feature = "pg-tests")]
+            barrier: std::sync::Mutex::new(None),
         }))
+    }
+
+    /// The lock session identity; `None` for a fence with no workspace lock.
+    pub(crate) fn identity(&self) -> Option<&LockIdentity> {
+        self.0.identity.as_ref()
     }
 
     /// Returns true when the fence is tripped.
@@ -229,6 +271,41 @@ impl WriteFence {
         };
         if let Some(tx) = fire {
             let _ = tx.send(());
+        }
+    }
+
+    /// The lock session PID; `None` for a fence with no workspace lock.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn lock_pid(&self) -> Option<i32> {
+        self.0.identity.as_ref().map(|id| id.pid)
+    }
+
+    /// Arms the pre-commit barrier. The next write that reaches the
+    /// barrier sends on the guard's `signal`, then waits on `gate`.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn arm_barrier(&self) -> BarrierGuard {
+        let (sig_tx, sig_rx) = mpsc::sync_channel(1);
+        let (gate_tx, gate_rx) = mpsc::sync_channel(1);
+        if let Ok(mut slot) = self.0.barrier.lock() {
+            *slot = Some(BarrierSlot {
+                signal: sig_tx,
+                gate: gate_rx,
+            });
+        }
+        BarrierGuard {
+            signal: sig_rx,
+            gate: gate_tx,
+        }
+    }
+
+    /// Pauses at the pre-commit barrier if one is armed. The write
+    /// thread sends a notification and waits for release.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn pause_at_barrier(&self) {
+        let slot = self.0.barrier.lock().ok().and_then(|mut g| g.take());
+        if let Some(slot) = slot {
+            let _ = slot.signal.send(());
+            let _ = slot.gate.recv();
         }
     }
 }
@@ -303,7 +380,7 @@ impl WorkspaceLock {
         let key = lock_key(schema);
         // The connect checks that the server is writable (a lock on a
         // standby does not exclude a boardd on the primary).
-        let (client, taken) = PgClient::connect(
+        let (client, (taken, pid)) = PgClient::connect(
             &configs,
             connector,
             per_address,
@@ -312,15 +389,23 @@ impl WorkspaceLock {
             |client| {
                 client
                     .batch_execute(&format!(
-                        "SET statement_timeout = {STATEMENT_TIMEOUT_MS}; SET idle_session_timeout = 0"
+                        "SET statement_timeout = {STATEMENT_TIMEOUT_MS}; \
+                         SET idle_session_timeout = 0"
                     ))
                     .map_err(SetupError::initialize)?;
                 let rows = client
-                    .query("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
+                    .query(
+                        "SELECT pg_catalog.pg_try_advisory_lock($1), \
+                         pg_catalog.pg_backend_pid()",
+                        &[&key],
+                    )
                     .map_err(SetupError::initialize)?;
-                rows.first()
-                    .and_then(|row| row.try_get::<_, bool>(0).ok())
-                    .ok_or(SetupError::Terminal(RuntimeOpenError::Database))
+                let row = rows
+                    .first()
+                    .ok_or(SetupError::Terminal(RuntimeOpenError::Database))?;
+                let taken = row.try_get::<_, bool>(0).map_err(SetupError::initialize)?;
+                let pid = row.try_get::<_, i32>(1).map_err(SetupError::initialize)?;
+                Ok((taken, pid))
             },
         )
         .map_err(|_| LockError::Database)?;
@@ -328,7 +413,7 @@ impl WorkspaceLock {
             client.abort();
             return Err(LockError::Held);
         }
-        let fence = WriteFence::new();
+        let fence = WriteFence::with_identity(Some(LockIdentity { pid, key }));
         let discovery_guard: Arc<Mutex<()>> = Arc::default();
         let (stop, wait) = mpsc::channel();
         let (done, closed) = oneshot::channel();
