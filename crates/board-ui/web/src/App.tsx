@@ -348,7 +348,9 @@ export function App(): JSX.Element {
     batch(() => {
       queued = null;
       setLeaving(null);
-      setCurrent(follow(route(to)));
+      const next = resolveRoute(to);
+      if (next.view !== current().view) setRenamed(undefined);
+      setCurrent(next);
     });
   /**
    * Adopts a link's token: its session is vetted (above) and the token is
@@ -433,18 +435,18 @@ export function App(): JSX.Element {
    * snapshot. Dropped once another view is routed to, so a later visit
    * resolves the slug afresh.
    */
-  const [renamed, setRenamed] = createSignal<{ from: string; to: string }>();
-  const follow = (next: ReturnType<typeof route>): ReturnType<typeof route> => {
-    const alias = renamed();
-    if (alias && next.view === alias.from) return { ...next, view: alias.to };
-    if (next.view !== current().view) setRenamed(undefined);
+  const [renamed, setRenamed] = createSignal<string>();
+  const resolveRoute = (hash: string): Route => {
+    const next = route(hash);
+    if (next.view === renamed()) next.view = current().view;
     return next;
   };
+  const isCurrent = (hash: string) => sameRoute(resolveRoute(hash), current());
   /** The board view mounted under `key` now shows the board under `slug`. */
   const onRenamed = (key: string, kind: BoardRoute["kind"], slug: string): void => {
     if (current().view !== key) return;
     const from = routeKey({ kind, slug });
-    setRenamed(from === null || from === key ? undefined : { from, to: key });
+    setRenamed(from === null || from === key ? undefined : from);
   };
 
   /**
@@ -500,7 +502,7 @@ export function App(): JSX.Element {
     // The address names the view already shown (an entry with the same
     // address, which gets no hashchange, or another spelling of it): nothing
     // to route or ask.
-    if (found === null && sameRoute(route(location.hash), current())) {
+    if (found === null && isCurrent(location.hash)) {
       arrivedAt(location.hash);
       position = at;
       now.done = true;
@@ -562,7 +564,7 @@ export function App(): JSX.Element {
     };
     if (link === null) {
       // The address names the view already shown: nothing to route or ask.
-      if (sameRoute(route(to), current())) {
+      if (isCurrent(to)) {
         entered();
         return;
       }
@@ -683,10 +685,9 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
-          const navWanted = createMemo((was: boolean) => was || current().view === WAITING || (!item() && !unifiedItem()), false);
           return (
-            <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()?.from}
-              isCurrent={(hash) => sameRoute(route(hash), current())} wanted={navWanted()} onUnauthorized={unauthorized}>
+            <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
+              isCurrent={isCurrent} onUnauthorized={unauthorized}>
               {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
               <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} onUnauthorized={unauthorized} />}>
                 <Match when={current().view === UNIFIED}>

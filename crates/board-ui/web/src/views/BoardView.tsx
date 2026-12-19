@@ -515,7 +515,7 @@ export function BoardView(props: {
     }
     // The address names the board's slug now (a rename, or an old slug that
     // resolved to it): routing to it keeps this view mounted.
-    if (slug !== props.slug) props.onSlug?.(slug);
+    props.onSlug?.(slug);
   });
 
   // A filter naming a deleted label or project falls back to showing everything.
@@ -844,7 +844,7 @@ export function BoardView(props: {
         }
         inbox={props.inbox}
         connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
-        unavailable={unavailable()}
+        unavailable={unavailable() || deleted() || error() !== null || outOfSync()}
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>

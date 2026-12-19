@@ -39,10 +39,9 @@ export function Shell(props: {
   identity: Identity;
   inbox: InboxUi | null;
   waiting: WaitingUi | null;
-  route: { view: string | null; settings: string | null };
+  route: { view: string | null; settings: string | null; item: number | null };
   isCurrent: (hash: string) => boolean;
   alias?: string;
-  wanted: boolean;
   onUnauthorized: () => void;
   children: JSX.Element;
 }): JSX.Element {
@@ -51,8 +50,7 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const width = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
-  const wanted = () => props.wanted || account()?.unavailable;
-  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && !!wanted()), false);
+  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (props.route.item === null || !!account()?.unavailable)), false);
   const view = () => props.route.view;
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
@@ -124,7 +122,7 @@ export function Shell(props: {
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
     }}>
       <div class="shell" style={{ "--nav-width": `${width[0]()}px` }}>
-        <div class="nav-slot" hidden={!drawer() && (!wide() || !wanted())} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={!drawer() && (!wide() || !loaded())} role={drawer() ? "dialog" : undefined}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={(event) => {
             if (event.target === event.currentTarget && drawer()) close();

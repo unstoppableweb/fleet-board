@@ -52,6 +52,13 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("nav-open")).toBeFocused();
   await page.getByTestId("nav-open").click();
+  const alias = uniqueSlug("nav-live");
+  await rpc(state, "update_board", { board: second, slug: alias });
+  await expect(page).toHaveURL(boardUrl(state, alias));
+  await expect(current).toHaveAttribute("href", `#/b/${alias}`);
+  await current.click();
+  await expect(page.getByTestId("nav-open")).toBeFocused();
+  await page.getByTestId("nav-open").click();
   await drawer.getByRole("link", { name: "All tasks" }).click();
   await expect(page).toHaveURL(/#\/unified$/);
   await expect(drawer).toHaveCount(0);
@@ -62,8 +69,8 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await expect(page.getByTestId("unified-loading")).toHaveCount(0, { timeout: 15_000 });
   await expect(nav.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 15_000 });
   const renamed = uniqueSlug("nav-renamed");
-  await rpc(state, "update_board", { board: second, slug: renamed, name: "New board name" });
-  await expect(board).toHaveCount(0);
+  await rpc(state, "update_board", { board: alias, slug: renamed, name: "New board name" });
+  await expect(nav.locator(`[data-slug="${alias}"]`)).toHaveCount(0);
   const updated = nav.locator(`[data-testid="nav-board"][data-slug="${renamed}"]`);
   await expect(updated).toHaveText("New board name");
   await expect(updated.locator("..").getByRole("link", { name: "Tasks" })).toHaveAttribute("href", `#/b/${renamed}`);
@@ -76,6 +83,21 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await drawer.getByRole("link", { name: "Board list" }).click();
   await expect(drawer).toHaveCount(0);
   await expect(page.getByTestId("nav-open")).toBeFocused();
+});
+
+test("a missing board task link still offers navigation", async ({ page }) => {
+  const state = readState();
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, uniqueSlug("nav-missing"))}/i/1`);
+  await expect(page.getByTestId("board-error")).toBeVisible();
+  const nav = page.getByTestId("left-nav");
+  await expect(nav).toBeVisible();
+  await page.keyboard.press("[");
+  await expect(nav.locator(":focus")).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByTestId("nav-open")).toBeVisible();
+  await page.keyboard.press("[");
+  await expect(nav).toBeVisible();
 });
 
 test("losing access to an open task restores navigation without old Find PR results", async ({ page }) => {
