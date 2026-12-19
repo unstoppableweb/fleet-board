@@ -1830,13 +1830,13 @@ unauthenticated local-administrator Unix socket.
   logs the response body. The client narrows the request scope and
   retries.
 - **Per-agent TCP admission.** `POST /api/v1/rpc` on the TCP listener
-  carries a per-agent in-memory token bucket (burst 100, refill 20
+  carries a per-agent in-memory token bucket (burst 600, refill 120
   tokens/s, at most 10,000 tracked agents). A request that finds its
   bucket empty is refused as `rate_limited` (retryable) with a
   `Retry-After` header. Unix-socket calls and unauthenticated requests
-  are never rate-checked. An eviction step removes full buckets when the
-  tracked-agent ceiling is reached; requests beyond the ceiling are
-  admitted rather than refused.
+  are never rate-checked. When the tracked-agent ceiling is reached,
+  full buckets are evicted first and then the stalest entry, so every
+  authenticated caller draws from a tracked bucket.
 
 ### Methods
 

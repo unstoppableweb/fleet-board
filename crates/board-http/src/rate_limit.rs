@@ -26,8 +26,8 @@ pub(crate) struct RpcLimitsConfig {
 impl Default for RpcLimitsConfig {
     fn default() -> Self {
         Self {
-            burst: 100,
-            refill_per_sec: 20.0,
+            burst: 600,
+            refill_per_sec: 120.0,
             max_agents: 10_000,
             max_response_bytes: board_core::limits::MAX_RPC_RESPONSE_BYTES,
         }
