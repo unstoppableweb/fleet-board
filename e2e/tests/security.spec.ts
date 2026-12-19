@@ -796,19 +796,29 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
           expect(checks[phase][operation], `${phase} ${operation}`).not.toMatch(/ReferenceError|SyntaxError/);
         }
       }
-      if (mode === "control") await expect.poll(() => bindings).toBeGreaterThan(0);
-      await expect(output).toHaveAttribute("data-gathering", "complete", { timeout: 50_000 });
-      await expect(output).toHaveAttribute("data-end-of-candidates", "1", { timeout: 10_000 });
+      if (mode === "control") {
+        await expect.poll(() => bindings).toBeGreaterThan(0);
+        await expect(output).toHaveAttribute("data-gathering", "complete", { timeout: 50_000 });
+        await expect(output).toHaveAttribute("data-end-of-candidates", "1", { timeout: 10_000 });
+      }
     }
     for (const label of ["Submit", "Popup", "Save", "Local"]) await guest.getByText(label, { exact: true }).click();
-    // Keep the enforced observation window open for late traffic after ICE completes.
+    // Observe enforced traffic for five seconds even if ICE gathering stays open.
     if (mode === "enforced") await page.waitForTimeout(5000);
     if (mode !== "static") {
-      const events = Number(await output.getAttribute("data-candidate-events"));
-      const candidates = await output.getAttribute("data-candidates");
-      const errors = await output.getAttribute("data-candidate-error");
-      console.log(`Report ICE ${mode}: ${await output.textContent()}, events: ${events}, candidates: ${candidates?.trim() || "none"}, errors: ${errors?.trim() || "none"}`);
-      expect(events).toBeGreaterThan(0);
+      const { gathering, endOfCandidates, candidateEvents, candidates, candidateError } =
+        await output.evaluate(element => ({ ...(element as HTMLElement).dataset }));
+      const progress = gathering === "gathering" ? "gathering (incomplete after 5s)" : gathering;
+      console.log(`Report ICE ${mode}: ${await output.textContent()}, gathering: ${progress}, endOfCandidates: ${endOfCandidates}, ` +
+        `events: ${candidateEvents}, candidates: ${candidates?.trim() || "none"}, errors: ${candidateError?.trim() || "none"}`);
+      if (gathering === "complete") {
+        expect(endOfCandidates).toBe("1");
+        expect(Number(candidateEvents)).toBeGreaterThan(0);
+      } else {
+        expect(mode).toBe("enforced");
+        expect(gathering).toBe("gathering");
+        expect(endOfCandidates).toBe("0");
+      }
       if (mode === "control") expect(candidates).toMatch(/\bhost\b/);
       if (mode === "enforced") expect.soft(candidates).toMatch(/^(host )*$/);
       await expect(output).toHaveAttribute("data-ports", "0");

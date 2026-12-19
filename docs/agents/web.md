@@ -2013,13 +2013,15 @@ test reads `BOARD_REPORT_PROBE`. From `e2e`, run
 For the static case, omit `BOARD_REPORT_PROBE`. Only the opt-in Playwright
 proxy changes the guest sandbox on the test page's first shell request.
 It makes no extra network call. Only the enforced response adds
-`Connection-Allowlist: ()`. Require a local offer, completed ICE gathering
-and the final candidate event in both runs. The control must retain one ICE
-server, gather a host candidate and send a STUN binding request. With the
-header, Chromium filters the server instead of rejecting the offer. Require
-an empty ICE server list and no non-host candidates. Keep fresh listeners
-active for five seconds after gathering and through frame detachment.
-Require zero traffic there.
+`Connection-Allowlist: ()`. Require a local offer in both runs. The control
+proves the observer works: require one ICE server, a STUN binding request,
+a host candidate, completed gathering and the final candidate event.
+With the header, Chromium 158 stayed in `gathering` with zero candidate
+events for at least 50 seconds. Require an empty ICE server list and allow
+only host candidates. After five seconds, record `gathering` (incomplete,
+no final event) or `complete` (final event required). Reject `new`.
+Require zero guest traffic at the fresh loopback listeners and in the
+browser through frame detachment.
 Production scripts require separate owner review and reliable refusal on unsupported browsers.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.

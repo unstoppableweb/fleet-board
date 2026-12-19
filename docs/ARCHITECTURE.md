@@ -7483,10 +7483,14 @@ default is a later step.
   - Require zero guest traffic, including API requests and remote HTTP.
     The loopback test proxy grants guest `allow-scripts` only for the test
     page's shell request. Without `Connection-Allowlist: ()`, the control
-    must send a STUN binding request. With the header, Chromium accepts a
-    local offer but filters the ICE server list to empty. Host candidates
-    are allowed. Require zero UDP datagrams, TCP connections, remote HTTP
-    requests and guest API calls at the loopback listeners. Require zero
+    must send a STUN binding request and gather a host candidate. Completed
+    ICE gathering and the final candidate event prove the observer works.
+    With the header, Chromium 158 accepted a local offer, filtered out the
+    ICE server and stayed in `gathering` with zero candidate events for at
+    least 50 seconds. Require gathering to start and allow only host candidates.
+    After five seconds, record `gathering` without a final event or
+    `complete` with a final event. Require zero UDP datagrams, TCP connections,
+    remote HTTP requests and guest API calls at the loopback listeners. Require zero
     other guest traffic, navigation escapes, popups, dialogs and downloads
     in the browser. Measure through preview close and frame detachment.
     Before interactive reports ship, the daemon itself must send
