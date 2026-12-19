@@ -100,6 +100,7 @@ const onKeyDown = (event: KeyboardEvent): void => {
   for (const spec of registry.values()) {
     const chord = parseChord(spec.key);
     if (!matches(event, chord)) continue;
+    if (document.querySelector(".nav-content[inert]")) return;
     // Single keys never fire while typing, in a dialog or in a menu; chords only when they say so.
     if (!chord.mod && (typing || inDialog)) continue;
     if (chord.mod && typing && spec.whileTyping !== true) continue;

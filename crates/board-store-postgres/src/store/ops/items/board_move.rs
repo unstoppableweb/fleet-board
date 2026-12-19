@@ -6,9 +6,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
-    AgentId, Board, BoardId, ClearedItemAssociations, ConflictReason, DuplicateOf, EventBody,
-    ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange, ItemId, ItemKind,
-    Label, ProjectId, Status, StatusCategory, StatusMessage, StatusRef, StatusRole,
+    AgentId, AttachmentId, Board, BoardId, ClearedItemAssociations, ConflictReason, DuplicateOf,
+    EventBody, ItemBoardMoved, ItemBoardPosition, ItemBoardSource, ItemCard, ItemChange, ItemId,
+    ItemKind, Label, ProjectId, Status, StatusCategory, StatusMessage, StatusRef, StatusRole,
     input::{Position, Precondition},
 };
 use board_store::{ForbiddenReason, StoreError};
@@ -40,7 +40,7 @@ fn target_status(
     requested: Option<StatusRef>,
     item: &ItemCard,
 ) -> Result<Status> {
-    if source.role == Some(StatusRole::Duplicate) {
+    if source.role == Some(StatusRole::Duplicate) && item.duplicate_of.is_some() {
         if requested.is_some() {
             return Err(invalid(
                 "a duplicate task keeps its Duplicate status when it moves; move it out of Duplicate first",
@@ -198,6 +198,22 @@ pub(in crate::store) fn move_item_board(
         return Err(StoreError::Conflict(ConflictReason::HasChildren {
             count: unsigned(children)?,
         }));
+    }
+    for wait in super::waits::active_for_item(&mut m.c, id)? {
+        if let Some(questions) = wait.data.questions {
+            for question in questions {
+                if let Some(ctx) = question.context
+                    && let Ok(att_id) = ctx.parse::<AttachmentId>()
+                {
+                    let sql = "SELECT EXISTS(\
+                        SELECT 1 FROM @.attachments \
+                        WHERE id=$1 AND item_id<>$2)";
+                    if m.c.flag(sql, &[&att_id.to_string(), &id.to_string()])? {
+                        return Err(StoreError::Conflict(ConflictReason::WaitContextOtherItem));
+                    }
+                }
+            }
+        }
     }
     project_check(&mut m.c, to_board, to_project)?;
     let source_status = status(&mut m.c, detail.card.status_id)?;

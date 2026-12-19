@@ -11,33 +11,6 @@
 //   uploads and the events; a reload (a new timeline) empties it.
 import type { Attachment, AttachmentId, CommentId, ItemId, PageToken } from "../api/types";
 
-/** Content types previewed as an `<img>` from a `blob:` URL: rasters only, never SVG or HTML. */
-export const PREVIEW_TYPES: ReadonlySet<string> = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
-
-/** Text types the preview shows as text (`text/markdown` renders; the others are monospace). */
-export const TEXT_PREVIEW_TYPES: ReadonlySet<string> = new Set(["text/markdown", "text/plain", "text/csv", "text/x-log", "application/json"]);
-
-export type PreviewKind = "image" | "markdown" | "json" | "text" | "none";
-
-/**
- * How an attachment previews, from a content type (its essence, parameters
- * ignored): a raster `image`, rendered `markdown`, pretty-printed `json`,
- * monospace `text`, or `none` (a download). Judged by the stored type and
- * the response's, never the name; never SVG or HTML.
- */
-export function previewKind(contentType: string): PreviewKind {
-  const essence = (contentType.split(";")[0] ?? "").trim().toLowerCase();
-  if (PREVIEW_TYPES.has(essence)) return "image";
-  if (essence === "text/markdown") return "markdown";
-  if (essence === "application/json") return "json";
-  return TEXT_PREVIEW_TYPES.has(essence) ? "text" : "none";
-}
-
-/** Whether an attachment shows inline as a raster image: judged by its stored `content_type`, never its name. */
-export function isPreviewable(attachment: Pick<Attachment, "content_type">): boolean {
-  return previewKind(attachment.content_type) === "image";
-}
-
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
@@ -76,11 +49,9 @@ export function canRemoveAttachment(attachment: Pick<Attachment, "uploader">, se
   return self !== null && (attachment.uploader.id === self || owner === self);
 }
 
-/** An attachment refusal in words for a notice, or undefined for errors the caller words itself. */
-export function attachmentErrorText(error: unknown, name?: string): string | undefined {
-  if (!isRecord(error)) return undefined;
-  const details = isRecord(error.details) ? error.details : {};
-  const what = name === undefined ? "the file" : name;
+/** An attachment refusal or the original error message for a notice. */
+export function attachmentErrorText(error: unknown, what = "the file"): string {
+  const details = isRecord(error) && isRecord(error.details) ? error.details : {};
   switch (details.reason) {
     case "too_large":
       return typeof details.limit === "number" ? `${what} is larger than the ${formatBytes(details.limit)} limit` : `${what} is too large`;
@@ -91,7 +62,7 @@ export function attachmentErrorText(error: unknown, name?: string): string | und
     case "attachment_removal":
       return `only the uploader, the item's owner or a board admin may remove ${what}`;
     default:
-      return undefined;
+      return error instanceof Error ? error.message : "error";
   }
 }
 
@@ -101,7 +72,7 @@ export function attachmentErrorText(error: unknown, name?: string): string | und
  */
 export function uploadSummary(outcome: { attached: ReadonlyArray<Pick<Attachment, "name">>; failed: ReadonlyArray<{ name: string; error: unknown }> }): string {
   if (outcome.failed.length === 0) return "";
-  const reasons = outcome.failed.map(({ name, error }) => `${name} (${attachmentErrorText(error) ?? (error instanceof Error ? error.message : "error")})`);
+  const reasons = outcome.failed.map(({ name, error }) => `${name} (${attachmentErrorText(error)})`);
   const failed = `Could not attach ${reasons.join(", ")}.`;
   if (outcome.attached.length === 0) return failed;
   return `Attached ${outcome.attached.map((a) => a.name).join(", ")}. ${failed}`;
@@ -119,6 +90,8 @@ export class AttachmentSet {
   private byComment: Map<CommentId, Attachment[]> | null = new Map();
   /** The `list_attachments` paging: the next token, and whether any page is in. */
   next: PageToken | undefined;
+  /** Failed page's absolute file limit (Infinity for manual paging). */
+  retryCap: number | undefined;
   loaded = false;
 
   constructor(private readonly item: () => ItemId | null) {}
@@ -197,6 +170,7 @@ export class AttachmentSet {
     this.held.clear();
     this.removed.clear();
     this.next = undefined;
+    this.retryCap = undefined;
     this.loaded = false;
     this.invalidate();
   }

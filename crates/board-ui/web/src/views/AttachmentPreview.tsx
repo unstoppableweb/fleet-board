@@ -12,14 +12,14 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import type { Attachment } from "../api/types";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { modalOpen } from "../search/viewSearch";
-import { formatBytes, previewKind, type PreviewKind } from "../store/attachments";
-import { prettyJson, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
+import { prettyJson, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachmentPreview";
+import { formatBytes } from "../store/attachments";
 import { Button, IconButton } from "../ui/Button";
 import { CloseIcon, InfoIcon, LinkIcon } from "../ui/icons";
 import { Tooltip } from "../ui/Tooltip";
 import { Popover } from "../ui/Popover";
 import { uid } from "../ui/ids";
-import { PreviewDivider } from "./PreviewDivider";
+import { Divider } from "./Divider";
 import { previewTabs, type PreviewProps, type PreviewTab } from "./previewTabs";
 import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewIcons";
 import { download, type AttachmentsEnv } from "./Attachments";
@@ -371,7 +371,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
     const description = createMemo(() => {
       const list = tabs();
       const position = list.length > 1 ? ` · ${list.indexOf(tab) + 1} of ${list.length}` : "";
-      return redactText(`${attachment.name} · ${attachment.content_type} · ${formatBytes(attachment.size)} · @${attachment.uploader.name} · ${new Date(attachment.created_at).toLocaleDateString()}${position}`);
+      return redactText(`${tab.title} · ${attachment.content_type} · ${formatBytes(attachment.size)} · @${attachment.uploader.name} · ${new Date(attachment.created_at).toLocaleDateString()}${position}`);
     });
     let timer: number | undefined;
     let disposed = false;
@@ -414,18 +414,18 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
 
   return (
     <>
-      <PreviewDivider controls={panel} />
+      <Divider controls={panel} />
       <section id={panel} class="preview" aria-label="Attachment preview" data-testid="attachment-preview" data-id={active()?.id}>
         <header class="preview-head">
           <div class="preview-tabs" ref={strip} role="tablist" aria-label="Open attachments" onScroll={edges} on:wheel={wheel}>
             <For each={tabs()}>{tab => {
               const current = () => selected() === tab;
-              const name = createMemo(() => props.blocked() ? "Attachment" : redactText(tab.name));
-              const close = () => `Close ${name()}`;
+              const title = createMemo(() => props.blocked() ? "Attachment" : redactText(tab.title));
+              const close = () => `Close ${title()}`;
               return (
                 <div class="preview-tab" role="presentation">
                   <button type="button" role="tab" id={tab.label} aria-controls={body} aria-selected={current()} tabIndex={current() ? 0 : -1}
-                    onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{name()}</button>
+                    title={title()} aria-label={title()} onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{props.blocked() ? "Attachment" : redactText(tab.name)}</button>
                   <Tooltip label={close()}>
                     <button type="button" class="ui-button ui-icon-button" data-variant="ghost" data-size="sm" aria-label={close()}
                       tabIndex={current() ? 0 : -1} onClick={() => remove(tab)}><CloseIcon /></button>

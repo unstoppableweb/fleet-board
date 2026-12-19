@@ -23,6 +23,8 @@ pub enum FilterField {
     WaitingOn,
     /// An agent mentioned in the title or description.
     Mentioned,
+    /// A favorite of the signed-in agent.
+    Favorite,
     /// The task's project (an item reference).
     Project,
     /// The task's parent (an item reference; `none` is top-level).
@@ -164,17 +166,25 @@ pub enum PredicateClass {
     /// Every input is on the card: a client can add or drop a card on an
     /// event without asking the daemon again.
     Card,
-    /// Needs the daemon: mentions, relative times, staleness, owner state
+    /// Needs the daemon: favorites, mentions, relative times, staleness, owner state
     /// and title text. A client re-queries on related events and on a
     /// bounded clock tick.
     Server,
 }
 
 impl Condition {
+    pub(super) fn is_favorite_me(&self) -> bool {
+        self.field == FilterField::Favorite
+            && self.key.is_none()
+            && self.op == FilterOp::Is
+            && self.values == ["me"]
+    }
+
     /// The condition's class ("Live membership").
     pub fn class(&self) -> PredicateClass {
         match self.field {
             FilterField::Mentioned
+            | FilterField::Favorite
             | FilterField::Stale
             | FilterField::OwnerState
             | FilterField::Title => PredicateClass::Server,

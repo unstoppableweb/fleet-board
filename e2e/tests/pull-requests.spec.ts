@@ -5,7 +5,7 @@ import { RpcError, type Credential } from "../rpc";
 
 // Pull-request references on tasks (ARCHITECTURE §3): chips on cards and in
 // the detail panel, add/remove in the panel, the board's PR filter and the
-// header's cross-board "Find PR". Every test makes its own board and its own
+// cross-board "Find PR" in the navigation. Every test makes its own board and its own
 // repository names, so `find_items` across boards sees only its own tasks.
 
 const itemPanel = (page: Page) => page.locator('[data-testid="item-panel"]');

@@ -1,5 +1,5 @@
 // HTTP/JSON client for boardd (ARCHITECTURE §4, §9). Framework-agnostic.
-import { PATH_ATTACHMENTS, type Agent, type AttachmentWritten, type ErrorBody, type ErrorCode, type Manifest, type MethodName, type ParamsOf, type RequestMeta, type ResultOf, type Rpc, type UploadMeta, type Welcome } from "./types";
+import { PATH_ATTACHMENTS, type Agent, type AttachmentWritten, type ErrorBody, type ErrorCode, type EventEnvelope, type Manifest, type MethodName, type ParamsOf, type RequestMeta, type ResultOf, type Rpc, type UploadMeta, type Welcome } from "./types";
 import { scanTokens } from "../linkToken";
 import { here } from "../address";
 import { replaceAddress } from "../egress";
@@ -109,15 +109,6 @@ export function newIdempotencyKey(): string {
   const bytes = new Uint8Array(16);
   c.getRandomValues(bytes);
   return `ui-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
-}
-
-/**
- * The refusal of an upload over the daemon's per-file cap, before a byte is
- * sent: the same shape as the daemon's own (`invalid_request`,
- * `details.reason = "too_large"`, `details.limit`), so one message covers both.
- */
-export function tooLarge(limit: number): ApiError {
-  return new ApiError({ code: "invalid_request", message: "the file is too large", details: { reason: "too_large", limit }, retryable: false }, 0);
 }
 
 function storage(): Storage | null {
@@ -277,6 +268,7 @@ export class ApiClient {
   onForbidden: ((reason: string | undefined) => void) | null = null;
   /** Called whenever one of this token's event streams connects (the first time and on each reconnect). */
   onStreamConnected: (() => void) | null = null;
+  onBoardsChanged?: (event?: EventEnvelope) => void;
   /** What the daemon offers, once `hello` has answered. */
   manifest: Manifest | null = null;
   /**
@@ -330,12 +322,6 @@ export class ApiClient {
     }
   };
 
-  /** The daemon's per-file cap (manifest `limits`), when it announced one. */
-  get attachmentMaxBytes(): number | undefined {
-    const limit = this.manifest?.limits?.attachment_max_bytes;
-    return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : undefined;
-  }
-
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)
    * with the bearer and protocol headers and the upload route's `X-Board-*`
@@ -344,19 +330,9 @@ export class ApiClient {
    * file over the manifest's `attachment_max_bytes` is refused here, before
    * a byte is sent, with the daemon's own `too_large` shape.
    */
-  uploadAttachment(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten> {
-    const limit = this.attachmentMaxBytes;
-    if (limit !== undefined && file.size > limit) return Promise.reject(tooLarge(limit));
-    const extra: Record<string, string> = {
-      "X-Board-Item": meta.item,
-      "X-Board-Attachment-Name": encodeURIComponent(meta.name),
-      "X-Board-Idempotency-Key": meta.idempotency_key ?? newIdempotencyKey(),
-    };
-    if (meta.comment !== undefined) extra["X-Board-Comment"] = meta.comment;
-    const type = meta.content_type ?? file.type;
-    if (type) extra["Content-Type"] = type;
-    if (meta.if_owner !== undefined) extra["X-Board-If-Owner"] = meta.if_owner ?? "none";
-    return this.request<AttachmentWritten>(PATH_ATTACHMENTS, { method: "PUT", headers: this.headers(extra), body: file, signal }, true);
+  async uploadAttachment(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten> {
+    const { uploadRequest } = await import("./attachmentUpload");
+    return this.request<AttachmentWritten>(PATH_ATTACHMENTS, uploadRequest(this, meta, file, signal), true);
   }
 
   /**

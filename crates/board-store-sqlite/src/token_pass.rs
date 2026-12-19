@@ -154,6 +154,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("events", "via", ENUM),
     ("events", "surface", ENUM),
     ("events", "client_session", Special(25)),
+    ("event_scope_boards", "board_id", ID),
     ("hook_cursors", "agent", ID),
     ("hook_cursors", "session", Special(25)),
     ("idempotency", "agent", ID),
@@ -534,6 +535,8 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
                 && matches!(*table, "wiki_pages" | "wiki_revisions" | "wiki_vault_usage"))
             || (schema_version < db::ITEM_WAITS_SCHEMA_VERSION && *table == "item_waits")
             || (schema_version < db::FAVORITES_SCHEMA_VERSION && *table == "favorites")
+            || (schema_version < db::EVENT_SCOPE_BOARDS_SCHEMA_VERSION
+                && *table == "event_scope_boards")
     }) {
         return Err(Refused::NotABoardDatabase);
     }

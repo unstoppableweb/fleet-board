@@ -1,11 +1,8 @@
-// The header's "Find PR" menu: the search form and its results. Its own
-// chunk, loaded the first time the menu opens; the toggle stays in the first
-// load (`PullRequests.tsx`, `FindPr`).
-import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { isApiError } from "../api/client";
 import type { ItemCard, PageToken, Rpc, Status } from "../api/types";
 import { itemHash } from "../route";
-import type { FindMemory } from "./PullRequests";
+import type { FindMemory } from "./FindPr";
 import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -38,10 +35,10 @@ export type FindState =
  * `owner/repo`, listing the status, reference, and title. Each result opens that
  * item's detail panel on its board. Only the latest search's answers apply.
  */
-export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close: () => void; memory: FindMemory }): JSX.Element {
-  // Kept by the toggle while the menu is closed, so it reopens as it was.
-  const [query, setQuery] = createSignal(props.memory.query ?? "");
-  const [state, setState] = createSignal<FindState>(props.memory.state ?? { phase: "idle" });
+export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close: () => void; memory?: FindMemory }): JSX.Element {
+  const memory = props.memory;
+  const [query, setQuery] = createSignal(memory?.query ?? "");
+  const [state, setState] = createSignal<FindState>(memory?.state ?? { phase: "idle" });
   const [paging, setPaging] = createSignal(false);
   const boards = new Map<string, Promise<BoardNames | null>>();
   const abort = new AbortController();
@@ -49,15 +46,12 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
   let field: HTMLInputElement | undefined;
   onCleanup(() => {
     abort.abort();
-    // A search cut off by closing reopens on the form, not on "Searching…".
-    if (state().phase === "loading") props.memory.state = { phase: "idle" };
+    if (!memory) return;
+    memory.query = query();
+    memory.state = state().phase === "loading" ? { phase: "idle" } : state();
   });
 
   onMount(() => field?.focus());
-  createEffect(() => {
-    props.memory.query = query();
-    props.memory.state = state();
-  });
 
   const boardNames = (id: string): Promise<BoardNames | null> => {
     let found = boards.get(id);

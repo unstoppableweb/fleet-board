@@ -447,6 +447,17 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
             condition,
             sql,
         ),
+        (FilterField::Favorite, ResolvedValues::Agents(ids)) if op == FilterOp::Is => {
+            let [agent] = ids.as_slice() else {
+                return Err(unsupported(condition));
+            };
+            if member.is_some_and(|reader| reader != *agent) {
+                return Err(unsupported(condition));
+            }
+            sql.push("EXISTS(SELECT 1 FROM favorites WHERE agent=? AND item=items.id)");
+            sql.bind(agent.to_string());
+            Ok(())
+        }
         (FilterField::Subscriber, ResolvedValues::None) => set(
             "item_subscribers",
             "item",
@@ -1113,8 +1124,8 @@ impl Range<'_> {
         want: usize,
     ) -> Result<Vec<KeyedRow>> {
         let step = match self.driver {
-            Some(Driver::Column { .. } | Driver::Labels(_) | Driver::Waits(_)) => Step::SmallSet,
             Some(Driver::Merge { .. }) | None => step,
+            Some(_) => Step::SmallSet,
         };
         if let Some(Driver::Merge { agents }) = self.driver {
             // Each read is merged into the page at once, so the page keeps
@@ -1870,6 +1881,8 @@ enum Driver {
     /// duplicate): reads at most `limit + 1` waits per agent in key order from
     /// its token and merges them without sorting.
     Merge { agents: Vec<String> },
+    /// The caller's range of the `favorites(agent,item)` primary key.
+    Favorites(board_core::AgentId),
 }
 
 impl Driver {
@@ -1882,6 +1895,7 @@ impl Driver {
                 values.len()
             }
             Self::Merge { .. } => 0,
+            Self::Favorites(_) => 1,
         }
     }
 
@@ -1905,6 +1919,7 @@ impl Driver {
     ///   `items_project`.
     /// - `label` with `includes_any` (the union of its labels) or
     ///   `includes_all` (each group of the condition): `item_labels_label`.
+    /// - `favorite:me`: one agent's range across both item kinds.
     ///
     /// Negated and `empty` conditions are never candidates: they match
     /// most rows.
@@ -1940,6 +1955,13 @@ impl Driver {
                     let values: Vec<String> = strings(ids).collect();
                     if !values.is_empty() {
                         candidates.push(Self::Waits(values));
+                    }
+                }
+                (FilterField::Favorite, ResolvedValues::Agents(ids))
+                    if condition.op == FilterOp::Is =>
+                {
+                    if let [agent] = ids.as_slice() {
+                        candidates.push(Self::Favorites(*agent));
                     }
                 }
                 (FilterField::Parent, ResolvedValues::Items(ids)) if listed => {
@@ -1978,6 +2000,7 @@ impl Driver {
     /// them.
     fn count(&self, conn: &Connection, want: usize) -> Result<usize> {
         let mut sql = Sql::default();
+        let limit = i64::try_from(want).unwrap_or(i64::MAX);
         let (index, table, column, extra_where, values) = match self {
             Self::Column {
                 index,
@@ -1992,6 +2015,16 @@ impl Driver {
                 "state='active' AND ",
                 values,
             ),
+            Self::Favorites(agent) => {
+                return conn
+                    .prepare_cached(
+                        "SELECT count(*) FROM (SELECT 1 FROM favorites WHERE agent=? LIMIT ?)",
+                    )
+                    .map_err(db::error)?
+                    .query_row((agent.to_string(), limit), |row| row.get(0))
+                    .map_err(db::error)
+                    .and_then(|count: i64| usize::try_from(count).map_err(db::invalid));
+            }
             Self::Merge { .. } => {
                 return Err(StoreError::Internal(
                     "a seek is not a small-set candidate".into(),
@@ -2004,7 +2037,7 @@ impl Driver {
         sql.push(&format!(
             "SELECT count(*) FROM (SELECT 1 FROM {table} INDEXED BY {index} WHERE {extra_where}{column} IN {list} LIMIT ?)"
         ));
-        sql.bind(i64::try_from(want).unwrap_or(i64::MAX));
+        sql.bind(limit);
         check_bound(&sql)?;
         let count: i64 = conn
             .prepare_cached(&sql.text)
@@ -2054,6 +2087,13 @@ impl Driver {
                 " FROM item_waits w INDEXED BY item_waits_active_agent_since \
                  CROSS JOIN items ON items.id=w.item_id",
             ),
+            Self::Favorites(agent) => {
+                sql.push(
+                    " FROM (SELECT item FROM favorites WHERE agent=?) small \
+                          CROSS JOIN items ON items.id=small.item",
+                );
+                sql.bind(agent.to_string());
+            }
         }
     }
 }
@@ -2265,6 +2305,17 @@ fn small_segments(
     Ok((cards, next))
 }
 
+/// A board that the agent has not joined reads as a missing board: the same
+/// `NotFound`, with no board id.
+fn ungranted_board(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what: "board" }
+        }
+        error => error,
+    }
+}
+
 /// Reads a filter's catalog in one read transaction ([`board_store::Store::filter_catalog`]).
 ///
 /// It reads only the columns that the catalog holds. It decodes no board,
@@ -2305,7 +2356,8 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
                 // A board named two times (or by slug and id) is one board.
                 if catalog.boards.iter().all(|known| known.id != board.id) {
                     if let Some(member) = query.member {
-                        db::require_board_member(conn, board.id, member)?;
+                        db::require_board_member(conn, board.id, member)
+                            .map_err(ungranted_board)?;
                     }
                     catalog.boards.push(board);
                 }

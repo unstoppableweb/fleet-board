@@ -564,8 +564,9 @@ impl Endpoint {
         schema: &str,
         lock: &WorkspaceLock,
     ) -> Result<MigrateOutcome, MigrateError> {
+        let fence = lock.fence().clone();
         let watch = lock.lost();
-        let ended = std::sync::Arc::new(move || *watch.borrow() || watch.has_changed().is_err());
+        let ended = std::sync::Arc::new(move || fence.is_tripped() || watch.has_changed().is_err());
         let ended: Arc<dyn Fn() -> bool + Send + Sync> = ended;
         migrate::migrate_with(
             &self.url.config,
@@ -648,6 +649,23 @@ impl Endpoint {
         expected: Option<StoreId>,
     ) -> Result<PgStore, RuntimeOpenError> {
         PgStore::open(&self.url.config, self.connector.clone(), schema, expected)
+    }
+
+    /// [`Self::open_store`] with a fence from the workspace lock.
+    /// Blocks: call off worker threads.
+    pub fn open_store_with_fence(
+        &self,
+        schema: &str,
+        expected: Option<StoreId>,
+        fence: crate::lock::WriteFence,
+    ) -> Result<PgStore, RuntimeOpenError> {
+        PgStore::open_with_fence(
+            &self.url.config,
+            self.connector.clone(),
+            schema,
+            expected,
+            fence,
+        )
     }
 }
 

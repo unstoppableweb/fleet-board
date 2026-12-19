@@ -606,7 +606,7 @@ message text. Set `BOARD_NOTICE=0` when you parse stderr.
 | 9 | The outcome is unknown: `timeout`, or `unavailable` with `details.outcome: "unknown"` (the connection broke after the request was sent) | Retry with the same key, or read first (`board task show`, `board task history --since`). Never blindly repeat an unkeyed mutation. A failure before the request went out sent nothing: a welcome (handshake) that times out, or a socket that refuses the connection. That is exit 1, retryable `unavailable` |
 | 64 | Usage or invalid request | Fix the command. Project or self relations, and `--repoint-deps` across boards, are invalid requests. It never means a wait was met |
 
-`BOARD_REQUEST_TIMEOUT` (for example `2m`) changes the 30 s request timeout. It is at most `24h` (longer exits 64), so a keyed retry stays inside the seven-day key retention.
+`BOARD_REQUEST_TIMEOUT` sets the per-request timeout. The default is `30s` for most commands and `5m` for `admin backup`. The maximum is `24h`, so a keyed retry stays within the seven-day retention period. A longer value exits 64.
 A keyed retry replays for seven days. To retry reading messages, read them by
 id: `inbox read --unread` can't take a key.
 
@@ -621,6 +621,7 @@ id: `inbox read --unread` can't take a key.
 | `too_many_relations` | A relation fan-out reached its limit | Reduce the related items or dependencies before retrying |
 | `too_many_aliases` (exit 8) | A rename would keep more than 32 former slugs (`details.limit`) | Release a former slug with `board board alias release`, then rename again |
 | `mark_duplicate_required` | A task is being moved directly into the protected Duplicate status | Use `board task duplicate <task> --of <canonical>` |
+| `wait_context_other_item` | An active wait's question context names another item's attachment on a board move | Clear or re-ask the wait first |
 | `last_admin` | Demoting or removing the last admin | Make another member an admin first |
 | `version_mismatch`, `status_mismatch` | `--if-version` / `--if-status` didn't hold | Re-read and decide again |
 | `key_exists` | The item key is in use with different parameters | Use the existing item or a new key |
