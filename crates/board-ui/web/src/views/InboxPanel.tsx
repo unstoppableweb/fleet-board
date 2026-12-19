@@ -1,7 +1,7 @@
 // The inbox panel (list, open/read, mark all read): its own chunk, loaded
 // the first time the inbox opens (`App.tsx`); the button, its badge and the
 // inbox's state stay in the first load (`Inbox.tsx`).
-import { createEffect, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { isApiError } from "../api/client";
 import type { Message, MessageSummary, Topic } from "../api/types";
@@ -32,6 +32,21 @@ const TOPIC: Record<Topic, string> = {
 function topicName(message: MessageSummary): string {
   if (message.topic) return TOPIC[message.topic] ?? TOPIC.unknown;
   return message.kind === "direct" ? "Message" : TOPIC.unknown;
+}
+
+function InboxSubject(props: { message: MessageSummary }): JSX.Element {
+  const message = props.message;
+  // Redact the complete subject before moving text into separate spans.
+  const subject = redactText(message.subject || "(no subject)");
+  const ref = message.kind === "notification" && message.ref?.item
+    ? /^(?:(.+? (?:commented on|mentioned you in (?:a comment on|task|project))) )?([a-z0-9-]+)(#\d+)( .*)?$/.exec(subject)
+    : null;
+  return (
+    <span class="inbox-subject" title={subject}>
+      {ref && <span class="inbox-subject-ref"><span>{ref[2]}</span>{ref[3]}</span>}
+      <span class="inbox-subject-text">{ref ? (ref[4] ?? "") + (ref[1] ? ` · ${ref[1]}` : "") : subject}</span>
+    </span>
+  );
 }
 
 /** The inbox panel; same placement as the board's instructions panel. */
@@ -159,10 +174,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                             onClick={() => setSelected(message.id)}
                           >
                             <span class="inbox-line">
-                              <span class="inbox-dot" aria-hidden="true" />
-                              <Show when={message.read_at === undefined}>
-                                <span class="sr-only">Unread:</span>
-                              </Show>
+                              <span class="inbox-dot ui-dot" data-tone="info" role="img" aria-label="Unread" />
                               {senderDot(message)}
                               <span class="inbox-from">{sender(message)}</span>
                               <span class="inbox-topic">{topicName(message)}</span>
@@ -171,7 +183,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                                 {ago(message.created_at, now())}
                               </time>
                             </span>
-                            <span class="inbox-subject">{redactText(message.subject || "(no subject)")}</span>
+                            <InboxSubject message={message} />
                           </button>
                         </li>
                       )}
@@ -219,6 +231,13 @@ function MessageView(props: {
     props.opened();
     return controller.message(props.id);
   };
+  const subject = createMemo(() => redactText(summary()?.subject || "(no subject)"));
+  const subjectMayBeCapped = (): boolean => {
+    const message = summary();
+    const raw = message?.subject ?? "";
+    // The daemon caps generated subjects at 200 characters.
+    return message?.kind === "notification" && [...raw].length === 200 && !subject().endsWith("…");
+  };
   const [link] = createResource(
     () => full()?.ref ?? summary()?.ref,
     (ref) => controller.refLink(ref),
@@ -231,7 +250,7 @@ function MessageView(props: {
       <Show when={summary()} fallback={<p class="muted">This message is no longer in the inbox.</p>}>
         {(message) => (
           <>
-            <h3 class="inbox-message-subject">{redactText(message().subject || "(no subject)")}</h3>
+            <h3 class="inbox-message-subject" title={subject()}>{subject()}{subjectMayBeCapped() ? "…" : ""}</h3>
             <p class="inbox-meta muted">
               {props.senderDot(message())}
               <span class="inbox-from">{props.sender(message())}</span> · {topicName(message())} ·{" "}
