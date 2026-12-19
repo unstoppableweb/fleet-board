@@ -7,17 +7,20 @@ import type { AttachmentsEnv } from "../Attachments";
 import { attachmentGroups, attachmentIndex, attachmentSearchLimit } from "../attachmentTree";
 import "../../styles/attachment-tree.css";
 
+export type AttachmentFocus = { id?: string | null; button: number };
+
 interface TreeProps {
   env: AttachmentsEnv;
   files: readonly Attachment[];
   row: (file: Attachment) => JSX.Element;
+  leave: (target: AttachmentFocus | undefined) => void;
 }
 
 export default function AttachmentTree(props: TreeProps): JSX.Element {
   const { env } = props;
   const { controller, track } = env;
   const { attachments } = controller.store;
-  let focused: { id?: string | null; button: number } | undefined;
+  let focused: AttachmentFocus | undefined;
   let pending: typeof focused;
   const [query, setQuery] = createSignal("");
   const files = createMemo(() => props.files);
@@ -42,7 +45,10 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     search("");
     return true;
   };
-  onCleanup(() => { delete env.clearSearch; });
+  onCleanup(() => {
+    delete env.clearSearch;
+    props.leave(pending ?? focused);
+  });
 
   const more = (target: EventTarget | null) => target instanceof Element && target.matches(".attachments-section .more");
   function bind(input: HTMLInputElement): void {
@@ -65,7 +71,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   });
   const searching = createMemo(() => {
     track();
-    return query() && complete() === false && controller.attachmentsFailed === null && !controller.reloading;
+    return query() && complete() === false && attachments.retryCap === undefined && !controller.reloading;
   });
   createEffect(() => {
     track();
@@ -83,19 +89,15 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     }
   }
 
-  function activate(node: HTMLElement | undefined): void {
-    if (active) tabStops(active, -1);
-    active = node;
-    if (active) tabStops(active, 0);
-  }
-
   const fileId = (node: HTMLElement) => node.firstElementChild?.getAttribute("data-id");
   function focusIn(event: FocusEvent): void {
     pending = undefined;
     if (!(event.target instanceof Element)) return;
     const row = event.target.closest<HTMLElement>("[role=treeitem]");
     if (!row) return;
-    activate(row);
+    if (active) tabStops(active, -1);
+    active = row;
+    tabStops(row, 0);
     focused = { id: fileId(row), button: [...row.querySelectorAll<Element>("button")].indexOf(event.target) };
   }
 
@@ -105,15 +107,18 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     });
   }
 
-  createEffect(() => {
+  createEffect(async () => {
     const target = pending;
     if (complete() === false && target?.id) {
-      void controller.fetchAttachment(target.id).then(result => {
-        if (result === "missing" && pending === target) {
-          pending = undefined;
-          if (document.activeElement === field) active?.focus();
-        }
-      });
+      let current = true;
+      onCleanup(() => { current = false; });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await controller.fetchAttachment(target.id);
+        if (!current || pending !== target) return;
+        if (result !== false) break;
+      }
+      pending = undefined;
+      if (document.activeElement === field) (active ?? tree).focus();
     }
   });
 

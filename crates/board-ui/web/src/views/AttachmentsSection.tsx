@@ -16,6 +16,7 @@ import { Button } from "../ui/Button";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
 import { lazyPanel } from "./lazy";
+import type { AttachmentFocus } from "./files/AttachmentTree";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
 
@@ -69,22 +70,23 @@ function attachmentRow(p: SectionProps, a: Attachment, removing: Accessor<string
 /** The panel's Attachments section: every attachment of the item and its comments, upload by picker or drop. */
 export default function AttachmentsSection(p: SectionProps): JSX.Element {
   const { controller, track } = p.env;
-  const { attachments } = controller.store;
   const [uploading, setUploading] = createSignal(false);
   const [over, setOver] = createSignal(false);
   const [removing, setRemoving] = createSignal<string | null>(null);
   let input: HTMLInputElement | undefined;
-  let lost: string | undefined;
+  let lost: AttachmentFocus | undefined;
   const row = (file: Attachment) => {
     const node = attachmentRow(p, file, removing, remove) as HTMLElement;
-    onCleanup(() => {
-      const item = node.parentElement;
-      if (item?.contains(document.activeElement) && (!item.role || !tree())) lost = file.id;
+    if (!tree()) onCleanup(() => {
+      if (node.contains(document.activeElement)) lost = { id: file.id, button: 0 };
     });
     onMount(() => {
-      if (lost !== file.id) return;
+      if (!lost) return;
+      const same = lost.id === file.id;
+      if (!same && tree()) return;
+      const buttons = node.querySelectorAll("button");
+      if (document.activeElement === document.body) (buttons[same ? lost.button : 0] ?? buttons[0])?.focus();
       lost = undefined;
-      if (document.activeElement === document.body) node.querySelector("button")?.focus();
     });
     return node;
   };
@@ -92,27 +94,20 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     track();
     return controller.store.attachmentCount;
   };
-  const list = (): readonly Attachment[] => {
+  const pages = () => {
     track();
-    return attachments.all;
+    return controller.store.attachments;
   };
   const tree = createMemo<boolean>(previous => {
-    const files = list();
-    if (!files.length) return previous && !attachments.loaded;
+    const files = pages().all;
+    if (!files.length) return previous && !pages().loaded;
     return count() > 1 || files.length > 1 || !!attachmentPath(files[0]!, p.env.paths);
   }, false);
-  const more = (): boolean => {
-    track();
-    return attachments.next !== undefined;
-  };
   const paging = (): boolean => {
     track();
     return controller.attachmentsLoading;
   };
-  const failed = (): boolean => {
-    track();
-    return controller.attachmentsFailed !== null;
-  };
+  const failed = () => pages().retryCap !== undefined;
   const upload = (files: FileList | null | undefined): void => {
     if (!files?.length || uploading() || p.frozen()) return;
     p.env.setNotice(null);
@@ -183,16 +178,16 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
         </Button>
       </div>
       <Show when={tree()} fallback={
-        <Show when={list()[0]} keyed fallback={<p class="muted attach-hint">{attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
+        <Show when={pages().all[0]} keyed fallback={<p class="muted attach-hint">{pages().loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
           {file => <ul class="attachments" data-testid="attachments"><li>{row(file)}</li></ul>}
         </Show>
       }>
-        <AttachmentTree env={p.env} files={list()} row={row} />
+        <AttachmentTree env={p.env} files={pages().all} row={row} leave={target => { lost = target; }} />
       </Show>
       <Show
         when={failed()}
         fallback={
-          <Show when={more()}>
+          <Show when={pages().next !== undefined}>
             <Button size="sm" class="more" testid="attachments-more" disabled={paging() || p.frozen()} onClick={() => void controller.loadMoreAttachments()}>
               {paging() ? "Loading…" : "More attachments"}
             </Button>

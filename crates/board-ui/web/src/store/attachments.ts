@@ -92,6 +92,8 @@ export class AttachmentSet {
   private byComment: Map<CommentId, Attachment[]> | null = new Map();
   /** The `list_attachments` paging: the next token, and whether any page is in. */
   next: PageToken | undefined;
+  /** Failed page's absolute file limit (Infinity for manual paging). */
+  retryCap: number | undefined;
   loaded = false;
 
   constructor(private readonly item: () => ItemId | null) {}
@@ -170,6 +172,7 @@ export class AttachmentSet {
     this.held.clear();
     this.removed.clear();
     this.next = undefined;
+    this.retryCap = undefined;
     this.loaded = false;
     this.invalidate();
   }
