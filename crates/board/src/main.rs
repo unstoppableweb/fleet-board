@@ -1338,31 +1338,69 @@ async fn dispatch(
                 } else {
                     None
                 };
-                let updated = client
-                    .call::<UpdateBoardMethod>(UpdateBoardParams {
-                        estimate_scale: estimate_scale.map(Into::into),
-                        board,
-                        slug,
-                        name,
-                        description,
-                        instructions: replacement,
-                        move_policy: move_policy.map(Into::into),
-                        append_instructions,
-                        if_instructions_version: None,
+                // Keyed retries need the same fingerprint. Older daemons ignore this precondition.
+                let expected_version = current
+                    .as_ref()
+                    .filter(|_| {
+                        app.idempotency_key.is_none()
+                            && client
+                                .welcome()
+                                .manifest
+                                .has_feature(board_protocol::feature::BOARD_INSTRUCTIONS_EDIT)
                     })
-                    .await?;
+                    .map(|snapshot| snapshot.board.instructions_version);
+                let mut params = UpdateBoardParams {
+                    estimate_scale: estimate_scale.map(Into::into),
+                    board,
+                    slug,
+                    name,
+                    description,
+                    instructions: replacement,
+                    move_policy: move_policy.map(Into::into),
+                    append_instructions,
+                    if_instructions_version: expected_version,
+                };
+                let (updated, retry_baseline) = if let Some(expected) = expected_version {
+                    match client.call::<UpdateBoardMethod>(params.clone()).await {
+                        Err(ClientError::Api(error))
+                            if error.code == ErrorCode::Conflict
+                                && error.details.as_ref().and_then(|details| {
+                                    details.get("reason").and_then(Value::as_str)
+                                }) == Some("instructions_version_mismatch") =>
+                        {
+                            let baseline = error
+                                .details
+                                .as_ref()
+                                .and_then(|details| details.get("current_version"))
+                                .and_then(Value::as_u64)
+                                .unwrap_or_else(|| expected.saturating_add(1));
+                            params.if_instructions_version = None;
+                            (
+                                client.call::<UpdateBoardMethod>(params).await?,
+                                Some(baseline),
+                            )
+                        }
+                        result => (result?, None),
+                    }
+                } else {
+                    (client.call::<UpdateBoardMethod>(params).await?, None)
+                };
                 if let Some(current) = current
                     && updated.board.id == current.board.id
                     && !updated.replayed
-                    && updated.board.instructions_version > current.board.instructions_version
                 {
-                    if updated.board.instructions_version
-                        > current.board.instructions_version.saturating_add(1)
-                    {
+                    let old_version = current.board.instructions_version;
+                    let new_version = updated.board.instructions_version;
+                    let concurrent_baseline = retry_baseline.or_else(|| {
+                        expected_version
+                            .is_none()
+                            .then(|| old_version.saturating_add(1))
+                    });
+                    if concurrent_baseline.is_some_and(|baseline| new_version > baseline) {
                         warn_instruction_replacement(format_args!(
                             "instructions changed concurrently before this replacement"
                         ));
-                    } else {
+                    } else if retry_baseline.is_none() && new_version > old_version {
                         let old_len = trimmed_instructions(current.board.instructions.as_str())
                             .chars()
                             .count();

@@ -1896,8 +1896,7 @@ fn board_update_instruction_clear_warns() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
+fn replace_instructions_during_edit(replacement: &str, concurrent: &str) -> Result<(Output, u64)> {
     let board = Board::new()?;
     board.board()?;
     let before = board.json_with_stdin(
@@ -1908,14 +1907,13 @@ fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
         .as_u64()
         .context("initial version")?;
     let path = board.home.path().join("instructions.md");
-    let replacement = "Read this checklist.\n";
     fs::write(&path, replacement)?;
     let side_update = json!({"method":"update_board", "params":{
-        "board":"web", "instructions":"Read first.\n"
+        "board":"web", "instructions":concurrent
     }});
     let proxy = TestProxy::start(
         board.home.path(),
-        ProxyMode::ChangeInstructions(side_update.to_string()),
+        ProxyMode::ChangeInstructions(side_update.to_string(), Arc::new(AtomicBool::new(false))),
     )?;
     let out = board.output(
         &[
@@ -1929,6 +1927,13 @@ fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
         0,
     )?;
     drop(proxy);
+    Ok((out, version))
+}
+
+#[test]
+fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
+    let replacement = "Read this checklist.\n";
+    let (out, version) = replace_instructions_during_edit(replacement, "Read first.\n")?;
     let updated: Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(updated["board"]["instructions"], replacement);
     assert_eq!(updated["board"]["instructions_version"], version + 2);
@@ -1940,6 +1945,22 @@ fn board_update_instruction_concurrent_edit_takes_priority() -> Result<()> {
     assert_eq!(warning.lines().count(), 1, "{warning}");
     assert!(warning.contains("rollback"), "{warning}");
     assert!(!warning.contains("shrank"), "{warning}");
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_concurrent_identical_edit_does_not_warn() -> Result<()> {
+    let replacement = "Read this checklist.\n";
+    let (out, version) = replace_instructions_during_edit(replacement, replacement)?;
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["instructions"], replacement);
+    assert_eq!(updated["board"]["instructions_version"], version + 1);
+    assert_eq!(
+        out.stderr,
+        b"",
+        "an identical concurrent edit must not warn: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     Ok(())
 }
 
@@ -8356,8 +8377,8 @@ enum ProxyMode {
     /// the first continuation page of `list_labels` after that query. The
     /// counter holds the state (0, 1 after the first, 2 after the second).
     ChangeLabelsMidScan(Arc<Vec<String>>, Arc<AtomicUsize>),
-    /// Applies another instruction edit before forwarding `update_board`.
-    ChangeInstructions(String),
+    /// Applies another instruction edit before forwarding the first `update_board`.
+    ChangeInstructions(String, Arc<AtomicBool>),
 }
 
 /// The state of `ProxyMode::ResetFirstEvents`: the cursor of its reset
@@ -8454,7 +8475,7 @@ impl TestProxy {
             ProxyMode::LoseUpload => "run/lose-upload.sock",
             ProxyMode::ChangeCatalog(..) => "run/change-catalog.sock",
             ProxyMode::ChangeLabelsMidScan(..) => "run/change-labels-mid-scan.sock",
-            ProxyMode::ChangeInstructions(_) => "run/change-instructions.sock",
+            ProxyMode::ChangeInstructions(..) => "run/change-instructions.sock",
         });
         // A proxy of the same mode may have run in this home before.
         let _ = fs::remove_file(&socket);
@@ -8763,7 +8784,7 @@ fn proxy(
                 mode,
                 ProxyMode::ChangeCatalog(..)
                     | ProxyMode::ChangeLabelsMidScan(..)
-                    | ProxyMode::ChangeInstructions(_)
+                    | ProxyMode::ChangeInstructions(..)
             )
         {
             let length = request_line
@@ -8797,7 +8818,9 @@ fn proxy(
                         side_rpc(upstream, &head, rpc)?;
                     }
                 }
-                ProxyMode::ChangeInstructions(rpc) if method == Some("update_board") => {
+                ProxyMode::ChangeInstructions(rpc, injected)
+                    if method == Some("update_board") && !injected.swap(true, Ordering::SeqCst) =>
+                {
                     side_rpc(upstream, &head, rpc)?;
                 }
                 _ => {}
@@ -8839,7 +8862,7 @@ fn proxy(
         | ProxyMode::RefuseAttachments
         | ProxyMode::ChangeCatalog(..)
         | ProxyMode::ChangeLabelsMidScan(..)
-        | ProxyMode::ChangeInstructions(_)
+        | ProxyMode::ChangeInstructions(..)
         | ProxyMode::LoseUpload => None,
     };
     if let (Some(removed), Some(features)) =
