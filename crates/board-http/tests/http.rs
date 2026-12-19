@@ -2242,6 +2242,64 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     h.finish().await
 }
 
+/// A hosted token on the Unix socket must pass the hosted release check to
+/// call `shutdown`. TCP is refused in all modes; a revoked credential is
+/// refused; local admin is unaffected by hosted mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unix_shutdown_requires_valid_credential() -> TestResult {
+    let shutdown_rpc = || json!({"method": "shutdown", "params": {}});
+    // TCP is refused in hosted mode.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        let (status, _) = h.rpc_as(true, Some(&h.token), shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "hosted TCP shutdown must be refused"
+        );
+        h.finish().await?;
+    }
+    // A revoked hosted credential on the Unix socket is refused.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        h.fixture_admin(json!({"method": "disable_agent", "params": {"agent": "test-agent"}}))
+            .await?;
+        let (status, _) = h.rpc_as(false, Some(&h.token), shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "revoked hosted credential must be refused"
+        );
+        assert!(!h.server.is_finished());
+        h.finish().await?;
+    }
+    // A valid hosted credential on the Unix socket succeeds and triggers shutdown.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        let (status, ack) = h.rpc_as(false, Some(&h.token), shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "hosted Unix socket shutdown must succeed"
+        );
+        assert_eq!(ack, json!({"ok": true, "result": {}}));
+        tokio::time::timeout(Duration::from_secs(5), h.server).await???;
+    }
+    // Local admin on the Unix socket is unaffected by hosted mode.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        let (status, ack) = h.rpc_as(false, None, shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "local admin Unix socket shutdown must succeed"
+        );
+        assert_eq!(ack, json!({"ok": true, "result": {}}));
+        tokio::time::timeout(Duration::from_secs(5), h.server).await???;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     let h = Harness::start().await?;

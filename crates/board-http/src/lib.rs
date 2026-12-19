@@ -1949,7 +1949,7 @@ async fn dispatch_checked(
             last
         };
         let mut last = match &result {
-            Ok(_) if shutdown => None,
+            Ok(_) if shutdown => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
             Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
             Ok(_) if reread && mutates => Some(check(
                 ReplyKind::KeyedReplay,

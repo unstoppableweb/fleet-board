@@ -3374,7 +3374,7 @@ a relay already received, are delivered copies.
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
-| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+| Shutdown | `shutdown` | not run again: the reply holds no stored text and gets only the last credential check |
 
 A hosted reply whose watch ended answers by its kind (above): a read
 the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
