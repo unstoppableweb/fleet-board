@@ -10,8 +10,15 @@ import { MAX_BOARD_MEMBERS, type AgentRef, type BoardSummary, type ItemCard, typ
 export type StatusMapping =
   /** The target's first task status (by position) in the task's category. */
   | { kind: "status"; status: Status }
-  /** A task in the source's Duplicate-role status goes to the target's (seeded on first use). */
+  /** A task in the source's Duplicate-role status with a canonical goes to the target's (seeded on first use). */
   | { kind: "duplicate"; status?: Status }
+  /**
+   * A hosted Duplicate-role task whose card omits `duplicate_of`: either an
+   * orphaned duplicate or a duplicate whose canonical is on an ungranted
+   * board. Default submit sends no status so the daemon decides; picking a
+   * status overrides it when orphaned.
+   */
+  | { kind: "duplicate_unknown"; fallback?: Status; category: StatusCategory }
   /** The target has no task status in the category: refused unless a status is picked. */
   | { kind: "none"; category: StatusCategory };
 
@@ -20,11 +27,30 @@ export function pickableStatuses(target: readonly Status[]): Status[] {
   return target.filter((status) => status.kind === "task" && status.role !== "duplicate").sort((a, b) => a.position - b.position);
 }
 
-/** The category mapping (step 4): the same category's first status by position; the Duplicate role to the Duplicate role. */
-export function mapStatus(source: { category: StatusCategory; role?: string }, target: readonly Status[]): StatusMapping {
+/**
+ * The category mapping (step 4): the same category's first status by position;
+ * the Duplicate role to the Duplicate role only when a canonical target exists
+ * (`duplicateOf === true`). In hosted mode an ungranted canonical omits
+ * `duplicate_of` on the card, so a Duplicate-role task with no visible
+ * `duplicate_of` yields `duplicate_unknown` instead of blocking the move.
+ */
+export function mapStatus(
+  source: { category: StatusCategory; role?: string },
+  target: readonly Status[],
+  duplicateOf = false,
+  hosted = false,
+): StatusMapping {
   if (source.role === "duplicate") {
-    const status = target.find((s) => s.kind === "task" && s.role === "duplicate");
-    return status ? { kind: "duplicate", status } : { kind: "duplicate" };
+    if (duplicateOf) {
+      const status = target.find((s) => s.kind === "task" && s.role === "duplicate");
+      return status ? { kind: "duplicate", status } : { kind: "duplicate" };
+    }
+    if (hosted) {
+      const fallback = pickableStatuses(target).find((s) => s.category === source.category);
+      return fallback
+        ? { kind: "duplicate_unknown", fallback, category: source.category }
+        : { kind: "duplicate_unknown", category: source.category };
+    }
   }
   const status = pickableStatuses(target).find((s) => s.category === source.category);
   return status ? { kind: "status", status } : { kind: "none", category: source.category };

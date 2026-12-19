@@ -190,13 +190,18 @@ history and key. The destination allocates its next number; the old
 moves back. The old `board/key` also resolves and stays reserved on the source
 board; the key resolves on the destination board. Moving that same task back
 onto its own key alias is allowed.
-Projects cannot move, and a task with children is refused (`has_children`).
+Projects do not move, a task with children is refused (`has_children`),
+and a task with an active wait whose question context names another
+item's attachment is refused with `conflict/wait_context_other_item`
+(exit 4; clear or re-ask the wait first).
 The status defaults to the first destination task status in the source
 category; choose `--status` to override it. A missing category is
-`no_status_in_category` (exit 4). A task already in the protected Duplicate
-role moves to the destination's seeded Duplicate role and keeps its relation;
-passing `--status` is refused with `a duplicate task keeps its Duplicate
-status when it moves; move it out of Duplicate first`.
+`no_status_in_category` (exit 4). A task in the protected Duplicate role
+with a live canonical target moves to the destination's seeded Duplicate
+role and keeps its relation; passing `--status` is refused with `a
+duplicate task keeps its Duplicate status when it moves; move it out of
+Duplicate first`. An orphaned Duplicate-role task with no canonical
+target maps by category to Done and allows a non-Duplicate `--status`.
 The mover must belong to the destination (local: `conflict/not_a_member`, exit 8;
 hosted: generic `not_found`) and must be a source-board admin, creator or owner (`forbidden/move_board_source`,
 exit 7).

@@ -193,12 +193,15 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   const mapping = createMemo(() => {
     const t = target();
     const source = props.status();
-    return t === null || source === undefined ? undefined : mapStatus(source, t.statuses);
+    return t === null || source === undefined
+      ? undefined
+      : mapStatus(source, t.statuses, props.card().duplicate_of !== undefined, hosted);
   });
   /** The status the move lands in: the picked one, else the mapping's. */
   const mappedStatus = (): Status | undefined => {
     const m = mapping();
-    return m === undefined || m.kind === "none" ? undefined : m.status;
+    if (m === undefined || m.kind === "none") return undefined;
+    return m.kind === "duplicate_unknown" ? m.fallback : m.status;
   };
   const landing = (): Status | undefined => (status() !== MAPPED ? statuses().find((s) => s.id === status()) : mappedStatus());
   const statusRefused = (): StatusCategory | undefined => {
@@ -295,7 +298,15 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   // Names are agent-written: every option shows them with no sign-in token.
   const boardOptions = (): SelectOption[] => (boards() || []).map((board) => ({ value: board.id, label: redactText(board.slug === board.name ? board.slug : `${board.name} (${board.slug})`) }));
   // The mapped status reads as the default choice (`MAPPED`: no `status` sent); with no mapping, nothing is chosen until a pick.
-  const statusOptions = (): SelectOption[] => statuses().map((option) => ({ value: mapping()?.kind === "status" && mappedStatus()?.id === option.id ? MAPPED : option.id, label: redactText(option.name) }));
+  const statusOptions = (): SelectOption[] => {
+    const m = mapping();
+    const base = statuses().map((option) => ({ value: m?.kind === "status" && mappedStatus()?.id === option.id ? MAPPED : option.id, label: redactText(option.name) }));
+    if (m?.kind === "duplicate_unknown") {
+      const label = m.fallback ? `Automatic (Duplicate or ${redactText(m.fallback.name)})` : "Automatic (Duplicate if linked)";
+      return [{ value: MAPPED, label }, ...base];
+    }
+    return base;
+  };
   const projectOptions = (): SelectOption[] => [{ value: "", label: "No project" }, ...(target()?.projects ?? []).map((option) => ({ value: option.id, label: redactText(`#${option.number} ${option.title}`) }))];
 
   return (
@@ -376,7 +387,16 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
                     when={statusRefused() === undefined}
                     fallback={<span class="move-board-refusal">{`${t().board.slug} has no ${CATEGORY[statusRefused() ?? "unknown"] ?? statusRefused()} status. Pick a status to move it.`}</span>}
                   >
-                    Status: {mapping()?.kind === "duplicate" ? "Duplicate (it stays a duplicate)" : redactText(landing()?.name ?? "…")}
+                    Status: {(() => {
+                      const m = mapping();
+                      if (m?.kind === "duplicate") return "Duplicate (it stays a duplicate)";
+                      if (m?.kind === "duplicate_unknown" && status() === MAPPED) {
+                        return m.fallback
+                          ? `Duplicate (or ${redactText(m.fallback.name)} if unlinked)`
+                          : "Duplicate (if linked; pick a status if unlinked)";
+                      }
+                      return redactText(landing()?.name ?? "…");
+                    })()}
                   </Show>
                 </li>
                 <Show when={labels()}>

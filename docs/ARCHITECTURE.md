@@ -503,7 +503,13 @@ clears the old parent and project unless a destination project is supplied,
 and keeps dependencies, relations, comments, attachments and history. A task
 with children is refused; projects cannot move. The actor must be an admin of
 the source, the task's creator or owner, and a member of the destination.
-A task in the Duplicate role keeps the destination's Duplicate status; an explicit destination status is refused until it is moved out of Duplicate first.
+A task in the Duplicate role with a live canonical target keeps the
+destination's Duplicate status, and an explicit destination status is
+refused (move it out of Duplicate first). An orphaned Duplicate-role
+task with no canonical target maps by category to Done and allows an
+explicit non-Duplicate status. A task with an active wait whose question
+context names an attachment on another item is refused with
+`conflict/wait_context_other_item` (clear or re-ask the wait first).
 Project activity indexes the departure under the source project and the arrival under the destination project.
 Each move row builds association snapshots relative to its event board: an
 item reference on another board carries `board: {id, slug}`. The source row
@@ -1758,7 +1764,8 @@ unauthenticated local-administrator Unix socket.
   in local mode, `used`),
   `too_many_attachments` (with `limit`), `duplicate_chain` (with the
   canonical to use instead), `duplicate_status`, `too_many_relations` (with
-  `limit`), `mark_duplicate_required` (with the role status).
+  `limit`), `mark_duplicate_required` (with the role status),
+  `wait_context_other_item`.
   The reasons are `board_core::ConflictReason` (a leaf enum: an unknown
   reason reads as `unknown`).
 - A member who is not an admin receives `forbidden` with
