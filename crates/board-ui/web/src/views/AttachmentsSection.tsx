@@ -6,7 +6,7 @@
 // The card count is in the entry; the comment chips and the comment form's
 // attach control are the panel's. Every byte goes through an authenticated `fetch` and an object URL
 // (see `Attachments.tsx`); names are agent-written: text only.
-import { createMemo, createSignal, For, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, canRemoveAttachment, formatBytes } from "../store/attachments";
 import type { UploadFile } from "../store/itemController";
@@ -48,7 +48,7 @@ function attachmentRow(p: SectionProps, a: Attachment, removing: Accessor<string
             class="chip-x"
             aria-label={redactText(`Remove ${a.name}`)}
             data-testid="attachment-remove"
-            disabled={p.frozen() || removing() === a.id}
+            aria-disabled={p.frozen() || removing() === a.id}
             onClick={() => remove(a)}
           >
             <CloseIcon />
@@ -79,7 +79,8 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
   const row = (file: Attachment) => {
     const node = attachmentRow(p, file, removing, remove) as HTMLElement;
     onCleanup(() => {
-      if (node.parentElement?.contains(document.activeElement)) lost = file.id;
+      const item = node.parentElement;
+      if (item?.contains(document.activeElement) && (!item.role || !tree())) lost = file.id;
     });
     onMount(() => {
       if (lost !== file.id) return;
@@ -99,11 +100,11 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
   const tree = createMemo<boolean>(previous => {
     const files = list();
     if (!files.length) return previous && !attachments.loaded;
-    return count() > 1 || files.length > 1 || files.some(file => attachmentPath(file, p.env.paths));
+    return count() > 1 || files.length > 1 || !!attachmentPath(files[0]!, p.env.paths);
   }, false);
   const more = (): boolean => {
     track();
-    return attachments.loaded && !attachments.complete;
+    return attachments.next !== undefined;
   };
   const paging = (): boolean => {
     track();
@@ -129,7 +130,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     );
   };
   const remove = (a: Attachment): void => {
-    if (removing() !== null) return;
+    if (p.frozen() || removing() !== null) return;
     p.env.setNotice(null);
     setRemoving(a.id);
     controller.deleteAttachment(a.id).then(
@@ -193,8 +194,8 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
         </Button>
       </div>
       <Show when={tree()} fallback={
-        <Show when={list().length} fallback={<p class="muted attach-hint">{attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
-          <ul class="attachments" data-testid="attachments"><For each={list()}>{file => <li>{row(file)}</li>}</For></ul>
+        <Show when={list()[0]} keyed fallback={<p class="muted attach-hint">{attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
+          {file => <ul class="attachments" data-testid="attachments"><li>{row(file)}</li></ul>}
         </Show>
       }>
         <AttachmentTree env={p.env} files={list()} row={row} />
