@@ -5,8 +5,11 @@ store, and stages the first part of the PostgreSQL `Store`. `boardd` uses it
 for `boardd migrate` and for `boardd --store postgres` (see
 [`docs/postgres.md`](../../docs/postgres.md)). It is for internal use
 only. A boardd that loses the workspace lock stops without a drain of
-queued writes (`WriteFence`), but the writer is not fenced through
-COMMIT. It requires
+queued writes (`WriteFence`). A store that is paired with a
+`WorkspaceLock` also checks `pg_catalog.pg_locks` on the write
+connection right before COMMIT. A missing lock row, or a failed
+check, trips the fence and rolls back with no COMMIT sent. A loss
+after the last check can apply: the runbook lists the cases. It requires
 PostgreSQL 17 and a UTF8 database. Version 9 matches the ported tables of
 SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
