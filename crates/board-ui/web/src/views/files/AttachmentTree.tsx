@@ -102,7 +102,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
 
   createEffect(async () => {
     const target = focus.pending;
-    if (complete() === false && target?.id) {
+    if (complete() === false && target?.id && !attachments.has(target.id)) {
       let current = true;
       onCleanup(() => { current = false; });
       for (let attempt = 0; attempt < 2; attempt++) {
@@ -129,8 +129,10 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     if (!active || lost) active = nodes[position] ?? nodes.at(-1);
     for (const node of nodes) tabStops(node, node === active ? 0 : -1);
     const target = focus.pending;
-    if (target && (!target.id || !attachments.has(target.id))) {
-      if (!target.id || complete() || attachments.wasRemoved(target.id)) {
+    if (target) {
+      const loaded = target.id && attachments.has(target.id);
+      if (loaded && nodes.some(node => node.firstElementChild?.getAttribute("data-id") === target.id)) return;
+      if (!target.id || loaded || complete() || attachments.wasRemoved(target.id)) {
         focus.pending = undefined;
         (active ?? field).focus();
       } else if (lost) field.focus();
