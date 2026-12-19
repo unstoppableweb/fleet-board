@@ -3599,6 +3599,10 @@ pub enum StoreError {
     /// The backend cannot currently serve operations; retry may succeed.
     #[error("store unavailable: {0}")]
     Unavailable(String),
+    /// The workspace schema version differs from this binary.
+    /// Non-retryable.
+    #[error("schema mismatch: {0}")]
+    SchemaMismatch(String),
     /// This store never serves the operation (a permanent gap, not a
     /// transient failure). The text is a fixed label chosen in code.
     #[error("not supported by this store: {0}")]

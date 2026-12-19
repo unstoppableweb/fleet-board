@@ -6006,6 +6006,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
+        StoreError::SchemaMismatch(_) => "schema_mismatch",
         StoreError::Unsupported(_) => "unsupported",
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
@@ -6211,6 +6212,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         StoreError::SnapshotRequired => {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }
+        StoreError::SchemaMismatch(message) => ApiError::unavailable(message, false),
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
         StoreError::Unsupported(what) => ApiError::store_unsupported(what),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
@@ -7224,6 +7226,15 @@ mod tests {
     use board_store_sqlite::SqliteStore;
 
     use super::*;
+
+    #[test]
+    fn schema_mismatch_maps_to_non_retryable_unavailable() {
+        let err = StoreError::SchemaMismatch("mismatch".into());
+        assert_eq!(store_error_class(&err), "schema_mismatch");
+        let mapped = map_store_error(err);
+        assert_eq!(mapped.code, board_protocol::ErrorCode::Unavailable);
+        assert!(!mapped.retryable);
+    }
 
     /// `query_items`' `today` is the daemon's UTC
     /// date or one day before or after it; anything else is refused, and no

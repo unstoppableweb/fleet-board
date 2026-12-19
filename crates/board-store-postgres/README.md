@@ -64,9 +64,9 @@ workspace with another `store_id` is refused. Each refusal has its own
 does not run migrations or require access to the private lock tables.
 
 `PgStore` (public with the `store` feature) opens one writer and
-five readers as the runtime role. The `boardd` daemon does not construct
-it, and this staged backend is not ready for production use: its wiring
-follow-up is open. Every session needs the read-write primary,
+five readers as the runtime role. `boardd --store postgres` opens it
+for internal testing only; this backend is not production-ready.
+Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
 by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
@@ -92,7 +92,7 @@ the transaction. On success, start only clients for the new schema version.
 Each write transaction reads `meta.postgres_schema` after taking the
 write lock and before any data change. If the recorded version does
 not match `CURRENT_VERSION`, the write is refused with
-`StoreError::Unavailable` and the row state is left unchanged. The
+`StoreError::SchemaMismatch` and the row state is left unchanged. The
 `meta_lock_update_delete` trigger (added in migration `0005`) ensures
 that a migration's UPDATE to `meta.postgres_schema` waits for any
 writer that holds the write lock before the row changes. After the
@@ -100,6 +100,12 @@ migration commits, every write from a session compiled for a different
 version is refused; the connection stays alive and each attempt
 returns the same error. A session opened with matching code passes
 `open_runtime`'s version check and succeeds.
+This fence is prospective: only binaries containing `db::check_meta`
+(added in `boardd` 0.1.0) run the check on each write. Binaries
+built before this change skip `db::check_meta` and are not fenced.
+Stop and drain all such sessions before running a migration. Every
+migration must acquire `settings.postgres_write_lock` FOR UPDATE
+before its first backfill read.
 
 `boardd migrate` takes the per-schema advisory lock and exits 3 if
 another session has taken it.

@@ -31,8 +31,8 @@ use crate::open::{Hidden, Sql};
 /// The `settings` key of the row that serializes writers.
 pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
 
-/// Text of the [`StoreError::Unavailable`] from a write that sees a schema
-/// version other than [`crate::migrate::CURRENT_VERSION`].
+/// Text of [`StoreError::SchemaMismatch`] from a write that sees a
+/// schema version other than [`crate::migrate::CURRENT_VERSION`].
 pub(crate) const VERSION_MISMATCH: &str =
     "the workspace schema version changed; reconnect with matching binaries";
 
@@ -387,7 +387,7 @@ pub(crate) fn check_meta(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<()> 
             }
             "postgres_schema" => {
                 let v: String = col(row, 1)?;
-                ver_ok = v.parse::<i64>().ok() == Some(crate::migrate::CURRENT_VERSION);
+                ver_ok = v == crate::migrate::CURRENT_VERSION.to_string();
             }
             _ => {}
         }
@@ -398,7 +398,7 @@ pub(crate) fn check_meta(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<()> 
         ));
     }
     if !ver_ok {
-        return Err(StoreError::Unavailable(VERSION_MISMATCH.into()));
+        return Err(StoreError::SchemaMismatch(VERSION_MISMATCH.into()));
     }
     Ok(())
 }

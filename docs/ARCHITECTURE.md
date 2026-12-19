@@ -3987,7 +3987,8 @@ fn feed(&self) -> EventFeed;
 - **No backend types cross the trait.** Arguments and results are
   `board-core` / `board-store` types; `StoreError` is `NotFound`,
   `Conflict(ConflictReason)`, typed `Forbidden(ForbiddenReason)`, `Invalid`,
-  `Unavailable`, `Internal(String)` — never a `rusqlite::Error`.
+  `Unavailable`, `SchemaMismatch(String)`,
+  `Internal(String)` -- never a `rusqlite::Error`.
 - **Backend-neutral semantics** (the contract the conformance suite pins):
   1. every successful mutation writes its events in the same transaction,
      and publishes them in `seq` order after commit, no gaps;
@@ -5843,16 +5844,22 @@ If the statement acquires no row, the helper raises retryable SQLSTATE
 Every write transaction reads `meta.postgres_schema` under the
 write lock and compares it to the version the store was compiled
 for (`CURRENT_VERSION` in `migrate.rs`). A mismatch returns
-`StoreError::Unavailable` and leaves the row state unchanged.
+`StoreError::SchemaMismatch` and leaves the row state unchanged.
 The `meta_lock_update_delete` trigger ensures the migration's
 UPDATE to `meta.postgres_schema` waits for any writer holding
 the write lock; after the migration commits, every write from a
 session compiled for a different version is refused; the
 connection stays alive and each attempt returns
-`StoreError::Unavailable`. A session opened with matching code
+`StoreError::SchemaMismatch`. A session opened with matching code
 passes `open_runtime`'s version check and succeeds. This fence
 applies to both regular writes (`write_once`) and telemetry
 writes (`touch_once`).
+This fence is prospective: only binaries containing `db::check_meta`
+(added in `boardd` 0.1.0) run the check on each write. Binaries
+built before this change skip `db::check_meta` and are not fenced.
+Stop and drain all such sessions before running a migration. Every
+migration must acquire `settings.postgres_write_lock` FOR UPDATE
+before its first backfill read.
 
 Wiki path inserts and changes take the workspace write lock before they
 lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the
