@@ -7589,8 +7589,9 @@ default is a later step.
     of `[a-z2-7]` in any ASCII case. No word boundary is required. This
     rule applies in every decoding and both readings to the raw name,
     each rewritten segment and the full path (§4, Attachments). The
-    daemon checks the raw name on every upload, including keyed retries.
-    Both checks precede any store call or byte written.
+    daemon checks both readings of the raw name on every upload, including
+    keyed retries. Request authentication comes first. Both checks precede
+    any upload store call, visibility watch, or byte written.
   - **General text** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written

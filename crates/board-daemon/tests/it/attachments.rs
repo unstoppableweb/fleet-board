@@ -980,6 +980,58 @@ async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_uploads_share_one_result_per_key() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    local.write_store_id(board.store().store_id()).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let upload = async |name: &str| {
+        let request = UploadRequest {
+            name: name.to_owned(),
+            content_type: None,
+            idempotency_key: Some(key.clone()),
+            ..upload_request(item, 1)
+        };
+        service
+            .upload(request, &actor, None, &mut Cursor::new(b"x"))
+            .await
+    };
+    let flat = "docsreport.txt";
+    let folder = "docs/report.txt";
+    let start = board.store().head().await?;
+    let (left, right) = tokio::join!(Box::pin(upload(flat)), Box::pin(upload(flat)));
+    let (left, right) = (left?, right?);
+    assert_ne!(left.replayed, right.replayed);
+    assert_eq!(left.attachment, right.attachment);
+    assert_eq!(left.cursor, right.cursor);
+    assert_eq!(left.cursor.seq.0, start.seq.0 + 1);
+    assert_eq!(board.store().head().await?, left.cursor);
+
+    for (domain, matching, different) in [
+        (None, flat, folder),
+        (Some(b"board.attachment.add.v2\0"), flat, folder),
+        (Some(b"board.attachment.add.v1\0"), folder, "other.txt"),
+    ] {
+        if let Some(domain) = domain {
+            seed_upload_digest(&home, &left.attachment, domain, flat).await?;
+        }
+        let (retry, change) = tokio::join!(Box::pin(upload(matching)), Box::pin(upload(different)));
+        let retry = retry?;
+        assert!(retry.replayed);
+        assert_eq!(retry.attachment, left.attachment);
+        assert_eq!(retry.cursor, left.cursor);
+        assert!(
+            matches!(change, Err(ApiError { code: ErrorCode::Conflict, details: Some(details), .. })
+            if details["reason"] == "idempotency_key_reused")
+        );
+        assert_eq!(board.store().head().await?, left.cursor);
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_upload_uses_the_name_rule_of_the_stored_digest() -> TestResult {
     use board_core::AttachmentName;
 
