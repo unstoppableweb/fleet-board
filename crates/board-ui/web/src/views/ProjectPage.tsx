@@ -16,7 +16,8 @@ import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../
 import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
-import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, taskScope, withQuery } from "../route";
+import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, listedView, withAttachment, withQuery } from "../route";
+import { unifiedItemHash } from "../store/unified";
 import { redactText } from "../safeLinks";
 import { ActivityFeed, actorLabel, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
@@ -66,13 +67,14 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   // ---- The tab, local to the waiting pane or in the page address -------
   const inPane = props.layout === "pane";
+  const favorite = () => parseUnifiedRoute(location.hash, "favorites/projects")?.item;
   const route = inPane ? null : parseRoute(location.hash);
-  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash, taskScope(location.hash))?.item : undefined;
+  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash, listedView(location.hash))?.item : undefined;
   if (route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => relocate(withQuery(panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
     return null;
   }
-  const tabOf = (): string => parseRoute(location.hash)?.tab ?? "overview";
+  const tabOf = (): string => parseRoute(location.hash)?.tab ?? favorite()?.tab ?? "overview";
   const [tab, setTab] = createSignal(inPane ? "overview" : tabOf());
   const onHash = (): void => void setTab(tabOf());
   if (!inPane) {
@@ -85,7 +87,10 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       setTab(next ?? "overview");
       return;
     }
-    const path = panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
+    const source = favorite();
+    const path = source
+      ? withAttachment(unifiedItemHash(source.slug, props.number, "#/favorites/projects") + (next ? `/${next}` : ""), source.attachment ?? null)
+      : panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);
     else {
