@@ -38,10 +38,25 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await page.keyboard.press("[");
   const drawer = page.getByRole("dialog", { name: "Navigation" });
   await expect(current).toBeFocused();
+  await drawer.getByTestId("settings-toggle").click();
+  await page.keyboard.press("Escape");
+  await expect(drawer.getByTestId("settings-toggle")).toBeFocused();
+  await drawer.getByTestId("settings-toggle").blur();
+  await expect(page.locator("body")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("nav-open")).toBeFocused();
+  await page.getByTestId("nav-open").click();
   await drawer.getByRole("link", { name: "All tasks" }).click();
   await expect(page).toHaveURL(/#\/unified$/);
   await expect(drawer).toHaveCount(0);
   await page.setViewportSize({ width: 1280, height: 844 });
   await expect(current).toHaveText("All tasks");
   await expect(nav).toBeVisible();
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(`${state.httpUrl}/`);
+  await page.getByTestId("nav-open").click();
+  await drawer.getByRole("link", { name: "Board list" }).click();
+  await expect(drawer).toHaveCount(0);
+  await expect(page.getByTestId("nav-open")).toBeFocused();
 });

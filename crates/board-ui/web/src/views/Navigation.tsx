@@ -39,6 +39,7 @@ export function Shell(props: {
   inbox: InboxUi | null;
   waiting: WaitingUi | null;
   route: { view: string | null; settings: string | null };
+  isCurrent: (hash: string) => boolean;
   alias?: string;
   wanted: boolean;
   onUnauthorized: () => void;
@@ -60,7 +61,7 @@ export function Shell(props: {
   };
   const close = (): void => {
     setDrawer(false);
-    opener?.focus();
+    queueMicrotask(() => opener?.focus());
   };
   const enter = (): void => {
     if (!wide()) setDrawer(true);
@@ -94,15 +95,24 @@ export function Shell(props: {
     if (props.inbox?.open() || account()?.activity) setDrawer(false);
   });
   const keyboard = (event: KeyboardEvent): void => {
-    if (!drawer() || event.defaultPrevented) return;
+    if (!drawer() || event.defaultPrevented || event.cancelBubble) return;
+    if (event.key !== "Escape" && event.key !== "Tab") return;
+    if (document.querySelector('[aria-modal=true]:not(.nav-slot), [data-ui-layer]:not([role=tooltip])')) return;
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
-      close();
-    } else if (event.key === "Tab") {
-      wrapTab(event, nav);
-    }
+      const toggle = nav.querySelector<HTMLButtonElement>("button:has(+ .settings-menu)");
+      if (toggle) {
+        toggle.click();
+        toggle.focus();
+      } else close();
+    } else if (document.activeElement === document.body) {
+      event.preventDefault();
+      enter();
+    } else wrapTab(event, nav);
   };
+  document.addEventListener("keydown", keyboard);
+  onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
@@ -111,13 +121,14 @@ export function Shell(props: {
     }}>
       <div class="shell" style={{ "--nav-width": `${width[0]()}px` }}>
         <div class="nav-slot" hidden={!drawer() && (!wide() || !props.wanted)} role={drawer() ? "dialog" : undefined}
-          aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined} onKeyDown={keyboard}
+          aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={(event) => {
             if (event.target === event.currentTarget && drawer()) close();
           }}>
           <nav ref={nav} id="left-nav" class="left-nav" aria-label="Boards and views" data-testid="left-nav"
             onClick={(event) => {
-              if (drawer() && event.target instanceof Element && event.target.closest("a")?.hash === location.hash) close();
+              const link = event.target instanceof Element && event.target.closest("a");
+              if (drawer() && link && props.isCurrent(link.hash)) close();
             }}>
             <div class="nav-head">
               <a class="brand" href="#/" aria-label="Board list" title="All boards"><BoardsIcon />fleet-board</a>

@@ -685,7 +685,8 @@ export function App(): JSX.Element {
           const waiting = createWaiting(c, inbox, unauthorized);
           const navWanted = createMemo((was: boolean) => was || current().view === WAITING || (!item() && !unifiedItem()), false);
           return (
-            <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()?.from} wanted={navWanted()} onUnauthorized={unauthorized}>
+            <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()?.from}
+              isCurrent={(hash) => sameRoute(route(hash), current())} wanted={navWanted()} onUnauthorized={unauthorized}>
               {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
               <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} onUnauthorized={unauthorized} />}>
                 <Match when={current().view === UNIFIED}>
