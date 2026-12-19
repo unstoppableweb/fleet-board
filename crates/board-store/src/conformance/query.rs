@@ -2025,6 +2025,17 @@ pub async fn query_items_small_set_contract(store: Arc<dyn Store>) -> CaseResult
 ///   name order.
 /// - An unknown reference is `NotFound`. Too many references is `Invalid`.
 pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
+    filter_catalog_cases(store, true).await
+}
+
+/// Filter catalog reads without `*_in_scope` query assertions, for a
+/// store that serves `filter_catalog` and `find_items` before `query_items`.
+#[doc(hidden)]
+pub async fn filter_catalog_without_queries_contract(store: Arc<dyn Store>) -> CaseResult {
+    filter_catalog_cases(store, false).await
+}
+
+async fn filter_catalog_cases(store: Arc<dyn Store>, include_scoped_queries: bool) -> CaseResult {
     use crate::{CatalogQuery, ScopeCatalog};
     use board_core::BoardRef;
 
@@ -2192,15 +2203,38 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
         store.filter_catalog(scoped.clone()).await?,
         expected(&[1], true, true).await?
     );
-    let refused = store
+    // A board that the agent has not joined reads as a missing board: the
+    // same `NotFound`, whether it is named by slug or by id, with no board id.
+    let missing = store
         .filter_catalog(CatalogQuery {
-            boards: Some(vec![slug(1)?, slug(0)?]),
-            ..scoped
+            boards: Some(vec![
+                slug(1)?,
+                BoardRef::Slug(board_core::BoardSlug::parse("cat-none")?),
+            ]),
+            ..scoped.clone()
         })
         .await;
     assert!(
-        matches!(refused, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == boards[0].board.id)
+        matches!(missing, Err(StoreError::NotFound { what: "board" })),
+        "{missing:?}"
     );
+    for ungranted in [slug(0)?, BoardRef::Id(boards[0].board.id)] {
+        let refused = store
+            .filter_catalog(CatalogQuery {
+                boards: Some(vec![slug(1)?, ungranted]),
+                ..scoped.clone()
+            })
+            .await;
+        assert!(
+            matches!(refused, Err(StoreError::NotFound { what: "board" })),
+            "{refused:?}"
+        );
+        assert_eq!(
+            format!("{refused:?}"),
+            format!("{missing:?}"),
+            "an ungranted board and a missing board read alike"
+        );
+    }
 
     // An unknown reference.
     let unknown = store
@@ -2269,7 +2303,226 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(renamed.boards[0].slug, "cat-bravo");
     assert_eq!(former, renamed, "a former slug and the id are one board");
 
-    member_scoped_queries(store.as_ref(), &ctx, zulu, boards[2].board.id).await
+    catalog_binary_order(store.as_ref(), &ctx).await?;
+    catalog_default_board(store.as_ref(), &ctx).await?;
+    catalog_grant_loss(store.as_ref(), &ctx).await?;
+
+    member_scoped_queries(
+        store.as_ref(),
+        &ctx,
+        zulu,
+        boards[2].board.id,
+        include_scoped_queries,
+    )
+    .await
+}
+
+fn new_label(name: &str) -> CaseResult<NewLabel> {
+    Ok(NewLabel {
+        name: LabelName::parse(name)?,
+        color: None,
+        description: None,
+        group: None,
+        applies_to: LabelAppliesTo::Any,
+    })
+}
+
+/// Board slugs and label names come in bytewise order, whatever the
+/// collation of the database. A hyphen sorts before a digit, and a
+/// lowercase `z` sorts before an accented letter. A label sorts by its
+/// lowercase name.
+async fn catalog_binary_order(store: &dyn Store, admin: &crate::WriteCtx) -> CaseResult {
+    use crate::CatalogQuery;
+    use board_core::BoardRef;
+
+    let mut created = Vec::new();
+    for slug in ["ccat0", "ccat-x", "ccat-0"] {
+        let board = store
+            .create_board(admin, board_input(slug, None)?)
+            .await?
+            .value;
+        created.push(board.board.id);
+    }
+    for name in ["x0", "x-1", "Zed", "alpha", "Éa"] {
+        store
+            .create_label(admin, created[0], new_label(name)?)
+            .await?;
+    }
+    let reader = context_as(store, "catalog-binary", 5).await?;
+    for board in &created {
+        store.join_board(&reader, *board).await?;
+    }
+    let query =
+        |boards: Option<Vec<BoardRef>>, member: Option<AgentId>, labels: bool| CatalogQuery {
+            boards,
+            member,
+            statuses: false,
+            labels,
+            item_names: BTreeSet::new(),
+        };
+    for member in [None, reader.actor.id()] {
+        let catalog = store.filter_catalog(query(None, member, false)).await?;
+        let slugs: Vec<&str> = catalog
+            .boards
+            .iter()
+            .map(|board| board.slug.as_str())
+            .filter(|slug| slug.starts_with("ccat"))
+            .collect();
+        assert_eq!(slugs, ["ccat-0", "ccat-x", "ccat0"], "boards, {member:?}");
+        let boards = Some(vec![BoardRef::Id(created[0])]);
+        let catalog = store.filter_catalog(query(boards, member, true)).await?;
+        let names: Vec<&str> = catalog
+            .labels
+            .iter()
+            .map(|label| label.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["alpha", "x-1", "x0", "Zed", "Éa"],
+            "labels, {member:?}"
+        );
+    }
+    Ok(())
+}
+
+/// An unqualified `#n` item name uses the only board in scope: the one
+/// board that a member has joined, or the one board that a request names.
+/// With two boards in scope the name is dropped.
+async fn catalog_default_board(store: &dyn Store, admin: &crate::WriteCtx) -> CaseResult {
+    use crate::CatalogQuery;
+    use board_core::BoardRef;
+
+    let mut boards = Vec::new();
+    let mut items = Vec::new();
+    for slug in ["cdef-a", "cdef-b"] {
+        let board = store
+            .create_board(admin, board_input(slug, None)?)
+            .await?
+            .value
+            .board
+            .id;
+        let input = item_input(
+            board,
+            None,
+            "Default board task",
+            Position::Bottom,
+            None,
+            None,
+        )?;
+        let item = store.create_item(admin, input, None).await?.value.item;
+        assert_eq!(item.number, 1, "the first item of {slug}");
+        boards.push(board);
+        items.push(item.id);
+    }
+    let reader = context_as(store, "catalog-default", 6).await?;
+    let query = |boards: Option<Vec<BoardRef>>| CatalogQuery {
+        boards,
+        member: reader.actor.id(),
+        statuses: false,
+        labels: false,
+        item_names: BTreeSet::from(["#1".to_owned()]),
+    };
+    store.join_board(&reader, boards[0]).await?;
+    let one = store.filter_catalog(query(None)).await?;
+    assert_eq!(one.boards.len(), 1);
+    assert_eq!(one.items.get("#1"), Some(&items[0]), "the only board");
+
+    store.join_board(&reader, boards[1]).await?;
+    let two = store.filter_catalog(query(None)).await?;
+    assert_eq!(two.boards.len(), 2);
+    assert_eq!(two.items, BTreeMap::new(), "two boards: #1 is ambiguous");
+
+    let named = store
+        .filter_catalog(query(Some(vec![BoardRef::Id(boards[1])])))
+        .await?;
+    assert_eq!(named.boards.len(), 1);
+    assert_eq!(
+        named.items.get("#1"),
+        Some(&items[1]),
+        "the board that the request names, though both are joined"
+    );
+    Ok(())
+}
+
+/// After a member loses a grant (by leaving, or by removal), the catalog
+/// and `find_items_for_member` leave the board out, and a request that
+/// names it reads as a missing board.
+async fn catalog_grant_loss(store: &dyn Store, admin: &crate::WriteCtx) -> CaseResult {
+    use crate::{CatalogQuery, FindItemsQuery, ItemSearch, ScopeCatalog};
+    use board_core::{ActorRef, AgentLookup, BoardRef};
+
+    let board = store
+        .create_board(admin, board_input("cgrant-a", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    let input = item_input(board, None, "Grant loss task", Position::Bottom, None, None)?;
+    let item = store.create_item(admin, input, None).await?.value.item;
+    let find = FindItemsQuery::from_search(ItemSearch {
+        title: Some(board_core::TitleQuery::parse("grant loss")?),
+        ..ItemSearch::default()
+    });
+    let local = crate::WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(7),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    for (name, removed) in [
+        ("catalog-grant-leave", false),
+        ("catalog-grant-removed", true),
+    ] {
+        let reader = context_as(store, name, 7).await?;
+        let member = reader
+            .actor
+            .id()
+            .ok_or_else(|| internal("missing member"))?;
+        let named = CatalogQuery {
+            boards: Some(vec![BoardRef::Id(board)]),
+            member: Some(member),
+            statuses: false,
+            labels: false,
+            item_names: BTreeSet::from([item.id.to_string()]),
+        };
+        let all = CatalogQuery {
+            boards: None,
+            ..named.clone()
+        };
+        store.join_board(&reader, board).await?;
+        for query in [&named, &all] {
+            let catalog = store.filter_catalog(query.clone()).await?;
+            assert_eq!(catalog.boards.len(), 1, "{name}: granted");
+            assert_eq!(catalog.items.len(), 1, "{name}: granted");
+        }
+        let found = store
+            .find_items_for_member(find.clone(), PageRequest::first(), member)
+            .await?;
+        assert_eq!(found.items.len(), 1, "{name}: granted");
+
+        if removed {
+            let lookup = AgentLookup::Id(member);
+            store.remove_member(&local, board, lookup, false).await?;
+        } else {
+            store.leave_board(&reader, board).await?;
+        }
+        assert_eq!(
+            store.filter_catalog(all).await?,
+            ScopeCatalog::default(),
+            "{name}: the all-board catalog after the grant is gone"
+        );
+        let refused = store.filter_catalog(named).await;
+        assert!(
+            matches!(refused, Err(StoreError::NotFound { what: "board" })),
+            "{name}: {refused:?}"
+        );
+        let found = store
+            .find_items_for_member(find.clone(), PageRequest::first(), member)
+            .await?;
+        assert_eq!(found.items, [], "{name}: no card after the grant is gone");
+    }
+    Ok(())
 }
 
 async fn member_scoped_queries(
@@ -2277,6 +2530,7 @@ async fn member_scoped_queries(
     admin: &crate::WriteCtx,
     visible_board: BoardId,
     hidden_board: BoardId,
+    include_scoped_queries: bool,
 ) -> CaseResult {
     use crate::{CatalogQuery, FacetQuery, FindItemsQuery, GroupQuery, ItemSearch, ScopeCatalog};
     use board_core::filter::Grouping;
@@ -2339,72 +2593,81 @@ async fn member_scoped_queries(
         assert_eq!(found.items.len(), usize::from(granted));
         found.items.iter().for_each(assert_card);
         let visible_id = visible.id;
-        let resolve_scope = move |catalog: ScopeCatalog, filter| {
-            assert_eq!(catalog.boards.len(), usize::from(granted));
-            assert_eq!(catalog.items.len(), usize::from(granted));
-            if granted {
-                assert_eq!(catalog.boards[0].id, visible_board);
-                assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
-            }
-            FilterQuery {
-                boards: vec![],
-                kind: ItemKind::Task,
-                filter,
-                order: QueryOrder::Unified,
-                now: Timestamp(0),
-            }
-        };
-        for (text, matches) in [
-            ("", granted),
-            ("is:blocked", false),
-            ("-is:blocked", granted),
-            ("favorite:me", granted),
-            ("favorite:me is:blocked", false),
-        ] {
-            let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
-            let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
-            let query = resolver(filter.clone());
-            let group_query = resolver(filter.clone());
-            let facet_query = resolver(filter);
-            let flat = move |catalog| Ok(query(catalog));
-            let flat = store
-                .query_items_in_scope(scope.clone(), Box::new(flat), first())
-                .await
-                .map_err(internal)?;
-            let group = move |catalog| {
-                Ok(GroupQuery {
-                    query: group_query(catalog),
-                    group_by: Grouping::Board,
-                    sub_group_by: None,
-                })
+        let catalog = store.filter_catalog(scope.clone()).await?;
+        assert_eq!(catalog.boards.len(), usize::from(granted));
+        assert_eq!(catalog.items.len(), usize::from(granted));
+        if granted {
+            assert_eq!(catalog.boards[0].id, visible_board);
+            assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+        }
+        if include_scoped_queries {
+            let resolve_scope = move |catalog: ScopeCatalog, filter| {
+                assert_eq!(catalog.boards.len(), usize::from(granted));
+                assert_eq!(catalog.items.len(), usize::from(granted));
+                if granted {
+                    assert_eq!(catalog.boards[0].id, visible_board);
+                    assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+                }
+                FilterQuery {
+                    boards: vec![],
+                    kind: ItemKind::Task,
+                    filter,
+                    order: QueryOrder::Unified,
+                    now: Timestamp(0),
+                }
             };
-            let grouped = store
-                .query_groups_in_scope(scope.clone(), Box::new(group), first())
-                .await
-                .map_err(internal)?;
-            let facet = move |catalog| {
-                Ok(FacetQuery {
-                    query: facet_query(catalog),
-                    property: Grouping::Board,
-                })
-            };
-            let facets = store
-                .facet_counts_in_scope(scope.clone(), Box::new(facet))
-                .await
-                .map_err(internal)?;
-            assert_eq!(flat.items.len(), usize::from(matches), "{text}");
-            assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
-            assert_eq!(facets.values.len(), usize::from(granted), "{text}");
-            assert_eq!(facets.total, u64::from(matches), "{text}");
-            let hidden = u64::from(granted && !matches);
-            assert_eq!(facets.hidden_by_filters, hidden, "{text}");
-            if granted {
-                assert_eq!(grouped.groups[0].total, u64::from(matches));
-                assert_eq!(grouped.groups[0].items, flat.items);
-                assert_eq!(facets.values[0].key, visible_board.to_string());
-                assert_eq!(facets.values[0].count, u64::from(matches));
+            for (text, matches) in [
+                ("", granted),
+                ("is:blocked", false),
+                ("-is:blocked", granted),
+                ("favorite:me", granted),
+                ("favorite:me is:blocked", false),
+            ] {
+                let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
+                let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
+                let query = resolver(filter.clone());
+                let group_query = resolver(filter.clone());
+                let facet_query = resolver(filter);
+                let flat = move |catalog| Ok(query(catalog));
+                let flat = store
+                    .query_items_in_scope(scope.clone(), Box::new(flat), first())
+                    .await
+                    .map_err(internal)?;
+                let group = move |catalog| {
+                    Ok(GroupQuery {
+                        query: group_query(catalog),
+                        group_by: Grouping::Board,
+                        sub_group_by: None,
+                    })
+                };
+                let grouped = store
+                    .query_groups_in_scope(scope.clone(), Box::new(group), first())
+                    .await
+                    .map_err(internal)?;
+                let facet = move |catalog| {
+                    Ok(FacetQuery {
+                        query: facet_query(catalog),
+                        property: Grouping::Board,
+                    })
+                };
+                let facets = store
+                    .facet_counts_in_scope(scope.clone(), Box::new(facet))
+                    .await
+                    .map_err(internal)?;
+                assert_eq!(flat.items.len(), usize::from(matches), "{text}");
+                assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
+                assert_eq!(facets.values.len(), usize::from(granted), "{text}");
+                assert_eq!(facets.total, u64::from(matches), "{text}");
+                let hidden = u64::from(granted && !matches);
+                assert_eq!(facets.hidden_by_filters, hidden, "{text}");
+                if granted {
+                    assert_eq!(grouped.groups[0].total, u64::from(matches));
+                    assert_eq!(grouped.groups[0].items, flat.items);
+                    assert_eq!(facets.values[0].key, visible_board.to_string());
+                    assert_eq!(facets.values[0].count, u64::from(matches));
+                }
+                flat.items.iter().for_each(assert_card);
             }
-            flat.items.iter().for_each(assert_card);
         }
         if granted {
             let mut list = super::boards_items::scoped_item_list(visible_board);

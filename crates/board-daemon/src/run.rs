@@ -69,15 +69,40 @@ impl RunDir {
         self.home.join("run/boardd.sock")
     }
 
-    /// Publishes readiness atomically, after the store and listeners are ready.
-    pub fn publish(&self, info: &DaemonInfo) -> Result<(), RunError> {
-        let path = self.home.join("run/daemon.json.tmp");
-        let mut file = private_file(&path, true)?;
+    /// Writes discovery to a temp file and syncs it, ready to rename.
+    pub fn stage_publish(&self, info: &DaemonInfo) -> Result<Staged, RunError> {
+        let staged = Staged {
+            path: self.home.join("run/daemon.json.tmp"),
+            committed: false,
+        };
+        let mut file = private_file(&staged.path, true)?;
         serde_json::to_writer(&mut file, info)?;
         file.write_all(b"\n")?;
         file.sync_all()?;
-        fs::rename(path, self.home.join("run/daemon.json"))?;
+        Ok(staged)
+    }
+
+    /// Renames the staged file to `daemon.json`.
+    pub fn commit_publish(&self, mut staged: Staged) -> Result<(), RunError> {
+        fs::rename(&staged.path, self.home.join("run/daemon.json"))?;
+        staged.committed = true;
         Ok(())
+    }
+}
+
+/// A staged discovery file bound to [`RunDir`]. Dropping it without
+/// [`RunDir::commit_publish`] removes the temporary file.
+#[derive(Debug)]
+pub struct Staged {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = remove_if_present(&self.path);
+        }
     }
 }
 

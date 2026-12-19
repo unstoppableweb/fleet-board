@@ -278,21 +278,6 @@ impl Board {
         Ok(events)
     }
 
-    /// [`Self::scope_inbox_events`] for one event.
-    pub async fn scope_inbox_event(
-        &self,
-        actor: &ActorRef,
-        event: Arc<InboxEvent>,
-    ) -> Result<Arc<InboxEvent>, ApiError> {
-        let scoped = self.scope_inbox_events(actor, vec![event]).await?;
-        let Ok([event]) = <[Arc<InboxEvent>; 1]>::try_from(scoped) else {
-            return Err(ApiError::internal(
-                "inbox scoping did not return exactly one event",
-            ));
-        };
-        Ok(event)
-    }
-
     /// Scopes the messages of a hosted `list_inbox`, `read_messages`,
     /// `inbox_hook` or `inbox_after` result, a replayed one too.
     pub(crate) async fn scope_inbox_result(

@@ -59,6 +59,17 @@ fn expected(
 /// unreadable items and aliases out with no error.
 #[doc(hidden)]
 pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
+    resolve_items_cases(store, true).await
+}
+
+/// The `resolve_items` contract without its `delete_item` assertion, for
+/// a store that serves reference resolution without item deletion.
+#[doc(hidden)]
+pub async fn resolve_items_without_delete_contract(store: Arc<dyn Store>) -> CaseResult {
+    resolve_items_cases(store, false).await
+}
+
+async fn resolve_items_cases(store: Arc<dyn Store>, include_delete: bool) -> CaseResult {
     let actor = context(store.as_ref(), 1).await?;
     let home = make_board(&store, "resolve-home", 2).await?;
     let target = make_board(&store, "resolve-target", 3).await?;
@@ -97,9 +108,15 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .item;
-    let deleted = make_item(&store, home.board.id, None, "Deleted task", 5)
-        .await?
-        .item;
+    let deleted = if include_delete {
+        Some(
+            make_item(&store, home.board.id, None, "Deleted task", 5)
+                .await?
+                .item,
+        )
+    } else {
+        None
+    };
     let moving = store
         .create_item(
             &actor,
@@ -119,9 +136,11 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
     let on_renamed = make_item(&store, renamed.board.id, None, "Renamed board task", 7)
         .await?
         .item;
-    store
-        .delete_item(&actor, deleted.id, false, false, Precondition::default())
-        .await?;
+    if let Some(deleted) = &deleted {
+        store
+            .delete_item(&actor, deleted.id, false, false, Precondition::default())
+            .await?;
+    }
     let moved = store
         .move_item_board(
             &actor,
@@ -159,11 +178,12 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
     let task_key = format!("{home_slug}/live-key");
     let renamed_former = format!("resolve-renamed#{}", on_renamed.number);
     let renamed_id_ref = on_renamed.id.to_string();
-    let refs = vec![
-        task_number.clone(),
-        project_id.clone(),
-        format!("{home_slug}#{}", deleted.number),
-        deleted.id.to_string(),
+    let mut refs = vec![task_number.clone(), project_id.clone()];
+    if let Some(deleted) = &deleted {
+        refs.push(format!("{home_slug}#{}", deleted.number));
+        refs.push(deleted.id.to_string());
+    }
+    refs.extend([
         moved_former.clone(),
         moved_former_key.clone(),
         format!("{home_slug}#999"),
@@ -175,7 +195,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         task_key.clone(),
         renamed_former.clone(),
         task_number.clone(),
-    ];
+    ]);
     let resolved = store.resolve_items(&refs, None).await?;
     let head = store.get_item(task.id).await?.cursor;
     assert_eq!(

@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{InboxFilter, NewAttachment, Written};
 use board_core::{
-    ActivityQuery, ActivityScope, AgentKind, AgentName, BoardId, BoardWatchLevel, ContentType,
-    Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName, LabelRef,
-    NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
-    SubscriptionLevel, TokenDigest, Topic,
+    ActivityQuery, ActivityScope, AgentKind, AgentName, AttachmentId, BoardId, BoardWatchLevel,
+    ContentType, Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName,
+    LabelRef, NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
+    SubscriptionLevel, TokenDigest, Topic, WaitQuestion, WaitingQuestion,
     input::{ItemPatch, MarkDuplicate, NewLabel, Position, Precondition, SetOwner, SetWaiting},
 };
 
@@ -2059,6 +2059,320 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
         .relations
         .duplicates;
     assert_eq!(duplicates.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
+    // Task with Duplicate-role status but no duplicate_of maps to Done
+    // via normal category matching after the canonical is deleted.
+    let no_canon = make_item(&store, source.board.id, None, "orphan", 7)
+        .await?
+        .item;
+    let no_canon_explicit = make_item(&store, source.board.id, None, "orphan-explicit", 8)
+        .await?
+        .item;
+    let phantom = make_item(&store, source.board.id, None, "phantom", 9)
+        .await?
+        .item;
+    for dup in [no_canon.id, no_canon_explicit.id] {
+        store
+            .mark_duplicate(
+                &actor,
+                dup,
+                phantom.id,
+                MarkDuplicate {
+                    repoint_deps: false,
+                    message: None,
+                    precondition: Precondition::default(),
+                },
+            )
+            .await?;
+    }
+    match store
+        .delete_item(&actor, phantom.id, false, false, Precondition::default())
+        .await
+    {
+        Ok(_) => {}
+        Err(StoreError::Unsupported(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    assert_orphaned_duplicate_move_contract(
+        store.as_ref(),
+        &actor,
+        target.board.id,
+        no_canon.id,
+        no_canon_explicit.id,
+    )
+    .await
+}
+
+/// Shared behavioral assertions for orphaned Duplicate-role moves (no
+/// canonical target): default move maps to ordinary Done and explicit
+/// non-Duplicate status is allowed.
+#[doc(hidden)]
+pub async fn assert_orphaned_duplicate_move_contract(
+    store: &dyn Store,
+    actor: &WriteCtx,
+    target: BoardId,
+    orphan_default: ItemId,
+    orphan_explicit: ItemId,
+) -> CaseResult {
+    for tid in [orphan_default, orphan_explicit] {
+        assert!(store.get_item(tid).await?.value.card.duplicate_of.is_none());
+    }
+    let moved_no_canon = move_task(
+        store,
+        actor,
+        orphan_default,
+        target,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+    let statuses = store.list_statuses(target, ItemKind::Task).await?.value;
+    let moved_status = statuses
+        .iter()
+        .find(|s| s.id == moved_no_canon.value.item.status_id)
+        .ok_or_else(|| StoreError::Internal("moved status not found".into()))?;
+    assert_eq!(moved_status.category, StatusCategory::Done);
+    assert!(moved_status.role.is_none());
+    let backlog = statuses
+        .iter()
+        .find(|s| s.category == StatusCategory::Backlog && s.role.is_none())
+        .ok_or_else(|| StoreError::Internal("backlog status not found".into()))?
+        .id;
+    let moved_explicit = move_task(
+        store,
+        actor,
+        orphan_explicit,
+        target,
+        Some(StatusRef::Id(backlog)),
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+    assert_eq!(moved_explicit.value.item.status_id, backlog);
+    Ok(())
+}
+
+/// Fixture IDs for the shared wait-context attachment move assertions.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WaitContextMoveFixture {
+    pub waiter: AgentId,
+    pub source: BoardId,
+    pub target: BoardId,
+    pub task_own: ItemId,
+    pub task_cleared: ItemId,
+    pub sibling_attachment: AttachmentId,
+    pub own_attachment: AttachmentId,
+}
+
+fn wait_with_context(waiter: AgentId, attachment: AttachmentId) -> CaseResult<SetWaiting> {
+    Ok(SetWaiting {
+        agent: waiter,
+        question: WaitingQuestion::parse("confirm")?,
+        questions: Some(vec![WaitQuestion {
+            id: "q1".into(),
+            header: "confirm".into(),
+            question: "confirm the attachment context".into(),
+            options: vec![],
+            multi_select: false,
+            recommended: None,
+            context: Some(attachment.to_string()),
+        }]),
+    })
+}
+
+/// Shared refusal assertions: relates `task_own` and `task_cleared`, sets
+/// a sibling-attachment active wait on `task_own`, verifies the move fails
+/// with `WaitContextOtherItem`, and asserts version, board, waits,
+/// relations, and event head stay unchanged.
+#[doc(hidden)]
+pub async fn assert_wait_context_sibling_refusal(
+    store: &dyn Store,
+    actor: &WriteCtx,
+    f: &WaitContextMoveFixture,
+) -> CaseResult {
+    store
+        .relate_items(actor, f.task_own, f.task_cleared)
+        .await?;
+    store
+        .set_waiting(
+            actor,
+            f.task_own,
+            wait_with_context(f.waiter, f.sibling_attachment)?,
+            Precondition::default(),
+        )
+        .await?;
+    let before = store.get_item(f.task_own).await?.value;
+    let head_before = store.head().await?;
+    let res = move_task(
+        store,
+        actor,
+        f.task_own,
+        f.target,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await;
+    assert!(
+        matches!(
+            &res,
+            Err(StoreError::Conflict(ConflictReason::WaitContextOtherItem))
+        ),
+        "expected WaitContextOtherItem, got: {res:?}"
+    );
+    let after = store.get_item(f.task_own).await?.value;
+    assert_eq!(after.card.version, before.card.version);
+    assert_eq!(after.card.board_id, f.source);
+    assert_eq!(after.active_waits, before.active_waits);
+    assert_eq!(after.relations, before.relations);
+    assert_eq!(store.head().await?, head_before);
+    Ok(())
+}
+
+/// Shared positive assertions: (i) an active wait naming the item's own
+/// attachment moves cleanly; (ii) independently clearing a sibling-context
+/// wait (leaving no active wait) lets the item move cleanly.
+#[doc(hidden)]
+pub async fn assert_wait_context_attachment_positives(
+    store: &dyn Store,
+    actor: &WriteCtx,
+    f: &WaitContextMoveFixture,
+) -> CaseResult {
+    // Positive (i): own-attachment context moves cleanly with active wait.
+    store
+        .set_waiting(
+            actor,
+            f.task_own,
+            wait_with_context(f.waiter, f.own_attachment)?,
+            Precondition::default(),
+        )
+        .await?;
+    let moved_own = move_task(
+        store,
+        actor,
+        f.task_own,
+        f.target,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?
+    .value
+    .item;
+    assert_eq!(moved_own.board_id, f.target);
+    assert_eq!(
+        store.get_item(f.task_own).await?.value.active_waits.len(),
+        1
+    );
+
+    // Positive (ii): clearing the sibling-context wait (no active wait)
+    // independently allows the move.
+    store
+        .set_waiting(
+            actor,
+            f.task_cleared,
+            wait_with_context(f.waiter, f.sibling_attachment)?,
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .clear_waiting(actor, f.task_cleared, None, Precondition::default())
+        .await?;
+    let moved_cleared = move_task(
+        store,
+        actor,
+        f.task_cleared,
+        f.target,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?
+    .value
+    .item;
+    assert_eq!(moved_cleared.board_id, f.target);
+    assert_eq!(
+        store.get_item(f.task_cleared).await?.value.active_waits,
+        Vec::new()
+    );
+    Ok(())
+}
+
+/// A move is blocked when an active wait names a sibling attachment.
+#[doc(hidden)]
+pub async fn move_board_wait_context_attachment_contract(store: Arc<dyn Store>) -> CaseResult {
+    let actor = context(store.as_ref(), 1).await?;
+    let other = context_as(store.as_ref(), "wait-target", 2).await?;
+    let source = make_board(&store, "move-wait-att-src", 3).await?;
+    let target = make_board(&store, "move-wait-att-tgt", 4).await?;
+
+    let task = make_item(&store, source.board.id, None, "mover", 5)
+        .await?
+        .item;
+    let sibling = make_item(&store, source.board.id, None, "sibling", 6)
+        .await?
+        .item;
+    let task2 = make_item(&store, source.board.id, None, "mover2", 7)
+        .await?
+        .item;
+
+    let sib_att = store
+        .add_attachment(&actor, attachment_input(sibling.id, "sibling", 32)?)
+        .await?
+        .value;
+    let own_att = store
+        .add_attachment(&actor, attachment_input(task.id, "own", 16)?)
+        .await?
+        .value;
+
+    let f = WaitContextMoveFixture {
+        waiter: actor_id(&other)?,
+        source: source.board.id,
+        target: target.board.id,
+        task_own: task.id,
+        task_cleared: task2.id,
+        sibling_attachment: sib_att.id,
+        own_attachment: own_att.id,
+    };
+
+    let sib_atts_before = store
+        .list_attachments(sibling.id, None, PageRequest::first())
+        .await?
+        .items;
+    let own_atts_before = store
+        .list_attachments(task.id, None, PageRequest::first())
+        .await?
+        .items;
+    assert_wait_context_sibling_refusal(store.as_ref(), &actor, &f).await?;
+    assert_eq!(
+        store
+            .list_attachments(sibling.id, None, PageRequest::first())
+            .await?
+            .items,
+        sib_atts_before
+    );
+    assert_eq!(
+        store
+            .list_attachments(task.id, None, PageRequest::first())
+            .await?
+            .items,
+        own_atts_before
+    );
+    assert_wait_context_attachment_positives(store.as_ref(), &actor, &f).await?;
+    assert_eq!(
+        store.get_attachment(own_att.id).await?.value.board_id,
+        target.board.id
+    );
+    assert_eq!(
+        store.get_attachment(sib_att.id).await?.value.board_id,
+        source.board.id
+    );
     Ok(())
 }
 

@@ -1,7 +1,4 @@
-// Closing a header menu (the Settings, Waiting on you, Find PR and sign-in
-// menus): they sit on the dropdown layer, above modals (overlays.md), so one
-// must never stay open once something else takes over.
-import { onCleanup } from "solid-js";
+import { createEffect, createSignal, onCleanup } from "solid-js";
 
 /**
  * While a menu is open, close it on a pointer press outside `root`, or when
@@ -19,4 +16,29 @@ export function dismissOutside(root: HTMLElement | undefined, close: () => void)
     document.removeEventListener("pointerdown", outside, true);
     document.removeEventListener("focusin", outside, true);
   });
+}
+
+export function navigationMenu(onOpen?: () => void) {
+  const [open, setOpen] = createSignal(false);
+  let root: HTMLElement;
+  const close = (): void => { setOpen(false); };
+  createEffect(() => {
+    if (open()) dismissOutside(root, close);
+  });
+  return {
+    open,
+    close,
+    ref(node: HTMLElement) { root = node; },
+    toggle() {
+      if (!open()) onOpen?.();
+      setOpen(!open());
+    },
+    keydown(event: KeyboardEvent) {
+      if (event.key !== "Escape" || !open() || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+      root.querySelector("button")?.focus();
+    },
+  };
 }

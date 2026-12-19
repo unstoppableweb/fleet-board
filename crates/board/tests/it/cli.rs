@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use board_protocol::{ApiError, Response};
 use serde_json::{Value, json};
 
 const INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1497,6 +1498,179 @@ fn agent_list_json_presence_filters_and_board_scope() -> Result<()> {
         ],
     ] {
         board.cli().with_identity(&args, Some("test"), None, 64)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn activity_filters_keep_the_json_and_usage_contract() -> Result<()> {
+    let board = Board::new()?;
+    for args in [
+        ["activity", "--board", "web", "--project", "web/release"],
+        ["activity", "--board", "web", "--board", "api"],
+        [
+            "activity",
+            "--project",
+            "web/release",
+            "--project",
+            "api/release",
+        ],
+        ["-b", "web", "activity", "--board", "api"],
+    ] {
+        let mut invocation = vec!["--json"];
+        invocation.extend(args);
+        let out = board.output_as("test", &invocation, 64)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("--all-boards")),
+            "{error}"
+        );
+    }
+
+    let web = board.board()?;
+    board.json(&["-b", "web", "task", "create", "Activity fixture"])?;
+    let args = ["activity", "--all-boards", "--board", "web", "--limit", "1"];
+    let page = board.json(&args)?;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
+    assert!(page["cursor"].is_string(), "{page}");
+    let next = page["next"]
+        .as_str()
+        .context("activity continuation token")?;
+    let older = board.json(&[args.as_slice(), &["--after", next]].concat())?;
+    assert_eq!(older["items"].as_array().map(Vec::len), Some(1), "{older}");
+    let first_seq = page["items"][0]["seq"]
+        .as_u64()
+        .context("first event seq")?;
+    let second_seq = older["items"][0]["seq"]
+        .as_u64()
+        .context("second event seq")?;
+    assert!(
+        second_seq < first_seq,
+        "{second_seq} must be older than {first_seq}"
+    );
+
+    let api = board.json(&["board", "create", "api"])?;
+    board.json(&["board", "create", "ops"])?;
+    let page = board.json(&["-b", "web", "activity", "--all-boards", "--board", "api"])?;
+    let boards = page["items"]
+        .as_array()
+        .context("activity items")?
+        .iter()
+        .map(|event| event["board"].as_str().context("event board ID"))
+        .collect::<Result<BTreeSet<_>>>()?;
+    assert_eq!(
+        boards,
+        BTreeSet::from([
+            web["board"]["id"].as_str().context("web board ID")?,
+            api["board"]["id"].as_str().context("api board ID")?,
+        ])
+    );
+    Ok(())
+}
+
+#[test]
+fn activity_filters_require_the_feature_on_the_request_connection() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    board.json(&["agent", "register", "reviewer"])?;
+    board.json_as("reviewer", &["board", "join", "web"])?;
+
+    let page = board.json(&["-b", "web", "activity", "--source", "reviewer"])?;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
+    assert_eq!(page["items"][0]["actor_name"], "reviewer", "{page}");
+
+    for args in [
+        &["--json", "-b", "web", "activity", "--source", "reviewer"][..],
+        &[
+            "--json",
+            "activity",
+            "--project",
+            "web/release",
+            "--source",
+            "reviewer",
+        ],
+        &["--json", "activity", "--all-boards"],
+    ] {
+        let hellos = Arc::new(AtomicUsize::new(0));
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::NoActivityFilters(Arc::clone(&hellos)),
+        )?;
+        let out = board.output_as("test", args, 1)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported", "{error}");
+        assert_eq!(
+            error["error"]["message"],
+            "activity filters are unavailable"
+        );
+        assert_eq!(hellos.load(Ordering::SeqCst), 2);
+    }
+
+    let source_me = ["--json", "activity", "-b", "web", "--source", "me"];
+    let all_boards = ["--json", "activity", "--all-boards"];
+    let hosted_refusal = ApiError::unsupported("this hosted server refuses activity filters");
+    let missing_scope =
+        ApiError::invalid_request("exactly one of board, project or item is required");
+    let unsupported = ApiError::unsupported("activity filters are unavailable");
+    let invalid_limit = ApiError::invalid_request("invalid limit: must be between 1 and 500");
+    for (args, refusal, expected, exit) in [
+        (source_me.as_slice(), &hosted_refusal, &hosted_refusal, 1),
+        (all_boards.as_slice(), &hosted_refusal, &hosted_refusal, 1),
+        (all_boards.as_slice(), &missing_scope, &unsupported, 1),
+        (source_me.as_slice(), &missing_scope, &missing_scope, 64),
+        (
+            &["--json", "activity", "--all-boards", "--limit", "501"],
+            &invalid_limit,
+            &invalid_limit,
+            64,
+        ),
+    ] {
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::HostedActivity(Arc::new(Response::Err(refusal.clone()))),
+        )?;
+        let out = board.output_as("test", args, exit)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"], serde_json::to_value(expected)?, "{args:?}");
+    }
+
+    // The older hosted daemon can return a valid page with another agent's events.
+    let unfiltered = board.json(&["-b", "web", "activity"])?;
+    let _proxy = TestProxy::start(
+        board.home.path(),
+        ProxyMode::HostedActivity(Arc::new(Response::Ok(unfiltered))),
+    )?;
+    for args in [
+        source_me.as_slice(),
+        all_boards.as_slice(),
+        &[
+            "--json",
+            "activity",
+            "--all-boards",
+            "--board",
+            "web",
+            "--board",
+            "api",
+            "--project",
+            "web/release",
+            "--project",
+            "api/release",
+        ],
+    ] {
+        let out = board.output_as("test", args, 1)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported", "{error}");
+        assert_eq!(
+            error["error"]["message"],
+            "activity filters are unavailable"
+        );
     }
     Ok(())
 }
@@ -7981,6 +8155,10 @@ enum ProxyMode {
     NoCommentIfVersion,
     /// Removes the `list.newest_first` feature from the hello.
     NoNewestFirst,
+    /// Removes `activity.filters` from the request connection's hello.
+    NoActivityFilters(Arc<AtomicUsize>),
+    /// Advertises hosted board grants without activity filters.
+    HostedActivity(Arc<Response>),
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -8102,6 +8280,8 @@ impl TestProxy {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
+            ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
+            ProxyMode::HostedActivity(_) => "run/hosted-activity.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
@@ -8479,6 +8659,9 @@ fn proxy(
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
+        ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
+            .then_some(board_protocol::feature::ACTIVITY_FILTERS),
+        ProxyMode::HostedActivity(_) => Some(board_protocol::feature::ACTIVITY_FILTERS),
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents
@@ -8494,8 +8677,48 @@ fn proxy(
         (removed, welcome["manifest"]["features"].as_array_mut())
     {
         features.retain(|feature| feature != removed);
+        if matches!(mode, ProxyMode::HostedActivity(_)) {
+            features.push(json!(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT));
+        }
+    }
+    if let ProxyMode::HostedActivity(reply) = mode {
+        return hosted_activity(client, &welcome, reply);
     }
     reply_with(&mut client, status, &serde_json::to_vec(&welcome)?)
+}
+
+/// Replies to the filtered request on the same connection as the welcome.
+fn hosted_activity(
+    mut client: std::os::unix::net::UnixStream,
+    welcome: &Value,
+    reply: &Response,
+) -> std::io::Result<()> {
+    reply_with(
+        &mut client,
+        b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n",
+        &serde_json::to_vec(welcome)?,
+    )?;
+    let Some((_, body)) =
+        super::mcp::read_http(&mut BufReader::new(&mut client)).map_err(std::io::Error::other)?
+    else {
+        return Ok(());
+    };
+    let request: Value = serde_json::from_slice(&body)?;
+    if request["method"] != "activity"
+        || (request["params"]["source"] != "me" && request["params"]["all_boards"] != true)
+    {
+        return Err(std::io::Error::other("expected filtered activity"));
+    }
+    let status = match reply {
+        Response::Ok(_) => 200,
+        Response::Err(error) => error.code.http_status(),
+    };
+    reply_with(
+        &mut client,
+        format!("HTTP/1.1 {status} Activity\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n")
+            .as_bytes(),
+        &serde_json::to_vec(reply)?,
+    )
 }
 
 /// One request of `ProxyMode::FutureField`: `FUTURE_TERM` goes out of the

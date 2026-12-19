@@ -52,6 +52,7 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "last_admin",
     "storage_full",
     "wait_cleared",
+    "wait_context_other_item",
     "wait_exists",
     "ambiguous_wait",
     "too_many_waits",

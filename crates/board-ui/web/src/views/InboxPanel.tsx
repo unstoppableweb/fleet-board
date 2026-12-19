@@ -127,9 +127,18 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
     );
   };
 
+  const close = (): void => {
+    props.inbox.setOpen(false);
+    document.querySelector<HTMLElement>('[data-testid="nav-open"], .nav-slot:not([hidden]) .inbox-toggle')?.focus();
+  };
   return (
     <Show when={props.inbox.open()}>
-      <aside class="panel inbox-panel" id="inbox-panel" data-testid="inbox-panel" aria-labelledby="inbox-title">
+      <aside class="panel inbox-panel" id="inbox-panel" data-testid="inbox-panel" aria-labelledby="inbox-title" onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented) {
+          event.preventDefault();
+          close();
+        }
+      }}>
         <header class="panel-head">
           <h2 id="inbox-title">Inbox</h2>
           <span class="muted" data-testid="inbox-unread">
@@ -139,7 +148,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
           <Button variant="secondary" size="sm" testid="inbox-mark-all" disabled={busy() || unread() === 0} onClick={markAll}>
             Mark all read
           </Button>
-          <button type="button" class="tool" aria-label="Close inbox" onClick={() => props.inbox.setOpen(false)}>
+          <button type="button" class="tool" aria-label="Close inbox" ref={(button) => queueMicrotask(() => { if (!document.querySelector('[aria-modal="true"]')) button.focus(); })} onClick={close}>
             Close
           </button>
         </header>

@@ -2417,7 +2417,7 @@ fn is_hello(line: &str) -> bool {
 
 /// One HTTP/1 message whose body has a `content-length` (or no body), or
 /// `None` when the peer closed the connection.
-fn read_http(reader: &mut impl BufRead) -> Result<Option<(String, Vec<u8>)>> {
+pub(super) fn read_http(reader: &mut impl BufRead) -> Result<Option<(String, Vec<u8>)>> {
     let mut head = String::new();
     while !head.ends_with("\r\n\r\n") {
         if reader.read_line(&mut head)? == 0 {

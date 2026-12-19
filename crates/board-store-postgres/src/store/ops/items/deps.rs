@@ -7,8 +7,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
     ActorRef, AgentId, BoardId, ClearedRelation, DependencyRef, DependencyTransfer, EventBody,
-    ItemBoard, ItemCard, ItemChange, ItemDetail, ItemId, ItemKind, ItemSnapshot, NotRepointed,
-    RelatedItem, RepointReason, TaskId,
+    EventKind, ItemBoard, ItemCard, ItemChange, ItemDetail, ItemId, ItemKind, ItemSnapshot,
+    NotRepointed, RelatedItem, RepointReason, TaskId,
 };
 use board_store::StoreError;
 
@@ -16,6 +16,7 @@ use super::{emit, load, relations::related_item, snapshot};
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, decode, invalid, unsigned},
+    notify::Notice,
 };
 
 /// The task id of a dependency endpoint.
@@ -270,7 +271,7 @@ fn emit_dependents(m: &mut Mutation<'_, '_>, changes: Changes) -> Result<()> {
 /// neither changes. A hosted count-only change keeps the version, and its
 /// event names `scope`.
 fn recount(
-    m: &Mutation<'_, '_>,
+    m: &mut Mutation<'_, '_>,
     mut item: ItemDetail,
     (before, counts): ((u64, u64), (u64, u64)),
     (added, removed): (Vec<ItemSnapshot>, Vec<ItemSnapshot>),
@@ -280,6 +281,11 @@ fn recount(
     if before == counts && !edges {
         return None;
     }
+    // The notice of the recount reads the item as it was before it.
+    m.expect_notice(
+        (item.card.id, EventKind::ItemUpdated),
+        Notice::before(&item),
+    );
     set_counts(&mut item.card, counts);
     let mut fields = Vec::new();
     if before.1 != counts.1 {
@@ -452,6 +458,16 @@ impl Plan {
             .iter()
             .filter(|(_, transfer)| *transfer)
             .count()
+    }
+
+    /// Records the boards of the blockers that each dependent of the plan
+    /// has before the repoint removes its edge: a notice that the removal
+    /// clears reads them.
+    pub(super) fn remember_blockers(&self, m: &mut Mutation<'_, '_>) -> Result<()> {
+        for (dependent, _) in &self.actions {
+            m.remember_blocker_boards(task_id(*dependent)?)?;
+        }
+        Ok(())
     }
 }
 

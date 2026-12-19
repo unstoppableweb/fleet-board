@@ -202,7 +202,8 @@ jobs:
         run: |
           for name in boardd_migrate_creates_then_finds_the_schema_current \
               boardd_starts_on_postgres_and_one_boardd_serves_a_schema \
-              boardd_exits_1_when_the_server_ends_its_lock_session; do
+              boardd_exits_1_when_the_server_ends_its_lock_session \
+              boardd_starts_on_postgres_with_a_loopback_gcs; do
             cargo test --locked -p boardd --test lifecycle \
               -- --ignored --exact "$name" | tee "$RUNNER_TEMP/case.log"
             grep -q "^test $name ... ok" "$RUNNER_TEMP/case.log" \

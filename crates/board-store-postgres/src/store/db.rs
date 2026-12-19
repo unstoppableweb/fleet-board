@@ -1,14 +1,19 @@
 //! Statement helpers, the write transaction, idempotent replay and the event
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicI64, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
+use crate::lock::WriteFence;
+
 use board_core::{
-    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, ItemId,
-    Seq, Settings, StoreId, Timestamp,
+    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventKind,
+    EventTag, ItemId, Seq, Settings, StoreId, TaskId, Timestamp,
 };
 use board_store::{
     StoreError, WriteCtx,
@@ -423,12 +428,53 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
         .map_or_else(|| Ok(Settings::default()), |row| decode(col(&row, 0)?))
 }
 
+/// Verifies the workspace lock row in `pg_catalog.pg_locks` on the
+/// write's own transaction connection. A missing row, a failed query
+/// and an unreadable result each trip the fence and return `FENCED`.
+/// That text is not `RETRY`: no retry runs the write again. A fence
+/// with no identity is a no-op.
+fn check_workspace_lock(tx: &mut super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    let Some(id) = fence.identity() else {
+        return Ok(());
+    };
+    #[cfg(feature = "pg-tests")]
+    let fault = fence.take_probe_failure();
+    #[cfg(not(feature = "pg-tests"))]
+    let fault = false;
+    let result = if fault {
+        tx.query_one("SELECT 1/0", &[])
+    } else {
+        tx.query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_catalog.pg_locks \
+             WHERE locktype OPERATOR(pg_catalog.=) 'advisory' \
+             AND granted \
+             AND objsubid OPERATOR(pg_catalog.=) 1 \
+             AND pid OPERATOR(pg_catalog.=) $1 \
+             AND database OPERATOR(pg_catalog.=) \
+                 (SELECT oid FROM pg_catalog.pg_database \
+                  WHERE datname OPERATOR(pg_catalog.=) \
+                      pg_catalog.current_database()) \
+             AND ((classid::pg_catalog.int8 \
+                       OPERATOR(pg_catalog.<<) 32) \
+                  OPERATOR(pg_catalog.|) objid::pg_catalog.int8) \
+                 OPERATOR(pg_catalog.=) $2)",
+            &[&id.pid, &id.key],
+        )
+    };
+    let held = result.ok().and_then(|row| row.try_get::<_, bool>(0).ok());
+    if held != Some(true) {
+        fence.trip();
+        return Err(StoreError::Unavailable(super::FENCED.into()));
+    }
+    Ok(())
+}
+
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    fence: &AtomicBool,
+    fence: &WriteFence,
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
@@ -485,6 +531,9 @@ pub(super) fn write_once<T: Serialize>(
             admin_grants_only,
             checked_boards: Vec::new(),
             checked_ends: Vec::new(),
+            mention_notices: Vec::new(),
+            blocker_boards: BTreeMap::new(),
+            notices: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -549,17 +598,25 @@ pub(super) fn write_once<T: Serialize>(
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
-/// drop of `tx` rolls the transaction back.
-pub(super) fn commit(tx: super::client::Tx<'_>, fence: &AtomicBool) -> Result<()> {
+/// drop of `tx` rolls the transaction back. The fence is checked, then
+/// the workspace lock row in `pg_locks` on the write's own connection,
+/// then the fence again right before COMMIT.
+pub(super) fn commit(mut tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
+    unfenced(fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_at_barrier();
+    check_workspace_lock(&mut tx, fence)?;
+    #[cfg(feature = "pg-tests")]
+    fence.pause_post_probe();
     unfenced(fence)?;
     tx.commit().map_err(error)
 }
 
-/// The one check of the fence. A fenced store gives the fixed text and
-/// writes nothing. It runs when a write is submitted, when a job starts
-/// and before each retry (`retried`), and before each COMMIT.
-pub(super) fn unfenced(fence: &AtomicBool) -> Result<()> {
-    if fence.load(Ordering::SeqCst) {
+/// Checks the write fence. A fenced store returns the fixed text and
+/// writes nothing. Called at each retry attempt and before COMMIT
+/// (submission awaits [`WriteFence::wait`] in biased select).
+pub(super) fn unfenced(fence: &WriteFence) -> Result<()> {
+    if fence.is_tripped() {
         return Err(StoreError::Unavailable(super::FENCED.into()));
     }
     Ok(())
@@ -662,9 +719,89 @@ pub(crate) struct Mutation<'a, 'c> {
     pub(crate) checked_boards: Vec<(BoardId, bool)>,
     /// Dependency endpoints checked by the operation, with their boards.
     pub(crate) checked_ends: Vec<(BoardId, ItemId)>,
+    /// The `mentioned` notices that the events of this write sent or dropped.
+    pub(crate) mention_notices: Vec<board_core::MentionNotice>,
+    /// Boards of the blockers of each dependent, as the write saw them.
+    pub(crate) blocker_boards: BTreeMap<TaskId, BTreeSet<BoardId>>,
+    /// What the notices of the next events of an item read besides the
+    /// event, by item and kind (see [`super::notify::Notice`]).
+    pub(crate) notices: Vec<(ItemId, EventKind, super::notify::Notice)>,
+}
+
+/// The lengths of the staged event vectors of a write at one point.
+/// A write that rolls back to a savepoint cuts them back to it, so
+/// that nothing staged after the savepoint is published on COMMIT.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StagedMark {
+    events: usize,
+    inbox_events: usize,
+    mention_notices: usize,
+}
+
+/// Boards of the blockers of a task, read from the dependency table.
+pub(crate) fn blocker_boards(c: &mut Conn<'_, '_>, task: TaskId) -> Result<BTreeSet<BoardId>> {
+    c.rows(
+        "SELECT DISTINCT i.board_id FROM @.task_deps d JOIN @.items i ON i.id=d.depends_on \
+         WHERE d.task=$1",
+        &[&task.to_string()],
+    )?
+    .iter()
+    .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+    .collect()
 }
 
 impl Mutation<'_, '_> {
+    /// Marks the staged event vectors. Call it right before a savepoint.
+    pub(crate) fn staged_mark(&self) -> StagedMark {
+        StagedMark {
+            events: self.events.len(),
+            inbox_events: self.inbox_events.len(),
+            mention_notices: self.mention_notices.len(),
+        }
+    }
+
+    /// Drops what the write staged after `mark`. Call it on every path
+    /// that rolls back to the savepoint that `mark` precedes.
+    pub(crate) fn rollback_staged(&mut self, mark: StagedMark) {
+        self.events.truncate(mark.events);
+        self.inbox_events.truncate(mark.inbox_events);
+        self.mention_notices.truncate(mark.mention_notices);
+    }
+
+    /// Adds the boards of the task's current blockers to the write's record.
+    pub(crate) fn remember_blocker_boards(&mut self, task: TaskId) -> Result<()> {
+        if self.admin_grants_only {
+            let boards = blocker_boards(&mut self.c, task)?;
+            self.blocker_boards.entry(task).or_default().extend(boards);
+        }
+        Ok(())
+    }
+
+    /// Adds the blocker boards of every task that depends on the blocker.
+    pub(crate) fn remember_dependent_boards(&mut self, blocker: TaskId) -> Result<()> {
+        if !self.admin_grants_only {
+            return Ok(());
+        }
+        let rows = self.c.rows(
+            "SELECT task FROM @.task_deps WHERE depends_on=$1 ORDER BY task",
+            &[&blocker.to_string()],
+        )?;
+        for row in &rows {
+            self.remember_blocker_boards(col::<&str>(row, 0)?.parse().map_err(invalid)?)?;
+        }
+        Ok(())
+    }
+
+    /// Records what the notice of the next `kind` event of `item` reads
+    /// besides the event: the next such event takes it.
+    pub(crate) fn expect_notice(
+        &mut self,
+        (item, kind): (ItemId, EventKind),
+        notice: super::notify::Notice,
+    ) {
+        self.notices.push((item, kind, notice));
+    }
+
     /// Appends an event to the log in this transaction.
     pub(crate) fn emit(&mut self, board: Option<BoardId>, mut body: EventBody) -> Result<()> {
         let tag = EventTag(rand::random());
@@ -712,10 +849,11 @@ impl Mutation<'_, '_> {
              client_session,kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
             params,
         )?;
+        insert_event_scopes(&mut self.c, vec![(seq, body.board_scope(board))])?;
         if let Some(board) = board {
             self.board_side_effects(board, &body)?;
         }
-        self.events.push(Arc::new(Event {
+        let event = Event {
             seq: Seq(unsigned(seq)?),
             tag,
             at: self.ctx.now,
@@ -729,13 +867,14 @@ impl Mutation<'_, '_> {
             surface: self.ctx.stored_surface(),
             client_session: client_session.map(str::to_owned),
             redacted: false,
-        }));
+        };
+        super::notify::notify(self, &event)?;
+        self.events.push(Arc::new(event));
         Ok(())
     }
 
     /// The instruction revision of a new board or of an instructions change.
-    /// The inbox notices of a change come with the inbox: until then a
-    /// change that would notify another active member is refused.
+    /// The inbox notices of the event follow it (see `notify`).
     fn board_side_effects(&mut self, board_id: BoardId, body: &EventBody) -> Result<()> {
         let changed = matches!(body, EventBody::BoardUpdated { fields, .. }
             if fields.iter().any(|field| field == "instructions"));
@@ -755,24 +894,35 @@ impl Mutation<'_, '_> {
                 &actor.to_string(),
             ],
         )?;
-        if changed {
-            let notify_self = settings(&mut self.c)?.inbox.notify_self;
-            if self.c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.board_members m JOIN @.agents a ON a.id=m.agent_id \
-                 WHERE m.board_id=$1 AND a.state='active' \
-                 AND (a.expires_at IS NULL OR a.expires_at>$2) AND (a.id<>$3 OR $4))",
-                &[
-                    &board_id.to_string(),
-                    &self.ctx.now.0,
-                    &actor.to_string(),
-                    &notify_self,
-                ],
-            )? {
-                return Err(deferred("instruction change notices"));
-            }
-        }
         Ok(())
     }
+}
+
+/// Writes the `event_scope_boards` rows of events that this transaction
+/// inserted: one row for each distinct board of a scope, and none for
+/// an empty scope.
+pub(crate) fn insert_event_scopes(
+    c: &mut Conn<'_, '_>,
+    scopes: Vec<(i64, Vec<BoardId>)>,
+) -> Result<()> {
+    let (mut seqs, mut boards) = (Vec::new(), Vec::new());
+    for (seq, mut scope) in scopes {
+        scope.sort_unstable();
+        scope.dedup();
+        for board in scope {
+            seqs.push(seq);
+            boards.push(board.to_string());
+        }
+    }
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    c.exec(
+        "INSERT INTO @.event_scope_boards(seq,board_id) SELECT u.s,u.b \
+         FROM unnest($1::int8[],$2::text[]) AS u(s,b)",
+        &[&seqs, &boards],
+    )?;
+    Ok(())
 }
 
 /// Rejects filters whose membership predicate this backend cannot apply.
@@ -806,7 +956,9 @@ pub(crate) fn events(
             &i64::from(limit),
         ],
     )?;
-    rows.iter().map(|row| event(row).map(Arc::new)).collect()
+    let mut events = rows.iter().map(event).collect::<Result<Vec<_>>>()?;
+    super::ops::items::hydrate_comment_events(c, &mut events, None)?;
+    Ok(events.into_iter().map(Arc::new).collect())
 }
 
 /// The columns that [`event`] reads, in its order.
@@ -843,21 +995,22 @@ mod tests {
     /// ends a job with the fixed text and runs no further attempt.
     #[test]
     fn a_fence_stops_a_job_at_its_start_and_before_a_retry() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::lock::WriteFence;
 
         use board_store::StoreError;
 
         let fenced = |result: super::Result<()>| matches!(result, Err(StoreError::Unavailable(text)) if text == super::super::FENCED);
-        let (fence, mut runs) = (AtomicBool::new(true), 0);
+        let (fence, mut runs) = (WriteFence::new(), 0);
+        fence.trip();
         let result = super::super::retried(&fence, || {
             runs += 1;
             Ok(())
         });
         assert!(fenced(result) && runs == 0);
-        let (fence, mut runs) = (AtomicBool::new(false), 0);
+        let (fence, mut runs) = (WriteFence::new(), 0);
         let result = super::super::retried(&fence, || {
             runs += 1;
-            fence.store(true, Ordering::SeqCst);
+            fence.trip();
             Err(StoreError::Unavailable(super::super::RETRY.into()))
         });
         assert!(fenced(result) && runs == 1);
@@ -901,6 +1054,6 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 52, "found {seen} labels");
+        assert!(seen >= 28, "found {seen} labels");
     }
 }
