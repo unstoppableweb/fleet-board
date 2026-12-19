@@ -1706,6 +1706,17 @@ async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_malformed_wait_event_does_not_block_delivery_claims() -> TestResult {
+    for (data, serde_valid) in [(r#"{"item":"\ud800"}"#, false), (r#"{"item":[]}"#, true)] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data).is_ok(),
+            serde_valid
+        );
+        claim_after_malformed_wait_event(data).await?;
+    }
+    Ok(())
+}
+
+async fn claim_after_malformed_wait_event(data: &str) -> TestResult {
     use board_core::{EventBody, SetWaiting, Topic, WaitingQuestion};
     use board_store::{ChannelExclusion, DeliveryOutcome};
 
@@ -1758,10 +1769,12 @@ async fn a_malformed_wait_event_does_not_block_delivery_claims() -> TestResult {
         .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
         .ok_or("wait event missing")?;
     let healthy = queued_agent(&store, "healthy-channel", 83).await?;
+    let conn = Connection::open(&path)?;
+    assert!(conn.query_row("SELECT json_valid(?)", [data], |row| row.get::<_, bool>(0))?);
     assert_eq!(
-        Connection::open(&path)?.execute(
-            "UPDATE events SET data=json_set(data,'$.item',json_array()) WHERE seq=?",
-            [i64::try_from(event.seq.0)?],
+        conn.execute(
+            "UPDATE events SET data=? WHERE seq=?",
+            params![data, i64::try_from(event.seq.0)?],
         )?,
         1
     );
@@ -1780,6 +1793,7 @@ async fn a_malformed_wait_event_does_not_block_delivery_claims() -> TestResult {
         .find(|message| message.topic == Some(Topic::WaitingOn))
         .ok_or("wait notice missing")?;
     assert_eq!(notice.wait_target, None);
+    assert_eq!(notice.item_title.as_deref(), Some("Confirm the plan"));
     store
         .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(11))
         .await?;

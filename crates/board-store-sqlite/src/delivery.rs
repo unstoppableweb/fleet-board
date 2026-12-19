@@ -342,11 +342,14 @@ fn resolve_wait_target(conn: &Connection, notice: &Message) -> Result<Option<Age
     let Some((kind, data)) = event_row(conn, seq)? else {
         return Ok(None);
     };
+    let Ok(data) = db::decode(&data) else {
+        return Ok(None);
+    };
     let Ok(Some(EventBody::ItemUpdated {
         item,
         changes: Some(changes),
         ..
-    })) = EventBody::decode(&kind, db::decode(&data)?)
+    })) = EventBody::decode(&kind, data)
     else {
         return Ok(None);
     };
