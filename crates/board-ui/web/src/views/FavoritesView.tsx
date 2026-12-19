@@ -19,6 +19,7 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
   matches: (board: UnifiedBoard, card: ItemCard) => boolean;
   filtering: () => boolean;
   clear: () => void;
+  discover: (board: string, signal: AbortSignal) => void;
 }) {
   const kind = props.kind ?? "task";
   const [order, setOrder] = createSignal("unified");
@@ -26,12 +27,16 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
   const grouped = createMemo(() => context.list() && byBoard());
   const [tick, changed] = createSignal(0, { equals: false });
   const boards = createMemo(() => new Map(context.included().map((entry) => [entry.id, entry])));
-  const pages = new FavoriteQuery(props.client.rpc, (cards, cursor) => {
+  const pages = new FavoriteQuery(props.client.rpc, (cards, cursor, signal) => {
     const accepted = new Set<string>();
     const batches = new Map<Entry, ItemCard[]>();
     for (const card of cards) {
       const entry = boards().get(card.board_id);
-      if (!entry || card.kind !== kind) continue;
+      if (!entry) {
+        if (!context.chosen().length) context.discover(card.board_id, signal);
+        continue;
+      }
+      if (card.kind !== kind) continue;
       let batch = batches.get(entry);
       if (!batch) batches.set(entry, batch = []);
       batch.push(card);

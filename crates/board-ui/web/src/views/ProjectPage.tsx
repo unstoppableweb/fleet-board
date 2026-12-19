@@ -69,9 +69,15 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const inPane = props.layout === "pane";
   const favorite = () => parseUnifiedRoute(location.hash, "favorites/projects")?.item;
   const route = inPane ? null : parseRoute(location.hash);
-  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash, listedView(location.hash))?.item : undefined;
-  if (route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
-    createEffect(() => relocate(withQuery(panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
+  const source = listedView(location.hash);
+  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash, source)?.item : undefined;
+  if (source !== "favorites/projects" && route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
+    createEffect(() => {
+      const path = source === "favorites" && unified
+        ? withAttachment(unifiedItemHash(unified.slug, props.number, "#/favorites/projects"), unified.attachment ?? null)
+        : panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment);
+      relocate(withQuery(path, hashQuery(location.hash)));
+    });
     return null;
   }
   const tabOf = (): string => parseRoute(location.hash)?.tab ?? favorite()?.tab ?? "overview";

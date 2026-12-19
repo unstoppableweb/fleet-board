@@ -45,7 +45,7 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, unifiedItemHash, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
-import { boardResource } from "./BoardPicker";
+import { allBoards, boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -393,8 +393,18 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     setChosen([]);
     writePreference(boardKey, []);
   };
+  let discovery: AbortSignal | undefined;
   const source = props.source?.(props, {
     list: listView, chosen, included, loading, matches, filtering,
+    discover: (id, signal) => {
+      if (byId.get(id) || discovery === signal) return;
+      discovery = signal;
+      void allBoards(props.client, signal).then((list) => {
+        if (!signal.aborted) addBoards(list);
+      }, (error: unknown) => {
+        if (!signal.aborted && errorCode(error) === "unauthorized") props.onUnauthorized();
+      });
+    },
     clear: () => { clearFilters(); clearBoards(); },
   });
 
@@ -1151,7 +1161,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           </Button>
         </Show>
       </div>
-      {source?.feedback()}
+      <Show when={source && !pageOpen()}>{source?.feedback()}</Show>
       <Show when={(mine || favorites) && chosen().length > included().length}>
         <p class="notice" role="status">Some selected boards are unavailable. Choose All boards to reset.</p>
       </Show>
@@ -1246,13 +1256,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               const col = () => source?.group(group.id) ?? cat?.server();
               return (
                 <Show when={source ? !!col()?.next : cat?.hasMore() && !!col()}>
-                  <Show when={col()!.failed}>
+                  <Show when={col()?.failed}>
                     <span class="column-error" role="alert" data-testid="page-error">
                       Could not load more {kind}s.
                     </span>
                   </Show>
-                  <Button size="sm" variant="ghost" class="list-more" busy={col()!.loading} onClick={() => source ? source.pages.more(group.id) : loadServerPage(group.id as Category, true)}>
-                    {col()!.loading ? "Loading…" : col()!.failed ? "Retry" : "Load more"}
+                  <Button size="sm" variant="ghost" class="list-more" busy={col()?.loading} onClick={() => source ? source.pages.more(group.id) : loadServerPage(group.id as Category, true)}>
+                    {col()?.loading ? "Loading…" : col()?.failed ? "Retry" : "Load more"}
                   </Button>
                 </Show>
               );
@@ -1301,6 +1311,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               number={number}
               mount={panelMount()}
               kind={kind}
+              waitingSlug={favorites ? open()?.slug : undefined}
               slug={entry.ctx.slug}
               boardSlug={boardSlug}
               agents={agents}

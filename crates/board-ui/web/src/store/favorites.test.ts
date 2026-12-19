@@ -216,6 +216,22 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
+  it("restarts a page only if an event during the read touched a returned item", async () => {
+    const view = listing();
+    const first = await view.next();
+    view.pages.applyBoardEvent({ kind: "item_moved", item } as EventEnvelope);
+    first.reply.resolve(page([item], "stale"));
+    const current = await view.next();
+    expect(current.params).toEqual(query);
+    expect(view.merged).toHaveLength(0);
+    view.pages.applyBoardEvent({ kind: "item_updated", item: "other" } as EventEnvelope);
+    current.reply.resolve(page([item], "fresh"));
+    await current.reply.promise;
+    expect(view.ids()).toEqual([item]);
+    expect(view.pages.groups.get("active")?.next).toBe("fresh");
+    view.pages.dispose();
+  });
+
   it("discards an old continuation on scope loss and a first page after disposal", async () => {
     const view = listing();
     const first = await view.next();
