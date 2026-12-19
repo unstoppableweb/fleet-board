@@ -170,6 +170,8 @@ pub use races::{
 };
 mod move_board;
 pub use move_board::{
+    WaitContextMoveFixture, assert_orphaned_duplicate_move_contract,
+    assert_wait_context_attachment_positives, assert_wait_context_sibling_refusal,
     move_board_dependencies_and_quota_contract, move_board_duplicate_cards_contract,
     move_board_hosted_enrollment_contract, move_board_identity_aliases_history_contract,
     move_board_member_limit_contract, move_board_people_notifications_contract,

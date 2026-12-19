@@ -1752,8 +1752,7 @@ mod graph {
 
     use board_core::{
         ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
-        Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitQuestion,
-        WaitState, WaitingQuestion,
+        Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
         input::{ItemPatch, MarkDuplicate, Precondition},
     };
     use board_store::{
@@ -2863,25 +2862,29 @@ mod graph {
         Ok(())
     }
 
-    /// A move is blocked when an active wait's question names an
-    /// attachment belonging to a different item on the board, leaves
-    /// item/wait/event state intact on refusal, and succeeds for an
-    /// active wait naming the moved item's own attachment or after
-    /// clearing the sibling-context wait.
+    /// Runs the shared wait-context attachment move assertions against
+    /// PostgreSQL with SQL-seeded attachments, verifying attachment rows
+    /// stay intact on refusal and track the moved task on success.
     #[test]
     #[rustfmt::skip]
     fn move_blocked_by_wait_context_sibling_attachment() -> TestResult {
+        type AttRows = Vec<(String, String, String)>;
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
-        let (owner, (src, tgt), [task_id, sibling_id]) = rt.block_on(async {
+        let (owner, waiter, (src, tgt), [task_own, task_cleared, sibling_id]) = rt.block_on(async {
             let owner = agent(&store, "tc-owner", 191).await?;
+            let waiter = id(&agent(&store, "tc-waiter", 192).await?)?;
             let (src, tgt) = (board(&store, &owner, "tc-src").await?, board(&store, &owner, "tc-tgt").await?);
-            let tasks = [task(&store, &owner, src, "mover").await?, task(&store, &owner, src, "sibling").await?];
-            Ok::<_, Box<dyn Error>>((owner, (src, tgt), tasks))
+            let tasks = [
+                task(&store, &owner, src, "mover").await?,
+                task(&store, &owner, src, "mover2").await?,
+                task(&store, &owner, src, "sibling").await?,
+            ];
+            Ok::<_, Box<dyn Error>>((owner, waiter, (src, tgt), tasks))
         })?;
-        let sib_att = board_core::AttachmentId::new().to_string();
-        let own_att = board_core::AttachmentId::new().to_string();
+        let sib_att = board_core::AttachmentId::new();
+        let own_att = board_core::AttachmentId::new();
         let sha = "0".repeat(64);
         admin.batch_execute(&format!(
             "INSERT INTO {schema}.blob_states(key,generation) VALUES('sha256/{sha}',1)"
@@ -2892,66 +2895,50 @@ mod graph {
              SELECT $1,$2,$3,'sha256/{sha}','f',1,'text/plain','{sha}',\
              created_by,created_by_name,0 FROM {schema}.items WHERE id=$3"
         );
-        admin.execute(&insert_att, &[&sib_att, &src.to_string(), &sibling_id.to_string()])?;
-        admin.execute(&insert_att, &[&own_att, &src.to_string(), &task_id.to_string()])?;
+        admin.execute(&insert_att, &[&sib_att.to_string(), &src.to_string(), &sibling_id.to_string()])?;
+        admin.execute(&insert_att, &[&own_att.to_string(), &src.to_string(), &task_own.to_string()])?;
         admin.execute(
             &format!("UPDATE {schema}.boards SET attachment_bytes=attachment_bytes+2 WHERE id=$1"),
             &[&src.to_string()],
         )?;
-        let (other, wait_for) = rt.block_on(async {
-            let other = agent(&store, "tc-waiter", 192).await?;
-            let wait_for = |att: String| -> Result<SetWaiting, Box<dyn Error>> {
-                Ok(SetWaiting {
-                    agent: id(&other)?,
-                    question: WaitingQuestion::parse("confirm?")?,
-                    questions: Some(vec![WaitQuestion {
-                        id: "q1".into(),
-                        header: "confirm".into(),
-                        question: "confirm the context".into(),
-                        options: vec![],
-                        multi_select: false,
-                        recommended: None,
-                        context: Some(att),
-                    }]),
-                })
-            };
-            store.set_waiting(&owner, task_id, wait_for(sib_att.clone())?, Precondition::default()).await?;
-            let before = store.get_item(task_id).await?.value;
-            let head_before = store.head().await?;
-            let refused = store.move_item_board(
-                &owner, task_id, tgt, None, None, None, NONE, u64::MAX,
-            ).await;
-            assert!(
-                matches!(&refused, Err(StoreError::Conflict(ConflictReason::WaitContextOtherItem))),
-                "expected WaitContextOtherItem, got: {refused:?}",
-            );
-            let after = store.get_item(task_id).await?.value;
-            assert_eq!(after.card.version, before.card.version);
-            assert_eq!(after.card.board_id, src);
-            assert_eq!(after.active_waits, before.active_waits);
-            assert_eq!(store.head().await?, head_before);
-            // Positive: clearing the sibling-context wait and adding an
-            // active wait on the task's own attachment lets the move succeed.
-            store.clear_waiting(&owner, task_id, None, NONE).await?;
-            store.set_waiting(&owner, task_id, wait_for(own_att.clone())?, Precondition::default()).await?;
-            let moved = store.move_item_board(
-                &owner, task_id, tgt, None, None, None, NONE, u64::MAX,
-            ).await?.value.item;
-            assert_eq!(moved.board_id, tgt);
-            assert_eq!(store.get_item(task_id).await?.value.active_waits.len(), 1);
-            Ok::<_, Box<dyn Error>>((other, own_att))
-        })?;
-        let _ = other;
-        let att_board: String = admin
-            .query_one(&format!("SELECT board_id FROM {schema}.attachments WHERE id=$1"), &[&wait_for])?
-            .get(0);
-        assert_eq!(att_board, tgt.to_string(), "own attachment moved to target board");
+        let snapshot_atts = |admin: &mut postgres::Client| -> Result<AttRows, Box<dyn Error>> {
+            Ok(admin
+                .query(&format!("SELECT id,board_id,item_id FROM {schema}.attachments ORDER BY id"), &[])?
+                .into_iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2)))
+                .collect())
+        };
+        let atts_before = snapshot_atts(&mut admin)?;
+        let fixture = board_store::conformance::WaitContextMoveFixture {
+            waiter,
+            source: src,
+            target: tgt,
+            task_own,
+            task_cleared,
+            sibling_attachment: sib_att,
+            own_attachment: own_att,
+        };
+        rt.block_on(board_store::conformance::assert_wait_context_sibling_refusal(
+            store.as_ref(),
+            &owner,
+            &fixture,
+        ))?;
+        assert_eq!(snapshot_atts(&mut admin)?, atts_before, "attachments unchanged on refusal");
+        rt.block_on(board_store::conformance::assert_wait_context_attachment_positives(
+            store.as_ref(),
+            &owner,
+            &fixture,
+        ))?;
+        let board_of = |admin: &mut postgres::Client, att: board_core::AttachmentId| -> Result<String, Box<dyn Error>> {
+            Ok(admin.query_one(&format!("SELECT board_id FROM {schema}.attachments WHERE id=$1"), &[&att.to_string()])?.get(0))
+        };
+        assert_eq!(board_of(&mut admin, own_att)?, tgt.to_string(), "own attachment moved to target");
+        assert_eq!(board_of(&mut admin, sib_att)?, src.to_string(), "sibling attachment stayed on source");
         Ok(())
     }
 
-    /// A task in Duplicate status with no canonical target maps to Done
-    /// (not Duplicate) when moved to another board and allows an explicit
-    /// non-Duplicate status.
+    /// Runs the shared orphaned Duplicate-role move assertions against
+    /// PostgreSQL after SQL-simulating canonical deletion.
     #[test]
     #[rustfmt::skip]
     fn move_duplicate_status_no_relation_maps_to_done() -> TestResult {
@@ -2983,22 +2970,14 @@ mod graph {
                 &[&tid.to_string()],
             )?;
         }
-        rt.block_on(async {
-            assert!(store.get_item(task_id).await?.value.card.duplicate_of.is_none());
-            let moved = store.move_item_board(
-                &owner, task_id, tgt, None, None, None, NONE, u64::MAX,
-            ).await?.value.item;
-            let statuses = store.list_statuses(tgt, board_core::ItemKind::Task).await?.value;
-            let ms = statuses.iter().find(|s| s.id == moved.status_id).ok_or("status")?;
-            assert_eq!(ms.category, board_core::StatusCategory::Done, "{ms:?}");
-            assert!(ms.role.is_none(), "expected no Duplicate role, got {ms:?}");
-            let backlog = status(&statuses, "Backlog")?;
-            let moved_explicit = store.move_item_board(
-                &owner, explicit_id, tgt, Some(board_core::StatusRef::Id(backlog)), None, None, NONE, u64::MAX,
-            ).await?.value.item;
-            assert_eq!(moved_explicit.status_id, backlog);
-            Ok::<_, Box<dyn Error>>(())
-        })
+        rt.block_on(board_store::conformance::assert_orphaned_duplicate_move_contract(
+            store.as_ref(),
+            &owner,
+            tgt,
+            task_id,
+            explicit_id,
+        ))?;
+        Ok(())
     }
 
     /// A refused status delete or category change leaves the statuses, the

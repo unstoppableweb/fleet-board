@@ -57,9 +57,10 @@ export function mapStatus(
 }
 
 /**
- * The `status` a move sends: none for a task in the Duplicate-role status
- * (it lands in the target's; the daemon refuses an explicit one), none for
- * the mapped choice (`""`, the daemon maps by category), else the picked id.
+ * The `status` a move sends: none for a linked duplicate (`kind: "duplicate"`,
+ * where the daemon refuses an explicit status), none for the default choice
+ * (`""`, including `duplicate_unknown`, so the daemon applies its rule), else
+ * the picked id.
  */
 export function statusParam(mapping: StatusMapping | undefined, picked: string): string | undefined {
   if (mapping?.kind === "duplicate" || picked === "") return undefined;
