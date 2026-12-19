@@ -81,14 +81,15 @@ GRANT SELECT, INSERT, UPDATE ON
     SCHEMA.blob_states, SCHEMA.item_waits, SCHEMA.mention_events, SCHEMA.mention_sources,
     SCHEMA.wiki_pages, SCHEMA.wiki_vault_usage TO RUNTIME;
 GRANT SELECT, INSERT, DELETE ON
-    SCHEMA.favorites, SCHEMA.comment_reaction_notices, SCHEMA.comment_reactions,
+    SCHEMA.favorites,
+    SCHEMA.comment_reaction_notices, SCHEMA.comment_reactions,
     SCHEMA.comment_revisions, SCHEMA.comment_thread_participants,
     SCHEMA.item_description_revisions, SCHEMA.item_fields, SCHEMA.item_labels,
     SCHEMA.item_links, SCHEMA.item_pull_requests, SCHEMA.mentions,
     SCHEMA.task_deps, SCHEMA.wiki_revisions TO RUNTIME;
 GRANT SELECT, INSERT ON
-    SCHEMA.blob_erasure_sources, SCHEMA.item_aliases,
-    SCHEMA.item_key_aliases TO RUNTIME;
+    SCHEMA.blob_erasure_sources, SCHEMA.event_scope_boards,
+    SCHEMA.item_aliases, SCHEMA.item_key_aliases TO RUNTIME;
 GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
     SCHEMA.board_watches, SCHEMA.boards, SCHEMA.deliveries,
     SCHEMA.delivery_channels, SCHEMA.events, SCHEMA.hook_cursors,
@@ -159,6 +160,14 @@ access to the new table:
 
 ```sql
 GRANT SELECT, INSERT, UPDATE ON SCHEMA.item_waits TO RUNTIME;
+```
+
+For an upgrade to version 10, grant the runtime role access to the event
+board index. The runtime role needs `SELECT` to open the workspace and
+`INSERT` to record each event:
+
+```sql
+GRANT SELECT, INSERT ON SCHEMA.event_scope_boards TO RUNTIME;
 ```
 
 Use the runtime role for the open check. On the `board_store_postgres`

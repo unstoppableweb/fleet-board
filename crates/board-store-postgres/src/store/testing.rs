@@ -3,6 +3,7 @@
 
 use std::{
     any::Any,
+    collections::BTreeMap,
     error::Error,
     future::Future,
     io::{self, Read as _, Write as _},
@@ -299,6 +300,77 @@ pub fn idempotent_board_replay_contract(new: NewFixture<'_>) -> TestResult {
 
 pub fn hosted_board_scope_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::hosted_board_scope_contract)
+}
+
+/// The rows of `event_scope_boards`, for each event that has any.
+fn event_scope_rows(
+    migrator: &Config,
+    schema: &str,
+) -> Result<BTreeMap<i64, Vec<String>>, Box<dyn Error>> {
+    let mut client = migrator.connect(NoTls)?;
+    let rows = client.query(
+        &format!("SELECT seq, board_id FROM {schema}.event_scope_boards ORDER BY seq, board_id"),
+        &[],
+    )?;
+    let mut found = BTreeMap::<i64, Vec<String>>::new();
+    for row in &rows {
+        found
+            .entry(row.try_get(0)?)
+            .or_default()
+            .push(row.try_get(1)?);
+    }
+    Ok(found)
+}
+
+/// Rows that `Event::board_scope` names. An empty scope has none.
+fn expected_event_scope_rows(
+    events: &[Arc<board_core::Event>],
+) -> Result<BTreeMap<i64, Vec<String>>, Box<dyn Error>> {
+    let mut expected = BTreeMap::new();
+    for event in events {
+        let mut boards: Vec<String> = event
+            .board_scope()
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        boards.sort();
+        boards.dedup();
+        if !boards.is_empty() {
+            expected.insert(i64::try_from(event.seq.0)?, boards);
+        }
+    }
+    Ok(expected)
+}
+
+/// Each event of the shared scenario has the index rows of its scope. A
+/// workspace at version 9 gets the same rows from the migration.
+pub fn event_scope_index_contract(new: NewFixture<'_>) -> TestResult {
+    let fixture = new()?;
+    let schema = fixture.schema.as_str();
+    let store: Arc<dyn Store> = Arc::new(PgStore::open(&fixture.runtime, NoTls, schema, None)?);
+    let events = run(async move { Ok(conformance::event_scope_scenario(store).await?) })?;
+    let expected = expected_event_scope_rows(&events)?;
+    assert!(events.iter().any(|event| event.board_scope().is_empty()));
+    assert!(events.iter().any(|event| event.board_scope().len() > 2));
+    assert_eq!(event_scope_rows(&fixture.migrator, schema)?, expected);
+
+    let role = fixture.runtime.get_user().ok_or("no runtime role")?;
+    let mut migrator = fixture.migrator.connect(NoTls)?;
+    migrator.batch_execute(&format!(
+        "DROP TABLE {schema}.event_scope_boards; \
+         UPDATE {schema}.meta SET value = '9' WHERE key = 'postgres_schema'; \
+         UPDATE {schema}.meta SET value = '48' WHERE key = 'sqlite_schema'"
+    ))?;
+    let refused = PgStore::open(&fixture.runtime, NoTls, schema, None).err();
+    assert_eq!(refused, Some(RuntimeOpenError::Older { found: 9 }));
+    let outcome = crate::migrate::migrate(&fixture.migrator, NoTls, schema)?;
+    assert_eq!(outcome.from_version, 9);
+    migrator.batch_execute(&format!(
+        "GRANT SELECT, INSERT ON {schema}.event_scope_boards TO {role}"
+    ))?;
+    assert_eq!(event_scope_rows(&fixture.migrator, schema)?, expected);
+    drop(PgStore::open(&fixture.runtime, NoTls, schema, None)?);
+    Ok(())
 }
 
 pub fn hosted_inbox_board_filter_contract(new: NewFixture<'_>) -> TestResult {

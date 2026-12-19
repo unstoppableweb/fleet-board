@@ -30,7 +30,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    sync::{Notify, Semaphore},
+    sync::{Barrier, Notify, Semaphore},
     task::JoinSet,
     time::{sleep, timeout},
 };
@@ -92,6 +92,7 @@ impl BeforePublish {
 
 struct ControlledBlobStore {
     inner: Arc<LocalBlobStore>,
+    stage_barrier: Option<Barrier>,
     publish_gate: Option<Arc<Gate>>,
     publish_before_gate: Option<(Arc<Gate>, Arc<AtomicBool>)>,
     before_publish: Arc<BeforePublish>,
@@ -130,6 +131,7 @@ impl ControlledBlobStore {
     fn plain(inner: Arc<LocalBlobStore>) -> Self {
         Self {
             inner,
+            stage_barrier: None,
             publish_gate: None,
             publish_before_gate: None,
             before_publish: Arc::default(),
@@ -217,7 +219,13 @@ impl BlobStore for ControlledBlobStore {
         body: &mut (dyn AsyncRead + Send + Unpin),
         max_bytes: u64,
     ) -> Result<Staged, BlobError> {
-        self.inner.stage(body, max_bytes).await
+        let staged = self.inner.stage(body, max_bytes).await?;
+        if let Some(barrier) = &self.stage_barrier {
+            timeout(Duration::from_secs(10), barrier.wait())
+                .await
+                .map_err(|_| BlobError::Internal("both uploads must reach staging".into()))?;
+        }
+        Ok(staged)
     }
 
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
@@ -1051,7 +1059,9 @@ async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
 async fn concurrent_uploads_share_one_result_per_key() -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let (home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let mut controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    controlled.stage_barrier = Some(Barrier::new(2));
+    let (home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
     local.write_store_id(board.store().store_id()).await?;
     let service = board.attachments().ok_or("attachments disabled")?;
     let key = IdempotencyKey::parse("upgrade-upload")?;

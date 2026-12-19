@@ -566,7 +566,9 @@ fn emit_chunk(
         .map(|row| Ok((col::<i64>(row, 0)?, col(row, 1)?)))
         .collect::<Result<Vec<(i64, Option<String>)>>>()?;
     seqs.sort_unstable();
+    let mut scopes = Vec::with_capacity(seqs.len());
     for ((seq, actor_parent), (tag, board, item, body)) in seqs.into_iter().zip(rows) {
+        scopes.push((seq, body.board_scope(Some(board))));
         let event = board_core::Event {
             seq: board_core::Seq(crate::store::db::unsigned(seq)?),
             tag,
@@ -590,7 +592,7 @@ fn emit_chunk(
         crate::store::notify::notify(m, &event)?;
         m.events.push(Arc::new(event));
     }
-    Ok(())
+    crate::store::db::insert_event_scopes(&mut m.c, scopes)
 }
 
 /// Records an event that changes mentions: the activity filter and the

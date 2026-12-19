@@ -849,6 +849,7 @@ impl Mutation<'_, '_> {
              client_session,kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
             params,
         )?;
+        insert_event_scopes(&mut self.c, vec![(seq, body.board_scope(board))])?;
         if let Some(board) = board {
             self.board_side_effects(board, &body)?;
         }
@@ -895,6 +896,33 @@ impl Mutation<'_, '_> {
         )?;
         Ok(())
     }
+}
+
+/// Writes the `event_scope_boards` rows of events that this transaction
+/// inserted: one row for each distinct board of a scope, and none for
+/// an empty scope.
+pub(crate) fn insert_event_scopes(
+    c: &mut Conn<'_, '_>,
+    scopes: Vec<(i64, Vec<BoardId>)>,
+) -> Result<()> {
+    let (mut seqs, mut boards) = (Vec::new(), Vec::new());
+    for (seq, mut scope) in scopes {
+        scope.sort_unstable();
+        scope.dedup();
+        for board in scope {
+            seqs.push(seq);
+            boards.push(board.to_string());
+        }
+    }
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    c.exec(
+        "INSERT INTO @.event_scope_boards(seq,board_id) SELECT u.s,u.b \
+         FROM unnest($1::int8[],$2::text[]) AS u(s,b)",
+        &[&seqs, &boards],
+    )?;
+    Ok(())
 }
 
 /// Rejects filters whose membership predicate this backend cannot apply.
