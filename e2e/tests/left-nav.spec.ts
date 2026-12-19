@@ -101,7 +101,7 @@ test("losing access to an open task restores navigation without old Find PR resu
     : route.fallback());
   gap.end();
   await expect(page.getByTestId("board-unavailable")).toBeVisible({ timeout: 15_000 });
-  await expect(page.locator('[data-testid="item-panel"][hidden]')).toHaveCount(1);
+  await expect(panel).toBeHidden();
   await expect(nav).toBeVisible();
   await find.click();
   await expect(field).toHaveValue("");
