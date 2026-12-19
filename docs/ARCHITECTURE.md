@@ -6539,14 +6539,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 345,466 B (about 337.4 KB)
+  and the total JS and CSS stays at or below 345,598 B (about 337.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is the measured total (345,366 B) plus 100 B. An earlier
-  cap used main's CI-measured total after the description editor font
+  The current cap is the CI-measured total (345,498 B) plus 100 B. An
+  earlier cap used main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
   plus 100 B of room. The cap before that (311,674 B) was main's CI-
   measured total after the Task Activity focus change (311,450 B), plus 124 B
