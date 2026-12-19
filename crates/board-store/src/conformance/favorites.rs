@@ -32,6 +32,13 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_favorites(&reader.actor, false, None, None)
         .await?;
     assert!(store.supports_favorites());
+    let gaps = store.gaps();
+    if ["parse_filter", "query_items", "facet_counts"]
+        .iter()
+        .any(|method| gaps.methods.contains(method))
+    {
+        assert!(gaps.features.contains(&"favorites.v1"));
+    }
     assert_eq!(empty.items.len(), 0);
     assert!(empty.next.is_none());
     assert_eq!(empty.inbox_cursor, start);

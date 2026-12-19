@@ -1,5 +1,6 @@
 use board_core::{ActorRef, AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
 use board_store::{FavoritesPage, favorite_owner};
+use std::time::Duration;
 
 use super::{Mutation, PgStore, Result, db, inbox, ops::items};
 
@@ -38,7 +39,8 @@ impl PgStore {
         let actor = actor.clone();
         let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;
         let scoped = members_only || self.grants_only();
-        self.read(move |conn, store| {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |conn, store| {
             db::authorize_reader(conn, &actor)?;
             let cursor = inbox::head(conn, store, agent)?;
             let predicate = if item.is_some() { "=" } else { ">" };

@@ -2999,9 +2999,8 @@ async fn stats_reads_every_board_like_facet_counts() -> TestResult {
     Ok(())
 }
 
-/// A `query_items` page that stops at its deadline fails as `unavailable`,
-/// with an additive `details.reason`. Both stops stay
-/// retryable, as before:
+/// A `query_items` or `list_favorites` page that reaches its deadline
+/// returns a retryable `unavailable` error with `details.reason`:
 ///
 /// - A stop during the page's work is `query_budget`: the client narrows the
 ///   filter or the scope first. A probe makes the page wait past its
@@ -3027,6 +3026,9 @@ async fn query_budget_stop_names_its_reason_in_the_daemon_error() -> TestResult 
         "method": "query_items",
         "params": {"boards": ["budget"], "kind": "task", "filter": ""}
     });
+    let board = board.with_hosted_read_scope(true);
+    let favorites = request(json!({"method":"list_favorites","params":{"limit":1}}))?;
+    board.dispatch(favorites.clone(), &actor).await?;
     board.dispatch(request(query.clone())?, &actor).await?;
     // The page starts, then waits past its deadline at its first check.
     // (A zero budget would stop it before it starts: that is `query_busy`.)
@@ -3038,6 +3040,7 @@ async fn query_budget_stop_names_its_reason_in_the_daemon_error() -> TestResult 
         })),
     );
     let stopped = board.dispatch(request(query.clone())?, &actor).await;
+    let favorites_stopped = board.dispatch(favorites.clone(), &actor).await;
     board_store_sqlite::test_support::set_query_probe(&concrete, None);
     let Err(error) = stopped else {
         return Err("a page that passes its deadline must stop".into());
@@ -3050,10 +3053,12 @@ async fn query_budget_stop_names_its_reason_in_the_daemon_error() -> TestResult 
         "{}",
         error.message
     );
+    assert_eq!(favorites_stopped, Err(error));
 
     board_store_sqlite::test_support::set_query_budget(&concrete, Duration::from_millis(100));
     let held = board_store_sqlite::test_support::hold_query_permits(&concrete).await?;
     let busy = board.dispatch(request(query)?, &actor).await;
+    let favorites_busy = board.dispatch(favorites, &actor).await;
     drop(held);
     let Err(error) = busy else {
         return Err("a page with no free query permit must stop".into());
@@ -3066,6 +3071,7 @@ async fn query_budget_stop_names_its_reason_in_the_daemon_error() -> TestResult 
         "{}",
         error.message
     );
+    assert_eq!(favorites_busy, Err(error));
     Ok(())
 }
 

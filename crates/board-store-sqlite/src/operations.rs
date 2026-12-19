@@ -4450,6 +4450,17 @@ impl Store for SqliteStore {
         if matches!(
             &scope,
             board_store::VisibilityScope::Hosted {
+                items: board_store::ItemVisibility::WriteReply,
+                ..
+            }
+        ) {
+            self.write_watch_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(feature = "test-support")]
+        if matches!(
+            &scope,
+            board_store::VisibilityScope::Hosted {
                 boards,
                 items: board_store::ItemVisibility::AllItemMoves,
                 ..

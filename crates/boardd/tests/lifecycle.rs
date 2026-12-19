@@ -2008,6 +2008,21 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in ["attachments", "inbox.delivery", "comment.reactions"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
         }
+        assert!(!manifest.has_feature("favorites.v1"));
+        assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
+        let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});
+        let mut facets = query.clone();
+        facets["property"] = json!("board");
+        for (method, params) in [
+            ("parse_filter", json!({"text":"favorite:me"})),
+            ("query_items", query),
+            ("facet_counts", facets),
+        ] {
+            assert!(!manifest.has_method(method), "{method}");
+            let reply = rpc(&info.socket, json!({"method":method,"params":params})).await?;
+            assert_eq!(reply["error"]["code"], "unsupported");
+            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
+        }
         assert!(!home.path().join("board.db").exists());
         assert!(!home.path().join("attachments").exists());
         // 3. The first agent registers over the socket as the local
@@ -2020,6 +2035,34 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(registered["ok"], json!(true), "{registered}");
         let listed = rpc(&info.socket, json!({"method":"list_agents","params":{}})).await?;
         assert!(listed.to_string().contains("\"first\""), "{listed}");
+        let token = registered["result"]["token"]
+            .as_str()
+            .ok_or("registration token missing")?;
+        let send = async |method: &str, params: Value| -> TestResult<Value> {
+            as_agent(
+                &info.socket,
+                token,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Content-Type", "application/json"),
+                serde_json::to_vec(&json!({"method":method,"params":params}))?,
+            )
+            .await
+        };
+        let board = send("create_board", json!({"slug":"stars"})).await?;
+        assert_eq!(board["ok"], true);
+        let task = json!({"board":"stars","kind":"task","title":"Star"});
+        let created = send("create_item", task).await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id missing")?;
+        for method in ["favorite", "unfavorite", "list_favorites"] {
+            assert!(!manifest.has_method(method), "{method}");
+            let reply = send(method, json!({"item":item})).await?;
+            assert_eq!(reply["error"]["code"], "unsupported", "{method}");
+            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
+        }
         // A gap method answers a typed error and writes nothing.
         let refused = rpc(
             &info.socket,
@@ -2090,16 +2133,11 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     ] {
         assert!(!daemon_output.contains(part), "the log has a URL part");
     }
-    // The gap method wrote no row. The daemon is down: the lock
-    // is free.
-    let messages: i64 = workspace
-        .admin
-        .query_one(
-            &format!("SELECT count(*) FROM {}.messages", workspace.schema),
-            &[],
-        )?
-        .get(0);
-    assert_eq!(messages, 0);
+    for table in ["messages", "favorites", "inbox_events"] {
+        let sql = format!("SELECT count(*) FROM {}.{table}", workspace.schema);
+        let rows: i64 = workspace.admin.query_one(&sql, &[])?.get(0);
+        assert_eq!(rows, 0, "{table}");
+    }
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
     Ok(())
@@ -2136,15 +2174,65 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
     assert_eq!(runtime.block_on(finished(migrate))?.0, Some(0));
     workspace.grant_runtime()?;
     let log = home.path().join("daemon.log");
-    let mut child = runtime.block_on(async {
+    let (mut child, info) = runtime.block_on(async {
         let mut command = postgres_command(home.path(), &workspace.schema, &runtime_file);
         command
             .args(["--log", "trace"])
             .stdout(Stdio::null())
             .stderr(std::fs::File::create(&log)?);
         let mut child = command.spawn()?;
-        ready(home.path(), &mut child).await?;
-        TestResult::Ok(child)
+        let info = ready(home.path(), &mut child).await?;
+        TestResult::Ok((child, info))
+    })?;
+    let register =
+        |name: &str| json!({"method":"register_agent","params":{"name":name,"kind":"human"}});
+    let agents = format!("SELECT count(*) FROM {}.agents", workspace.schema);
+    // A write lands. Then a lock on `meta` stalls the writes of the
+    // daemon: two more are in flight when the server ends the lock
+    // session.
+    let first = runtime.block_on(rpc(&info.socket, register("first")))?;
+    assert_eq!(first["ok"], json!(true), "{first}");
+    let mut blocker = postgres::Client::connect(&server, postgres::NoTls)
+        .map_err(|_| "could not connect to the test server")?;
+    blocker.batch_execute(&format!(
+        "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+        workspace.schema
+    ))?;
+    let blocker_pid: i32 = blocker.query_one("SELECT pg_backend_pid()", &[])?.get(0);
+    let late = runtime.block_on(async {
+        let sends = ["late-1", "late-2"].map(|name| {
+            let (socket, body) = (info.socket.clone(), register(name));
+            tokio::spawn(async move { rpc(&socket, body).await.map_err(|error| error.to_string()) })
+        });
+        // The writer is blocked on `meta` when the server shows a
+        // backend that waits for the lock of the test. The queue entry
+        // of the second write is not visible from here.
+        let (seen, wait) = std::sync::mpsc::channel();
+        let url = server.clone();
+        std::thread::spawn(move || {
+            let found = (|| -> Result<bool, postgres::Error> {
+                let mut client = postgres::Client::connect(&url, postgres::NoTls)?;
+                let probe = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                             WHERE $1 = ANY(pg_blocking_pids(pid)))";
+                for _ in 0..160 {
+                    if client.query_one(probe, &[&blocker_pid])?.get::<_, bool>(0) {
+                        return Ok(true);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(false)
+            })();
+            let _ = seen.send(found.unwrap_or(false));
+        });
+        let blocked = loop {
+            if let Ok(found) = wait.try_recv() {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(blocked, "the writer did not wait on the table lock");
+        assert!(sends.iter().all(|send| !send.is_finished()), "a write ran");
+        TestResult::Ok(sends)
     })?;
     // The synchronous client runs outside the runtime.
     let ended: bool = workspace
@@ -2157,6 +2245,36 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
         )?
         .try_get(0)?;
     assert!(ended);
+    // After the daemon sees the loss and fences the store, the lock on
+    // `meta` goes: each write in flight gets the fixed text, and no row
+    // lands.
+    let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while !std::fs::read_to_string(&log)?
+        .lines()
+        .any(|line| line.ends_with(fixed))
+    {
+        assert!(std::time::Instant::now() < deadline, "no loss line");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    blocker.batch_execute("ROLLBACK")?;
+    let answers = runtime.block_on(async {
+        let mut answers = Vec::new();
+        for send in late {
+            let answer = tokio::time::timeout(Duration::from_secs(8), send)
+                .await
+                .map_err(|_| "a write in flight got no answer")??;
+            answers.push(answer?);
+        }
+        TestResult::Ok(answers)
+    })?;
+    for answer in &answers {
+        assert_ne!(answer["ok"], json!(true), "{answer}");
+        let text = "the workspace lock ended; the store runs no more writes";
+        assert!(answer.to_string().contains(text), "{answer}");
+    }
+    let rows: i64 = workspace.admin.query_one(&agents, &[])?.get(0);
+    assert_eq!(rows, 1, "a write landed after the fence");
     let output = runtime.block_on(async {
         let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
             .await
@@ -2164,7 +2282,6 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
         assert_eq!(status.code(), Some(1));
         TestResult::Ok(tokio::fs::read_to_string(&log).await?)
     })?;
-    let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
     assert!(output.lines().any(|line| line.ends_with(fixed)), "{output}");
     assert!(output.contains("daemon.shutdown_requested"));
     // The watchdog was armed, and the normal stop came first: only the

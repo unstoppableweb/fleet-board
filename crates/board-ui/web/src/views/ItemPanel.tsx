@@ -26,7 +26,7 @@ import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, I
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
-import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, reportUpload, toUploads, type AttachmentsEnv } from "./Attachments";
+import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
 import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
@@ -625,6 +625,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** The attachment views' needs: the notice, and the panel's own wording of refusals. */
   const attachEnv: AttachmentsEnv = {
     controller,
+    paths: props.features?.includes("attachment.paths"),
     track,
     now,
     self: props.self,
@@ -648,6 +649,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       opener = button ?? (document.activeElement instanceof HTMLElement ? document.activeElement : panel);
       clicks.set(attachment.id, attachment);
       setRequest(attachment.id);
+    },
+    dismissPreview: () => {
+      if (!request()) return false;
+      closePreview(true);
+      return true;
     },
   };
   /** A file dropped outside the Attachments section is not opened in place of the board. */
@@ -689,7 +695,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     // title or description editor's Save or Cancel (`data-draft`): closing would lose its draft.
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input, select, [contenteditable], [data-draft]") !== null)) return;
     e.preventDefault();
-    if (request()) return closePreview(true);
+    if (attachEnv.dismissPreview() || attachEnv.clearSearch?.()) return;
     props.close();
   };
 
@@ -2255,11 +2261,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         setFiles([]);
         if (chosen.length === 0 || env === undefined) return;
         // The comment first, then each file on it; the notice names what did not attach.
-        try {
-          reportUpload(env, await p.controller.uploadAttachments(toUploads(chosen), result.comment.id), "Posted the comment. ");
-        } catch (error) {
-          if (!env.handled(error)) env.setNotice(`Posted the comment. Could not attach the files: ${error instanceof Error ? error.message : "error"}`);
-        }
+        await uploadFiles(env, chosen, result.comment.id);
       })
       .then((ok) => {
         // The notes' code loads only when there is something to say.

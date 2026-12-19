@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { imageBudgetProblem, imageInfo, MAX_ANIMATION_PIXELS, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE } from "./imageInfo";
-import { PRETTY_JSON_DEPTH, PRETTY_JSON_MAX, prettyJson } from "./attachmentPreview";
-import { previewKind } from "./attachments";
+import { PRETTY_JSON_DEPTH, PRETTY_JSON_MAX, prettyJson, previewKind } from "./attachmentPreview";
 
 describe("the attachment preview never renders active content", () => {
   it("offers SVG, HTML and other types as a download, never inline", () => {

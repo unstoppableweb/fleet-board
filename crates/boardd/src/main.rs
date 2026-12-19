@@ -519,12 +519,13 @@ impl KeptLock {
             // The value is true, or the sender is gone (a panic): both
             // mean that the lock is gone.
             let _ = watch.wait_for(|ended| *ended).await;
-            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(fence) = slot.get() {
                 fence.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             arm_exit_failsafe();
+            // The line comes after the fence: it says the store is fenced.
+            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
             let _ = stopped.send(true);
         });
         Self {
@@ -878,8 +879,8 @@ async fn run_owned(
     let heartbeat_result = heartbeat.await;
     signals.abort();
     let _ = signals.await;
-    // Wait for any detached guarded unlink or erasure update before checking
-    // store ownership or releasing the daemon home lock (`RunDir`).
+    // Wait for any detached backup, guarded unlink or erasure update before
+    // checking store ownership or releasing the daemon home lock (`RunDir`).
     if let Some(attachments) = board.attachments() {
         attachments.drain().await;
     }

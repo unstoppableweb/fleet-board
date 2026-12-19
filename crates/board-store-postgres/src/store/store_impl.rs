@@ -307,7 +307,7 @@ impl Store for PgStore {
     #[rustfmt::skip]
     async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
         let (schema, store_id, fence) = (Arc::clone(&self.schema), self.store_id, Arc::clone(&self.fence));
-        let work: super::Work = Box::new(move |client| super::retried(|| touch_once(client, (&schema, store_id, &fence), agent, now)));
+        let work: super::Work = Box::new(move |client| super::retried(&fence, || touch_once(client, (&schema, store_id, &fence), agent, now)));
         let (reply, receive) = tokio::sync::oneshot::channel();
         let sender = self.sender.as_ref().ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
         sender.send(super::Job { work, reply }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;

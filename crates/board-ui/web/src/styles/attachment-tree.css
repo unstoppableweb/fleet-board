@@ -1,0 +1,48 @@
+.attachment-tree [role="group"] {
+  padding-left: var(--space-inline);
+}
+
+.attachment-tree [role="treeitem"] {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.attachment-folder {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  width: 100%;
+  padding: var(--space-tight) 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.attachment-folder:hover {
+  background: var(--overlay-hover);
+}
+
+.attachment-tree [aria-expanded="true"] > button svg {
+  transform: rotate(90deg);
+}
+
+.attachment-tree li:focus-visible {
+  outline: none;
+}
+
+.attachment-tree li:focus-visible > :first-child {
+  box-shadow: var(--effect-ring-focus);
+}
+
+@media (max-width: 600px) {
+  .attachment-folder {
+    min-height: 44px;
+  }
+
+  .attachment-tree [role="group"] {
+    padding-left: var(--space-tight);
+  }
+}

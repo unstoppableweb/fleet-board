@@ -1964,10 +1964,13 @@ async fn dispatch_checked(
                 Some(generation),
                 LastCheck::Reply(generation),
             )),
-            // A first-run attachment delete that answers the placeholder
-            // metadata holds no removable text: the credential and a hosted
-            // watch decide, not the generation.
-            Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
+            Ok(reply)
+                if mutates
+                    && (matches!(
+                        request.body,
+                        RequestBody::Favorite(_) | RequestBody::Unfavorite(_)
+                    ) || placeholder_attachment_delete(&request.body, reply)) =>
+            {
                 Some(released(ReplyKind::FirstRunData(method)))
             }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {
@@ -2096,6 +2099,9 @@ async fn upload_attachment(
         Ok(request) => request,
         Err(error) => return api_error(error),
     };
+    if let Err(error) = request.validate_name() {
+        return attachment_upload_error(error);
+    }
     let actor = authentication.actor();
     let stream = body.into_data_stream().map_err(io::Error::other);
     let mut reader = StreamReader::new(stream);

@@ -9,13 +9,14 @@ of its workspace lock in about 14 seconds at most (an estimate: see "The
 workspace lock"). The fence is set after the detection, and boardd stops
 without a drain of the queued writes. A COMMIT already sent can land,
 even after another boardd takes the lock. The writer is not fenced
-beyond this. Open gaps are tracked in the lock-loss gaps task: a test of
-a loss during the start, a test of a refused write after a loss,
-discovery published after a loss, the fence checked at the submission of
-a write, after a reconnect or before a retry, and a failsafe that does
-not need the runtime. The writer fence task tracks the fence through
-COMMIT. Use the PostgreSQL store for internal testing only: the
-task blocks any other use.
+beyond this. Open gaps are tracked in the lock-loss gaps task: one
+state of the loss that every decision point reads (a loss between a
+check and the action it guards can pass), discovery published after a
+loss, a write that waits for room in the queue when the fence is set,
+the exit watchdog armed from the lock thread with no runtime, and a
+test of a loss during the start. The writer fence task tracks the fence
+through COMMIT. Use the PostgreSQL store for internal testing only: the
+tasks block any other use.
 
 ## Two roles
 
@@ -222,15 +223,20 @@ exits 3. The lock does not replace the offline upgrade.
   The watchdog ends the process with `_exit` (no exit handler, no
   flush) 10 seconds after the arm, which is after the detection. It is
   the one `unsafe` call of the workspace. A start that fails after the
-  lock is taken arms it too. The loss is handled from the moment the
-  lock exists, also during the start.
+  lock is taken arms it too. The monitor of the lock handles the loss
+  from the moment the lock exists, also during the start. The arm runs
+  on a Tokio task, and the discovery file is checked before it is
+  written: both are open gaps (see the top of this file).
 - **Not a fence through COMMIT:** the store writer uses a separate
   session. After the fence, every write path (the ordinary write and the
-  telemetry write) checks it in one place before it sends COMMIT, and a
-  queued job gets an error in that call. A fence set while the store
-  closes works the same. A transaction that did not send COMMIT rolls
-  back. A write that passed the check, and a COMMIT already sent, can
-  apply, also after another boardd took the lock.
+  telemetry write) checks it in one place at the start of each attempt
+  (also after a reconnect and before each retry) and before it sends
+  COMMIT, and a queued job gets an error in that call. Each check reads
+  the flag at one moment: a loss between a check and the action that it
+  guards can pass. A fence set while the store closes works the same.
+  A transaction that did not send COMMIT rolls back. A write that
+  passed the check, and a COMMIT already sent, can apply, also after
+  another boardd took the lock.
   Enforcement through COMMIT (the writer holds the lock on its own
   session, or checks it in the transaction) is a separate task.
   `boardd migrate` keeps its lock watched. It checks the lock before it
@@ -285,7 +291,7 @@ that the schema must have (the `store_id:` line of `boardd migrate`).
 Another id is exit 4. Set it: with no pin, a wrong schema name that
 names another workspace starts with no error.
 
-The store has gaps: delivery, the inbox, queries and search,
+The store has gaps: delivery, the inbox, favorites, queries and search,
 attachments, comment edits, deletes, reactions and threads, wiki pages,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
 them, and a call answers `unsupported` and writes nothing. Hosted mode

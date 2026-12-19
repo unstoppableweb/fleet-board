@@ -359,7 +359,6 @@ export class ItemController {
   private attachmentsEpoch = -1;
   private commentsError: unknown = null;
   private historyError: unknown = null;
-  private attachmentsError: unknown = null;
   private readonly transport: AttachmentTransport | undefined;
   private readonly commentPage: number | undefined;
   private readonly historyPage: number | undefined;
@@ -421,8 +420,6 @@ export class ItemController {
   /** Files of this controller still uploading; draft watchers hear when it is back to 0. */
   get uploadCount(): number { return this.uploading; }
   get attachmentsLoading(): boolean { return this.attachmentsEpoch === this.epoch; }
-  /** The last attachment page request's failure, until a retry succeeds. */
-  get attachmentsFailed(): unknown { return this.attachmentsError; }
 
   get isDisposed(): boolean { return this.disposed; }
   /**
@@ -834,20 +831,28 @@ export class ItemController {
   }
 
   /** Requests the next attachment page (the item's and its comments'); like `loadMoreComments`, never rejects. */
-  async loadMoreAttachments(): Promise<void> {
+  async loadMoreAttachments(limit = Infinity): Promise<void> {
     const set = this.store.attachments;
     const id = this.store.id;
     if (this.transport === undefined || this.disposed || this.reloadPending || this.attachmentsEpoch === this.epoch || set.complete || id === null) return;
     const epoch = this.epoch;
     this.attachmentsEpoch = epoch;
-    this.attachmentsError = null;
+    const cap = set.retryCap ?? set.size + limit;
+    set.retryCap = undefined;
     this.store.touch();
     try {
       const after = set.next;
-      const page = await this.call("list_attachments", { item: id, limit: ATTACHMENT_PAGE, ...(after !== undefined ? { after } : {}) });
-      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyAttachmentsPage(page);
-    } catch (error) {
-      if (epoch === this.epoch && !this.disposed) this.attachmentsError = error;
+      if (cap <= set.size) return;
+      const page = await this.call("list_attachments", { item: id, limit: Math.min(ATTACHMENT_PAGE, cap - set.size), after });
+      if (epoch !== this.epoch || !this.sameStore(page.cursor)) return;
+      const remaining = Math.max(0, cap - set.size);
+      if (page.items.length > remaining) {
+        page.items.length = remaining;
+        page.next = after;
+      }
+      this.store.applyAttachmentsPage(page);
+    } catch {
+      if (epoch === this.epoch && !this.disposed) set.retryCap = cap;
     } finally {
       if (this.attachmentsEpoch === epoch) this.attachmentsEpoch = -1;
       this.store.touch();

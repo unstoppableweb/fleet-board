@@ -63,6 +63,127 @@ fn project_activity_uses_bounded_indexed_sequence_ranges()
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn favorite_pages_probe_only_mandatory_terms()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
+    use board_core::filter::{Catalog, Direction, Grouping, QueryOrder, parse, resolve};
+    use board_core::{ItemKind, ItemRef, PageRequest};
+    use board_store::{FilterQuery, GroupQuery, Store, WriteCtx};
+    use board_store_sqlite::{
+        SqliteStore,
+        test_support::{keyed_page_plan, set_query_small_set_cap},
+    };
+    use rusqlite::types::Value;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("plans.db");
+    let store = SqliteStore::open(&path)?;
+    let mut writer = WriteCtx {
+        actor: crate::backend::test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let board = store
+        .create_board(&writer, crate::backend::board_input("stars")?)
+        .await?
+        .value
+        .board;
+    let mut ids = Vec::new();
+    for title in ["First", "Middle", "Last"] {
+        writer.now.0 += 1;
+        let item = store
+            .create_item(&writer, crate::backend::task_input(board.id, title)?, None)
+            .await?
+            .value
+            .item;
+        if title != "Middle" {
+            store.favorite(&writer, ItemRef::Id(item.id)).await?;
+        }
+        ids.push(item.id);
+    }
+    let catalog = Catalog::new(writer.actor.id(), Timestamp(10));
+    let query = FilterQuery {
+        boards: vec![],
+        kind: ItemKind::Task,
+        filter: resolve(&parse("favorite:me")?, &catalog)?,
+        order: QueryOrder::Created(Direction::Asc),
+        now: Timestamp(10),
+    };
+    let alternative = FilterQuery {
+        filter: resolve(&parse("(favorite:me OR priority>=none)")?, &catalog)?,
+        ..query.clone()
+    };
+    for cap in [1, 2] {
+        set_query_small_set_cap(&store, cap);
+        let page = store
+            .query_items(query.clone(), PageRequest::new(Some(1), None)?)
+            .await?;
+        assert_eq!(page.items[0].id, ids[0]);
+        assert!(page.next.is_some());
+        set_query_small_set_cap(&store, 3 - cap);
+        let last = store
+            .query_items(query.clone(), PageRequest::new(Some(1), page.next)?)
+            .await?;
+        assert_eq!(last.items[0].id, ids[2]);
+        assert!(last.next.is_none());
+        let grouped = store
+            .query_groups(
+                GroupQuery {
+                    query: query.clone(),
+                    group_by: Grouping::Board,
+                    sub_group_by: Some(Grouping::Priority),
+                },
+                PageRequest::first(),
+            )
+            .await?;
+        assert_eq!(grouped.groups[0].total, 2);
+        assert_eq!(grouped.groups[0].sub_groups[0].total, 2);
+        let facets = store.facet_counts(query.clone(), Grouping::Board).await?;
+        assert_eq!((facets.total, facets.hidden_by_filters), (2, 1));
+        assert_eq!(facets.values[0].count, 2);
+        let union = store
+            .query_items(alternative.clone(), PageRequest::first())
+            .await?;
+        assert_eq!(union.items.len(), 3);
+    }
+    store.close().await?;
+    let connection = Connection::open(path)?;
+    let token = vec![Value::Integer(2), Value::Text(ids[0].to_string())];
+    for after in [None, Some(token)] {
+        for (filter, cap, sparse) in [
+            (&query, 2, true),
+            (&query, 1, false),
+            (&alternative, 2, false),
+        ] {
+            let plan = keyed_page_plan(&connection, filter, cap, after.clone())?;
+            let driver = plan
+                .iter()
+                .any(|line| line.contains("SEARCH favorites") && line.contains("(agent=?)"));
+            assert_eq!(driver, sparse, "{plan:?}");
+            assert!(
+                !plan
+                    .iter()
+                    .any(|line| line.contains("SCAN favorites") || line.contains("SCAN items")),
+                "{plan:?}"
+            );
+            if !sparse {
+                assert!(
+                    plan.iter().any(|line| line.contains("items_kind_created")),
+                    "{plan:?}"
+                );
+                assert!(
+                    plan.iter()
+                        .any(|line| line.contains("agent=?") && line.contains("item=?")),
+                    "{plan:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A waiting-order page reads only the waits of the agents that its filter
 /// names: with one agent, several agents, an OR group of `waiting:`
 /// conditions, another condition (a priority), a label condition that binds

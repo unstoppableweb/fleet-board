@@ -511,10 +511,18 @@ pub(super) fn write_once<T: Serialize>(
 /// The one COMMIT of every writer job. A fenced store sends none: the
 /// drop of `tx` rolls the transaction back.
 pub(super) fn commit(tx: super::client::Tx<'_>, fence: &AtomicBool) -> Result<()> {
+    unfenced(fence)?;
+    tx.commit().map_err(error)
+}
+
+/// The one check of the fence. A fenced store gives the fixed text and
+/// writes nothing. It runs when a write is submitted, when a job starts
+/// and before each retry (`retried`), and before each COMMIT.
+pub(super) fn unfenced(fence: &AtomicBool) -> Result<()> {
     if fence.load(Ordering::SeqCst) {
         return Err(StoreError::Unavailable(super::FENCED.into()));
     }
-    tx.commit().map_err(error)
+    Ok(())
 }
 
 pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
@@ -791,6 +799,30 @@ pub(crate) fn event(row: &Row) -> Result<Event> {
 
 #[cfg(test)]
 mod tests {
+    /// A fence set before the first attempt, or between two attempts,
+    /// ends a job with the fixed text and runs no further attempt.
+    #[test]
+    fn a_fence_stops_a_job_at_its_start_and_before_a_retry() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use board_store::StoreError;
+
+        let fenced = |result: super::Result<()>| matches!(result, Err(StoreError::Unavailable(text)) if text == super::super::FENCED);
+        let (fence, mut runs) = (AtomicBool::new(true), 0);
+        let result = super::super::retried(&fence, || {
+            runs += 1;
+            Ok(())
+        });
+        assert!(fenced(result) && runs == 0);
+        let (fence, mut runs) = (AtomicBool::new(false), 0);
+        let result = super::super::retried(&fence, || {
+            runs += 1;
+            fence.store(true, Ordering::SeqCst);
+            Err(StoreError::Unavailable(super::super::RETRY.into()))
+        });
+        assert!(fenced(result) && runs == 1);
+    }
+
     /// Every label passed to `deferred` is a public name: words and spaces,
     /// never an identifier with an underscore.
     #[test]

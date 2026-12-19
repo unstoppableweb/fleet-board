@@ -49,7 +49,7 @@ pub struct CatalogLabel {
 /// caller for `@me`, and the time relative values count back from.
 #[derive(Debug, Clone)]
 pub struct Catalog {
-    /// The caller, for `@me`.
+    /// The caller, for `@me` and `favorite:me`.
     pub me: Option<AgentId>,
     /// Now.
     pub now: Timestamp,
@@ -274,6 +274,13 @@ fn resolve_condition(
 ) -> Result<ResolvedCondition, ResolveError> {
     let field = condition.field;
     let values = &condition.values;
+    if field == FilterField::Favorite && !condition.is_favorite_me() {
+        return Err(ResolveError {
+            field,
+            value: values.join(","),
+            message: "Favorites accept only favorite:me.".to_owned(),
+        });
+    }
     let resolved = if values.is_empty() {
         ResolvedValues::None
     } else {
@@ -311,6 +318,14 @@ fn resolve_condition(
                     .map(|v| agent(field, v, catalog))
                     .collect::<Result<_, _>>()?,
             ),
+            FilterField::Favorite => {
+                let caller = catalog.me.ok_or_else(|| ResolveError {
+                    field,
+                    value: "me".to_owned(),
+                    message: "favorite:me needs a signed-in caller.".to_owned(),
+                })?;
+                ResolvedValues::Agents(vec![caller])
+            }
             FilterField::Project | FilterField::Parent => ResolvedValues::Items(
                 values
                     .iter()
