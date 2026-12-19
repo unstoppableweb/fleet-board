@@ -6225,8 +6225,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   either order; the item panel then opens on it. Nothing is created
   optimistically.
 - **Board settings** (`#/b/<slug>/settings[/<section>]`, a lazy page inside
-  the task view, sharing its controller and stream; the header's gear opens
-  it): General (name, description, move policy, the slug behind a typed
+  the task view, sharing its controller and stream). Open **Settings** under
+  the current board in the navigation rail or narrow drawer. Shared
+  navigation keeps Settings beside Tasks and Projects across views and
+  leaves the header for local actions. Sections: General (name,
+  description, move policy, the slug behind a typed
   confirmation, and board deletion), Instructions (the editor), Members
   (roles), Statuses (both kinds: create, edit, reorder, delete with a move)
   and Labels. Only a known admin edits; anyone else, and a viewer whose
