@@ -1,7 +1,7 @@
 //! Embedded UI asset responses.
 
 use axum::{
-    body::{Body, Bytes},
+    body::Body,
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     response::Response,
 };
@@ -16,7 +16,7 @@ const NOT_FOUND_BODY: &[u8] = b"Not Found\n";
 const METHOD_NOT_ALLOWED_BODY: &[u8] = b"Method Not Allowed\n";
 
 pub(crate) fn attachment_viewer(method: &Method) -> Response {
-    const SHELL: &str = include_str!("attachment-viewer.html");
+    const SHELL: &[u8] = include_bytes!("attachment-viewer.html");
     const POLICY: &str = concat!(
         "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; ",
         "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ",
@@ -30,25 +30,11 @@ pub(crate) fn attachment_viewer(method: &Method) -> Response {
         "midi=(), picture-in-picture=(), publickey-credentials-get=(), screen-wake-lock=(), ",
         "web-share=(), xr-spatial-tracking=()"
     );
-    let probe = cfg!(debug_assertions) && option_env!("BOARD_REPORT_PROBE") == Some("1");
     let (status, bytes) = if method == Method::GET || method == Method::HEAD {
-        let shell = if probe {
-            const EMPTY: &str = r#"guest.setAttribute("sandbox", "");"#;
-            const ACTIVE: &str = r#"guest.setAttribute("sandbox", "allow-scripts");"#;
-            assert_eq!(SHELL.matches(r#"guest.setAttribute("sandbox","#).count(), 1);
-            assert!(SHELL.contains(EMPTY));
-            Bytes::from(SHELL.replace(EMPTY, ACTIVE))
-        } else {
-            Bytes::from_static(SHELL.as_bytes())
-        };
-        (StatusCode::OK, shell)
+        (StatusCode::OK, SHELL)
     } else {
-        (
-            StatusCode::METHOD_NOT_ALLOWED,
-            Bytes::from_static(METHOD_NOT_ALLOWED_BODY),
-        )
+        (StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_ALLOWED_BODY)
     };
-    let length = bytes.len();
     let mut response = Response::new(if method == Method::HEAD {
         Body::empty()
     } else {
@@ -56,9 +42,6 @@ pub(crate) fn attachment_viewer(method: &Method) -> Response {
     });
     *response.status_mut() = status;
     let headers = response.headers_mut();
-    if probe {
-        headers.insert("connection-allowlist", HeaderValue::from_static("()"));
-    }
     if status == StatusCode::METHOD_NOT_ALLOWED {
         headers.insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
     }
@@ -74,7 +57,7 @@ pub(crate) fn attachment_viewer(method: &Method) -> Response {
     ] {
         headers.insert(name, HeaderValue::from_static(value));
     }
-    insert_content_length(headers, length);
+    insert_content_length(headers, bytes.len());
     response
 }
 

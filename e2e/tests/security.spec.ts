@@ -522,7 +522,7 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
   let armed = false;
   let content = "";
   const policy = "connection-allowlist";
-  let upstreamPolicy: string | string[] | undefined;
+  const probeId = mode === "static" ? null : randomBytes(16).toString("hex");
   const daemon = new URL(state.httpUrl);
   const ingress = createServer((req, res) => {
     const path = req.url!;
@@ -533,13 +533,27 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
         if (!req.headers["x-test-board"] || !req.headers.authorization || path.includes("/content") || path.includes("probe")) counts.api++;
       } else if (!req.headers["x-test-board"]) unexpected++;
     }
+    const probeShell = probeId && armed && path === shellPath && req.method === "GET" && req.headers["x-test-board"] === probeId;
     delete req.headers["x-test-board"];
     const headers = { ...req.headers, host: daemon.host };
     if (headers.origin === origin) headers.origin = daemon.origin;
     const upstream = forward({ hostname: daemon.hostname, port: daemon.port, method: req.method, path, headers }, reply => {
-      if (path === shellPath) {
-        upstreamPolicy = reply.headers[policy];
-        if (mode === "control") delete reply.headers[policy];
+      if (probeShell && reply.statusCode === 200) {
+        let shell = "";
+        reply.setEncoding("utf8");
+        reply.on("data", chunk => { shell += chunk; });
+        reply.on("end", () => {
+          const empty = 'guest.setAttribute("sandbox", "");';
+          if (policy in reply.headers || shell.split('guest.setAttribute("sandbox",').length !== 2 || !shell.includes(empty)) {
+            res.writeHead(502).end();
+            return;
+          }
+          const body = shell.replace(empty, 'guest.setAttribute("sandbox", "allow-scripts");');
+          reply.headers["content-length"] = String(Buffer.byteLength(body));
+          if (mode === "enforced") reply.headers[policy] = "()";
+          res.writeHead(200, reply.headers).end(body);
+        });
+        return;
       }
       res.writeHead(reply.statusCode!, reply.headers);
       reply.pipe(res);
@@ -551,6 +565,9 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
   ingress.on("upgrade", (_req, socket) => { counts.api++; socket.destroy(); });
   const origin = await listen(ingress);
   try {
+    if (probeId) await page.route(origin + shellPath, route => route.continue({
+      headers: { ...route.request().headers(), "x-test-board": probeId },
+    }), { times: 1 });
     const boardTraffic = /^\/(assets\/|api\/v1\/(rpc|hello|(inbox\/)?events)$)/;
     await page.route(url => url.origin === origin && boardTraffic.test(url.pathname), route => {
       const request = route.request();
@@ -664,9 +681,9 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
     await expect(page.getByRole("button", { name: "Check for HTML" }), "HTML report requires an explicit check").toHaveCount(1);
     const response = page.waitForResponse(origin + shellPath);
     await page.getByRole("button", { name: "Check for HTML" }).click();
-    const received = await (await response).headerValue(policy);
-    expect(upstreamPolicy, "Check BOARDD_BIN and BOARD_REPORT_PROBE").toBe(mode === "static" ? undefined : "()");
-    expect(received).toBe(mode === "enforced" ? "()" : null);
+    const viewer = await response;
+    expect(viewer.status(), "Expected a static shell with exactly one empty guest sandbox and no allowlist").toBe(200);
+    expect(await viewer.headerValue(policy)).toBe(mode === "enforced" ? "()" : null);
     await expect(report).toHaveAttribute("data-state", "loaded");
     address = page.url();
     const shell = report.frameLocator("iframe");

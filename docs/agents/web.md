@@ -2006,13 +2006,14 @@ Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
 `token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
 ICE traffic. Check the exact list of static CSP failures separately. Count
 responses, unknown failures and pending requests as possible egress.
-Reject all guest traffic. The test-only probe is off by default, absent
-from release builds and makes no network call of its own. Build with
-`BOARD_REPORT_PROBE=1 cargo build -p boardd`. From `e2e`, run
+Reject all guest traffic. Build once with `cargo build -p boardd`.
+Debug and release daemons always serve the static guest, even when
+`BOARD_REPORT_PROBE=1` is set at build time. From `e2e`, run
 `BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
-For the static case, omit the flag at both build and test time.
-The test proxy removes only `Connection-Allowlist: ()` for a loopback ICE
-control. Require a local offer in both runs. The control must retain one ICE
+For the static case, omit `BOARD_REPORT_PROBE`. Only the opt-in Playwright
+proxy changes the guest sandbox on the test page's first shell request.
+It makes no extra network call. Only the enforced response adds
+`Connection-Allowlist: ()`. Require a local offer in both runs. The control must retain one ICE
 server and send a STUN binding request. With the header intact, Chromium
 filters the server instead of rejecting the offer. Require an empty ICE server
 list, no non-host candidates for five seconds and zero traffic at fresh listeners.
