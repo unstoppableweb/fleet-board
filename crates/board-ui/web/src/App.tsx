@@ -4,7 +4,7 @@ import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
 import { hasFavoritesView } from "./features";
-import { parseRoute, parseUnifiedRoute, routeKey, listedView, type BoardRoute } from "./route";
+import { parseListedRoute, parseRoute, routeKey, type BoardRoute, type ListedView } from "./route";
 import { Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
@@ -51,9 +51,8 @@ function route(hash: string, boardId?: string): {
   settings: string | null;
   unifiedItem: { slug: string; number: number } | null;
 } {
-  const view = listedView(hash);
-  const listed = parseUnifiedRoute(hash, view);
-  if (listed !== null) return { view, item: null, settings: null, unifiedItem: listed.item ?? null };
+  const listed = parseListedRoute(hash);
+  if (listed !== null) return { view: listed.view, item: null, settings: null, unifiedItem: listed.item ?? null };
   const parsed = parseRoute(hash);
   const board = parsed ? { slug: parsed.slug, kind: parsed.kind, id: boardId } : undefined;
   return { view: routeKey(parsed), board, item: parsed?.item ?? null, settings: parsed?.settings ?? null, unifiedItem: null };
@@ -684,11 +683,13 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
+          const canList = (view: string | null) => view === "unified" || !!c.agent &&
+            (view === "mine" || (view === "favorites" || view === "favorites/projects") && hasFavoritesView(c.manifest));
           const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
           const picker = () => BoardPicker(shared);
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
-              isCurrent={isCurrent} onUnauthorized={unauthorized}>
+              listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>
               <Show when={current().board ?? current().view} keyed fallback={picker()}>
                 {(view) => {
                   if (typeof view !== "string") {
@@ -698,13 +699,10 @@ export function App(): JSX.Element {
                     });
                   }
                   if (view === "waiting") return waiting?.ordered ? WaitingView({ ...shared, waiting }) : picker();
-                  const mine = view === "mine";
-                  if (mine && !c.agent) return picker();
-                  const favorites = view.startsWith("favorites");
-                  if (favorites && !(c.agent && hasFavoritesView(c.manifest))) return picker();
-                  const View = favorites ? FavoritesView : UnifiedView;
+                  if (!canList(view)) return picker();
+                  const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
                   return View({
-                    ...shared, scope: mine ? "mine" : "unified", kind: view === "favorites/projects" ? "project" : "task",
+                    ...shared, scope: view as Exclude<ListedView, "waiting">,
                     replaceItem(hash) {
                       replaceAddress(history.state, location.search + hash);
                       setCurrent(route(hash));

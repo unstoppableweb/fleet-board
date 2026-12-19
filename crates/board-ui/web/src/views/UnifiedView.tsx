@@ -35,7 +35,7 @@ import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
 import { parsePrFilter } from "../pullRequests";
-import { hashQuery, itemHash, parseUnifiedRoute, withAttachment, withQuery } from "../route";
+import { hashQuery, itemHash, parseUnifiedRoute, withAttachment, withQuery, type ListedView } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
@@ -132,8 +132,7 @@ export function watchBoardAlias(
 }
 
 export interface UnifiedViewProps {
-  scope?: "mine" | "unified" | "favorites";
-  kind?: ItemKind;
+  scope: Exclude<ListedView, "waiting">;
   source?: typeof createFavoriteSource;
   client: ApiClient;
   /** Who the session is signed in as (`session.ts`). */
@@ -154,7 +153,7 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
   return (
     <Show when={initial() || !boards.error} fallback={
       <div class="app">
-        <Topbar client={props.client} identity={props.identity} title={props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified"} inbox={props.inbox} />
+        <Topbar client={props.client} identity={props.identity} unavailable title={props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified"} inbox={props.inbox} />
         <p class="notice error" role="alert">Could not load boards. <Button variant="link" onClick={reload}>Retry</Button></p>
       </div>
     }>
@@ -175,10 +174,10 @@ export interface Entry extends UnifiedBoard {
 }
 
 function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.Element {
-  const mine = props.scope === "mine";
-  const favorites = props.scope === "favorites";
-  const kind = props.kind ?? "task";
-  const scope = favorites ? (kind === "project" ? "favorites/projects" : "favorites") : mine ? "mine" : "unified";
+  const scope = props.scope;
+  const mine = scope === "mine";
+  const favorites = !!props.source;
+  const kind = scope === "favorites/projects" ? "project" : "task";
   const base = `#/${scope}`;
   const preferences = favorites ? `favorites.${kind}` : scope;
   const viewKey = `board.view.${preferences}`;
@@ -395,7 +394,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   };
   let discovery: AbortSignal | undefined;
   const source = props.source?.(props, {
-    list: listView, chosen, included, loading, matches, filtering,
+    kind, list: listView, chosen, included, loading, matches, filtering,
     discover: (id, signal) => {
       if (byId.get(id) || discovery === signal) return;
       discovery = signal;
@@ -1061,6 +1060,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
+        unavailable={!!props.item() && !pageRequested() && !loading()}
         title={props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified"}
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
         inbox={props.inbox}

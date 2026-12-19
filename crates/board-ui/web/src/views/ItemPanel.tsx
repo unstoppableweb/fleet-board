@@ -27,7 +27,7 @@ import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
 import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
-import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, listedView, withAttachment } from "../route";
+import { boardHash, itemHash, movedRoute, parseListedRoute, parseRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
 import { ago } from "./Inbox";
@@ -599,7 +599,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
-    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : listedView(location.hash))?.item;
+    const listed = parseListedRoute(location.hash);
+    if (waiting && listed?.view !== "waiting") return;
+    const item = listed?.item;
     return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;

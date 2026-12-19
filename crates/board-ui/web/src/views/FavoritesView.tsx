@@ -7,11 +7,12 @@ import { Button } from "../ui/Button";
 import type { ListGroup } from "./ListView";
 import UnifiedView, { type Entry, type UnifiedViewProps } from "./UnifiedView";
 
-export default function FavoritesView(props: UnifiedViewProps & { kind: ItemKind }): JSX.Element {
-  return <UnifiedView {...props} scope="favorites" source={createFavoriteSource} />;
+export default function FavoritesView(props: UnifiedViewProps): JSX.Element {
+  return <UnifiedView {...props} source={createFavoriteSource} />;
 }
 
 export function createFavoriteSource(props: UnifiedViewProps, context: {
+  kind: ItemKind;
   list: () => boolean;
   chosen: () => readonly string[];
   included: () => readonly Entry[];
@@ -21,7 +22,7 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
   clear: () => void;
   discover: (board: string, signal: AbortSignal) => void;
 }) {
-  const kind = props.kind ?? "task";
+  const kind = context.kind;
   const [order, setOrder] = createSignal("unified");
   const [byBoard, setByBoard] = createSignal(false);
   const grouped = createMemo(() => context.list() && byBoard());

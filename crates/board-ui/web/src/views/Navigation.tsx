@@ -41,6 +41,7 @@ export function Shell(props: {
   inbox: InboxUi | null;
   waiting: WaitingUi | null;
   route: { view: string | null; board?: { id?: string }; settings: string | null; item: number | null };
+  listedItem: boolean;
   isCurrent: (hash: string) => boolean;
   alias?: string;
   onUnauthorized: () => void;
@@ -51,7 +52,7 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const pageOpen = () => account()?.pageOpen?.();
-  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (props.route.item === null || !!account()?.unavailable)), false);
+  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && ((props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
   const view = () => props.route.view;
   const taskLink = (scope: "mine" | "unified" | "favorites", label: string) => (
     <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope || (scope === "favorites" && view() === "favorites/projects") ? "page" : undefined}>{label}</a>

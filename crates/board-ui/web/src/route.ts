@@ -127,26 +127,30 @@ export interface UnifiedRoute {
 /** The unified view's address: `#/unified`. */
 export const UNIFIED_HASH = "#/unified";
 
-export function listedView(hash: string) {
-  if (hash.startsWith("#/favorites/projects")) return "favorites/projects";
-  if (hash.startsWith("#/favorites")) return "favorites";
-  return hash.startsWith("#/waiting") ? "waiting" : hash.startsWith("#/mine") ? "mine" : "unified";
-}
+export type ListedView = "unified" | "mine" | "waiting" | "favorites" | "favorites/projects";
 
-export function parseUnifiedRoute(rawHash: string, view: ReturnType<typeof listedView> = "unified"): UnifiedRoute | null {
+export function parseListedRoute(rawHash: string): (UnifiedRoute & { view: ListedView }) | null {
   const hash = pathOf(rawHash);
   const match = /^#\/(unified|mine|waiting|favorites(?:\/projects)?)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/(activity|tasks))?(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
-  if (!match || match[1] !== view || (match[4] && view !== "favorites/projects")) return null;
-  if (match[2] === undefined || match[3] === undefined) return {};
+  if (!match || (match[4] && match[1] !== "favorites/projects")) return null;
+  const view = match[1] as ListedView;
+  const number = Number(match[3]);
+  if (!match[2] || !Number.isSafeInteger(number)) return { view };
   try {
-    const number = Number(match[3]);
-    if (!Number.isSafeInteger(number)) return {};
-    return { item: { slug: redactText(decodeURIComponent(match[2])), number, ...(match[4] ? { tab: match[4] as ProjectTab } : {}), ...(match[5] ? { attachment: match[5] } : {}) } };
+    const item: NonNullable<UnifiedRoute["item"]> = { slug: redactText(decodeURIComponent(match[2])), number };
+    if (match[4]) item.tab = match[4] as ProjectTab;
+    if (match[5]) item.attachment = match[5];
+    return { view, item };
   } catch {
-    return {};
+    return { view };
   }
 }
 
+export function parseUnifiedRoute(rawHash: string, view: ListedView = "unified"): UnifiedRoute | null {
+  const route = parseListedRoute(rawHash);
+  if (route?.view !== view) return null;
+  return route.item ? { item: route.item } : {};
+}
 
 const ITEM_SUFFIX = /(\/i\/[1-9][0-9]{0,15}|(?:\/projects|#\/favorites\/projects\/b\/[^/?&#]+)\/i\/[1-9][0-9]{0,15}\/(?:activity|tasks))(?:\/a\/(att_[0-9A-Za-z]{1,64}))?\/?$/;
 

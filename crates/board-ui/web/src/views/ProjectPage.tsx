@@ -16,7 +16,7 @@ import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../
 import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
-import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, listedView, withAttachment, withQuery } from "../route";
+import { hashQuery, panelItemHash, parseListedRoute, parseRoute, parseUnifiedRoute, withAttachment, withQuery } from "../route";
 import { unifiedItemHash } from "../store/unified";
 import { redactText } from "../safeLinks";
 import { ActivityFeed, actorLabel, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
@@ -69,8 +69,9 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const inPane = props.layout === "pane";
   const favorite = () => parseUnifiedRoute(location.hash, "favorites/projects")?.item;
   const route = inPane ? null : parseRoute(location.hash);
-  const source = listedView(location.hash);
-  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash, source)?.item : undefined;
+  const listed = !inPane && route === null ? parseListedRoute(location.hash) : null;
+  const source = listed?.view;
+  const unified = listed?.item;
   if (source !== "favorites/projects" && route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => {
       const path = source === "favorites" && unified
