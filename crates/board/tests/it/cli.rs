@@ -1502,6 +1502,37 @@ fn agent_list_json_presence_filters_and_board_scope() -> Result<()> {
 }
 
 #[test]
+fn activity_filters_keep_the_json_and_usage_contract() -> Result<()> {
+    let board = Board::new()?;
+    for scope in [
+        vec!["--board", "web", "--project", "web/release"],
+        vec!["--board", "web", "--board", "api"],
+        vec!["--project", "web/release", "--project", "api/release"],
+    ] {
+        let mut args = vec!["--json", "activity"];
+        args.extend(scope);
+        let out = board.output_as("test", &args, 64)?;
+        assert_eq!(out.stdout, b"");
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request", "{error}");
+        assert!(
+            error["error"]["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("--all-boards")),
+            "{error}"
+        );
+    }
+
+    board.board()?;
+    board.json(&["-b", "web", "task", "create", "Activity fixture"])?;
+    let page = board.json(&["activity", "--all-boards", "--board", "web", "--limit", "1"])?;
+    assert_eq!(page["items"].as_array().map(Vec::len), Some(1), "{page}");
+    assert!(page["cursor"].is_string(), "{page}");
+    assert!(page["next"].is_string(), "{page}");
+    Ok(())
+}
+
+#[test]
 fn board_crud_membership_and_instructions() -> Result<()> {
     let board = Board::new()?;
     let created = board.board()?;

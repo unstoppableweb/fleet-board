@@ -620,6 +620,25 @@ fn notice_enabled(value: Option<&str>, terminal: bool) -> bool {
 
 async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCount) -> Result<u8> {
     attach::validate_command(&cli.command)?;
+    if let Command::Activity {
+        all_boards: false,
+        projects,
+        ..
+    } = &cli.command
+    {
+        if (board_explicit && !projects.is_empty()) || cli.board.len() > 1 || projects.len() > 1 {
+            return Err(ApiError::invalid_request(
+                "Select one --board or one --project. Use --all-boards to combine filters.",
+            )
+            .into());
+        }
+        if cli.board.is_empty() && projects.is_empty() {
+            return Err(ApiError::invalid_request(
+                "Select a scope with --board, --project or --all-boards.",
+            )
+            .into());
+        }
+    }
     if matches!(
         &cli.command,
         Command::Project {
@@ -1988,36 +2007,38 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
             "view",
         ),
         Command::Activity {
-            project,
+            all_boards,
+            projects,
+            source,
             kinds,
             since,
             page,
         } => {
-            let (board, project) = if let Some(project) = project {
-                if app.board_explicit {
-                    return Err(ApiError::invalid_request(
-                        "choose exactly one activity scope: -b BOARD or --project PROJECT",
-                    )
-                    .into());
-                }
-                (None, Some(app.item(&project)?))
+            let (board, project) = if all_boards {
+                (None, None)
+            } else if let Some(project) = projects.first() {
+                (None, Some(app.item(project)?))
             } else {
-                if app.boards.len() != 1 {
-                    return Err(ApiError::invalid_request(
-                        "activity requires exactly one board via -b/--board or one --project",
-                    )
-                    .into());
-                }
                 (Some(app.board()?), None)
+            };
+            let project_filters = if all_boards && !projects.is_empty() {
+                Some(
+                    projects
+                        .iter()
+                        .map(|project| project.parse())
+                        .collect::<Result<Vec<ItemRef>, _>>()?,
+                )
+            } else {
+                None
             };
             (
                 value::<ActivityMethod>(
                     client,
                     ActivityParams {
-                        all_boards: None,
-                        source: None,
-                        boards: None,
-                        projects: None,
+                        all_boards: all_boards.then_some(true),
+                        source,
+                        boards: (all_boards && app.board_explicit).then(|| app.boards.clone()),
+                        projects: project_filters,
                         board,
                         project,
                         item: None,
