@@ -29,7 +29,7 @@ export function WaitingShell(p: Props): JSX.Element {
     p.track();
     return p.controller.reloading;
   };
-  const readOnly = (): boolean => p.account !== "signed-in" || p.self === null;
+  const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
   /** Whether the full section is needed now: a wait, a form or a reply draft left open, or Ask chosen. */
   const needed = (): boolean => {
     const c = card();
@@ -88,6 +88,7 @@ export function WaitingShell(p: Props): JSX.Element {
         agents={p.agents}
         self={p.self}
         account={p.account}
+        readOnly={p.readOnly}
         now={p.now}
         directory={p.directory}
         openAttachment={p.openAttachment}

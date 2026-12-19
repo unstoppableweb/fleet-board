@@ -37,12 +37,6 @@
   margin: 0;
 }
 
-.item-join {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-}
-
 .item-title {
   margin: 0;
   font-size: var(--text-m);
@@ -142,7 +136,12 @@
   height: 12px;
 }
 
-.chip-x:hover,
+.chip-x:disabled {
+  color: var(--fg-disabled);
+  cursor: default;
+}
+
+.chip-x:enabled:hover,
 .chip-x:focus-visible {
   color: var(--fg-primary);
   background: var(--line-primary);

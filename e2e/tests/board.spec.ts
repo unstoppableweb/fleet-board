@@ -437,7 +437,10 @@ test("a human who is not a member sees the instructions, joins, and can then mov
   const prompt = page.locator('[data-testid="join-prompt"]');
   await expect(prompt).toBeVisible();
   await expect(page.locator("main.board")).toHaveAttribute("data-member", "false");
-  await expect(prompt.locator('[data-testid="instructions-text"]')).toHaveText("Join first.\nThen claim one task at a time.");
+  await prompt.getByRole("button", { name: "Read instructions" }).click();
+  const instructions = page.getByTestId("instructions-panel");
+  await expect(instructions.getByTestId("instructions-text")).toHaveText("Join first.\nThen claim one task at a time.");
+  await instructions.getByRole("button", { name: "Close instructions" }).click();
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveText("Join board");
 
   // Drag-and-drop is off until joining: the card stays and nothing is sent.

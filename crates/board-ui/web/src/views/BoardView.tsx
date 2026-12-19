@@ -499,6 +499,7 @@ export function BoardView(props: {
     view.board();
     return store.member;
   });
+  const canCreate = (): boolean => member() !== false && board() !== null && !deleted() && !unavailable();
   /** The membership read failed: the role is unknown until Retry reads it (the join prompt cannot show meanwhile). */
   const membershipFailed = createMemo(() => {
     view.board();
@@ -671,12 +672,12 @@ export function BoardView(props: {
   };
   /** Opens the create form (from a column's "+", with its status preset). */
   const openCreate = (preset?: StatusId): void => {
-    if (settingsOpen() || creating() !== null || pendingDrop() !== null || board() === null || store.boardDeleted) return;
+    if (!canCreate() || pageOpen() || settingsOpen() || creating() !== null || pendingDrop() !== null) return;
     setAgentsWanted(true);
     setCreating(preset === undefined ? {} : { preset });
   };
   // `c` opens the create form (the shortcut registry keeps it out of fields and dialogs).
-  onCleanup(registerShortcut({ id: "item.create", key: "c", scope: "board", label: kind === "task" ? "New task" : "New project", when: () => !pageOpen(), run: () => openCreate() }));
+  onCleanup(registerShortcut({ id: "item.create", key: "c", scope: "board", label: kind === "task" ? "New task" : "New project", when: () => canCreate() && !pageOpen() && !settingsOpen(), run: () => openCreate() }));
   /** The create form's columns: the board's, but never the Duplicate status. */
   const createStatuses = createMemo(() => statuses().filter((status) => status.role !== "duplicate"));
   /** The description's `@` autocomplete, as the item panel builds it. */
@@ -930,7 +931,7 @@ export function BoardView(props: {
         connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
-        <Show when={board() && !deleted()}>
+        <Show when={canCreate()}>
           <Button
             variant="primary"
             size="sm"
@@ -1099,27 +1100,32 @@ export function BoardView(props: {
           </button>
         </div>
       </Show>
-      <Show when={member() === false && !deleted() && board()}>
-        {(b) => (
-          <section class="notice join" data-testid="join-prompt" aria-labelledby="join-title" inert={pageOpen()}>
-            <div class="join-head">
-              <h2 id="join-title">You have not joined this board</h2>
-              <span class="spacer" />
-              <Show when={selfJoinAllowed()}>
-                <button type="button" class="primary" data-testid="join-board" disabled={joining()} onClick={join}>
-                  {joining() ? "Joining…" : "Join board"}
-                </button>
-              </Show>
+      <Show when={member() === false && !deleted() && !unavailable() && !pageOpen() && !settingsOpen() && board()}>
+        {(b) => {
+          const hasInstructions = () => b().instructions.trim() !== "";
+          return (
+            <div class="board-notice">
+              <Notice testid="join-prompt" actions={
+                <>
+                  <Show when={hasInstructions()}>
+                    <Button size="sm" aria-expanded={openDrawer() === "instructions"} aria-controls="instructions-panel" onClick={() => toggleDrawer("instructions")}>
+                      Read instructions
+                    </Button>
+                  </Show>
+                  <Show when={selfJoinAllowed() && props.item() === null}>
+                    <Button variant="primary" size="sm" testid="join-board" busy={joining()} onClick={join}>
+                      {joining() ? "Joining…" : "Join board"}
+                    </Button>
+                  </Show>
+                </>
+              }>
+                You haven't joined this board.{" "}
+                {hasInstructions() ? `Agents here follow its instructions (v${b().instructions_version}).` : "This board has no instructions yet."}
+                <Show when={!selfJoinAllowed()}>{" "}{boardMembershipGuidance("", false)}</Show>
+              </Notice>
             </div>
-            <p class="muted">
-              Agents on this board follow its instructions (version {b().instructions_version}).{" "}
-              {boardMembershipGuidance("Join it to move cards.", selfJoinAllowed())}
-            </p>
-            <div class="join-instructions">
-              <InstructionsText text={b().instructions} refs={refs} />
-            </div>
-          </section>
-        )}
+          );
+        }}
       </Show>
       <Show when={noMatches()}>
         <div class="board-notice" inert={pageOpen()}>
@@ -1148,7 +1154,7 @@ export function BoardView(props: {
         inert={pageOpen()}
       >
         <Show when={!deleted() && !unavailable()}>
-          <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
+          <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} canCreate={canCreate()} />}</For>} keyed>
             {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
           </Show>
         </Show>

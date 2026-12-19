@@ -66,6 +66,7 @@ export function DependenciesShell(p: Props): JSX.Element {
               size="sm"
               testid="dep-open"
               aria-expanded={false}
+              disabled={p.frozen()}
               ref={(el) => {
                 button = el;
                 el.addEventListener("pointerenter", section.preload);
@@ -84,6 +85,7 @@ export function DependenciesShell(p: Props): JSX.Element {
         controller={p.controller}
         track={p.track}
         write={p.write}
+        frozen={p.frozen}
         slug={p.slug}
         addressBoard={p.addressBoard}
         boardId={p.boardId}

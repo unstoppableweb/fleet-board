@@ -23,10 +23,6 @@ export function ItemFieldsShell(p: Props): JSX.Element {
     p.track();
     return Object.keys(p.controller.store.card?.fields ?? {}).length;
   };
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
   const full = showFull(
     section,
     {
@@ -54,7 +50,7 @@ export function ItemFieldsShell(p: Props): JSX.Element {
               variant="secondary"
               size="sm"
               testid="field-add"
-              disabled={frozen()}
+              disabled={p.frozen()}
               ref={(el) => {
                 button = el;
                 el.addEventListener("pointerenter", section.preload);
@@ -69,7 +65,7 @@ export function ItemFieldsShell(p: Props): JSX.Element {
       }
     >
       {/* Props one by one: a spread would pull Solid's mergeProps into the entry. */}
-      <LazyItemFields controller={p.controller} track={p.track} write={p.write} startAdding={adding()} />
+      <LazyItemFields controller={p.controller} track={p.track} write={p.write} frozen={p.frozen} startAdding={adding()} />
     </Show>
   );
 }

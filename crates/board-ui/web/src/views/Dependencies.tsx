@@ -51,6 +51,7 @@ export function DependenciesSection(p: {
   controller: ItemController;
   track: () => void;
   write: Write;
+  frozen: () => boolean;
   slug: () => string;
   addressBoard?: string;
   boardId: string;
@@ -82,10 +83,7 @@ export function DependenciesSection(p: {
       }
     },
   );
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   const deps = (): readonly DependencyRef[] => {
     p.track();
     return p.controller.store.dependencies;
@@ -114,7 +112,7 @@ export function DependenciesSection(p: {
   };
   /** Adds a dependency named by a reference: typed (`#12`, `ops#12`) or picked by title (`board#12`). */
   const addRef = (text: string, displayed?: string): void => {
-    if (busy() || text.trim() === "") return;
+    if (busy() || frozen() || text.trim() === "") return;
     // What the field showed: cleared on success only if nothing was typed since (it stays editable).
     const shown = input();
     const board = p.addressBoard ?? p.slug();
@@ -183,7 +181,7 @@ export function DependenciesSection(p: {
           </span>
         </Show>
         <span class="spacer" />
-        <Button variant="secondary" size="sm" testid="dep-open" ref={adder.button} aria-expanded={adder.open()} onClick={adder.toggle}>
+        <Button variant="secondary" size="sm" testid="dep-open" ref={adder.button} aria-expanded={adder.open()} disabled={frozen()} onClick={adder.toggle}>
           Add
         </Button>
       </div>
