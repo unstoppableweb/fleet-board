@@ -7945,7 +7945,8 @@ impl Store for SqliteStore {
         self.write(&ctx, move |m| {
             for erasure in &done {
                 match erasure {
-                    board_store::BlobErasure::Erased(key) => m
+                    board_store::BlobErasure::Erased(key)
+                    | board_store::BlobErasure::ErasedAt { key, .. } => m
                         .conn
                         .prepare_cached("DELETE FROM blob_erasures WHERE key=?")
                         .map_err(db::error)?

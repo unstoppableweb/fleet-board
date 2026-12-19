@@ -315,13 +315,15 @@ other gaps: delivery, favorites, queries and search, comment edits,
 deletes, reactions and threads, wiki pages, `delete_item`,
 `delete_board` and `backup`. The manifest does not list them, and a
 call answers `unsupported` and writes nothing. Hosted mode is off. Use
-`pg_dump` for a backup. The first agent registers as on SQLite, over
+`pg_dump` for the database, and back up `$BOARD_HOME/attachments` from
+the same recovery point. The first agent registers as on SQLite, over
 the socket with no token, and without delivery channels.
 
 Attachment rows, the per-digest blob state and the erasure ledger are
-in PostgreSQL. The store does no blob I/O: the daemon stores the bytes
-in the `attachments` directory of its data root unless object storage is
-configured. A `pg_dump` does not include those bytes. Attachment deletes
+in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes
+in the `attachments` directory of its data root, on local disk.
+Object storage is not wired into `boardd`. A `pg_dump` does not
+include those bytes. Attachment deletes
 record the freed digest; comment, item and board deletes are gaps and do
 not record erasures. The `backup` method is a gap too.
 

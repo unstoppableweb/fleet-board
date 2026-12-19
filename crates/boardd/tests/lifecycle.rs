@@ -2050,6 +2050,8 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
         assert!(!home.path().join("board.db").exists());
+        // The daemon opens the local blob directory for attachments.
+        assert!(home.path().join("attachments").exists());
         // 3. The first agent registers over the socket as the local
         // administrator, and the list has it.
         let registered = rpc(

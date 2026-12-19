@@ -761,6 +761,14 @@ impl Store for PgStore {
     async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> {
         self.read(|c, _| items::checked_erasures(c)).await
     }
+    /// The same snapshot as the checks, with the generation of each
+    /// record.
+    async fn checked_blob_erasures_with_generation(
+        &self,
+    ) -> Result<Vec<(String, bool, Option<i64>)>> {
+        self.read(|c, _| items::checked_erasures_with_generation(c))
+            .await
+    }
     async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>> {
         self.read(move |c, _| items::erasure_sources(c, &comment.to_string()))
             .await

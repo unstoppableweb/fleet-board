@@ -4,12 +4,17 @@
 //! reference to the key, or records its erasure, locks that row first.
 //!
 //! The generation of a state row counts the publications of its key.
-//! The first reference of a key with no live attachment starts the
-//! next one. An erasure record holds the generation that was current
-//! when the key lost its last reference. An `Erased` acknowledgement
-//! removes the record only while that generation is still current and
-//! no attachment uses the key. So a reuse of the key between the
-//! daemon's check and its acknowledgement keeps the record.
+//! The store keeps this counter. It is not the generation of an object
+//! in an object store. The first reference of a key with no live
+//! attachment starts the next publication. An erasure record holds the
+//! generation that was current when the key lost its last reference.
+//! The daemon reads that generation with the check, and an `ErasedAt`
+//! acknowledgement names it. The record goes only when the named
+//! generation is the generation of the record and of the state row,
+//! and no attachment uses the key. So a reuse and a new delete of the
+//! key between the check and the acknowledgement keep the newer
+//! record. A key-only `Erased` acknowledgement, for a caller that read
+//! no generation, checks the record against the state row.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -277,6 +282,14 @@ fn record(c: &mut Conn<'_, '_>, key: &str, now: Timestamp) -> Result<()> {
 /// `sources` (an attachment, its comment or item) owns the record.
 fn record_unused(m: &mut Mutation<'_, '_>, keys: &[String], sources: &[String]) -> Result<()> {
     let now = m.ctx.now;
+    // Lock the state rows in key order before any check, so that a
+    // caller with several keys never takes the locks in another order.
+    let mut keys: Vec<&String> = keys.iter().collect();
+    keys.sort_unstable();
+    keys.dedup();
+    for key in &keys {
+        lock_state(&mut m.c, key)?;
+    }
     for key in keys {
         let used = m.c.flag(
             "SELECT EXISTS(SELECT 1 FROM @.attachments WHERE blob_key=$1)",
@@ -310,14 +323,19 @@ pub(in crate::store) fn record_orphan(m: &mut Mutation<'_, '_>, key: &str) -> Re
 }
 
 /// Removes the records that the daemon handled. The state rows of the
-/// keys are locked in key order first. `Erased` removes the record
-/// while its generation is current and no attachment uses the key.
-/// `InUse` removes it while an attachment still uses the key.
+/// keys are locked in key order first. `ErasedAt` removes the record
+/// while the named generation is the generation of the record and of
+/// the state row, and no attachment uses the key. `Erased` removes it
+/// while the generation of the record is the current one and no
+/// attachment uses the key. `InUse` removes it while an attachment
+/// still uses the key.
 pub(in crate::store) fn finish(m: &mut Mutation<'_, '_>, done: &[BlobErasure]) -> Result<()> {
     let mut keys: Vec<&str> = done
         .iter()
         .map(|erasure| match erasure {
-            BlobErasure::Erased(key) | BlobErasure::InUse(key) => key.as_str(),
+            BlobErasure::Erased(key)
+            | BlobErasure::InUse(key)
+            | BlobErasure::ErasedAt { key, .. } => key.as_str(),
         })
         .collect();
     keys.sort_unstable();
@@ -328,6 +346,13 @@ pub(in crate::store) fn finish(m: &mut Mutation<'_, '_>, done: &[BlobErasure]) -
     )?;
     for erasure in done {
         match erasure {
+            BlobErasure::ErasedAt { key, generation } => m.c.exec(
+                "DELETE FROM @.blob_erasures e USING @.blob_states s \
+                 WHERE e.key=$1 AND s.key=e.key AND e.generation=$2::int8::numeric \
+                 AND s.generation=$2::int8::numeric \
+                 AND NOT EXISTS(SELECT 1 FROM @.attachments a WHERE a.blob_key=e.key)",
+                &[key, generation],
+            )?,
             BlobErasure::Erased(key) => m.c.exec(
                 "DELETE FROM @.blob_erasures e USING @.blob_states s \
                  WHERE e.key=$1 AND s.key=e.key AND e.generation=s.generation \
@@ -362,6 +387,21 @@ pub(in crate::store) fn checked(c: &mut Conn<'_, '_>) -> Result<Vec<(String, boo
     )?
     .iter()
     .map(|row| Ok((col(row, 0)?, col(row, 1)?)))
+    .collect()
+}
+
+/// As [`checked`], with the generation of each record, in the same
+/// snapshot.
+pub(in crate::store) fn checked_with_generation(
+    c: &mut Conn<'_, '_>,
+) -> Result<Vec<(String, bool, Option<i64>)>> {
+    c.rows(
+        "SELECT e.key,EXISTS(SELECT 1 FROM @.attachments a WHERE a.blob_key=e.key),\
+         e.generation::int8 FROM @.blob_erasures e ORDER BY e.at,e.key",
+        &[],
+    )?
+    .iter()
+    .map(|row| Ok((col(row, 0)?, col(row, 1)?, Some(col(row, 2)?))))
     .collect()
 }
 
@@ -527,7 +567,9 @@ fn admit(m: &mut Mutation<'_, '_>, new: &NewAttachment) -> Result<board_core::It
             limit: new.total_quota_bytes,
         }));
     }
-    if new.blob.size > i64::MAX.unsigned_abs().saturating_sub(used) {
+    if new.blob.size > i64::MAX.unsigned_abs().saturating_sub(used)
+        || new.blob.size > i64::MAX.unsigned_abs().saturating_sub(total_used)
+    {
         return Err(StoreError::Invalid(
             "attachment byte counter exceeds the integer range".into(),
         ));
