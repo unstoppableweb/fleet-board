@@ -1,0 +1,261 @@
+import { describe, expect, it } from "vitest";
+import type { EventEnvelope, InboxEventEnvelope, ItemCard, ItemQuery, RequestMeta, Rpc } from "../api/types";
+import { Favorites, type Star } from "./favorites";
+import { FavoriteQuery } from "./favoriteQuery";
+
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  let reject!: (reason: unknown) => void;
+  const promise = new Promise<Value>((ok, fail) => { resolve = ok; reject = fail; });
+  return { promise, resolve, reject };
+}
+
+function transport(onRequest?: () => void) {
+  const calls: { method: string; params: unknown; meta?: RequestMeta; reply: ReturnType<typeof deferred<unknown>> }[] = [];
+  let arrival = deferred<void>();
+  let index = 0;
+  const rpc = ((method: string, params: unknown, _signal?: AbortSignal, meta?: RequestMeta) => {
+    onRequest?.();
+    const reply = deferred<unknown>();
+    calls.push({ method, params, meta, reply });
+    arrival.resolve();
+    arrival = deferred<void>();
+    return reply.promise;
+  }) as Rpc;
+  const next = async (method: string) => {
+    if (index === calls.length) await arrival.promise;
+    const call = calls[index++]!;
+    expect(call.method).toBe(method);
+    return call;
+  };
+  return { rpc, calls, next };
+}
+
+const item = "tsk_1";
+const change = { kind: "favorites_changed", data: {} } as InboxEventEnvelope;
+function session() {
+  const events = new Set<(event: InboxEventEnvelope) => void>();
+  const resets = new Set<() => void>();
+  const reloads = new Set<() => void>();
+  const subscriptions = () => events.size + resets.size + reloads.size;
+  const wire = transport(() => expect(subscriptions()).toBe(3));
+  const favorites = new Favorites({
+    onEvent(listener) { events.add(listener); return () => events.delete(listener); },
+    onReset(listener) { resets.add(listener); return () => resets.delete(listener); },
+    controller: { onReloaded(listener) { reloads.add(listener); return () => reloads.delete(listener); } },
+  }, wire.rpc, () => { throw Error("unexpected sign-out"); });
+  const seen: Star[] = [];
+  const watch = () => favorites.watch(item, (star) => seen.push(star));
+  const stop = watch();
+  const answer = async (on: boolean) => {
+    const read = await wire.next("list_favorites");
+    expect(read.params).toEqual({ item });
+    read.reply.resolve({ items: on ? [item] : [], inbox_cursor: "private.999" });
+    await read.reply.promise;
+  };
+  return {
+    ...wire, favorites, watch, stop, answer, seen, last: () => seen.at(-1),
+    event: () => events.forEach((send) => send(change)),
+    reset: () => resets.forEach((send) => send()),
+    reload: () => reloads.forEach((send) => send()),
+    subscriptions,
+  };
+}
+
+describe("session favorites", () => {
+  it("rejects a late exact read after a newer result and after loss of scope", async () => {
+    const client = session();
+    expect(client.subscriptions()).toBe(3);
+    const old = await client.next("list_favorites");
+    client.event();
+    await client.answer(true);
+    old.reply.resolve({ items: [] });
+    await old.reply.promise;
+    expect(client.last()?.value).toBe(true);
+    client.event();
+    const lost = await client.next("list_favorites");
+    client.stop();
+    client.watch();
+    expect(client.last()?.value).toBeUndefined();
+    lost.reply.resolve({ items: [item] });
+    await lost.reply.promise;
+    expect(client.last()?.value).toBeUndefined();
+    await client.answer(false);
+    expect(client.last()?.value).toBe(false);
+  });
+
+  it("serializes a write across remounts and coalesces private changes after failure", async () => {
+    const client = session();
+    await client.answer(false);
+    const writing = client.favorites.toggle(item);
+    expect(client.last()).toMatchObject({ value: true, busy: true });
+    const write = await client.next("favorite");
+    expect(write.params).toEqual({ item });
+    expect(write.meta?.idempotency_key).toBeTruthy();
+    client.stop();
+    client.watch();
+    client.event();
+    client.event();
+    await client.favorites.toggle(item);
+    expect(client.calls).toHaveLength(2);
+    write.reply.reject(Error("uncertain"));
+    await writing;
+    expect(client.last()?.value).toBeUndefined();
+    await client.answer(true);
+    expect(client.calls).toHaveLength(3);
+    expect(client.last()?.value).toBe(true);
+    const second = client.favorites.toggle(item);
+    const remove = await client.next("unfavorite");
+    expect(remove.meta?.idempotency_key).not.toBe(write.meta?.idempotency_key);
+    remove.reply.resolve({ cursor: "board.1", inbox_cursor: "private.2", replayed: false });
+    await second;
+    expect(client.last()?.value).toBe(false);
+  });
+
+  it("rolls back only the current intent and confirms an uncertain result without a second write", async () => {
+    const client = session();
+    await client.answer(true);
+    const refresh: boolean[] = [];
+    const off = client.favorites.observe((ready) => refresh.push(ready));
+    const writing = client.favorites.toggle(item);
+    const write = await client.next("unfavorite");
+    client.event();
+    client.event();
+    expect(refresh.filter(Boolean)).toHaveLength(1);
+    write.reply.reject(Error("uncertain"));
+    await writing;
+    expect(refresh.filter(Boolean)).toHaveLength(2);
+    off();
+    expect(client.seen.some((star) => star.writeFailed && star.value === true)).toBe(true);
+    await client.answer(false);
+    expect(client.last()?.value).toBe(false);
+    expect(client.calls).toHaveLength(3);
+  });
+
+  it("waits for the inbox snapshot after a reset during a read or write", async () => {
+    const client = session();
+    const before = await client.next("list_favorites");
+    client.reset();
+    before.reply.resolve({ items: [item] });
+    await before.reply.promise;
+    expect(client.last()?.value).toBeUndefined();
+    expect(client.calls).toHaveLength(1);
+    client.reload();
+    await client.answer(false);
+    const writing = client.favorites.toggle(item);
+    const write = await client.next("favorite");
+    client.reset();
+    client.reload();
+    expect(client.last()?.value).toBeUndefined();
+    expect(client.calls).toHaveLength(3);
+    write.reply.resolve({ cursor: "old.9" });
+    await writing;
+    expect(client.last()?.value).toBeUndefined();
+    await client.answer(false);
+    expect(client.last()?.value).toBe(false);
+  });
+
+  it("clears the old identity immediately and ignores late replies", async () => {
+    const old = session();
+    await old.answer(true);
+    const writing = old.favorites.toggle(item);
+    const write = await old.next("unfavorite");
+    old.favorites.dispose();
+    expect(old.subscriptions()).toBe(0);
+    expect(old.last()?.value).toBeUndefined();
+    const replacement = session();
+    await replacement.answer(false);
+    write.reply.reject(Error("late"));
+    await writing;
+    old.event();
+    expect(old.last()?.value).toBeUndefined();
+    expect(old.calls).toHaveLength(2);
+    expect(replacement.last()?.value).toBe(false);
+  });
+});
+
+const query: ItemQuery = { all_boards: true, kind: "task", filter: "favorite:me", group_by: "status_category", order: "unified", limit: 50 };
+const card = (id: string) => ({ id, board_id: "brd_a", kind: "task" }) as ItemCard;
+const page = (ids: string[], next?: string) => ({
+  cursor: "board.9", items: [], groups: [{ key: "active", items: ids.map(card), total: 5, next }],
+});
+
+function listing() {
+  const wire = transport();
+  const merged: string[] = [];
+  const pages = new FavoriteQuery(wire.rpc, (cards) => {
+    merged.push(...cards.map((entry) => entry.id));
+    return new Set(cards.map((entry) => entry.id).filter((id) => id !== "deleted"));
+  }, () => {}, () => { throw Error("unexpected sign-out"); });
+  pages.load(query);
+  const ids = () => pages.groups.get("active")?.rows.map((row) => row.id);
+  const next = () => wire.next("query_items");
+  return { pages, ids, next, merged, calls: wire.calls };
+}
+
+describe("favorite pages", () => {
+  it("uses only accepted page IDs in server order and ignores unrelated updates", async () => {
+    const view = listing();
+    const first = await view.next();
+    expect(first.params).toEqual(query);
+    first.reply.resolve(page(["third", "deleted", "first"], "more"));
+    await first.reply.promise;
+    const event = (item: string) => ({ item, kind: "item_updated" }) as EventEnvelope;
+    view.pages.applyBoardEvent(event("other"));
+    expect(view.ids()).toEqual(["third", "first"]);
+    view.pages.more("active");
+    view.pages.more("active");
+    const more = await view.next();
+    expect(more.params).toEqual({ ...query, group: "active", after: "more" });
+    more.reply.resolve({ cursor: "board.10", items: [card("first"), card("second")] });
+    await more.reply.promise;
+    expect(view.ids()).toEqual(["third", "first", "second"]);
+    expect(view.calls).toHaveLength(2);
+    view.pages.applyBoardEvent(event("first"));
+    expect((await view.next()).params).toEqual(query);
+    view.pages.dispose();
+  });
+
+  it("discards an old continuation on scope loss and a first page after disposal", async () => {
+    const view = listing();
+    const first = await view.next();
+    first.reply.resolve(page([item], "old"));
+    await first.reply.promise;
+    view.pages.more("active");
+    const stale = await view.next();
+    view.pages.load({ boards: [], filter: query.filter, kind: query.kind, order: query.order });
+    expect(view.pages.groups.size).toBe(0);
+    stale.reply.resolve({ cursor: "board.11", items: [card("lost")] });
+    await stale.reply.promise;
+    expect(view.pages.groups.size).toBe(0);
+    expect(view.calls).toHaveLength(2);
+    view.pages.load(query);
+    const late = await view.next();
+    view.pages.dispose();
+    late.reply.resolve(page(["late"]));
+    await late.reply.promise;
+    expect(view.merged).toEqual([item]);
+    expect(view.pages.groups.size).toBe(0);
+  });
+
+  it("blocks old pages until the private snapshot and rejects a late result after replacement", async () => {
+    const view = listing();
+    const client = session();
+    const old = await view.next();
+    const off = client.favorites.observe((ready) => view.pages.invalidate(ready));
+    client.reset();
+    expect(view.pages.groups.size).toBe(0);
+    client.reload();
+    const current = await view.next();
+    current.reply.resolve(page(["new"]));
+    await current.reply.promise;
+    old.reply.resolve(page(["old"]));
+    await old.reply.promise;
+    expect(view.ids()).toEqual(["new"]);
+    expect(view.merged).toEqual(["new"]);
+    client.favorites.dispose();
+    expect(view.pages.groups.size).toBe(0);
+    off();
+    view.pages.dispose();
+  });
+});

@@ -16,6 +16,7 @@ rules for each view: docs/agents/web.md.
 | Team's projects | Project view | `#/b/<slug>/projects` |
 | Issue, opened over the list | Item panel | `…/i/<number>` |
 | My issues | My tasks | `#/mine` |
+| Favorites | Favorite tasks and projects | `#/favorites`, `#/favorites/projects` |
 | A view across teams | All tasks (Unified) | `#/unified` |
 | Inbox / Triage: a list and the selected issue | Waiting on you view | `#/waiting`, `#/waiting/b/<board id>/i/<number>` (a link by `<slug>` is accepted) |
 | Team settings | Board settings, instructions, members | |
@@ -58,7 +59,9 @@ Use one landmark named “Boards and views”. The brand links to the board
 picker. Then show Inbox, My tasks, Waiting on me, All tasks and Find PR
 when available. Inbox opens its panel. The wait count links to the Waiting
 view when supported. Its chevron opens the quick list. Find PR searches
-across boards. Leave room before Boards for future Favorites.
+across boards. For a signed-in viewer, show Favorites after Find PR and
+before Boards if the daemon supports `favorites.v1` and `query`. Mark the
+link current in both segments and on their item routes. Do not show a count.
 
 Boards lists readable boards in daemon order. The group and each board
 have independent disclosures. A board contains Tasks, Projects and
@@ -110,6 +113,28 @@ independent of All tasks. Keep search, label, PR and stale filters. Add
 status category or board-specific status, and priority. Combine filters
 with AND. Clear filters keeps ownership and board choice. All boards
 resets only the latter. A plus sign means more pages may contain matches.
+
+## Favorites
+
+Like Linear, the task and project headers have a star. Select the star or
+press `Alt+F` to add or remove the item. The tooltip shows the shortcut.
+A filled star means the item is a favorite. An outline means it is not.
+Disable the star and omit `aria-pressed` until the daemon confirms the
+initial state. Show Retry if the read fails. A viewer needs read access,
+not board membership. A private change refreshes both the star and the
+view. It does not change the unread count.
+
+Unlike Linear, Favorites has separate Tasks and Projects segments because
+the daemon queries one kind at a time. Tasks opens first. Each segment
+keeps its own board selection and Board or List layout. Press `v` to switch
+layouts. Board shows the six Unified categories. List can group by status
+category or board. Order each group by Priority or Recent activity.
+
+Only the daemon decides which items are favorites. Show the number of
+visible matches and the group total separately. Keep Load more available
+even when search, label, PR or stale filters hide all loaded items.
+Keep a readable item open when the viewer removes its star. Preserve the
+segment, search, project tab and attachment when the address changes.
 
 ## Waiting on you view
 
