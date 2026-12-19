@@ -16,8 +16,8 @@ use board_store::{CommentEdited, ForbiddenReason, ReactionTarget, Snapshot, Stor
 
 use super::{
     comments::{
-        bump, insert_mentions, members_among, quotes_root_line, record_mention_event,
-        resolve_mentions, subscribe_mentioned, subscriber_changes,
+        bump, insert_mentions, members_among, quotes_root_line, resolve_mentions,
+        subscribe_mentioned, subscriber_changes,
     },
     emit, emit_all, load, member, subscribers,
 };
@@ -186,12 +186,14 @@ pub(in crate::store) fn edit_comment(
     // Stored JSON keeps attachments empty; hydrate the result and event.
     super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut comment))?;
     let changed_subscribers = (added_subscribers, removed_subscribers);
+    let notice_start = m.mention_notices.len();
     publish(
         m,
         &item,
         (&comment, revision),
         (mention_change, changed_subscribers),
     )?;
+    found.outcome.mention_notices = m.mention_notices[notice_start..].to_vec();
     Ok(CommentEdited {
         comment,
         mentions: found.outcome.reported(),
@@ -209,7 +211,6 @@ fn publish(
     (mention_change, (added, removed)): (Option<ItemChange>, (Vec<AgentRef>, Vec<AgentRef>)),
 ) -> Result<()> {
     let (board, item_id) = (item.card.board_id, item.card.id);
-    let mentions_changed = mention_change.is_some();
     let edited = EventBody::CommentEdited {
         comment: comment.clone(),
         revision,
@@ -228,11 +229,7 @@ fn publish(
             },
         ));
     }
-    let first = m.events.len();
     emit_all(m, events)?;
-    if mentions_changed {
-        record_mention_event(m, first, item_id)?;
-    }
     Ok(())
 }
 

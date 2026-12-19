@@ -543,6 +543,87 @@ pub async fn board_watch_create_race_contract(store: Arc<dyn Store>) -> CaseResu
     Ok(())
 }
 
+/// Creates one item as `creator`, with the write time `now`.
+async fn create_at(
+    store: &dyn Store,
+    creator: &WriteCtx,
+    board: board_core::BoardId,
+    (title, now): (&str, Timestamp),
+) -> CaseResult<board_core::ItemId> {
+    let ctx = WriteCtx {
+        now,
+        ..creator.clone()
+    };
+    let input = item_input(board, None, title, Position::Bottom, None, None)?;
+    Ok(store.create_item(&ctx, input, None).await?.value.item.id)
+}
+
+/// A board watch notice goes to a watcher that is active at the write
+/// time. One tick before the expiry of the watcher it is sent. At the
+/// expiry and after it, it is not, while the stored state of the agent
+/// is still active.
+pub async fn board_watch_expiry_boundary_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "board-watch-boundary", 2).await?.board;
+    let parent = context_as(store.as_ref(), "watch-boundary-parent", 3).await?;
+    let admin_ctx = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let input = NewAgent {
+        name: AgentName::parse("watch-boundary-delegate")?,
+        parent: Some(AgentLookup::Id(actor_id(&parent)?)),
+        ttl_secs: Some(600),
+        kind: AgentKind::Agent,
+        display_name: None,
+        harness: None,
+        harness_ref: None,
+        delivery_channels: Vec::new(),
+    };
+    let input = input.validate().map_err(StoreError::from)?;
+    let digest = TokenDigest::new([79; 32]);
+    let delegate = store.register_agent(&admin_ctx, input, digest).await?.value;
+    let delegate_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&delegate),
+            token_digest: digest,
+        },
+        now: admin_ctx.now,
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    store.join_board(&delegate_ctx, board.id).await?;
+    store
+        .watch_board(&delegate_ctx, board.id, BoardWatchLevel::New)
+        .await?;
+    let expires_at = delegate
+        .expires_at
+        .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
+    let creator = context(store.as_ref(), 4).await?;
+
+    let tick = Timestamp(expires_at.0 - 1);
+    let early = create_at(store.as_ref(), &creator, board.id, ("Before", tick)).await?;
+    let sent = item_notices(store.as_ref(), delegate.id, early).await?;
+    assert_eq!(sent.len(), 1, "an active watcher gets the notice");
+    assert_eq!(sent[0].topic, Some(Topic::ItemCreated));
+
+    let after = Timestamp(expires_at.0 + 1_000);
+    for (title, now) in [("At", expires_at), ("After", after)] {
+        let late = create_at(store.as_ref(), &creator, board.id, (title, now)).await?;
+        assert_eq!(
+            item_notices(store.as_ref(), delegate.id, late).await?,
+            Vec::new(),
+            "{title}: an expired watcher gets no notice"
+        );
+    }
+    let stored = store.get_agent(&AgentLookup::Id(delegate.id)).await?;
+    assert_eq!(stored.state, board_core::AgentState::Active);
+    Ok(())
+}
+
 fn actor_id(ctx: &WriteCtx) -> CaseResult<AgentId> {
     ctx.actor.id().ok_or(StoreError::Unauthorized)
 }

@@ -33,18 +33,18 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. Hosted stores check current board membership.
 The cascade must remove hidden favorites without notifying their owners.
-Direct messaging, inbox reads, marks, counts, private inbox streams,
-inbox hooks, and store-level hosted inbox filtering and item-reference
-scoping are served on PostgreSQL (with daemon hosted mode off).
-Notification fan-out across write operations, overflow digest folding,
-push delivery, read-message and 30-day inbox-event retention pruning,
-and scoped item queries remain deferred.
+Direct messaging, the notices of board, item, comment, member and wait
+writes, overflow digest folding, inbox reads, marks, counts, private
+inbox streams, inbox hooks, and store-level hosted inbox filtering and
+item-reference scoping are served on PostgreSQL (with daemon hosted mode
+off). Push delivery (no outbox row is written), read-message and 30-day
+inbox-event retention pruning, and scoped item queries remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
 does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
 so it is absent from the public method list. Expiry records a board event.
-Private wait notices are deferred with the inbox, and the feature list
-omits `wait.target_expired`.
+The store sends the private wait notices of a write, and the feature
+list omits `wait.target_expired`.
 
 Comment threads, edits, revision reads and reactions are store
 operations with their events. They send no inbox notice (reply,
@@ -92,16 +92,19 @@ passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
 by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
-locking on the write-lock row), `messages` and `hook_cursors`; `DELETE`
-on `inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
+locking on the write-lock row), `messages`, `hook_cursors`,
+`inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on
+`messages` (the unread overflow digest that a new digest replaces),
+`inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
 `DELETE` on `board_aliases`, `idempotency` and `favorites`; and
 `INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
-`labels` and `statuses`. When upgrading an existing PostgreSQL workspace
-to a binary with direct inbox support, re-apply the runtime `GRANT`
-statements (adding `INSERT` and `UPDATE` on `messages` and `hook_cursors`,
-and `DELETE` on `inbox_overflow_topics` and `inbox_overflow_items`).
-`messages` and `inbox_events` keep no runtime `DELETE` privilege while
-read-message and event retention pruning remain deferred.
+`labels` and `statuses`. `mention_events` takes `INSERT` and `UPDATE`
+(the notice record of a mention). When upgrading an existing PostgreSQL
+workspace to a binary with notice fan-out, re-apply the runtime `GRANT`
+statements (adding `INSERT` and `UPDATE` on `inbox_overflow_topics` and
+`inbox_overflow_items`, and `DELETE` on `messages`). `inbox_events`
+keeps no runtime `DELETE` privilege; read-message and event retention
+pruning remain deferred.
 
 For the runtime role and the migrator role, pin
 `log_parameter_max_length = 0` and `debug_print_plan = off`

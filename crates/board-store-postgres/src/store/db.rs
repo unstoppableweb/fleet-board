@@ -1,16 +1,19 @@
 //! Statement helpers, the write transaction, idempotent replay and the event
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use crate::lock::WriteFence;
 
 use board_core::{
-    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, ItemId,
-    Seq, Settings, StoreId, Timestamp,
+    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventKind,
+    EventTag, ItemId, Seq, Settings, StoreId, TaskId, Timestamp,
 };
 use board_store::{
     StoreError, WriteCtx,
@@ -528,6 +531,9 @@ pub(super) fn write_once<T: Serialize>(
             admin_grants_only,
             checked_boards: Vec::new(),
             checked_ends: Vec::new(),
+            mention_notices: Vec::new(),
+            blocker_boards: BTreeMap::new(),
+            notices: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -713,9 +719,89 @@ pub(crate) struct Mutation<'a, 'c> {
     pub(crate) checked_boards: Vec<(BoardId, bool)>,
     /// Dependency endpoints checked by the operation, with their boards.
     pub(crate) checked_ends: Vec<(BoardId, ItemId)>,
+    /// The `mentioned` notices that the events of this write sent or dropped.
+    pub(crate) mention_notices: Vec<board_core::MentionNotice>,
+    /// Boards of the blockers of each dependent, as the write saw them.
+    pub(crate) blocker_boards: BTreeMap<TaskId, BTreeSet<BoardId>>,
+    /// What the notices of the next events of an item read besides the
+    /// event, by item and kind (see [`super::notify::Notice`]).
+    pub(crate) notices: Vec<(ItemId, EventKind, super::notify::Notice)>,
+}
+
+/// The lengths of the staged event vectors of a write at one point.
+/// A write that rolls back to a savepoint cuts them back to it, so
+/// that nothing staged after the savepoint is published on COMMIT.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct StagedMark {
+    events: usize,
+    inbox_events: usize,
+    mention_notices: usize,
+}
+
+/// Boards of the blockers of a task, read from the dependency table.
+pub(crate) fn blocker_boards(c: &mut Conn<'_, '_>, task: TaskId) -> Result<BTreeSet<BoardId>> {
+    c.rows(
+        "SELECT DISTINCT i.board_id FROM @.task_deps d JOIN @.items i ON i.id=d.depends_on \
+         WHERE d.task=$1",
+        &[&task.to_string()],
+    )?
+    .iter()
+    .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+    .collect()
 }
 
 impl Mutation<'_, '_> {
+    /// Marks the staged event vectors. Call it right before a savepoint.
+    pub(crate) fn staged_mark(&self) -> StagedMark {
+        StagedMark {
+            events: self.events.len(),
+            inbox_events: self.inbox_events.len(),
+            mention_notices: self.mention_notices.len(),
+        }
+    }
+
+    /// Drops what the write staged after `mark`. Call it on every path
+    /// that rolls back to the savepoint that `mark` precedes.
+    pub(crate) fn rollback_staged(&mut self, mark: StagedMark) {
+        self.events.truncate(mark.events);
+        self.inbox_events.truncate(mark.inbox_events);
+        self.mention_notices.truncate(mark.mention_notices);
+    }
+
+    /// Adds the boards of the task's current blockers to the write's record.
+    pub(crate) fn remember_blocker_boards(&mut self, task: TaskId) -> Result<()> {
+        if self.admin_grants_only {
+            let boards = blocker_boards(&mut self.c, task)?;
+            self.blocker_boards.entry(task).or_default().extend(boards);
+        }
+        Ok(())
+    }
+
+    /// Adds the blocker boards of every task that depends on the blocker.
+    pub(crate) fn remember_dependent_boards(&mut self, blocker: TaskId) -> Result<()> {
+        if !self.admin_grants_only {
+            return Ok(());
+        }
+        let rows = self.c.rows(
+            "SELECT task FROM @.task_deps WHERE depends_on=$1 ORDER BY task",
+            &[&blocker.to_string()],
+        )?;
+        for row in &rows {
+            self.remember_blocker_boards(col::<&str>(row, 0)?.parse().map_err(invalid)?)?;
+        }
+        Ok(())
+    }
+
+    /// Records what the notice of the next `kind` event of `item` reads
+    /// besides the event: the next such event takes it.
+    pub(crate) fn expect_notice(
+        &mut self,
+        (item, kind): (ItemId, EventKind),
+        notice: super::notify::Notice,
+    ) {
+        self.notices.push((item, kind, notice));
+    }
+
     /// Appends an event to the log in this transaction.
     pub(crate) fn emit(&mut self, board: Option<BoardId>, mut body: EventBody) -> Result<()> {
         let tag = EventTag(rand::random());
@@ -766,7 +852,7 @@ impl Mutation<'_, '_> {
         if let Some(board) = board {
             self.board_side_effects(board, &body)?;
         }
-        self.events.push(Arc::new(Event {
+        let event = Event {
             seq: Seq(unsigned(seq)?),
             tag,
             at: self.ctx.now,
@@ -780,13 +866,14 @@ impl Mutation<'_, '_> {
             surface: self.ctx.stored_surface(),
             client_session: client_session.map(str::to_owned),
             redacted: false,
-        }));
+        };
+        super::notify::notify(self, &event)?;
+        self.events.push(Arc::new(event));
         Ok(())
     }
 
     /// The instruction revision of a new board or of an instructions change.
-    /// The inbox notices of a change come with the inbox: until then a
-    /// change that would notify another active member is refused.
+    /// The inbox notices of the event follow it (see `notify`).
     fn board_side_effects(&mut self, board_id: BoardId, body: &EventBody) -> Result<()> {
         let changed = matches!(body, EventBody::BoardUpdated { fields, .. }
             if fields.iter().any(|field| field == "instructions"));
@@ -806,22 +893,6 @@ impl Mutation<'_, '_> {
                 &actor.to_string(),
             ],
         )?;
-        if changed {
-            let notify_self = settings(&mut self.c)?.inbox.notify_self;
-            if self.c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.board_members m JOIN @.agents a ON a.id=m.agent_id \
-                 WHERE m.board_id=$1 AND a.state='active' \
-                 AND (a.expires_at IS NULL OR a.expires_at>$2) AND (a.id<>$3 OR $4))",
-                &[
-                    &board_id.to_string(),
-                    &self.ctx.now.0,
-                    &actor.to_string(),
-                    &notify_self,
-                ],
-            )? {
-                return Err(deferred("instruction change notices"));
-            }
-        }
         Ok(())
     }
 }
@@ -955,6 +1026,6 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 33, "found {seen} labels");
+        assert!(seen >= 31, "found {seen} labels");
     }
 }

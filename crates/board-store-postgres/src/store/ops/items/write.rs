@@ -1,70 +1,24 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use board_core::{
-    BoardId, ConflictReason, Description, EventBody, Fingerprint, ItemCard, ItemChange, ItemDetail,
-    ItemId, ItemKey, ItemKind, ItemSnapshot, LabelAppliesTo, LabelId, LabelRef, MentionOutcome,
-    ProjectId, StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
+    BoardId, ConflictReason, Description, EventBody, EventKind, Fingerprint, ItemCard, ItemChange,
+    ItemDetail, ItemId, ItemKey, ItemKind, ItemSnapshot, LabelAppliesTo, LabelId, LabelRef,
+    MentionOutcome, MentionSource, ProjectId, StatusCategory, StatusRole, SubscriptionLevel,
+    SubscriptionRef, TaskId,
     input::{ItemPatch, NewItem, NewLabel, Precondition},
 };
 use board_store::{ItemCreated, ItemUpdated, StoreError};
 
 use super::{
-    active_agent, changed, counter, counters, deps, emit, is_open, label_snapshot, load, member,
-    precondition, rank, save, snapshot, target,
+    active_agent, changed, comments, counter, counters, deps, emit, is_open, label_snapshot, load,
+    member, precondition, rank, save, snapshot, subscribers, target,
 };
 use crate::store::{
     Conn, Mutation, Result,
-    db::{col, deferred, enum_text, integer, invalid, unsigned},
+    db::{col, enum_text, integer, invalid, unsigned},
+    notify::Notice,
     ops::{join, labels, statuses},
 };
-
-/// Resolves the `@handles` of an item text, as the SQLite store does. An
-/// unknown, disabled or expired handle stays plain text and is reported
-/// once per name and reason, and so is each name past the parser's limit.
-/// A handle of an active agent subscribes and notifies through tables of a
-/// later change of this backend: that write is refused.
-fn mentions(m: &mut Mutation<'_, '_>, text: &str, outcome: &mut MentionOutcome) -> Result<()> {
-    use board_core::{UnresolvedMention, UnresolvedMentionReason as Reason};
-    let parsed = board_core::parse_mentions(text).map_err(invalid)?;
-    let mut reported: HashSet<_> = outcome
-        .unresolved_mentions
-        .iter()
-        .map(|mention| (mention.name.clone(), mention.reason))
-        .collect();
-    let mut looked_up = HashSet::new();
-    let mut found = Vec::new();
-    for name in parsed.candidates.into_iter().map(|c| c.name) {
-        if !looked_up.insert(name.clone()) {
-            continue;
-        }
-        let row = m.c.opt(
-            "SELECT state,expires_at FROM @.agents WHERE lower(name)=lower($1)",
-            &[&name.as_str()],
-        )?;
-        let reason = match row {
-            None => Reason::Unknown,
-            Some(row) => {
-                let expires: Option<i64> = col(&row, 1)?;
-                if col::<&str>(&row, 0)? == "active"
-                    && expires.is_none_or(|at| at > m.now_at_write.0)
-                {
-                    return Err(deferred("item mentions"));
-                }
-                Reason::Disabled
-            }
-        };
-        found.push((name, reason));
-    }
-    found.extend(parsed.limited.into_iter().map(|name| (name, Reason::Limit)));
-    for (name, reason) in found {
-        if reported.insert((name.clone(), reason)) {
-            outcome
-                .unresolved_mentions
-                .push(UnresolvedMention { name, reason });
-        }
-    }
-    Ok(())
-}
 
 /// Records who saved each title or description source last.
 fn record_saver(m: &mut Mutation<'_, '_>, item: ItemId, sources: &[&str]) -> Result<()> {
@@ -290,8 +244,6 @@ pub(in crate::store) fn create_item(
     let dependencies: Vec<ItemId> = new.dependencies.iter().map(|&d| d.into()).collect();
     let details = deps::preflight(m, dependencies.iter().copied())?;
     let mut outcome = MentionOutcome::default();
-    mentions(m, new.title.as_str(), &mut outcome)?;
-    mentions(m, new.description.as_str(), &mut outcome)?;
     let (board, kind) = (new.board, new.kind);
     let status = if new.status.is_some() {
         target(&mut m.c, board, kind, new.status, StatusCategory::Backlog)?
@@ -418,7 +370,7 @@ pub(in crate::store) fn create_item(
         completed_at: (status.category == StatusCategory::Done).then_some(now),
     };
     #[rustfmt::skip]
-    let detail = ItemDetail {
+    let mut detail = ItemDetail {
         card: card.clone(), description: new.description, mentions: Vec::new(), links: new.links,
         subscribers: initial, dependencies: Vec::new(), dependents: Vec::new(),
         relations: board_core::ItemRelations::default(),
@@ -429,7 +381,35 @@ pub(in crate::store) fn create_item(
         deps::link(&mut m.c, id, *dependency, true)?;
     }
     save_revision(m, id, &detail.description)?;
-    record_saver(m, id, &["title", "description"])?;
+    // The mentions of the title, then of the description: the stored
+    // occurrences, the saver, the subscription of each mentioned agent and
+    // the change that the event records.
+    let mut mention_changes = Vec::new();
+    let sources = [
+        (
+            "title",
+            MentionSource::Title,
+            detail.card.title.as_str().to_owned(),
+        ),
+        (
+            "description",
+            MentionSource::Description,
+            detail.description.as_str().to_owned(),
+        ),
+    ];
+    for (kind, source, text) in sources {
+        let reconciled = comments::reconcile_mentions(m, &text, &[])?;
+        let source_id = id.to_string();
+        comments::persist_source_mentions(m, (id, kind, &source_id), &reconciled.occurrences)?;
+        record_saver(m, id, &[kind])?;
+        comments::merge_mention_outcome(&mut outcome, &reconciled);
+        comments::apply_mention_subscriptions(m, &mut detail, &reconciled.added, &mut outcome)?;
+        mention_changes.extend(comments::mention_change(source, &reconciled));
+    }
+    if detail.card.subscriber_ids != card.subscriber_ids {
+        save(&mut m.c, &detail, fingerprint.as_ref())?;
+    }
+    let card = detail.card.clone();
     let mut fields: Vec<String> = Vec::new();
     if !card.fields.is_empty() {
         fields.push("fields".into());
@@ -438,14 +418,23 @@ pub(in crate::store) fn create_item(
         fields.extend(["dependencies".into(), "dep_count".into()]);
         fields.extend((open_deps > 0).then(|| "open_deps".into()));
     }
-    #[rustfmt::skip]
-    let changes = (dep_count > 0).then(|| vec![ItemChange::Dependencies { added, removed: Vec::new() }]);
+    fields.extend((!mention_changes.is_empty()).then(|| "mentions".into()));
+    let mut changes = Vec::new();
+    if dep_count > 0 {
+        changes.push(ItemChange::Dependencies {
+            added,
+            removed: Vec::new(),
+        });
+    }
+    changes.extend(mention_changes);
     let body = EventBody::ItemCreated {
         item: card.clone(),
         fields,
-        changes,
+        changes: (!changes.is_empty()).then_some(changes),
     };
+    let notice_start = m.mention_notices.len();
     emit(m, card.board_id, id, body)?;
+    outcome.mention_notices = m.mention_notices[notice_start..].to_vec();
     let open = i64::from(status.category != StatusCategory::Done);
     counters(m, &card, 1, open)?;
     deps::dependents_changed(m, id, (&dependencies, &[]))?;
@@ -532,6 +521,7 @@ fn item_changes(
     if !added.is_empty() || !removed.is_empty() {
         changes.push(ItemChange::Links { added, removed });
     }
+    changes.extend(comments::subscriber_changes(c, before, after)?);
     let set: BTreeMap<_, _> = a
         .fields
         .iter()
@@ -589,6 +579,10 @@ fn update_dependencies(
         return Err(invalid("at most 64 dependencies"));
     }
     let (mut added, mut removed) = (Vec::new(), Vec::new());
+    if !removals.is_empty() {
+        // A notice of the task that a removal clears reads these boards.
+        m.remember_blocker_boards(deps::task_id(id)?)?;
+    }
     for dependency in &removals {
         removed.push(snapshot(&mut m.c, *dependency, board)?);
         deps::link(&mut m.c, id, *dependency, false)?;
@@ -622,6 +616,9 @@ pub(in crate::store) fn update_item(
     let mut t = load(&mut m.c, id, "item")?;
     member(m, t.card.board_id, "item")?;
     precondition(&t.card, pre)?;
+    // The subscriptions before the edit: a mention subscribes agents, and
+    // the event reports what changed.
+    t.subscribers = subscribers(&mut m.c, id)?;
     let edges = patch
         .add_dependencies
         .iter()
@@ -746,28 +743,58 @@ pub(in crate::store) fn update_item(
             fields.push("project".into());
         }
     }
-    let (mut saved, mut outcome) = (Vec::new(), MentionOutcome::default());
-    for (source, before, after) in [
-        ("title", old.card.title.as_str(), t.card.title.as_str()),
+    let mut outcome = MentionOutcome::default();
+    let mut mention_changes = Vec::new();
+    let source_id = id.to_string();
+    let sources = [
+        (
+            "title",
+            MentionSource::Title,
+            old.card.title.as_str().to_owned(),
+            t.card.title.as_str().to_owned(),
+        ),
         (
             "description",
-            old.description.as_str(),
-            t.description.as_str(),
+            MentionSource::Description,
+            old.description.as_str().to_owned(),
+            t.description.as_str().to_owned(),
         ),
-    ] {
-        if before != after {
-            mentions(m, after, &mut outcome)?;
-            saved.push(source);
+    ];
+    for (kind, source, before, after) in sources {
+        if before == after {
+            continue;
         }
+        let baseline = comments::source_baseline(m, (id, kind), &before)?;
+        let reconciled = comments::reconcile_mentions(m, &after, &baseline)?;
+        comments::persist_source_mentions(m, (id, kind, &source_id), &reconciled.occurrences)?;
+        record_saver(m, id, &[kind])?;
+        comments::merge_mention_outcome(&mut outcome, &reconciled);
+        if let Some(change) = comments::mention_change(source, &reconciled) {
+            if !fields.iter().any(|field| field == "mentions") {
+                fields.push("mentions".into());
+            }
+            mention_changes.push(change);
+        }
+        comments::apply_mention_subscriptions(m, &mut t, &reconciled.added, &mut outcome)?;
     }
-    if !saved.is_empty() {
-        record_saver(m, id, &saved)?;
+    let subscriber_changes = comments::subscriber_changes(&mut m.c, &old, &t)?;
+    if !subscriber_changes.is_empty() {
+        fields.push("subscribers".into());
     }
+    let (added_subscribers, removed_subscribers) = subscriber_changes
+        .iter()
+        .find_map(|change| match change {
+            ItemChange::Subscribers { added, removed } => Some((added.clone(), removed.clone())),
+            _ => None,
+        })
+        .unwrap_or_default();
     if !fields.is_empty() {
         let revision = (t.description != old.description)
             .then(|| save_revision(m, id, &t.description))
             .transpose()?;
+        // `item_changes` records the subscriber changes.
         let mut changes = item_changes(&mut m.c, &old, &t, revision)?;
+        changes.extend(mention_changes);
         let ids = edges.as_ref().map(|(added, removed, ids)| {
             #[rustfmt::skip]
             changes.push(ItemChange::Dependencies { added: added.clone(), removed: removed.clone() });
@@ -778,9 +805,27 @@ pub(in crate::store) fn update_item(
         let body = EventBody::ItemUpdated {
             item: t.card.clone(), fields, changes: Some(changes), dependency_recount_boards: Vec::new(),
         };
+        // The notices of the event read the item as it was before the edit.
+        m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&old));
+        let notice_start = m.mention_notices.len();
         emit(m, board, id, body)?;
         if let Some((added, removed)) = ids {
             deps::dependents_changed(m, id, (added, removed))?;
+        }
+        outcome.mention_notices = m.mention_notices[notice_start..].to_vec();
+        if !added_subscribers.is_empty() || !removed_subscribers.is_empty() {
+            // A subscriber that a mention adds gets the notice of that
+            // mention, not a second one for the subscription.
+            let subscribed = added_subscribers.iter().map(|agent| agent.id).collect();
+            m.expect_notice(
+                (id, EventKind::SubscribersChanged),
+                Notice::without(subscribed),
+            );
+            #[rustfmt::skip]
+            let body = EventBody::SubscribersChanged {
+                item: t.card.clone(), added: added_subscribers, removed: removed_subscribers,
+            };
+            emit(m, board, id, body)?;
         }
         let open = i64::from(is_open(&mut m.c, t.card.status_id)?);
         let (before, after) = (&old.card, &t.card);

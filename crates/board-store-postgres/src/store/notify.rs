@@ -1,0 +1,1254 @@
+//! Inbox notices of committed events, as in the SQLite store. Each event of
+//! a write becomes the messages of its recipients in the same transaction:
+//! the recipients follow from the event and from the state that the write
+//! left, and a recipient whose inbox is full gets one overflow digest in
+//! place of the notice. Push delivery of a message is not part of this
+//! backend: no outbox row is written.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use board_core::{
+    AgentId, AgentRef, Board, BoardId, Event, EventBody, HandOffReason, InboxEventBody, ItemCard,
+    ItemChange, ItemDetail, ItemId, Message, MessageId, MessageKind, MoveReason,
+    NotificationItemState, SubscriptionLevel, TaskId, Topic,
+};
+use board_store::StoreError;
+
+use super::{
+    Conn, Mutation, Result,
+    db::{
+        blocker_boards, col, decode, encode, enum_text, integer, invalid, json_error, settings,
+        unsigned,
+    },
+    inbox,
+};
+
+/// What the notices of one event read besides the event itself. A write
+/// records it before it emits the event (see `expect_notice`).
+#[derive(Default)]
+pub(crate) struct Notice {
+    /// The item as it was before the write, when the event alone does not
+    /// say (a recount, a wait change, a board move).
+    before: Option<Box<ItemDetail>>,
+    /// Agents that get no notice of the event.
+    recipients: Vec<AgentId>,
+    /// Mentioned agents that get no `mentioned` notice of the event.
+    mentions: Vec<AgentId>,
+}
+
+impl Notice {
+    /// The event follows a change of `item`, which this is the state before.
+    pub(crate) fn before(item: &ItemDetail) -> Self {
+        Self {
+            before: Some(Box::new(item.clone())),
+            ..Self::default()
+        }
+    }
+
+    /// The agents get no notice of the event: they have the subscription
+    /// that the event reports and get its own notice.
+    pub(crate) fn without(recipients: Vec<AgentId>) -> Self {
+        Self {
+            recipients,
+            ..Self::default()
+        }
+    }
+
+    /// The mentioned agents get no `mentioned` notice of the event.
+    pub(crate) fn without_mentions(mentions: Vec<AgentId>) -> Self {
+        Self {
+            mentions,
+            ..Self::default()
+        }
+    }
+}
+
+/// The notice record that the write made for this event, if any.
+fn take_notice(m: &mut Mutation<'_, '_>, event: &Event) -> Notice {
+    let Some(item) = event.item else {
+        return Notice::default();
+    };
+    let kind = event.body.kind();
+    let found = m
+        .notices
+        .iter()
+        .position(|(noted, noted_kind, _)| *noted == item && *noted_kind == kind);
+    found.map_or_else(Notice::default, |at| m.notices.remove(at).2)
+}
+
+/// Whether the agent holds a grant on the board.
+fn is_member(c: &mut Conn<'_, '_>, board: BoardId, agent: AgentId) -> Result<bool> {
+    c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2)",
+        &[&board.to_string(), &agent.to_string()],
+    )
+}
+
+/// A hosted store sends no notice about a board to an agent without a grant
+/// on it.
+fn has_notice_board_access(
+    m: &mut Mutation<'_, '_>,
+    board: BoardId,
+    recipient: AgentId,
+) -> Result<bool> {
+    Ok(!m.admin_grants_only || is_member(&mut m.c, board, recipient)?)
+}
+
+/// Checks the recipient for a grant on every board that holds, or held in this
+/// write, a blocker of the task.
+fn has_blocker_board_access(
+    m: &mut Mutation<'_, '_>,
+    task: TaskId,
+    recipient: AgentId,
+) -> Result<bool> {
+    if !m.admin_grants_only {
+        return Ok(true);
+    }
+    let mut boards = blocker_boards(&mut m.c, task)?;
+    if let Some(earlier) = m.blocker_boards.get(&task) {
+        boards.extend(earlier);
+    }
+    let mut granted = true;
+    for board in boards {
+        granted &= has_notice_board_access(m, board, recipient)?;
+    }
+    Ok(granted)
+}
+
+/// The subscriber ids of an item and the level of each, in id order.
+fn subscriber_levels(
+    c: &mut Conn<'_, '_>,
+    item: ItemId,
+) -> Result<Vec<(AgentId, SubscriptionLevel)>> {
+    c.rows(
+        "SELECT agent,level FROM @.item_subscribers WHERE item=$1 ORDER BY agent",
+        &[&item.to_string()],
+    )?
+    .iter()
+    .map(|row| {
+        let level = serde_json::Value::String(col(row, 1)?);
+        let level = serde_json::from_value(level).map_err(json_error)?;
+        Ok((col::<&str>(row, 0)?.parse().map_err(invalid)?, level))
+    })
+    .collect()
+}
+
+/// An item card with the status name and the subscribers at one point of a
+/// change. `known` holds the subscribers when the write recorded them.
+fn item_state(
+    c: &mut Conn<'_, '_>,
+    item: ItemCard,
+    known: Option<&[(AgentId, SubscriptionLevel)]>,
+) -> Result<NotificationItemState> {
+    let status: board_core::Status = c.data("statuses", item.status_id, "status")?;
+    let subscriber_levels = match known {
+        Some(known) => known.to_vec(),
+        None => subscriber_levels(c, item.id)?,
+    };
+    Ok(NotificationItemState {
+        item,
+        status_name: status.name,
+        subscriber_levels,
+    })
+}
+
+/// Whether `body` is the marker of a wait whose target expired.
+fn is_expiry_marker(body: &EventBody) -> bool {
+    matches!(
+        body,
+        EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(
+                change,
+                ItemChange::WaitingOn { target_expired: true, .. }
+            ))
+    )
+}
+
+/// Whether the event can notify anyone.
+fn is_relevant(body: &EventBody) -> bool {
+    matches!(
+        body,
+        EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::MemberJoined { auto: true, .. }
+            | EventBody::MemberJoined { admin: true, .. }
+            | EventBody::MemberLeft { admin: true, .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::ItemCreated { .. }
+            | EventBody::ItemBoardChanged { .. }
+            | EventBody::ItemMoved { .. }
+            | EventBody::ItemClaimed { .. }
+            | EventBody::ItemReleased { .. }
+            | EventBody::OwnerChanged { .. }
+            | EventBody::SubscribersChanged { .. }
+            | EventBody::RelationsChanged { .. }
+            | EventBody::ReactionAdded {
+                comment_id: Some(_),
+                ..
+            }
+    ) || matches!(body, EventBody::ItemUpdated { fields, .. } if fields.iter().any(|field| field == "open_deps" || field == "waiting_on"))
+        || matches!(body, EventBody::ItemUpdated { changes: Some(changes), .. } | EventBody::CommentEdited { changes: Some(changes), .. } if changes.iter().any(|change| matches!(change, ItemChange::Mentions { added, .. } if !added.is_empty())))
+}
+
+/// Derives and admits the inbox messages of one event, in the transaction
+/// that wrote it. It reads the state that the write left, as the SQLite
+/// store does after each event.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one transaction, as in the SQLite store"
+)]
+pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
+    let notice = take_notice(m, event);
+    if matches!(
+        &event.body,
+        EventBody::ItemBoardChanged {
+            departure: true,
+            ..
+        }
+    ) {
+        return Ok(());
+    }
+    let Some(board_id) = event.board else {
+        return Ok(());
+    };
+    if is_expiry_marker(&event.body) {
+        return notify_expiry_marker(m, event, board_id);
+    }
+    if !is_relevant(&event.body) {
+        return Ok(());
+    }
+    let board: Board = m.c.data("boards", board_id, "board")?;
+    let duplicate_canonical = match &event.body {
+        EventBody::ItemMoved {
+            item,
+            reason: MoveReason::MarkedDuplicate,
+            ..
+        }
+        | EventBody::ItemReleased {
+            item,
+            reason: Some(HandOffReason::MarkedDuplicate),
+            ..
+        } => item
+            .duplicate_of
+            .map(|duplicate| super::ops::items::related_item(&mut m.c, duplicate.id))
+            .transpose()?,
+        _ => None,
+    };
+    let duplicate_canonical_owner = duplicate_canonical
+        .as_ref()
+        .map(|canonical| {
+            m.c.data::<ItemDetail>("items", canonical.id, "canonical item")
+                .map(|detail| detail.card.owner)
+        })
+        .transpose()?
+        .flatten();
+    let related_board_id = relation_board_id(&event.body).or_else(|| {
+        duplicate_canonical
+            .as_ref()
+            .map(|canonical| canonical.board_id)
+    });
+    let related_board_slug = match related_board_id {
+        Some(related) if related == board_id => Some(board.slug.clone()),
+        Some(related) => {
+            let row = m.c.row(
+                "SELECT slug FROM @.boards WHERE id=$1",
+                &[&related.to_string()],
+            )?;
+            let slug: &str = col(&row, 0)?;
+            Some(board_core::BoardSlug::parse(slug).map_err(invalid)?)
+        }
+        None => None,
+    };
+    let after_card = match &event.body {
+        EventBody::ItemCreated { item, .. }
+        | EventBody::ItemBoardChanged { item, .. }
+        | EventBody::ItemMoved { item, .. }
+        | EventBody::ItemClaimed { item, .. }
+        | EventBody::ItemReleased { item, .. }
+        | EventBody::OwnerChanged { item, .. }
+        | EventBody::SubscribersChanged { item, .. }
+        | EventBody::ItemUpdated { item, .. } => Some(item.clone()),
+        EventBody::RelationsChanged { item_id, item, .. } => Some(match item {
+            Some(item) => item.clone(),
+            None => m.c.data::<ItemDetail>("items", *item_id, "item")?.card,
+        }),
+        EventBody::CommentAdded { comment, .. } | EventBody::CommentEdited { comment, .. } => Some(
+            m.c.data::<ItemDetail>("items", comment.item_id, "item")?
+                .card,
+        ),
+        EventBody::ReactionAdded { item_id, .. } => {
+            Some(m.c.data::<ItemDetail>("items", *item_id, "item")?.card)
+        }
+        _ => None,
+    };
+    let explicit = notice.before.map(|detail| *detail);
+    let mut before_card = if matches!(&event.body, EventBody::ItemCreated { .. }) {
+        None
+    } else {
+        after_card.clone()
+    };
+    if let Some(explicit) = &explicit {
+        before_card = Some(explicit.card.clone());
+    } else if let Some(before) = &mut before_card {
+        match &event.body {
+            EventBody::ItemMoved { from_status, .. } => before.status_id = *from_status,
+            EventBody::ItemClaimed {
+                from_status,
+                previous_owner,
+                ..
+            } => {
+                before.status_id = *from_status;
+                before.owner.clone_from(previous_owner);
+            }
+            EventBody::ItemReleased {
+                from_status,
+                previous_owner,
+                ..
+            } => {
+                before.status_id = *from_status;
+                before.owner = Some(previous_owner.clone());
+            }
+            EventBody::OwnerChanged { previous_owner, .. } => {
+                before.owner.clone_from(previous_owner);
+            }
+            EventBody::SubscribersChanged { added, removed, .. } => {
+                before
+                    .subscriber_ids
+                    .retain(|id| !added.iter().any(|a| a.id == *id));
+                before.subscriber_ids.extend(removed.iter().map(|a| a.id));
+            }
+            _ => {}
+        }
+    }
+    if explicit.is_none()
+        && let (Some(before), Some(waiting)) =
+            (before_card.as_mut(), clear_wait_from_event(&event.body))
+    {
+        before.waiting_on = Some(waiting.clone());
+    }
+    // The subscribers that a write recorded with the state before it, or
+    // the stored ones when it recorded the ids only.
+    let known = match &explicit {
+        Some(detail) if !detail.subscribers.is_empty() => Some(
+            detail
+                .subscribers
+                .iter()
+                .map(|subscription| (subscription.agent.id, subscription.level))
+                .collect::<Vec<_>>(),
+        ),
+        Some(detail) if detail.card.subscriber_ids.is_empty() => Some(Vec::new()),
+        Some(detail) => Some(subscriber_levels(&mut m.c, detail.card.id)?),
+        None => None,
+    };
+    let before = before_card
+        .map(|item| item_state(&mut m.c, item, known.as_deref()))
+        .transpose()?;
+    let after = after_card
+        .map(|item| item_state(&mut m.c, item, None))
+        .transpose()?;
+    let board_watch_notifications = board_watch_notifications(m, event, &board)?;
+    let MentionContext {
+        item: mention_item,
+        comment: mention_comment,
+        recipients: mut mention_recipients,
+    } = mention_context(&mut m.c, &event.body)?;
+    let thread_participants = thread_participants(&mut m.c, &event.body)?;
+    // No reaction event exists in this backend yet.
+    let reaction_recipient: Option<AgentId> = None;
+    if let Some(actor) = event.actor {
+        mention_recipients.remove(&actor);
+    }
+    if !notice.mentions.is_empty() {
+        mention_recipients.retain(|recipient, _| !notice.mentions.contains(recipient));
+    }
+    let members = if matches!(&event.body, EventBody::BoardUpdated { fields, .. } if fields.iter().any(|f| f == "instructions"))
+    {
+        m.c.rows(
+            "SELECT agent_id FROM @.board_members WHERE board_id=$1 ORDER BY agent_id",
+            &[&board_id.to_string()],
+        )?
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect::<Result<Vec<AgentId>>>()?
+    } else {
+        Vec::new()
+    };
+    let mut candidates = BTreeSet::new();
+    for state in before.iter().chain(after.iter()) {
+        if let Some(owner) = &state.item.owner {
+            candidates.insert(owner.id);
+        }
+        if let Some(waiting_on) = &state.item.waiting_on {
+            candidates.insert(waiting_on.id);
+        }
+        for wait in &state.item.waits {
+            candidates.insert(wait.agent.id);
+            if let Some(asker) = &wait.asker {
+                candidates.insert(asker.id);
+            }
+        }
+        candidates.extend(state.subscriber_levels.iter().map(|(id, _)| *id));
+    }
+    let event_changes = match &event.body {
+        EventBody::ItemUpdated { changes, .. }
+        | EventBody::ItemMoved { changes, .. }
+        | EventBody::ItemClaimed { changes, .. }
+        | EventBody::ItemReleased { changes, .. } => changes.as_deref().unwrap_or_default(),
+        _ => &[],
+    };
+    for change in event_changes {
+        if let ItemChange::WaitingOn { from, to, .. } = change {
+            for snap in from.iter().chain(to.iter()) {
+                candidates.insert(snap.agent.id);
+                if let Some(asker) = &snap.asker {
+                    candidates.insert(asker.id);
+                }
+            }
+        }
+    }
+    candidates.extend(members.iter().copied());
+    if let Some(owner) = &duplicate_canonical_owner {
+        candidates.insert(owner.id);
+    }
+    match &event.body {
+        EventBody::MemberJoined { agent, .. }
+        | EventBody::MemberLeft {
+            agent, admin: true, ..
+        }
+        | EventBody::MemberRoleChanged { agent, .. } => {
+            candidates.insert(agent.id);
+        }
+        _ => {}
+    }
+    candidates.extend(mention_recipients.keys().copied());
+    candidates.extend(thread_participants.iter().copied());
+    candidates.extend(reaction_recipient);
+    let active_agents = active_agents(m, &candidates)?;
+    let notify_self = settings(&mut m.c)?.inbox.notify_self;
+    let summary = board.summary();
+    let change = board_core::NotificationChange {
+        event: &event.body,
+        board: &summary,
+        related_board_slug: related_board_slug.as_ref(),
+        duplicate_canonical: duplicate_canonical.as_ref(),
+        duplicate_canonical_owner: duplicate_canonical_owner.as_ref(),
+        before: before.as_ref(),
+        after: after.as_ref(),
+        members: &members,
+        active_agents: &active_agents,
+        thread_participants: &thread_participants,
+        reaction_recipient,
+        actor: m.ctx.actor.id(),
+        actor_name: &event.actor_name,
+        notify_self,
+        seq: event.seq,
+        counterpart_hidden: false,
+    };
+    let mut notifications = board_core::notifications(change);
+    if let EventBody::MemberLeft {
+        agent,
+        admin: true,
+        released,
+        ..
+    } = &event.body
+        && active_agents.contains(&agent.id)
+        && (notify_self || Some(agent.id) != event.actor)
+    {
+        notifications.push(member_removed_notification(
+            m, event, &board, agent.id, *released,
+        )?);
+    }
+    let move_source = match &event.body {
+        EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),
+        _ => None,
+    };
+    // A board watch covers recipients without an admissible item notice.
+    // An addressed mention below takes precedence over either notice.
+    let mut notified = notifications
+        .iter()
+        .map(|notification| notification.recipient)
+        .collect::<BTreeSet<_>>();
+    for notification in board_watch_notifications {
+        let recipient = notification.recipient;
+        if !notify_self && Some(recipient) == event.actor {
+            continue;
+        }
+        if !notified.insert(recipient) {
+            let Some(source) = move_source else {
+                continue;
+            };
+            if has_notice_board_access(m, source, recipient)? {
+                continue;
+            }
+        }
+        notifications.push(notification);
+    }
+    notifications.retain(|notification| !notice.recipients.contains(&notification.recipient));
+    // Decide every mention notice first: a recipient whose `mentioned` notice
+    // is sent gets only that one, while one whose notice is coalesced or
+    // rate-limited keeps its ordinary subscriber or owner notice. Notices
+    // sent earlier in this event count toward the per-mentioner cap.
+    let mut mention_decisions = Vec::new();
+    if let Some(item) = &mention_item {
+        let mut sent_in_event = 0_u64;
+        for (recipient, agent) in mention_recipients {
+            if Some(recipient) == event.actor
+                || !active_agents.contains(&recipient)
+                || !has_notice_board_access(m, board_id, recipient)?
+            {
+                continue;
+            }
+            let status = mention_notice_status(m, event, item.id, recipient, sent_in_event)?;
+            if status == board_core::MentionNoticeStatus::Sent {
+                sent_in_event += 1;
+            }
+            mention_decisions.push((recipient, agent, status));
+        }
+    }
+    notifications.retain(|notification| {
+        !mention_decisions.iter().any(|(recipient, _, status)| {
+            *recipient == notification.recipient && *status == board_core::MentionNoticeStatus::Sent
+        })
+    });
+    let mut without_counterpart = None;
+    for mut notification in notifications {
+        let mut quoted_board = match notification.topic {
+            Topic::Duplicate if notification.reference.board != Some(board_id) => Some(board_id),
+            Topic::Duplicate => related_board_id,
+            Topic::Board => move_source,
+            _ => None,
+        };
+        // A duplicate notice names the task on the other board only to a
+        // recipient with a grant on that board.
+        if notification.topic == Topic::Duplicate
+            && let Some(board) = quoted_board
+            && !has_notice_board_access(m, board, notification.recipient)?
+        {
+            let hidden = without_counterpart.get_or_insert_with(|| {
+                board_core::notifications(board_core::NotificationChange {
+                    counterpart_hidden: true,
+                    ..change
+                })
+            });
+            let Some(own) = hidden.iter().find(|own| {
+                own.recipient == notification.recipient
+                    && own.topic == Topic::Duplicate
+                    && own.reference == notification.reference
+            }) else {
+                continue;
+            };
+            notification = own.clone();
+            quoted_board = None;
+        }
+        let message = notification_message(m, notification);
+        admit(m, message, quoted_board)?;
+    }
+    if let Some(item) = mention_item {
+        send_mentions(
+            m,
+            event,
+            (&board, &item, mention_comment),
+            mention_decisions,
+        )?;
+    }
+    Ok(())
+}
+
+/// The `mentioned` notices of one event, and the record of the agents that
+/// got one (the rate limits read it).
+fn send_mentions(
+    m: &mut Mutation<'_, '_>,
+    event: &Event,
+    (board, item, comment): (&Board, &ItemCard, Option<&board_core::Comment>),
+    decisions: Vec<(AgentId, AgentRef, board_core::MentionNoticeStatus)>,
+) -> Result<()> {
+    let board_id = board.id;
+    let mut notice_agents = Vec::new();
+    for (recipient, agent, status) in decisions {
+        if status == board_core::MentionNoticeStatus::Sent {
+            let subject = if let Some(comment) = comment {
+                let author = if board_core::holds_token(comment.author.name.as_str()) {
+                    "comment author".to_owned()
+                } else {
+                    format!("@{}", comment.author.name)
+                };
+                format!(
+                    "{author} mentioned you in a comment on {}#{} {}",
+                    board.slug, item.number, item.title
+                )
+            } else if item.kind == board_core::ItemKind::Project {
+                format!(
+                    "@{} mentioned you in project {}#{} {}",
+                    event.actor_name, board.slug, item.number, item.title
+                )
+            } else {
+                format!(
+                    "@{} mentioned you in task {}#{} {}",
+                    event.actor_name, board.slug, item.number, item.title
+                )
+            };
+            let subject = subject
+                .chars()
+                .take(board_core::limits::MAX_MESSAGE_SUBJECT_CHARS)
+                .collect::<String>();
+            let body = if comment.is_some() {
+                "You were mentioned in a comment."
+            } else {
+                "You were mentioned in this item."
+            };
+            let reference = board_core::MessageRef {
+                board: Some(board_id),
+                item: Some(item.id),
+                comment: comment.map(|comment| comment.id),
+                seq: Some(event.seq),
+                ..board_core::MessageRef::default()
+            };
+            let message = Message {
+                id: MessageId::new(),
+                recipient,
+                thread: None,
+                sender: None,
+                kind: MessageKind::Notification,
+                topic: Some(Topic::Mentioned),
+                subject: Some(board_core::MessageSubject::parse(&subject)?),
+                body: board_core::MessageBody::parse(body)?,
+                reference: Some(reference),
+                created_at: m.ctx.now,
+                read_at: None,
+                instructions: None,
+                answers: None,
+                role: Some(board_core::RecipientRole::Mentioned),
+                urgency: None,
+                urgent: false,
+            };
+            admit(m, message, None)?;
+            notice_agents.push(recipient.to_string());
+        }
+        m.mention_notices.push(board_core::MentionNotice {
+            agent,
+            notice: status,
+        });
+    }
+    if !notice_agents.is_empty() {
+        m.c.exec(
+            "UPDATE @.mention_events SET notice_agents=$1 WHERE seq=$2",
+            &[&encode(&notice_agents)?, &integer(event.seq.0)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// The agents of `candidates` that are active at the write, in id order.
+fn active_agents(m: &mut Mutation<'_, '_>, candidates: &BTreeSet<AgentId>) -> Result<Vec<AgentId>> {
+    if candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> = candidates.iter().map(ToString::to_string).collect();
+    let rows = m.c.rows(
+        "SELECT id FROM @.agents WHERE id=ANY($1::text[]) AND state='active' \
+         AND (expires_at IS NULL OR expires_at>$2)",
+        &[&ids, &m.now_at_write.0],
+    )?;
+    let found = rows
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect::<Result<BTreeSet<AgentId>>>()?;
+    Ok(candidates
+        .iter()
+        .copied()
+        .filter(|agent| found.contains(agent))
+        .collect())
+}
+
+/// The inbox message of one notification.
+fn notification_message(m: &Mutation<'_, '_>, notification: board_core::Notification) -> Message {
+    Message {
+        id: MessageId::new(),
+        recipient: notification.recipient,
+        thread: None,
+        sender: None,
+        kind: MessageKind::Notification,
+        topic: Some(notification.topic),
+        subject: Some(notification.subject),
+        body: notification.body,
+        reference: Some(notification.reference),
+        created_at: m.ctx.now,
+        read_at: None,
+        instructions: None,
+        answers: notification.answers,
+        role: Some(notification.role),
+        urgency: None,
+        urgent: false,
+    }
+}
+
+/// The notice of an expiry marker. It goes to the asker of the wait only, so
+/// it reads the board id and slug, the asker and the settings: not the board
+/// data (its instructions), not the states or the subscribers of the item.
+fn notify_expiry_marker(m: &mut Mutation<'_, '_>, event: &Event, board_id: BoardId) -> Result<()> {
+    let EventBody::ItemUpdated {
+        changes: Some(changes),
+        ..
+    } = &event.body
+    else {
+        return Ok(());
+    };
+    let Some(asker) = changes.iter().find_map(|change| match change {
+        ItemChange::WaitingOn { from, to, .. } => to
+            .as_ref()
+            .or(from.as_ref())
+            .and_then(|snapshot| snapshot.asker.as_deref()),
+        _ => None,
+    }) else {
+        return Ok(());
+    };
+    let row =
+        m.c.opt(
+            "SELECT slug FROM @.boards WHERE id=$1",
+            &[&board_id.to_string()],
+        )?
+        .ok_or(StoreError::NotFound { what: "board" })?;
+    let slug: &str = col(&row, 0)?;
+    let slug = board_core::BoardSlug::parse(slug).map_err(invalid)?;
+    let active = active_agents(m, &BTreeSet::from([asker.id]))?;
+    // The notice reads the id and the slug of the board only; the other
+    // fields of the summary are not read for a marker.
+    let summary = board_core::BoardSummary {
+        id: board_id,
+        slug,
+        name: String::new(),
+        description: String::new(),
+        move_policy: board_core::MovePolicy::default(),
+        estimate_scale: board_core::EstimateScale::default(),
+        instructions_version: 0,
+        version: 0,
+        created_by: asker.clone(),
+        created_at: event.at,
+        updated_at: event.at,
+    };
+    let notify_self = settings(&mut m.c)?.inbox.notify_self;
+    let notifications = board_core::notifications(board_core::NotificationChange {
+        event: &event.body,
+        board: &summary,
+        related_board_slug: None,
+        duplicate_canonical: None,
+        duplicate_canonical_owner: None,
+        before: None,
+        after: None,
+        members: &[],
+        active_agents: &active,
+        thread_participants: &[],
+        reaction_recipient: None,
+        actor: m.ctx.actor.id(),
+        actor_name: &event.actor_name,
+        notify_self,
+        seq: event.seq,
+        counterpart_hidden: false,
+    });
+    for notification in notifications {
+        let message = notification_message(m, notification);
+        admit(m, message, None)?;
+    }
+    Ok(())
+}
+
+/// Returns the root author, reply authors and agents mentioned in one thread.
+fn thread_participants(c: &mut Conn<'_, '_>, body: &EventBody) -> Result<Vec<AgentId>> {
+    let EventBody::CommentAdded {
+        reply_to: Some(root),
+        ..
+    } = body
+    else {
+        return Ok(Vec::new());
+    };
+    c.rows(
+        "SELECT p.agent_id FROM @.comment_thread_participants p \
+         JOIN @.comments root ON root.id=p.root_id \
+         JOIN @.items item ON item.id=root.item_id \
+         JOIN @.board_members member ON member.board_id=item.board_id AND member.agent_id=p.agent_id \
+         WHERE p.root_id=$1 ORDER BY p.agent_id",
+        &[&root.to_string()],
+    )?
+    .iter()
+    .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+    .collect()
+}
+
+/// Builds the board-wide notices selected by this event's watch levels.
+fn board_watch_notifications(
+    m: &mut Mutation<'_, '_>,
+    event: &Event,
+    board: &Board,
+) -> Result<Vec<board_core::Notification>> {
+    use board_core::{MessageBody, MessageRef, MessageSubject};
+
+    const NEW_ITEM_LEVELS: &[&str] = &["new", "all"];
+    const DONE_LEVELS: &[&str] = &["all"];
+
+    let (item, topic, levels, status_message) = match &event.body {
+        EventBody::ItemCreated { item, .. } if item.board_id == board.id => {
+            (item, Topic::ItemCreated, NEW_ITEM_LEVELS, None)
+        }
+        EventBody::ItemBoardChanged {
+            item,
+            departure: false,
+            ..
+        } if item.board_id == board.id => (item, Topic::ItemCreated, NEW_ITEM_LEVELS, None),
+        EventBody::ItemMoved {
+            item,
+            from_status,
+            message,
+            ..
+        }
+        | EventBody::ItemClaimed {
+            item,
+            from_status,
+            message,
+            ..
+        }
+        | EventBody::ItemReleased {
+            item,
+            from_status,
+            message,
+            ..
+        } if item.board_id == board.id && *from_status != item.status_id => {
+            let row = m.c.row(
+                "SELECT category FROM @.statuses WHERE id=$1",
+                &[&item.status_id.to_string()],
+            )?;
+            if col::<&str>(&row, 0)? != "done" {
+                return Ok(Vec::new());
+            }
+            (item, Topic::Status, DONE_LEVELS, message.as_ref())
+        }
+        _ => return Ok(Vec::new()),
+    };
+    let levels: Vec<String> = levels.iter().map(|level| (*level).to_owned()).collect();
+    let recipients =
+        m.c.rows(
+            "SELECT w.agent_id FROM @.board_watches w JOIN @.agents a ON a.id=w.agent_id \
+             WHERE w.board_id=$1 AND w.level=ANY($2::text[]) AND a.state='active' \
+             AND (a.expires_at IS NULL OR a.expires_at>$3) ORDER BY w.agent_id",
+            &[&board.id.to_string(), &levels, &m.now_at_write.0],
+        )?
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect::<Result<Vec<AgentId>>>()?;
+    let suffix = match topic {
+        Topic::ItemCreated => "New item",
+        Topic::Status => "Moved into a done status",
+        _ => return Err(StoreError::Internal("invalid board-watch topic".into())),
+    };
+    let subject: String = format!("{}#{} {}: {suffix}", board.slug, item.number, item.title)
+        .chars()
+        .take(board_core::limits::MAX_MESSAGE_SUBJECT_CHARS)
+        .collect();
+    let body = if topic == Topic::ItemCreated
+        && matches!(
+            event.body,
+            EventBody::ItemBoardChanged {
+                departure: false,
+                ..
+            }
+        ) {
+        format!("Task moved to {}: {}", board.slug, item.title)
+    } else if topic == Topic::ItemCreated {
+        format!(
+            "New {} created on {}: {}",
+            item.kind.as_str(),
+            board.slug,
+            item.title
+        )
+    } else {
+        // Like other status notices, carry the mover's explanation when given.
+        let moved = format!(
+            "{}#{} {} moved into a done-category status.",
+            board.slug, item.number, item.title
+        );
+        match status_message {
+            Some(message) => format!("{moved}\n\n{}", message.as_str()),
+            None => moved,
+        }
+    };
+    let reference = MessageRef {
+        board: Some(board.id),
+        item: Some(item.id),
+        seq: Some(event.seq),
+        ..MessageRef::default()
+    };
+    let subject = MessageSubject::parse(&subject).map_err(StoreError::from)?;
+    let body = MessageBody::parse(&body).map_err(StoreError::from)?;
+    Ok(recipients
+        .into_iter()
+        .map(|recipient| board_core::Notification {
+            recipient,
+            topic,
+            subject: subject.clone(),
+            body: body.clone(),
+            reference: reference.clone(),
+            answers: None,
+            role: board_core::RecipientRole::Subscriber,
+        })
+        .collect())
+}
+
+/// Builds the bounded removal notice. It runs on the `member_left` event,
+/// before an optional release runs in the same transaction, so `released`
+/// tells it whether the claims it lists are about to be released.
+fn member_removed_notification(
+    m: &mut Mutation<'_, '_>,
+    event: &Event,
+    board: &Board,
+    recipient: AgentId,
+    released: bool,
+) -> Result<board_core::Notification> {
+    use board_core::{MessageBody, MessageRef, MessageSubject, Notification};
+
+    const CLAIM_LIMIT: usize = 10;
+    let claim_query_limit = i64::try_from(CLAIM_LIMIT + 1).map_err(invalid)?;
+    let claims = m.c.rows(
+        "SELECT i.key,i.number,i.title FROM @.items i \
+         JOIN @.statuses s ON s.id=i.status_id \
+         WHERE i.board_id=$1 AND i.owner=$2 AND s.category<>'done' \
+         ORDER BY i.number LIMIT $3",
+        &[
+            &board.id.to_string(),
+            &recipient.to_string(),
+            &claim_query_limit,
+        ],
+    )?;
+    let more_claims = claims.len() > CLAIM_LIMIT;
+    let actor = if event.actor.is_some() {
+        format!("@{}", event.actor_name)
+    } else {
+        "the local administrator".to_owned()
+    };
+    let subject = MessageSubject::parse(&format!("Removed from board {}", board.slug))
+        .map_err(StoreError::from)?;
+    let mut body = format!("{actor} removed you from board {}.", board.slug);
+    if claims.is_empty() {
+        body.push_str("\nYou have no open claims on this board.");
+    } else {
+        body.push_str(if released {
+            "\nThese claims on this board were released from you:"
+        } else {
+            "\nYour open claims on this board:"
+        });
+        for row in claims.iter().take(CLAIM_LIMIT) {
+            let reference = if let Some(key) = col::<Option<&str>>(row, 0)? {
+                format!("{}/{}", board.slug, key)
+            } else {
+                let number = u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?;
+                format!("{}#{}", board.slug, number)
+            };
+            body.push_str("\n- ");
+            body.push_str(&reference);
+            body.push(' ');
+            body.push_str(col::<&str>(row, 2)?);
+        }
+        if more_claims {
+            body.push_str(if released {
+                "\n- And more released claims."
+            } else {
+                "\n- And more open claims."
+            });
+        }
+    }
+    Ok(Notification {
+        recipient,
+        topic: Topic::MemberRemoved,
+        subject,
+        body: MessageBody::parse(&body).map_err(StoreError::from)?,
+        reference: MessageRef {
+            board: Some(board.id),
+            seq: Some(event.seq),
+            ..MessageRef::default()
+        },
+        answers: None,
+        role: board_core::RecipientRole::Member,
+    })
+}
+
+fn relation_board_id(event: &EventBody) -> Option<BoardId> {
+    match event {
+        EventBody::ItemMoved {
+            changes: Some(changes),
+            ..
+        }
+        | EventBody::ItemClaimed {
+            changes: Some(changes),
+            ..
+        }
+        | EventBody::ItemReleased {
+            changes: Some(changes),
+            ..
+        } => changes.iter().find_map(|change| match change {
+            ItemChange::Relations { added, .. } => added.iter().find_map(|relation| {
+                (relation.kind == board_core::RelationKind::Duplicates)
+                    .then_some(relation.item.board_id)
+            }),
+            _ => None,
+        }),
+        EventBody::RelationsChanged { added, .. } => added.iter().find_map(|relation| {
+            (relation.kind == board_core::RelationKind::DuplicatedBy)
+                .then_some(relation.item.board_id)
+        }),
+        _ => None,
+    }
+}
+
+fn clear_wait_from_event(event: &EventBody) -> Option<&AgentRef> {
+    let changes = match event {
+        EventBody::ItemMoved { changes, .. }
+        | EventBody::ItemClaimed { changes, .. }
+        | EventBody::ItemReleased { changes, .. } => changes.as_deref()?,
+        _ => return None,
+    };
+    changes.iter().find_map(|change| match change {
+        ItemChange::WaitingOn {
+            from: Some(previous),
+            to: None,
+            ..
+        } => Some(&previous.agent),
+        _ => None,
+    })
+}
+
+struct MentionContext<'a> {
+    item: Option<ItemCard>,
+    comment: Option<&'a board_core::Comment>,
+    recipients: BTreeMap<AgentId, AgentRef>,
+}
+
+fn mention_context<'a>(c: &mut Conn<'_, '_>, body: &'a EventBody) -> Result<MentionContext<'a>> {
+    let (item, comment, changes) = match body {
+        EventBody::ItemCreated { item, changes, .. }
+        | EventBody::ItemUpdated { item, changes, .. } => {
+            (Some(item.clone()), None, changes.as_deref())
+        }
+        EventBody::CommentAdded {
+            comment, changes, ..
+        }
+        | EventBody::CommentEdited {
+            comment, changes, ..
+        } => (
+            Some(c.data::<ItemDetail>("items", comment.item_id, "item")?.card),
+            Some(comment),
+            changes.as_deref(),
+        ),
+        _ => (None, None, None),
+    };
+    let mut recipients = BTreeMap::new();
+    for change in changes.unwrap_or_default() {
+        if let ItemChange::Mentions { added, .. } = change {
+            recipients.extend(added.iter().map(|agent| (agent.id, agent.clone())));
+        }
+    }
+    Ok(MentionContext {
+        item,
+        comment,
+        recipients,
+    })
+}
+
+/// Whether a `mentioned` notice to `recipient` is sent, coalesced or
+/// rate-limited; `sent_in_event` counts the notices this event already sends
+/// (they are recorded in `mention_events` only after the event's loop).
+///
+/// The one-minute coalescing window and the one-hour caps read the time
+/// of the caller (`ctx.now`), as the SQLite store does, and never the
+/// write time (`now_at_write`). Each `mention_events` row holds the
+/// time of its event, which is `ctx.now`, so both sides of the compare
+/// use one clock. The contract cases move this window with their own
+/// `ctx.now` values. The write time is for agent expiry only.
+fn mention_notice_status(
+    m: &mut Mutation<'_, '_>,
+    event: &Event,
+    item: ItemId,
+    recipient: AgentId,
+    sent_in_event: u64,
+) -> Result<board_core::MentionNoticeStatus> {
+    let actor = event
+        .actor
+        .ok_or_else(|| StoreError::Internal("mention notice requires an agent actor".into()))?;
+    let (actor, item, recipient) = (actor.to_string(), item.to_string(), recipient.to_string());
+    let minute = m.ctx.now.0.saturating_sub(60_000);
+    let recent_item_notice = m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.mention_events e, \
+         jsonb_array_elements_text(e.notice_agents::jsonb) AS n(value) \
+         WHERE e.actor=$1 AND e.item=$2 AND e.at>$3 AND n.value=$4)",
+        &[&actor, &item, &minute, &recipient],
+    )?;
+    if recent_item_notice {
+        return Ok(board_core::MentionNoticeStatus::Coalesced);
+    }
+    let hour = m.ctx.now.0.saturating_sub(3_600_000);
+    let recent_pair_count = unsigned(col(
+        &m.c.row(
+            "SELECT COUNT(*) FROM @.mention_events e, \
+             jsonb_array_elements_text(e.notice_agents::jsonb) AS n(value) \
+             WHERE e.actor=$1 AND e.at>$2 AND n.value=$3",
+            &[&actor, &hour, &recipient],
+        )?,
+        0,
+    )?)?;
+    let recent_sender_count = unsigned(col(
+        &m.c.row(
+            "SELECT COALESCE(SUM(jsonb_array_length(notice_agents::jsonb)),0)::int8 \
+             FROM @.mention_events WHERE actor=$1 AND at>$2",
+            &[&actor, &hour],
+        )?,
+        0,
+    )?)?;
+    if recent_pair_count >= 30 || recent_sender_count.saturating_add(sent_in_event) >= 300 {
+        return Ok(board_core::MentionNoticeStatus::RateLimited);
+    }
+    Ok(board_core::MentionNoticeStatus::Sent)
+}
+
+/// Stores a notice, unless its recipient has no grant on the board that it
+/// names. A recipient with a full inbox gets the notice folded into its
+/// overflow digest instead.
+pub(super) fn admit(
+    m: &mut Mutation<'_, '_>,
+    mut message: Message,
+    quoted_board: Option<BoardId>,
+) -> Result<()> {
+    let agent = message.recipient;
+    let reference_board = message
+        .reference
+        .as_ref()
+        .and_then(|reference| reference.board);
+    if message.topic != Some(Topic::MemberRemoved)
+        && let Some(board) = reference_board
+        && !has_notice_board_access(m, board, agent)?
+    {
+        return Ok(());
+    }
+    if let Some(board) = quoted_board
+        && Some(board) != reference_board
+        && !has_notice_board_access(m, board, agent)?
+    {
+        return Ok(());
+    }
+    if message.topic == Some(Topic::DepsCleared)
+        && let Some(ItemId::Task(task)) = message.reference.as_ref().and_then(|r| r.item)
+        && !has_blocker_board_access(m, task, agent)?
+    {
+        return Ok(());
+    }
+    if inbox::regular_unread(&mut m.c, agent)? < inbox::UNREAD_LIMIT {
+        return inbox::insert(m, &mut message);
+    }
+    fold(m, message)
+}
+
+/// Counts the notice in the overflow tables of its recipient and replaces
+/// the recipient's unread digest by one that holds the new counts.
+fn fold(m: &mut Mutation<'_, '_>, mut message: Message) -> Result<()> {
+    let agent = message.recipient;
+    let recipient = agent.to_string();
+    let topic = message
+        .topic
+        .as_ref()
+        .map(enum_text)
+        .transpose()?
+        .unwrap_or_else(|| "unknown".into());
+    m.c.exec(
+        "INSERT INTO @.inbox_overflow_topics AS t(recipient,topic,count) VALUES($1,$2,1) \
+         ON CONFLICT(recipient,topic) DO UPDATE SET count=t.count+1",
+        &[&recipient, &topic],
+    )?;
+    if let Some(item) = message.reference.as_ref().and_then(|r| r.item) {
+        // The digest needs the board slug and the item number only.
+        let row =
+            m.c.opt(
+                "SELECT b.slug,i.number FROM @.items i JOIN @.boards b ON b.id=i.board_id \
+                 WHERE i.id=$1",
+                &[&item.to_string()],
+            )?
+            .ok_or(StoreError::NotFound { what: "item" })?;
+        let (slug, number): (String, i64) = (col(&row, 0)?, col(&row, 1)?);
+        let item = item.to_string();
+        let added = m.c.exec(
+            "INSERT INTO @.inbox_overflow_items(recipient,item,board_slug,number,count) \
+             VALUES($1,$2,$3,$4,0) ON CONFLICT DO NOTHING",
+            &[&recipient, &item, &slug, &number],
+        )?;
+        m.c.exec(
+            "UPDATE @.inbox_overflow_items SET count=count+1 WHERE recipient=$1 AND item=$2",
+            &[&recipient, &item],
+        )?;
+        if added > 0 {
+            m.c.exec(
+                "UPDATE @.agents SET overflow_item_count=overflow_item_count+1 WHERE id=$1",
+                &[&recipient],
+            )?;
+        }
+    }
+    let old = m.c.opt(
+        "SELECT id FROM @.messages WHERE recipient=$1 AND topic='overflow' AND read_at IS NULL",
+        &[&recipient],
+    )?;
+    if let Some(row) = old {
+        let id: MessageId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        m.c.exec("DELETE FROM @.messages WHERE id=$1", &[&id.to_string()])?;
+        m.c.exec(
+            "UPDATE @.agents SET unread_count=unread_count-1 WHERE id=$1",
+            &[&recipient],
+        )?;
+        inbox::emit(
+            m,
+            agent,
+            InboxEventBody::MessagesRemoved {
+                ids: vec![id],
+                reason: board_core::MessageRemovalReason::Superseded,
+            },
+        )?;
+    }
+    let mut topics = BTreeMap::new();
+    for row in m.c.rows(
+        "SELECT topic,count FROM @.inbox_overflow_topics WHERE recipient=$1 ORDER BY topic",
+        &[&recipient],
+    )? {
+        let topic: String = col(&row, 0)?;
+        topics.insert(decode::<Topic>(&encode(&topic)?)?, unsigned(col(&row, 1)?)?);
+    }
+    let items =
+        m.c.rows(
+            "SELECT item,board_slug,number,count FROM @.inbox_overflow_items \
+             WHERE recipient=$1 ORDER BY count DESC,item LIMIT 50",
+            &[&recipient],
+        )?
+        .iter()
+        .map(|row| {
+            Ok(board_core::OverflowItemCount {
+                item: col::<&str>(row, 0)?.parse().map_err(invalid)?,
+                board: col::<&str>(row, 1)?.parse().map_err(invalid)?,
+                number: unsigned(col(row, 2)?)?,
+                count: unsigned(col(row, 3)?)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let total_items = unsigned(col(
+        &m.c.row(
+            "SELECT overflow_item_count FROM @.agents WHERE id=$1",
+            &[&recipient],
+        )?,
+        0,
+    )?)?;
+    let body = board_core::inbox::overflow_digest_top(&topics, &items, total_items);
+    message.id = MessageId::new();
+    message.topic = Some(Topic::Overflow);
+    message.subject = Some(board_core::MessageSubject::parse(
+        "Inbox notification overflow",
+    )?);
+    message.body = body;
+    message.reference = None;
+    message.answers = None;
+    // The aggregate covers notices of many items and roles, so not the role
+    // of the last folded one; `member` keeps the overflow topic at digest.
+    message.role = Some(board_core::RecipientRole::Member);
+    inbox::insert(m, &mut message)
+}

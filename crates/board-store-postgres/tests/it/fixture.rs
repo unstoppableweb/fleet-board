@@ -168,9 +168,10 @@ impl Workspace {
                      {schema}.board_aliases FROM {runtime}; \
                  GRANT INSERT ON {schema}.events, {schema}.inbox_events, {schema}.instruction_revisions TO {runtime}; \
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
-                     {schema}.messages, {schema}.hook_cursors TO {runtime}; \
-                 GRANT DELETE ON {schema}.inbox_overflow_topics, {schema}.inbox_overflow_items \
-                     TO {runtime}; \
+                     {schema}.messages, {schema}.hook_cursors, {schema}.inbox_overflow_topics, \
+                     {schema}.inbox_overflow_items TO {runtime}; \
+                 GRANT DELETE ON {schema}.messages, {schema}.inbox_overflow_topics, \
+                     {schema}.inbox_overflow_items TO {runtime}; \
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
                  GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
                      {schema}.board_watches, {schema}.labels \
