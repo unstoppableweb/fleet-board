@@ -70,6 +70,7 @@ export function WaitingSection(p: {
   agents: Accessor<Agent[] | undefined>;
   self: string | null;
   account: Identity;
+  readOnly?: boolean;
   now: Accessor<number>;
   directory?: MentionDirectory;
   /** Opens one of the item's attachments in the panel's preview (a question's context); false when not found. */
@@ -133,7 +134,7 @@ export function WaitingSection(p: {
     const target = { ...(wait !== undefined && p.features?.includes("wait.identity") ? { wait } : {}), version: card()?.version };
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
-  const readOnly = (): boolean => p.account !== "signed-in" || p.self === null;
+  const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
   const questions = (): WaitQuestion[] | undefined => {
     const q = card()?.waiting_questions;
     return q !== undefined && q.length > 0 ? q : undefined;

@@ -133,12 +133,8 @@ export interface ThreadEnv {
   write: Write;
   now: Accessor<number>;
   frozen: () => boolean;
-  /**
-   * The viewer may resolve and reopen threads: not a known non-member (the
-   * server lets any board member). A known non-member sees no Resolve or
-   * Reopen; a refusal after a membership change still goes through `write`.
-   */
-  mayResolve: () => boolean;
+  /** Thread writes require board membership. */
+  mayWrite: () => boolean;
   presence: PresenceUi | null;
   directory: MentionDirectory | undefined;
   waitingOn: () => string | undefined;
@@ -286,18 +282,16 @@ function LightRoot(p: { env: ThreadEnv; root: Comment; ui: ThreadUi; failed: boo
           at={p.root.created_at}
           surface={p.root.surface}
           actions={
-            <>
+            <Show when={env.mayWrite()}>
               <Button variant="ghost" size="sm" testid="thread-reply-open" shortcut={REPLY_KEY} onClick={() => openComposer(p.ui)}>
                 Reply
               </Button>
               {/* Busy blocks a second write (the kit Button) without `disabled`, which would drop the focus
                   that moves to the resolved line once the card shows the resolution. */}
-              <Show when={env.mayResolve()}>
-                <Button variant="ghost" size="sm" testid="thread-resolve" disabled={env.frozen()} busy={busy()} onClick={() => resolveThread(env, p.root.id, setBusy)}>
-                  {busy() ? "Resolving…" : "Resolve thread"}
-                </Button>
-              </Show>
-            </>
+              <Button variant="ghost" size="sm" testid="thread-resolve" disabled={env.frozen()} busy={busy()} onClick={() => resolveThread(env, p.root.id, setBusy)}>
+                {busy() ? "Resolving…" : "Resolve thread"}
+              </Button>
+            </Show>
           }
         />
         {env.body(p.root)}

@@ -219,7 +219,7 @@ export function ThreadCard(p: { env: ThreadEnv; root: Comment; entry: () => HTML
             at={p.root.created_at}
             surface={p.root.surface}
             actions={
-              <Show when={env.mayResolve()}>
+              <Show when={env.mayWrite()}>
                 <Show
                   when={resolution() === null}
                   fallback={
@@ -260,7 +260,9 @@ export function ThreadCard(p: { env: ThreadEnv; root: Comment; entry: () => HTML
             </For>
           </ol>
         </Show>
-        <Composer env={env} root={id} ui={ui} closed={() => focusTo(LINE)} />
+        <Show when={env.mayWrite()}>
+          <Composer env={env} root={id} ui={ui} closed={() => focusTo(LINE)} />
+        </Show>
       </Show>
     </>
   );
@@ -275,7 +277,7 @@ function ReplyRow(p: { env: ThreadEnv; reply: Comment; answer: boolean; resolved
         at={p.reply.created_at}
         surface={p.reply.surface}
         actions={
-          p.resolved || !p.env.mayResolve() ? undefined : (
+          p.resolved || !p.env.mayWrite() ? undefined : (
             <Button variant="ghost" size="sm" testid="thread-resolve-with" disabled={p.env.frozen()} busy={p.busy} onClick={() => p.resolve(p.reply.id)}>
               {p.resolving ? "Resolving…" : "Resolve with this reply"}
             </Button>

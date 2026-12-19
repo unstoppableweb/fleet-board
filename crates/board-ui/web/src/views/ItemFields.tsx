@@ -37,6 +37,7 @@ export function ItemFieldsSection(p: {
   controller: ItemController;
   track: () => void;
   write: Write;
+  frozen: () => boolean;
   /** The shell's "Add field" was chosen: open the form. */
   startAdding?: boolean;
 }): JSX.Element {
@@ -49,11 +50,7 @@ export function ItemFieldsSection(p: {
   const noteId = uid("field-tokens");
   const [draft, setDraft] = createSignal("");
   const [invalid, setInvalid] = createSignal<string | null>(null);
-  /** A reload's read is in flight: nothing may start a write. */
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   const fields = (): Record<string, string> | undefined => {
     p.track();
     return p.controller.store.card?.fields;
@@ -66,6 +63,7 @@ export function ItemFieldsSection(p: {
 
   /** Runs a field write; an inline refusal keeps the form open, anything else is the panel's notice. */
   const send = (what: string, run: () => Promise<void>, done: () => void): void => {
+    if (busy() || frozen()) return;
     setInvalid(null);
     let refused: string | null = null;
     void p

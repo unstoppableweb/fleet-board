@@ -106,32 +106,9 @@
   color: var(--fg-secondary);
 }
 
-.notice.join {
-  border-color: var(--line-focus);
-}
-
-.join-head {
-  display: flex;
-  align-items: center;
-  gap: var(--space-inline);
-}
-
-.join-head h2,
 .panel-head h2 {
   margin: 0;
   font-size: var(--text-s);
-}
-
-.notice.join p {
-  margin: var(--space-tight) 0 var(--space-inline);
-}
-
-.join-instructions {
-  max-height: 26vh;
-  overflow: auto;
-  padding: var(--space-inline) var(--space-inline);
-  border-radius: var(--radius-sm);
-  background: var(--bg-base);
 }
 
 .instructions-text {
