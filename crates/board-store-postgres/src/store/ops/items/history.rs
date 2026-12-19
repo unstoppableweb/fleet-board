@@ -119,8 +119,16 @@ fn since(
     }
 }
 
-fn events(c: &mut Conn<'_, '_>, query: &Query) -> Result<Vec<Event>> {
-    query.rows(c)?.iter().map(event).collect()
+/// The events of one statement, with the live attachments of the
+/// comments that they carry (a reader's own boards only, for a member).
+fn events(c: &mut Conn<'_, '_>, query: &Query, member: Option<AgentId>) -> Result<Vec<Event>> {
+    let mut events = query
+        .rows(c)?
+        .iter()
+        .map(event)
+        .collect::<Result<Vec<_>>>()?;
+    super::attachments::hydrate_comment_events(c, &mut events, member)?;
+    Ok(events)
 }
 
 /// A hosted event read: its member, the store's scan positions and the
@@ -417,7 +425,7 @@ pub(in crate::store) fn history(
             " ORDER BY seq"
         });
         query.bind(" LIMIT ?", i64::from(request.limit) + 1);
-        events(c, &query)
+        events(c, &query, member)
     };
     let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
     let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
@@ -616,6 +624,7 @@ pub(in crate::store) fn activity(
         events(
             c,
             &activity_query(&query.scope, &filters, member, request.limit)?,
+            member,
         )
     };
     let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));

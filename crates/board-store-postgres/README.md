@@ -5,8 +5,11 @@ store, and stages the first part of the PostgreSQL `Store`. `boardd` uses it
 for `boardd migrate` and for `boardd --store postgres` (see
 [`docs/postgres.md`](../../docs/postgres.md)). It is for internal use
 only. A boardd that loses the workspace lock stops without a drain of
-queued writes (`WriteFence`), but the writer is not fenced through
-COMMIT. It requires
+queued writes (`WriteFence`). A store that is paired with a
+`WorkspaceLock` also checks `pg_catalog.pg_locks` on the write
+connection right before COMMIT. A missing lock row, or a failed
+check, trips the fence and rolls back with no COMMIT sent. A loss
+after the last check can apply: the runbook lists the cases. It requires
 PostgreSQL 17 and a UTF8 database. Version 9 matches the ported tables of
 SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
@@ -30,7 +33,12 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. Hosted stores check current board membership.
 The cascade must remove hidden favorites without notifying their owners.
-General inbox operations and scoped item queries remain unavailable.
+Direct messaging, inbox reads, marks, counts, private inbox streams,
+inbox hooks, and store-level hosted inbox filtering and item-reference
+scoping are served on PostgreSQL (with daemon hosted mode off).
+Notification fan-out across write operations, overflow digest folding,
+push delivery, read-message and 30-day inbox-event retention pruning,
+and scoped item queries remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
 does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
@@ -70,10 +78,17 @@ Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
 by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
-`INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
-locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
-`idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
-`board_watches`, `labels` and `statuses`.
+`INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
+locking on the write-lock row), `messages` and `hook_cursors`; `DELETE`
+on `inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
+`DELETE` on `board_aliases`, `idempotency` and `favorites`; and
+`INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
+`labels` and `statuses`. When upgrading an existing PostgreSQL workspace
+to a binary with direct inbox support, re-apply the runtime `GRANT`
+statements (adding `INSERT` and `UPDATE` on `messages` and `hook_cursors`,
+and `DELETE` on `inbox_overflow_topics` and `inbox_overflow_items`).
+`messages` and `inbox_events` keep no runtime `DELETE` privilege while
+read-message and event retention pruning remain deferred.
 
 For the runtime role and the migrator role, pin
 `log_parameter_max_length = 0` and `debug_print_plan = off`
@@ -114,6 +129,22 @@ another session has taken it.
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a
 generation update after the worker rechecks the state and references.
+Each digest has one `blob_states` row. A write locks it (`FOR UPDATE`,
+which needs `UPDATE`) before it adds a reference to the key or records
+its erasure, and the runtime role never deletes it. The generation of
+the row moves on when a key with no live attachment is published again.
+A record in `blob_erasures` has the generation that was current when
+the key got no live reference. The daemon reads it with
+`checked_blob_erasures_with_generation` and names it in an `ErasedAt`
+acknowledgement. That deletes the record only when the named
+generation is the generation of the record and of the state row, and no
+attachment uses the key. A key-only `Erased` acknowledgement checks the
+record against the state row. An `InUse` acknowledgement deletes the
+record only while an attachment uses the key. The generation is a
+counter that the store keeps. It is not an object generation.
+`blob_erasure_sources` takes inserts only, because its rows go with
+their record by cascade. `attachments` needs `UPDATE` for the board
+change of an item move and `DELETE` for an attachment delete.
 The runtime role has `SELECT` access on `meta`. Migration, administrative
 metadata edits, and wiki path writes use a shared settings lock. The
 migration takes it before the table DDL.

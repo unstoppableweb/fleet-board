@@ -1704,6 +1704,108 @@ async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_malformed_wait_event_does_not_block_delivery_claims() -> TestResult {
+    for (data, serde_valid) in [(r#"{"item":"\ud800"}"#, false), (r#"{"item":[]}"#, true)] {
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(data).is_ok(),
+            serde_valid
+        );
+        claim_after_malformed_wait_event(data).await?;
+    }
+    Ok(())
+}
+
+async fn claim_after_malformed_wait_event(data: &str) -> TestResult {
+    use board_core::{EventBody, SetWaiting, Topic, WaitingQuestion};
+    use board_store::{ChannelExclusion, DeliveryOutcome};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("wait-delivery.db");
+    let store = SqliteStore::open(&path)?;
+    let asker = WriteCtx {
+        actor: named_actor(&store, "wait-asker", 81).await?,
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let answerer = queued_agent_with(&store, "wait-answerer", 82, 0).await?;
+    let board = store
+        .create_board(
+            &asker,
+            NewBoard {
+                slug: BoardSlug::parse("wait-delivery")?,
+                name: "Wait delivery".to_owned(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let item = store
+        .create_item(&asker, marker_new_item(board.id, "Confirm the plan")?, None)
+        .await?
+        .value
+        .item;
+    let waiting = store
+        .set_waiting(
+            &asker,
+            item.id,
+            SetWaiting {
+                agent: answerer,
+                question: WaitingQuestion::parse("Can we ship?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let event = waiting
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+        .ok_or("wait event missing")?;
+    let healthy = queued_agent(&store, "healthy-channel", 83).await?;
+    let conn = Connection::open(&path)?;
+    assert!(conn.query_row("SELECT json_valid(?)", [data], |row| row.get::<_, bool>(0))?);
+    assert_eq!(
+        conn.execute(
+            "UPDATE events SET data=? WHERE seq=?",
+            params![data, i64::try_from(event.seq.0)?],
+        )?,
+        1
+    );
+
+    let excluded = ChannelExclusion::new();
+    let first = store
+        .claim_delivery(Timestamp(10), &excluded)
+        .await
+        .map_err(|_| "malformed wait event aborted the claim")?
+        .ok_or("wait delivery missing")?;
+    assert_eq!(first.agent.id, answerer);
+    let notice = first
+        .payload
+        .messages
+        .iter()
+        .find(|message| message.topic == Some(Topic::WaitingOn))
+        .ok_or("wait notice missing")?;
+    assert_eq!(notice.wait_target, None);
+    assert_eq!(notice.item_title.as_deref(), Some("Confirm the plan"));
+    store
+        .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(11))
+        .await?;
+    let second = store
+        .claim_delivery(Timestamp(12), &excluded)
+        .await?
+        .ok_or("healthy delivery missing")?;
+    assert_eq!(second.agent.id, healthy);
+    store.close().await?;
+    Ok(())
+}
+
 /// A failure of the store is not a damaged record: the claim fails, and no
 /// channel is skipped for it.
 #[tokio::test(flavor = "multi_thread")]

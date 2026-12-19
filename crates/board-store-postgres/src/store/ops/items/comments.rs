@@ -710,9 +710,12 @@ fn insert_comment(m: &mut Mutation<'_, '_>, comment: &Comment) -> Result<()> {
     Ok(())
 }
 
-/// One comment by id; a deleted comment is its tombstone.
+/// One comment by id, with its attachments; a deleted comment is its
+/// tombstone.
 pub(in crate::store) fn comment(c: &mut Conn<'_, '_>, id: CommentId) -> Result<Comment> {
-    c.data("comments", id, "comment")
+    let mut comment: Comment = c.data("comments", id, "comment")?;
+    super::attachments::hydrate_comments(c, std::slice::from_mut(&mut comment))?;
+    Ok(comment)
 }
 
 /// An item's comments in creation order, or newest first, keyset-paged by
@@ -739,7 +742,7 @@ pub(in crate::store) fn comments(
         let before: Option<(i64, String)> =
             newest_token(request, NewestRead::Comments, item, None)?;
         let order = "ORDER BY created_at DESC,id DESC";
-        let rows: Vec<Comment> = match before {
+        let mut rows: Vec<Comment> = match before {
             Some((at, id)) => c.datas(
                 &format!(
                     "SELECT data FROM @.comments WHERE item_id=$1 \
@@ -752,6 +755,7 @@ pub(in crate::store) fn comments(
                 &[&item.to_string(), &limit],
             )?,
         };
+        super::attachments::hydrate_comments(c, &mut rows)?;
         let cursor = head(c, store)?;
         return page(rows, request, cursor, |comment| {
             newest(key(comment), NewestRead::Comments, item, None)
@@ -759,11 +763,12 @@ pub(in crate::store) fn comments(
     }
     let after: Option<(i64, String)> = token(request)?;
     let (at, id) = after.unwrap_or((i64::MIN, String::new()));
-    let rows: Vec<Comment> = c.datas(
+    let mut rows: Vec<Comment> = c.datas(
         "SELECT data FROM @.comments WHERE item_id=$1 AND (created_at,id)>($2::int8,$3::text) \
          ORDER BY created_at,id LIMIT $4",
         &[&item.to_string(), &at, &id, &limit],
     )?;
+    super::attachments::hydrate_comments(c, &mut rows)?;
     let cursor = head(c, store)?;
     page(rows, request, cursor, key)
 }

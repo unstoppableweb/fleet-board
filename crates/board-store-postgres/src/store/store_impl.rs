@@ -21,13 +21,13 @@ use board_core::{
     },
 };
 use board_store::{
-    AgentListQuery, AttachmentAdmission, BoardView, BoardWithStatuses, CatalogQuery,
+    AgentListQuery, AttachmentAdmission, BlobErasure, BoardView, BoardWithStatuses, CatalogQuery,
     ChannelExclusion, ChannelProbe, CommentAdded, CommentOptions, DeliveryBatch, DeliveryOutcome,
-    EventFeed, EventFilter, FacetResolver, FilterQuery, FindItemsQuery, GroupQuery, GroupResolver,
-    HookMessages, InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition,
-    ItemUpdated, MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ScopeCatalog,
-    ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
-    StoredResult, WaitAnswered, WriteCtx, Written,
+    ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery, FindItemsQuery, GroupQuery,
+    GroupResolver, HookMessages, InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated,
+    ItemTransition, ItemUpdated, MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment,
+    ScopeCatalog, ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store,
+    StoreError, StoredResult, WaitAnswered, WriteCtx, Written,
 };
 
 use board_store::write_scope;
@@ -619,18 +619,88 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>> { Err(deferred("message delivery")) }
     #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
     #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages> { Err(deferred("inbox hooks")) }
-    #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>> { Err(deferred("inbox hooks")) }
+    async fn inbox_hook(&self, agent: AgentId, session: &str, limit: u32) -> Result<HookMessages> {
+        let session = session.to_owned();
+        self.read(move |conn, _store| inbox::hook(conn, agent, &session, limit))
+            .await
+    }
+    async fn ack_inbox_hook(
+        &self,
+        ctx: &WriteCtx,
+        session: String,
+        through: board_core::Seq,
+    ) -> Result<Written<board_core::Seq>> {
+        self.write(ctx, (session, through), |m, (session, through)| {
+            inbox::ack_hook(m, session, through)
+        })
+        .await
+    }
     async fn inbox_head(&self, agent: AgentId) -> Result<Cursor> {
         self.read(move |conn, store| inbox::head(conn, store, agent))
             .await
     }
-    #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("inbox")) }
-    #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox")) }
+    async fn send_message(
+        &self,
+        ctx: &WriteCtx,
+        message: SendMessage,
+    ) -> Result<Written<MessageSent>> {
+        self.write(ctx, message, inbox::send).await
+    }
+    async fn list_inbox(
+        &self,
+        agent: AgentId,
+        filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage> {
+        self.read(move |conn, store| inbox::list(conn, store, agent, &filter, &page))
+            .await
+    }
+    async fn list_inbox_for_member(
+        &self,
+        agent: AgentId,
+        board: BoardRef,
+        mut filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage> {
+        self.read(move |c, store| {
+            filter.board = Some(hosted::board(c, &board, agent)?);
+            inbox::list(c, store, agent, &filter, &page)
+        })
+        .await
+    }
+    async fn scope_inbox_items(
+        &self,
+        agent: AgentId,
+        mut messages: Vec<board_core::MessageSummary>,
+    ) -> Result<Vec<board_core::MessageSummary>> {
+        self.read(move |c, _store| {
+            inbox::scope_names(c, &mut messages, agent)?;
+            Ok(messages)
+        })
+        .await
+    }
+    async fn read_messages(
+        &self,
+        ctx: &WriteCtx,
+        ids: Vec<board_core::MessageId>,
+    ) -> Result<Written<Vec<board_core::Message>>> {
+        self.write(ctx, ids, inbox::read_messages).await
+    }
+    async fn mark_read(
+        &self,
+        ctx: &WriteCtx,
+        ids: Option<Vec<board_core::MessageId>>,
+    ) -> Result<Written<Vec<board_core::MessageId>>> {
+        self.write(ctx, ids, inbox::mark).await
+    }
+    async fn unread_count(&self, agent: AgentId) -> Result<u64> {
+        self.read(move |conn, _store| inbox::unread(conn, agent))
+            .await
+    }
+    async fn inbox_counts(&self, agent: AgentId) -> Result<InboxCounts> {
+        self.read(move |conn, _store| inbox::counts(conn, agent))
+            .await
+    }
     async fn inbox_after(
         &self,
         agent: AgentId,
@@ -681,18 +751,156 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("item queries").into()) }
     #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("item facets").into()) }
     #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("item queries")) }
-    #[rustfmt::skip]    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> { Err(deferred("attachment erasure")) }
-    #[rustfmt::skip]    async fn recorded_blob_erasures(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachment erasure")) }
-    #[rustfmt::skip]    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn get_attachment(&self, _attachment: AttachmentId) -> Result<Snapshot<Attachment>> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn attachment_blob(&self, _attachment: AttachmentId) -> Result<Snapshot<(Attachment, String)>> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn attachment_parent_deleted(&self, _item: ItemId, _comment: Option<CommentId>) -> Result<bool> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission> { Err(deferred("attachments")) }
-    #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64> { Err(deferred("attachments")) }
+    // Attachments, blob state and the erasure ledger. The store keeps
+    // the rows and does no blob I/O.
+    async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
+        self.read(|c, _| items::pending_erasures(c)).await
+    }
+    /// The records and their checks are committed rows of one
+    /// snapshot, so no further sync comes before the keys return.
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> {
+        self.read(|c, _| items::checked_erasures(c)).await
+    }
+    /// The same snapshot as the checks, with the generation of each
+    /// record.
+    async fn checked_blob_erasures_with_generation(
+        &self,
+    ) -> Result<Vec<(String, bool, Option<i64>)>> {
+        self.read(|c, _| items::checked_erasures_with_generation(c))
+            .await
+    }
+    async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>> {
+        self.read(move |c, _| items::erasure_sources(c, &comment.to_string()))
+            .await
+    }
+    async fn delete_blob_erasures(&self, source: ErasureSource) -> Result<Vec<String>> {
+        let id = match source {
+            ErasureSource::Comment(id) => id.to_string(),
+            ErasureSource::Item(id) => id.to_string(),
+            ErasureSource::Board(id) => id.to_string(),
+            ErasureSource::Attachment(id) => id.to_string(),
+        };
+        self.read(move |c, _| items::erasure_sources(c, &id)).await
+    }
+    async fn finish_blob_erasures(&self, done: Vec<BlobErasure>) -> Result<()> {
+        self.write(&bookkeeping(), done, |m, done| {
+            items::finish_erasures(m, &done)
+        })
+        .await
+        .map(|_| ())
+    }
+    async fn record_blob_erasure(&self, key: String) -> Result<()> {
+        self.write(&bookkeeping(), key, |m, key| {
+            items::record_orphan_erasure(m, &key)
+        })
+        .await
+        .map(|_| ())
+    }
+    async fn recorded_blob_erasures(&self, keys: &[String]) -> Result<BTreeSet<String>> {
+        let keys = keys.to_vec();
+        self.read(move |c, _| items::recorded_erasures(c, &keys))
+            .await
+    }
+    async fn add_attachment(
+        &self,
+        ctx: &WriteCtx,
+        new: NewAttachment,
+    ) -> Result<Written<Attachment>> {
+        self.write(ctx, new, items::add_attachment).await
+    }
+    async fn delete_attachment(
+        &self,
+        ctx: &WriteCtx,
+        attachment: AttachmentId,
+        if_owner: Option<Option<AgentId>>,
+    ) -> Result<Written<Attachment>> {
+        let pre = Precondition {
+            if_owner,
+            ..Precondition::default()
+        };
+        self.write(ctx, (attachment, pre), items::delete_attachment)
+            .await
+    }
+    async fn list_attachments(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+        page: PageRequest,
+    ) -> Result<Page<Attachment>> {
+        self.read(move |c, store| items::list_attachments(c, store, (item, comment, None), &page))
+            .await
+    }
+    async fn list_attachments_for_member(
+        &self,
+        item: &ItemRef,
+        comment: Option<CommentId>,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Attachment>> {
+        let item = item.clone();
+        self.read(move |c, store| {
+            let id = items::member_item(c, &item, member)?;
+            items::list_attachments(c, store, (id, comment, Some(member)), &page)
+        })
+        .await
+    }
+    async fn get_attachment(&self, attachment: AttachmentId) -> Result<Snapshot<Attachment>> {
+        self.read(move |c, store| items::get_attachment(c, store, attachment))
+            .await
+    }
+    async fn attachment_blob(
+        &self,
+        attachment: AttachmentId,
+    ) -> Result<Snapshot<(Attachment, String)>> {
+        self.read(move |c, store| items::attachment_blob(c, store, (attachment, None)))
+            .await
+    }
+    async fn attachment_blob_for_member(
+        &self,
+        attachment: AttachmentId,
+        member: AgentId,
+    ) -> Result<Snapshot<(Attachment, String)>> {
+        self.read(move |c, store| items::attachment_blob(c, store, (attachment, Some(member))))
+            .await
+    }
+    async fn attachment_keys_referenced(&self, keys: &[String]) -> Result<BTreeSet<String>> {
+        let keys = keys.to_vec();
+        self.read(move |c, _| items::referenced_keys(c, &keys))
+            .await
+    }
+    async fn attachment_parent_deleted(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+    ) -> Result<bool> {
+        self.read(move |c, _| items::attachment_parent_deleted(c, (item, comment)))
+            .await
+    }
+    async fn attachment_admission(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+        agent: AgentId,
+    ) -> Result<AttachmentAdmission> {
+        self.read(move |c, _| items::attachment_admission(c, (item, comment, agent)))
+            .await
+    }
+    async fn attachment_bytes_total(&self) -> Result<u64> {
+        self.read(|c, _| items::attachment_total(c)).await
+    }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
+}
+
+/// The context of a bookkeeping write that has no caller: the local
+/// administrator, with no idempotency key.
+fn bookkeeping() -> WriteCtx {
+    WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    }
 }
 
 /// One telemetry transaction (see `touch_agent`).

@@ -79,7 +79,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd` does not open it yet. `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd --blob-store gcs` opens it, and `boardd` opens `LocalBlobStore` by default. `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -313,18 +313,26 @@ messages and enforces ownership.
   A hosted overflow digest keeps its
   topic counts and has no per-item entries. The
   `board` and `about` filters and the page keys read the stored message, and
-  a page keeps every row it matched. The SQLite scoping read has its own
-  5 s time budget, not the `query_items` page budget, and an exhausted budget
-  is the retryable `unavailable` (`details.reason` `query_budget`). It takes
-  a `query_items` permit, so behind slow pages it can wait and then fail with
-  `details.reason` `query_busy`. A matched
+  a page keeps every row it matched. On SQLite, the scoping read has its
+  own 5 s time budget, not the `query_items` page budget, and an exhausted
+  budget is the retryable `unavailable` (`details.reason` `query_budget`);
+  it takes a `query_items` permit, so behind slow pages it can wait and
+  then fail with `details.reason` `query_busy`. On PostgreSQL,
+  `scope_inbox_items` and `list_inbox_for_member` run as read-only
+  transactions bounded by PostgreSQL statement and lock timeouts, with no
+  separate query-permit pool. A matched
   inbox wait scopes its message within the reply deadline. The inbox event
   stream scopes a page of ready events (at most 100, one generation) in one
   read. That read ends with the stream (client close, revoked credential,
   shutdown, end of the stream watch) and with the 5 s release deadline;
   the client resumes from its last `Last-Event-ID`. A local daemon
-  gives messages as stored. The PostgreSQL store refuses a hosted inbox
-  read. A hosted delivery names an item, and a fleet mention
+  gives messages as stored. PostgreSQL serves direct messaging, inbox
+  reads, marks, counts, private inbox streams, inbox hooks, and store-level
+  hosted inbox filtering and item-reference scoping, while PostgreSQL
+  daemon hosted mode stays off; notification fan-out across write
+  operations, overflow digest folding, push delivery, and read-message or
+  30-day inbox-event retention pruning are deferred to follow-on work. A
+  hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -1492,6 +1500,10 @@ the daemon and the client can be built in parallel.
   `--database-sslmode`, `--database-ca-file` and `--database-store-id`
   (a pin). The home directory keeps the run directory, the socket and
   the logs; boardd opens no `board.db` and no blob store.
+  `--blob-store local|gcs` (`BOARD_BLOB_STORE`, default `local`) selects
+  the attachment backend. With `gcs` the daemon needs `--gcs-bucket`
+  and `--gcs-workspace`, and takes `--gcs-endpoint`, `--gcs-auth` and
+  `--gcs-staging-dir` as options (section 4, hosted object storage).
 - **Single instance**: `boardd` takes `run/boardd.lock` with
   `File::try_lock`. If another boardd has the lock, it exits with
   code 3 and the message `already running` (not an error for a spawner).
@@ -1503,7 +1515,7 @@ the daemon and the client can be built in parallel.
   that finds it taken exits with code 5 and a text that names the
   schema: code 3 keeps its one meaning for a spawner, that another
   boardd owns this data root. `boardd migrate` takes the same lock and
-  exits 3. The lock does not fence the writer through COMMIT (see
+  exits 3. The lock is checked at the COMMIT boundary (see
   section 6); on loss the lock thread trips the shared `WriteFence`.
   The lock session checks its own `pg_locks` row every 5 seconds. A
   missing row or a closed session ends the lock in one check. A check
@@ -1511,8 +1523,10 @@ the daemon and the client can be built in parallel.
   the lock. A call that gets no answer in 6 seconds closes the socket,
   which ends the lock in one check. That makes 11 seconds from the
   loss to the detection for a server that stops answering, and about
-  17 for two failed checks (an estimate: two ticks, two server timeouts
-  and up to 1 second of scheduling). On loss the lock thread trips the
+  14 for two failed checks (an estimate, on a fixed clock: up to 5
+  seconds to the first check, 5 to the start of the second, 3 for its
+  server timeout and up to 1 second of scheduling). On loss the lock
+  thread trips the
   shared `WriteFence` under the discovery guard (so no `daemon.json` or
   readiness publishes after a loss) and arms the exit watchdog directly,
   without waiting on Tokio. The monitor starts with the lock: it repeats
@@ -2103,7 +2117,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     lowercase hex digits. So a name cannot hold `.`, a control character or
     a path into another workspace. Each path segment is percent-encoded.
     Listing reads only the workspace prefix and skips names that are not in
-    the key form. Deduplication stays inside one workspace.
+    the key form. Deduplication stays inside one workspace. The
+    workspace owner marker is stored at `<workspace>/store_id` via
+    create-only upload (`ifGenerationMatch=0`), outside the `sha256/`
+    prefix, and checked through `pin_root` before writes and erasures.
   - **Replies.** Each JSON request names its `fields`, and the reply must
     match a strict type for exactly those fields: an unknown field (also
     `error` in a 200 reply), a `null`, a missing required field, a duplicate
@@ -2174,10 +2191,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     A change found before an upload returns `Unavailable` with no upload. A
     change found after it, or an upload reply that does not match, returns
     `Unavailable` and leaves the object: another caller may already use that
-    generation, so the backend never deletes it. The PostgreSQL store does not
-    yet implement the per-key state row or same-generation reuse and erasure
-    guards, so such objects are not reconciled until that store-side follow-up
-    lands.
+    generation, so the backend never deletes it. The PostgreSQL store
+    locks one state row for each key, counts the publications of the key
+    and ties an erasure acknowledgement to the generation that the
+    daemon checked. It does not pass object generations into that state.
+    So such objects are not reconciled before the hosted storage slice
+    wires the backend into the daemon.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
     So after each delete the backend lists the object name with
     `versions=true`, then with `softDeleted=true`, each for at most 1,000
@@ -2241,11 +2260,57 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     or the text of an I/O or transport error. The same holds for
     `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
     Redirects and proxies are off.
-  - **Current limits.** `presign_get` returns no URL, and the store identity
-    calls keep their defaults. The backend is not wired into `boardd` and
-    is not ready for production use. PostgreSQL migration 0005 provides the
-    per-digest blob state and pending-erasure tables. Production readiness
-    requires store integration for same-generation reuse and removal and
+  - **Daemon configuration.** `boardd --blob-store gcs`
+    (`BOARD_BLOB_STORE=gcs`) opens `GcsBlobStore` in place of
+    `LocalBlobStore`; the default is `local`. Each flag has an
+    environment variable, and `--help` shows no value. `--gcs-bucket`
+    (`BOARD_GCS_BUCKET`) and `--gcs-workspace` (`BOARD_GCS_WORKSPACE`)
+    are required. `--gcs-endpoint` (`BOARD_GCS_ENDPOINT`) is an HTTPS
+    URL or literal-IP loopback HTTP URL (with optional path prefix and
+    no userinfo, query, or fragment), and defaults to
+    `https://storage.googleapis.com`. `--gcs-auth` (`BOARD_GCS_AUTH`)
+    is `metadata` (the default) or `none`. `--gcs-staging-dir`
+    (`BOARD_GCS_STAGING_DIR`) names an existing directory for staged
+    uploads. No flag or variable takes a credential. `metadata` signs
+    each request with the default service account of the GCP metadata
+    server and requires HTTPS. `none` sends no `Authorization` header
+    and needs a literal-IP loopback HTTP endpoint, the same rule as
+    `--database-sslmode disable`: `none` with an HTTPS or a remote or
+    hostname endpoint is refused.
+  - **Startup order.** The options are raw text, and only a start with
+    `--blob-store gcs` reads them. A bad `BOARD_GCS_*` value does not
+    stop a start with local attachments, and one fixed warning names
+    the ignored options. `boardd migrate` reads none of them. A bad or
+    missing option (including an invalid bucket name) exits 2 before
+    the run directory is locked. The daemon opens the bucket after the
+    store is ready and before the listeners bind: a bucket that fails
+    the checks above exits 1 with the fixed text of the backend, and
+    publishes no discovery. A text names a flag, never a value, an
+    endpoint or the text of an I/O error. A store without the
+    attachments feature, started with `--blob-store gcs`, exits 2 with
+    a fixed text: the daemon never falls back to local files. A start
+    with `--blob-store gcs` never makes `$BOARD_HOME/attachments`.
+  - **Workspace identity.** `GcsBlobStore` implements `pin_root`,
+    `read_store_id`, `write_store_id`, and the pinned marker methods on
+    `<workspace>/store_id`. At startup, `boardd` reads the existing
+    `<workspace>/store_id` marker and compares it to the database
+    `store_id` after the bucket opens and before the listeners bind. An
+    absent marker is allowed (the first write claims the workspace). A
+    marker that belongs to a different store, or one that fails to read,
+    ends the start with exit 1 and a fixed diagnostic. `--gcs-auth none`
+    requires a literal loopback IP address over plain HTTP (IPv4
+    `127.0.0.0/8` or IPv6 `::1`, with optional path prefix and no
+    userinfo, query, or fragment; DNS names including `localhost` are
+    refused). `--gcs-auth metadata` requires HTTPS; a loopback HTTP
+    endpoint with `metadata` is refused. An invalid bucket name exits 2
+    before the run directory is locked.
+  - **Deferred.** `presign_get` returns no URL. `boardd --blob-store
+    gcs` opens the backend (see "Daemon configuration"), but it is not
+    ready for production use. PostgreSQL migration 0005 provides the
+    per-digest blob state and pending-erasure tables, and `PgStore`
+    keeps state row locks, a publication counter, and generation-bound
+    acknowledgements. Production readiness requires object generation
+    matching (`ifGenerationMatch`) for reuse and removal and
     conformance against a disposable Cloud Storage bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
@@ -2915,9 +2980,11 @@ generation right before they send:
   replay page (it reads every event from the store; its feed is only a
   wake). Each handoff carries the generation that the hub checked, and the
   HTTP SSE handler puts the formatted chunk with that tag in its egress
-  queue (up to 256 chunks for a slow client, and the producer holds up to
+  queue (up to 256 chunks for a slow client). The producer keeps up to
   100 more: the chunks of one page of a hosted inbox stream, one chunk on
-  any other stream). When a chunk leaves the queue, the handler compares the tag with
+  any other stream. It also keeps one hub item in the held slot: the
+  item that ended the page. When a chunk leaves the queue, the handler
+  compares the tag with
   `started` again: when they differ, the stream ends there and drops the
   queue, and the client resumes with `Last-Event-ID` and gets the redacted
   replay.
@@ -5760,28 +5827,48 @@ it to the end of the process (the daemon's `KeptLock`). `boardd
 migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
-a proxy. The lock is not a fence through COMMIT: a boardd whose
-session ends keeps its writer to the moment the lock thread detects it
-(about 14 seconds at most). Then the shared `WriteFence` stops queued,
-pending-capacity, reconnect, and new writes across every decision point:
-submission awaits `WriteFence::wait` in biased select while waiting on a
-full channel, the writer loop checks `is_tripped()` before running jobs
-and across cached or fresh reconnect failures, and `db::unfenced` checks
-at each retry attempt and before `db::commit` (rolling back any
-transaction that did not send COMMIT). A write between a check and its
-action, and a COMMIT already sent, can apply; enforcement through COMMIT
-is follow-up work.
+a proxy. The store checks the lock at the COMMIT boundary. On an idle
+daemon the lock thread detects a missing lock row in about 5 seconds
+(one check), or in about 14 seconds at most when two checks fail. A
+store that is paired with the lock also checks `pg_catalog.pg_locks`
+on the transaction connection of each write, right before COMMIT
+(matching the lock session's exact backend PID, current database OID,
+and advisory lock key). At commit:
+
+- A missing row, a failed query or an unreadable result trips the
+  shared `WriteFence` (waking waiters and arming the exit watchdog)
+  and rolls back with no COMMIT sent. The write returns the fixed
+  fence text, which is not the retry text, so no retry runs it again.
+- A fence trip that the local `db::unfenced` check after the
+  `pg_locks` check sees rolls back with no COMMIT sent.
+- A loss after the last check, and before the server ends COMMIT, can
+  apply on the server. The stale transaction keeps the row lock of
+  `settings.postgres_write_lock` to its end, so that write is ordered
+  before the first write of a successor.
+- A COMMIT with a disrupted reply leaves the caller without a
+  result.
+
+`WriteFence::trip` changes the state and notifies the attached arm on
+its first call only. `boardd migrate` checks the fence flag before its
+COMMIT, not `pg_locks`: a loss that no check has seen yet is not
+found. Across every decision point, `WriteFence` stops queued,
+pending-capacity, reconnect, and new writes: submission awaits
+`WriteFence::wait` in biased select while waiting on a full channel,
+the writer loop checks `is_tripped()` before running jobs and across
+cached or fresh reconnect failures, and `db::unfenced` checks at each
+retry attempt.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
 `PgStore::close` ends its writer thread and readers. `boardd --store
 postgres` opens it as the runtime role, with hosted mode off. The start
-is for internal use only: the writer is not fenced through COMMIT (see
-above). The store's gaps
+is for internal use only. The store's gaps
 (`Store::gaps`) leave the delivery worker off, drop the gap methods and
 features from the manifest, and answer a gap method with `unsupported`
-and no write. The daemon opens no blob store: it has no attachments and
-no attachment collector.
+and no write. The daemon opens the local `$BOARD_HOME/attachments`
+directory and runs the attachment service and the collector. The
+manifest lists `attachments` and `attachment.paths`. `backup` stays
+deferred.
 The crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
@@ -5862,18 +5949,35 @@ stored JSON. Title order uses `lower(title COLLATE pg_catalog."C")` to match
 SQLite's ASCII case folding.
 
 The hosted workspace schema has one `blob_states` row per canonical
-`sha256/<hex>` key. Its nullable `generation` holds a positive unsigned
-64-bit object generation in a `numeric` column. Keep the row when the
-object is absent. Upload, reuse, collection and erasure take a row lock on
-this key. Under that lock, check `attachments.blob_key` for live references
-using the index. The foreign key gives each attachment one state row, and the
-attachment digest must match the key. Attachment changes and pending-erasure
-changes go through the same lock. `blob_erasures` holds the specific
-generation that a pending delete targets and `blob_erasure_sources` keeps
-the delete source ID (comment, item, or board). Under the lock,
-a retry rechecks the object generation and valid references before it calls
-conditional delete. A stale erasure record can survive a generation change
-until the retry reconciles it.
+`sha256/<hex>` key. Its nullable `generation` is a counter that the
+store keeps in a `numeric` column. It counts the publications of the
+key and never returns to `NULL`. A first reference to a key with no live
+attachment starts the next publication. The row stays when no object
+exists. Upload, reuse and erasure take a row lock on this key, in key
+order when a write names several keys. Under that lock, check
+`attachments.blob_key` for live references using the index. The foreign
+key gives each attachment one state row, and the attachment digest must
+match the key. Attachment changes and pending-erasure changes go
+through the same lock.
+
+`blob_erasures.generation` is the value of that counter when the key
+got no live reference. A new delete of the key moves it to the current
+value. `blob_erasure_sources` keeps the delete source ID (comment,
+item, or board). The daemon reads each record with its generation and
+its reference check in one snapshot
+(`checked_blob_erasures_with_generation`) and names that generation in
+its `ErasedAt` acknowledgement. The store removes the record only when
+the named generation is the generation of the record and of the state
+row, and no attachment uses the key. So an acknowledgement for a past
+generation keeps a newer record, also when no attachment uses the key.
+
+`checked_blob_erasures_with_generation` and
+`attachment_keys_referenced` are snapshot reads and take no row lock.
+The exclusive blob lock of the daemon orders erasure against uploads.
+The counter is not an object generation. Passing object generations
+into `blob_states` and matching them with `ifGenerationMatch` is future
+work for the hosted Cloud Storage slice, when that backend is wired
+into `boardd`.
 
 The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
 traffic and automatic restarts, drain and close all workspace pools, and
@@ -6252,8 +6356,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   either order; the item panel then opens on it. Nothing is created
   optimistically.
 - **Board settings** (`#/b/<slug>/settings[/<section>]`, a lazy page inside
-  the task view, sharing its controller and stream; the header's gear opens
-  it): General (name, description, move policy, the slug behind a typed
+  the task view, sharing its controller and stream). Open **Settings** under
+  the current board in the navigation rail or narrow drawer. Shared
+  navigation keeps Settings beside Tasks and Projects across views and
+  leaves the header for local actions. Sections: General (name,
+  description, move policy, the slug behind a typed
   confirmation, and board deletion), Instructions (the editor), Members
   (roles), Statuses (both kinds: create, edit, reorder, delete with a move)
   and Labels. Only a known admin edits; anyone else, and a viewer whose
@@ -6368,8 +6475,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     it displays report bytes only as text nodes.
     The network test counts browser requests and arrivals at the local
     listeners, but an IP literal cannot show a DNS lookup.
-    Reports are static. Guest scripts do not run. Chromium sent UDP from
-    the interactive test guest. Script support requires stronger isolation.
+    Both debug and release daemons serve only the static guest. Only the
+    Playwright harness reads `BOARD_REPORT_PROBE=1` for the opt-in test (§9).
     Source, tab changes and close destroy the current
     guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
@@ -6390,7 +6497,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 336,541 B (about 328.7 KB)
+  and the total JS and CSS stays at or below 343,543 B (about 335.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -6724,7 +6831,9 @@ mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch. Comment notices and mentions in
 comments use the author's `@name` in the Fleet text and in `sender_name`
-for exec and webhook payloads.
+for exec and webhook payloads. The Fleet text for an active wait names its
+answerer. The answerer's inbox subject names the answerer after "Waiting on
+you". Hooks and push summaries use that subject.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
@@ -7556,8 +7665,23 @@ default is a later step.
     window. Send only attachment text and approval to the shell on that
     channel. The guest gets the document alone. Ignore guest messages.
   - Require zero guest traffic, including API requests and remote HTTP.
-    Do not enable interactive mode until stronger
-    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    The loopback test proxy grants guest `allow-scripts` only for the test
+    page's shell request. Without `Connection-Allowlist: ()`, the control
+    must send a STUN binding request and gather a host candidate. Completed
+    ICE gathering and the final candidate event prove the observer works.
+    With the header, Chromium 158 accepted a local offer, filtered out the
+    ICE server and stayed in `gathering` with zero candidate events for at
+    least 50 seconds. Require gathering to start. Allow only host candidates
+    because the probe sets no remote description, so ICE runs no connectivity
+    checks. Loopback listeners cannot detect local network mDNS traffic.
+    After five seconds, record `gathering` without a final event or
+    `complete` with a final event. Require zero UDP datagrams, TCP connections,
+    remote HTTP requests and guest API calls at the loopback listeners. Require zero
+    other guest traffic, navigation escapes, popups, dialogs and downloads
+    in the browser. Measure through preview close and frame detachment.
+    Before interactive reports ship, the daemon itself must send
+    `Connection-Allowlist: ()`. Production scripts also require separate
+    owner review and reliable refusal on unsupported browsers.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
@@ -7913,7 +8037,7 @@ default is a later step.
 | MCP Tasks and durable operations | ADR 0002 | Phase 16 |
 | MCP webhooks (`events/subscribe`), OAuth, remote MCP | none: local-administrator-registered callbacks only, loopback only (ADR 0002) | owner-gated, unscheduled |
 | Postgres | trait + conformance suite | Phase 15 |
-| Cloud attachment storage (GCS) | local filesystem `BlobStore` only (§2, §6) | a later phase: one crate or module behind the same trait, plus one arm in `boardd` |
+| Cloud attachment storage (GCS) | `boardd --blob-store gcs` opens `GcsBlobStore` with metadata-server auth, or no auth on loopback HTTP; local files are the default (sections 2, 4 and 6) | production readiness: store integration and a conformance run on a disposable bucket (section 4, hosted object storage) |
 | Signed attachment URLs | `presign_get` is on the trait and returns `None`; downloads stay authenticated (§4) | with a cloud backend, once its downloads are designed |
 | Windows | not supported (UDS paths, file modes) | unscheduled |
 

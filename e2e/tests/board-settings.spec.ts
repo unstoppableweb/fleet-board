@@ -646,6 +646,8 @@ test("manifest gaps: item.title_search without find_items turns title search off
   await page.keyboard.type("Alpha");
   await expect(menu).toContainText("Title search is not supported by this store.");
   await expect(page.getByTestId("parent-option")).toHaveCount(0);
+  // First Escape clears the filter query; second Escape closes the menu.
+  await page.keyboard.press("Escape");
   await page.keyboard.press("Escape");
   await expect(menu).toHaveCount(0);
   expect(findItemCalls).toEqual([]);

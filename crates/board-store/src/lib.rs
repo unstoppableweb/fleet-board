@@ -811,6 +811,17 @@ pub enum BlobErasure {
     Erased(String),
     /// An attachment used the key when the daemon checked; the file stays.
     InUse(String),
+    /// The file is gone, and the daemon checked the record at this
+    /// publication `generation` of the key. A store that counts
+    /// generations keeps the record when the key moved on to a newer
+    /// one. A store that does not count them handles it as
+    /// [`BlobErasure::Erased`].
+    ErasedAt {
+        /// The blob key.
+        key: String,
+        /// The generation of the record that the daemon checked.
+        generation: i64,
+    },
 }
 
 /// A delete that owns blob erasure records.
@@ -2738,6 +2749,21 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(StoreError::Unsupported("file erasure"))
     }
 
+    /// As [`Store::checked_blob_erasures`], with the generation of each
+    /// record when the store counts them. The daemon returns that
+    /// generation in [`BlobErasure::ErasedAt`]. The default gives
+    /// `None` for each record.
+    async fn checked_blob_erasures_with_generation(
+        &self,
+    ) -> Result<Vec<(String, bool, Option<i64>)>, StoreError> {
+        Ok(self
+            .checked_blob_erasures()
+            .await?
+            .into_iter()
+            .map(|(key, in_use)| (key, in_use, None))
+            .collect())
+    }
+
     /// The pending erasure keys that a delete of `comment` recorded:
     /// the delete (or a keyed retry of it) answers a failure only
     /// while one of these stays pending, never for another comment's file.
@@ -2781,7 +2807,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Removes erasure records after the daemon handled them.
     /// Bookkeeping: it writes no event. An [`BlobErasure::Erased`] record
     /// goes: the file is gone, and no upload published it again (the daemon
-    /// erases under the exclusive blob lock). An [`BlobErasure::InUse`]
+    /// erases under the exclusive blob lock). An [`BlobErasure::ErasedAt`]
+    /// record goes only when its generation is the one that the store
+    /// holds for the key, and a newer generation keeps the record.
+    /// An [`BlobErasure::InUse`]
     /// record goes only while an attachment still uses the key, in the same
     /// transaction: when a comment delete removed that last use after the
     /// daemon's check, the record is that delete's obligation and stays.
