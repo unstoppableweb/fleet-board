@@ -58,12 +58,12 @@ const keepForm = (key: string, form: OpenForm | null): void => {
   setOpenForms(next);
 };
 
-/** One waiting item: board#n Title, who asked and when, the question. `gone`: no longer waiting on the viewer. */
+/** One waiting item: its reference and title, who asked and when, and the question. */
 function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now: Accessor<number>; close: () => void; directory: (board: string) => MentionDirectory | undefined }): JSX.Element {
-  const slug = (): string => {
+  const ref = createMemo(() => {
     p.waiting.tick();
-    return p.waiting.feed.slug(p.item.board_id) ?? p.item.board_id;
-  };
+    return `${redactText(p.waiting.feed.slug(p.item.board_id) ?? "")}#${p.item.number}`;
+  });
   const self = p.waiting.feed.self;
   const key = formKey(self, p.item.id);
   const answering = (): OpenForm | undefined => openForms().get(key);
@@ -80,11 +80,9 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
     <li data-questions={questions() !== undefined ? "true" : undefined} data-gone={p.gone ? "true" : undefined}>
       {/* A blank line separates each block in the row text. */}
       {"\n\n"}
-      <a href={itemHash(slug(), p.item.kind, p.item.number)} class="waiting-entry" data-testid="waiting-entry" data-ref={`${slug()}#${p.item.number}`} onClick={() => p.close()}>
+      <a href={itemHash(p.item.board_id, p.item.kind, p.item.number)} class="waiting-entry" data-testid="waiting-entry" data-ref={ref()} onClick={() => p.close()}>
         <span class="waiting-head">
-          <span class="find-ref">
-            {slug()}#{p.item.number}
-          </span>{" · "}
+          <span class="find-ref">{ref()}</span>{" · "}
           <span class="waiting-title">{redactText(p.item.title)}</span>
         </span>
         {"\n\n"}
