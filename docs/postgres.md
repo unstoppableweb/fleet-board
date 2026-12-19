@@ -5,15 +5,28 @@
 UTF8 database.
 
 **PostgreSQL mode is an internal milestone.** A quiet boardd detects the
-loss of its workspace lock in about 14 seconds at most (an estimate: see
-"The workspace lock"), and every write also checks `pg_catalog.pg_locks`
-on its own transaction connection right before COMMIT (matching the lock
-session's backend PID, current database OID, and advisory lock key). A
-missing lock row trips the shared `WriteFence`, arms the exit watchdog,
-and rolls back the transaction; boardd stops without a drain of queued
-writes. Only a COMMIT already sent on the wire after the pre-commit
-check can land. Use the PostgreSQL store for internal testing while
-remaining store gaps are completed.
+loss of its workspace lock in about 5 seconds when one check finds no
+lock row, and in about 14 seconds at most when two checks fail (an
+estimate: see "The workspace lock"). A store that is paired with the
+lock also checks `pg_catalog.pg_locks` on its own transaction
+connection in each write, right before COMMIT (matching the lock
+session's backend PID, current database OID, and advisory lock key).
+Boardd stops without a drain of queued writes. At commit:
+
+- A missing lock row, or a failed check, trips the shared `WriteFence`,
+  arms the exit watchdog, and rolls back with no COMMIT sent. The
+  write returns the fixed fence text, which no retry runs again.
+- A fence trip that the local check after the `pg_locks` check sees
+  rolls back with no COMMIT sent.
+- A loss after the last check, and before the server ends COMMIT, can
+  apply on the server. `settings.postgres_write_lock` orders that
+  write before the first write of a successor.
+- A COMMIT with a disrupted reply leaves the caller without a
+  result.
+
+`boardd migrate` checks the fence flag before its COMMIT, not
+`pg_locks` (see "Pre-commit lock check"). Use the PostgreSQL store for
+internal testing while remaining store gaps are completed.
 
 ## Two roles
 
@@ -196,7 +209,8 @@ exits 3. The lock does not replace the offline upgrade.
   probes), not on the SQL connection of `boardd migrate`. They end the
   client socket of a session when the server or the network path is
   dead. They are a separate setting: they do not free the lock on the
-  server, and the writer does not react to them (see "Not a fence").
+  server, and the writer does not react to them (see "Pre-commit lock
+  check").
 - **Lock-loss shutdown:** the lock session runs one query every 5
   seconds. It checks that its own session has the lock row in
   `pg_locks`. A missing row, or a closed session, ends the lock in one
@@ -221,9 +235,10 @@ exits 3. The lock does not replace the offline upgrade.
   flush) 10 seconds after the arm, which is after the detection. It is
   the one `unsafe` call of the workspace. A start that fails after the
   lock is taken arms it too. The monitor of the lock handles the loss
-  from the moment the lock exists, also during the start. The arm runs
-  on a Tokio task, and the discovery file is checked before it is
-  written: both are open gaps (see the top of this file).
+  from the moment the lock exists, also during the start. The lock
+  thread trips the fence under the discovery guard, so no discovery
+  file or readiness publishes after the loss, and it arms the
+  watchdog directly on a dedicated OS thread, with no wait on Tokio.
 - **Pre-commit lock check:** the store writer uses a separate session
   paired with `WorkspaceLock`'s shared `WriteFence` (which carries the
   lock session's backend PID and advisory key). Every write path checks
@@ -231,14 +246,23 @@ exits 3. The lock does not replace the offline upgrade.
   capacity), before each attempt, across reconnect failures, and before
   `db::commit`. Right before sending COMMIT, `db::commit` queries
   `pg_catalog.pg_locks` on the write connection for the lock session's
-  exact PID, current database OID, and advisory key; a missing row
-  (even if a successor boardd took the same key on another PID) trips
-  `WriteFence`, arms the exit watchdog, and rolls back the transaction.
-  Only a COMMIT already sent on the wire after that check can apply.
+  exact PID, current database OID, and advisory key. A missing row
+  (even if a successor boardd took the same key on another PID), a
+  query error and an unreadable result each trip `WriteFence`, arm the
+  exit watchdog, and roll back the transaction. The write returns the
+  fixed fence text, which is not the retry text. After the check,
+  `db::commit` checks the fence again, then sends COMMIT. A loss
+  after that point can apply on the server, ordered before the first
+  write of a successor by `settings.postgres_write_lock`. A COMMIT
+  with a disrupted reply leaves the caller without a result. The
+  check applies to stores that are paired with a `WorkspaceLock`.
   `boardd migrate` keeps its lock watched, checks the lock before it
   connects and right before its COMMIT, and cancels the running
   statement when the lock ends (exiting with code 1 and printing
   `the workspace lock was lost during the migration`).
+  Its check before COMMIT reads the shared fence flag, not `pg_locks`:
+  a loss that no check has seen yet, in the last seconds before the
+  COMMIT, is not found.
 - **One writable server:** the lock session uses the same URL as the
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that
