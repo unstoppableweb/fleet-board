@@ -876,14 +876,23 @@ async fn seed_flat_upload_digest(
     attachment: &Attachment,
     flat: &str,
 ) -> TestResult<board_core::Fingerprint> {
+    seed_upload_digest(home, attachment, b"board.attachment.add.v1\0", flat).await
+}
+
+async fn seed_upload_digest(
+    home: &TempDir,
+    attachment: &Attachment,
+    domain: &[u8],
+    name: &str,
+) -> TestResult<board_core::Fingerprint> {
     use sha2::{Digest as _, Sha256};
 
     let mut digest = Sha256::new();
-    digest.update(b"board.attachment.add.v1\0");
+    digest.update(domain);
     for field in [
         attachment.item_id.to_string().as_str(),
         "",
-        flat,
+        name,
         attachment.sha256.as_str(),
     ] {
         digest.update(u64::try_from(field.len())?.to_be_bytes());
@@ -971,6 +980,62 @@ async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_uses_the_name_rule_of_the_stored_digest() -> TestResult {
+    use board_core::AttachmentName;
+
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let folder = "x/".repeat(7);
+    let body = "a".repeat(53);
+    let original = format!("{folder}bat-{body}");
+    let folded = format!("{folder}bat/{body}");
+    assert_eq!(AttachmentName::sanitize(&folded).as_str(), original);
+    assert_ne!(AttachmentName::replay_path(&folded).as_str(), original);
+    let request = |name: &str| UploadRequest {
+        name: name.to_owned(),
+        content_type: None,
+        idempotency_key: Some(key.clone()),
+        ..upload_request(item, 1)
+    };
+    let saved = service
+        .upload(request(&original), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    let equivalent = service
+        .upload(request(&folded), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(equivalent.replayed);
+    assert_eq!(equivalent.attachment, saved.attachment);
+    assert_eq!(equivalent.cursor, saved.cursor);
+    seed_upload_digest(
+        &home,
+        &saved.attachment,
+        b"board.attachment.add.v2\0",
+        &original,
+    )
+    .await?;
+    let changed = service
+        .upload(request(&folded), &actor, None, &mut Cursor::new(b"x"))
+        .await;
+    assert!(
+        matches!(changed, Err(ApiError { code: ErrorCode::Conflict, details: Some(details), .. })
+        if details["reason"] == "idempotency_key_reused"),
+        "distinct stored paths require distinct keys"
+    );
+    assert_eq!(board.store().head().await?, saved.cursor);
+    let replay = service
+        .upload(request(&original), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.attachment, saved.attachment);
+    assert_eq!(replay.cursor, saved.cursor);
+    assert_eq!(board.store().head().await?, saved.cursor);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_upload_replays_the_stored_path_and_cursor() -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
@@ -993,7 +1058,7 @@ async fn keyed_upload_replays_the_stored_path_and_cursor() -> TestResult {
         idempotency: Some(board_store::Idempotency {
             key: key.clone(),
             method: "attachment.add".to_owned(),
-            fingerprint: board_store::attachment_add_fingerprint(
+            fingerprint: board_store::attachment_add_v2_fingerprint(
                 item, None, &name, None, &sha256, blob.size,
             ),
         }),

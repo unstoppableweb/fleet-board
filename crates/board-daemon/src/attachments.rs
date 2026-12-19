@@ -467,20 +467,17 @@ impl AttachmentService {
             return Err(ApiError::internal("computed attachment digest was invalid"));
         };
         let size = staged.size();
-        let path_fingerprint = |name: &AttachmentName| {
-            board_store::attachment_add_fingerprint(
-                item,
-                request.comment,
-                name,
-                declared_type.as_ref(),
-                &sha256,
-                size,
-            )
-        };
         let idempotency = request.idempotency_key.clone().map(|key| Idempotency {
             key,
             method: "attachment.add".to_owned(),
-            fingerprint: path_fingerprint(&stored),
+            fingerprint: board_store::attachment_add_fingerprint(
+                item,
+                request.comment,
+                &stored,
+                declared_type.as_ref(),
+                &sha256,
+                size,
+            ),
         });
         let sanitized_session =
             client_session.and_then(|value| board_core::parse_client_session(&value));
@@ -501,8 +498,14 @@ impl AttachmentService {
             if let Err(board_store::StoreError::Conflict(ConflictReason::IdempotencyKeyReused)) =
                 lookup
             {
-                let path = AttachmentName::replay_path(&request.name);
-                let alternate = (path != stored).then(|| path_fingerprint(&path));
+                let path = board_store::attachment_add_v2_fingerprint(
+                    item,
+                    request.comment,
+                    &AttachmentName::replay_path(&request.name),
+                    declared_type.as_ref(),
+                    &sha256,
+                    size,
+                );
                 let flat = board_store::legacy_attachment_add_fingerprint(
                     item,
                     request.comment,
@@ -512,7 +515,7 @@ impl AttachmentService {
                     size,
                 );
                 let mut replay = ctx.clone();
-                for fingerprint in alternate.into_iter().chain([flat]) {
+                for fingerprint in [path, flat] {
                     replay.idempotency = Some(Idempotency {
                         fingerprint,
                         ..identity.clone()
