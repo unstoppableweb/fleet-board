@@ -64,6 +64,7 @@ prints as `owner:@alice`).
 | `subscriber` | an agent name, `@me`, `none` | `subscriber:@me` |
 | `waiting` | the agent the item waits on, `@me`, `none` | `waiting:@me` |
 | `mentioned` | an agent mentioned in the title or description, `@me`, `none` | `mentioned:@me` |
+| `favorite` | the signed-in agent's favorite; only the literal `me` is accepted | `favorite:me` |
 | `project` | a project reference (`slug#n`, `#n` in one board), `none` | `project:fleet#7` |
 | `parent` | a parent task reference, `none` (top-level) | `parent:none` |
 | `board` | a board slug or id; `prefix*` matches a slug prefix (alone: not negated, not in a list) | `board:fleet-*` |
@@ -96,7 +97,7 @@ Each condition has a class:
 
 - `card`: the item card alone decides it. A client can add or remove a card
   on an event without a new query.
-- `server`: the daemon must decide it. These are `mentioned`, `title` text,
+- `server`: the daemon must decide it. These are `favorite:me`, `mentioned`, `title` text,
   `stale`, `owner-state`, times with a relative duration (`updated<7d`), and
   `due:overdue` and `due:soon` (they change with the day). A time with a date
   is `card`, and so is a due date (`due:2026-11-20`, `due>=2026-11-01`).

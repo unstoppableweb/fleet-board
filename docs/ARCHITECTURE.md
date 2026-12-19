@@ -1785,6 +1785,7 @@ unauthenticated local-administrator Unix socket.
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
 | Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Favorites | `favorite`, `unfavorite`, `list_favorites` (feature `favorites.v1`; the authenticated agent's task and project IDs) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1883,6 +1884,26 @@ agent reads all boards in local mode, and with hosted read scoping enabled
 both the referenced board (including aliases) and the item's current board
 must grant membership to the caller. The transport re-checks the credential
 before replying (§9). The method is a read and writes no event.
+
+### Private favorites
+
+`favorites.v1` announces all three methods, `favorite:me` and the private
+`favorites_changed` event. A store without `supports_favorites()` omits the
+feature, methods and event kind. Direct calls and filters using the field
+return `unsupported` on that store. PostgreSQL implements favorites at the
+store layer only. The daemon omits the feature, methods and event kind
+because PostgreSQL lacks inbox event pruning and filter queries.
+
+- `favorite` and `unfavorite` take `{item: ItemRef}`. They return
+  `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
+  advance for a favorite. A changed row supplies the private cursor.
+- `list_favorites {item?: ItemId, limit?: u32, after?: PageToken}` returns
+  `{items: ItemId[], next?: PageToken, inbox_cursor: Cursor}`. The IDs
+  distinguish tasks from projects. An exact ID returns zero or one match
+  and excludes both paging parameters. Otherwise the page is in ID order
+  (default 50, range 1 through 200). Pass `next` as `after` to continue.
+  Each read shares the `query_items` permit pool and page budget, including
+  the `query_busy` and `query_budget` errors.
 
 ### Wiki write transport
 
@@ -2266,6 +2287,9 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `owner-state:active|disabled` is the owner's stored agent state. Presence (`inactive`) is not a value; `stale:` covers it.
   - `is:blocked`, `has:pr`, `has:attachments` and `has:subtasks`, each negatable.
   - `field.KEY:value` matches a free-form field.
+  - `favorite:me` is exactly `{field:"favorite", op:"is", values:["me"]}`.
+    The literal resolves only to the signed-in caller. No name, ID, `@me`,
+    list, negation or other operator is valid. Resolution requires an identity.
   - A bare word or quoted phrase matches title text.
   - `(a OR b)` is an OR group.
 - **Canonical text:** the printer writes canonical text (field names, keyword case, minimal quoting), and text, then structure, then text round-trips.
@@ -2279,7 +2303,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
 - **Errors** are `invalid_request`: a syntax error with `details.position` (a byte offset) and `details.expected`; a name the scope doesn't have with `details.field` and `details.value`.
 - **Limits:** 32 conditions (counting those in groups), 50 values per condition and 2 KB of text (`limits::MAX_FILTER_*`), announced in the manifest as `filter_max_conditions`, `filter_max_values` and `filter_max_text_bytes`. The text limit holds for the input and for its canonical text, because printing can add bytes (an `@` before each agent name). So a text that parses always prints to a text that parses again, and its structure is accepted as `filter_expr`. A date or a time takes digits only: a signed part (`T-1:00Z`) is `invalid_request`. A grouped result lists at most 100 groups and 400 sub-groups (`limits::MAX_QUERY_GROUPS` and `MAX_QUERY_SUB_GROUPS`), announced as `query_max_groups` and `query_max_sub_groups`.
 - **Methods:** `parse_filter` (above), `query_items` and `facet_counts` (below) all parse and resolve a filter the same way.
-- **Classes:** each condition is **card-evaluable** (decided from an item card alone) or **server-only** (mentions, relative times, `due:overdue` and `due:soon`, staleness, owner state, title text).
+- **Classes:** each condition is **card-evaluable** (decided from an item card alone) or **server-only** (favorites, mentions, relative times, `due:overdue` and `due:soon`, staleness, owner state, title text).
   - The Rust evaluator (`filter::eval`) and the web UI's (`src/query/evaluate.ts`) must agree on the shared vectors in `crates/board-core/tests/vectors/filter-eval.json`. An event can then add or drop a card without a re-query.
   - Server-only conditions re-query on the events in `src/query/live.ts`, and on a clock tick of at most once a minute for time, presence and `due:overdue` and `due:soon` (they change at the reader's midnight).
 
@@ -2423,6 +2447,9 @@ stores check current board membership. Local stores do not. The writer publishes
 only after commit. No-op writes and keyed retries send nothing. A retry
 returns the stored private cursor. No message, unread count, shared event
 or item version changes when an agent adds or removes a favorite.
+Only the recipient's sessions receive the invalidation, through live SSE,
+replay or `inbox_after`. The empty payload describes neither the operation
+nor the target. Clients refresh from the current readable scope.
 
 **Rule: every state change emits an event, whoever caused it** (CLI, web UI,
 MCP, the daemon itself). Clients **pull on open** (`get_board_view`,
@@ -3011,8 +3038,9 @@ generation right before they send:
   does not withhold its reply. A delete that commits after the request's
   commit and before the check does. A first-run attachment delete whose
   answer has the placeholder metadata holds no removable text: only the
-  credential check and a hosted watch decide its release. The global check
-  includes deletes
+  credential check and a hosted watch decide its release. The same applies
+  to first-run `favorite` and `unfavorite` replies, which carry only cursors
+  and a replay flag. The global check includes deletes
   of other text. For a hosted write or replay that watches the items in
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes
@@ -3923,7 +3951,13 @@ Local administrators cannot act for a favorite owner, even on a retry.
 private head in one snapshot.
 It takes an exact ID or a page in ID order. Pages default to 50 items.
 The limit is 1 through 200. A page token names the last returned ID.
-These are store operations only. The manifest does not advertise them.
+The store applies visibility before the limit. Missing and hidden exact
+matches both yield an empty list. SQLite checks `(agent,item)` in the
+normal scoped filter for pages, group totals and facets. A mandatory
+`favorite:me` can drive a bounded small-set read from that agent's index
+range. A term inside an OR group cannot drive the page. Both paths use
+the same ordering, page tokens and deadline.
+
 PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. The cascade must remove hidden favorites without
@@ -6140,6 +6174,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   accept it instead of a balanced tree); counts adjust from `from_status`.
   Only the windowed slice of a column is rendered, so the DOM work per event
   is O(1).
+- **Favorites client contract** (`favorites.v1`): use `list_favorites`
+  with the stable item ID for a star and `query_items` with `favorite:me`
+  for cards and group totals. Each session of the recipient should refresh
+  the active star and view on `favorites_changed`, not count a message.
+  Combine bursts and defer a refresh until any pending write settles.
+  Board moves and membership changes also invalidate the readable set.
 - **Reconciliation of pages with the live stream.** Later pages (scrolling
   a column) are requested while events keep arriving. A page's cards are
   merged with the same rules as events (§5): a card replaces the held one
@@ -7328,6 +7368,9 @@ default is a later step.
 ## 9. Security
 
 - A favorite grants no access. Only the authenticated agent owns the row.
+  The session supplies the identity for reads, writes and filters. The
+  methods reject agent selectors. Neither the local administrator nor
+  `on_behalf_of` can select an owner.
   A local reader need not join the board. Hosted writes check membership
   in the writer transaction, including on replay. Hosted reads check the
   current board before paging. A row is hidden while the reader has no

@@ -1,8 +1,8 @@
 //! The card evaluator: decides a resolved filter from an item card alone,
 //! for the card-evaluable class ("Live membership"). A
-//! server-only condition (mentions, relative times, staleness, owner state,
-//! title text) makes the answer unknown unless another condition already
-//! decides it, so a client re-queries instead of guessing.
+//! server-only condition (favorites, mentions, relative times, staleness,
+//! owner state, title text) makes the answer unknown unless another
+//! condition decides it, so a client re-queries instead of guessing.
 //!
 //! The TypeScript evaluator (`crates/board-ui/web/src/query/evaluate.ts`)
 //! must agree: both run the shared vectors in

@@ -1964,10 +1964,13 @@ async fn dispatch_checked(
                 Some(generation),
                 LastCheck::Reply(generation),
             )),
-            // A first-run attachment delete that answers the placeholder
-            // metadata holds no removable text: the credential and a hosted
-            // watch decide, not the generation.
-            Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
+            Ok(reply)
+                if mutates
+                    && (matches!(
+                        request.body,
+                        RequestBody::Favorite(_) | RequestBody::Unfavorite(_)
+                    ) || placeholder_attachment_delete(&request.body, reply)) =>
+            {
                 Some(released(ReplyKind::FirstRunData(method)))
             }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {

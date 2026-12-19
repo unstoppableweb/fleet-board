@@ -12,8 +12,8 @@ use std::sync::Arc;
 
 use board_core::{
     AgentId, BoardId, ContentType, Description, FieldKey, FieldValue, ItemCard, ItemFields, ItemId,
-    ItemKind, LabelAppliesTo, LabelName, LabelRef, NewLabel, PageRequest, Priority, PullRequestRef,
-    StatusCategory, Timestamp, WaitingQuestion,
+    ItemKind, ItemRef, LabelAppliesTo, LabelName, LabelRef, NewLabel, PageRequest, Priority,
+    PullRequestRef, StatusCategory, Timestamp, WaitingQuestion,
     filter::{
         Catalog, CatalogBoard, CatalogLabel, CatalogStatus, Direction, FilterField, FilterOp,
         QueryOrder, ResolvedFilter,
@@ -403,6 +403,10 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
         )
         .await?;
 
+    for item in [w2.id, w3.id, a1.id, p1.id] {
+        store.favorite(&me_ctx, ItemRef::Id(item)).await?;
+    }
+    store.favorite(&alice_ctx, ItemRef::Id(o1.id)).await?;
     for card in [w1, w2, w3, w4, w5, w6, a1, a2, o1] {
         let card = store.get_item(card.id).await?.value.card;
         created.insert(card.title.to_string(), card);
@@ -440,7 +444,7 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
 }
 
 /// Every field of the filter language.
-const FIELDS: [FilterField; 28] = [
+const FIELDS: [FilterField; 29] = [
     FilterField::Status,
     FilterField::StatusCategory,
     FilterField::Owner,
@@ -448,6 +452,7 @@ const FIELDS: [FilterField; 28] = [
     FilterField::Subscriber,
     FilterField::WaitingOn,
     FilterField::Mentioned,
+    FilterField::Favorite,
     FilterField::Project,
     FilterField::Parent,
     FilterField::Board,
@@ -706,6 +711,24 @@ pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
     let everyone_but =
         |excluded: &[&str]| fx.expect(|card| !excluded.contains(&card.title.as_str()));
     let server_cases: Vec<(String, Vec<String>)> = vec![
+        (
+            "favorite:me".into(),
+            vec![
+                "Signup flow".into(),
+                "Write docs".into(),
+                "API login token v2".into(),
+            ],
+        ),
+        (
+            "(favorite:me OR board:zz-ops)".into(),
+            fx.expect(|card| {
+                card.board_id == fx.boards[2].board.id
+                    || matches!(
+                        card.title.as_str(),
+                        "Signup flow" | "Write docs" | "API login token v2"
+                    )
+            }),
+        ),
         ("mentioned:@qf-bob".into(), vec!["Fix login crash".into()]),
         (
             "mentioned:@qf-bob,@qf-alice".into(),
@@ -856,6 +879,113 @@ pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(
         titles(&read_all(&fx.store, &projects, 50).await?),
         vec!["Project one".to_owned()]
+    );
+    Box::pin(favorite_queries(&fx)).await?;
+    Ok(())
+}
+
+async fn favorite_queries(fixture: &FilterFixture) -> CaseResult {
+    use board_core::filter::Grouping;
+    let store = &fixture.store;
+    let filter = resolve(&fixture.catalog, "favorite:me")?;
+    assert!(
+        fixture
+            .tasks
+            .values()
+            .all(|card| board_core::filter::eval(&filter, card).is_none())
+    );
+    let query = fixture.query(filter);
+    let mut projects = query.clone();
+    projects.kind = ItemKind::Project;
+    assert_eq!(
+        titles(&read_all(store, &projects, 1).await?),
+        ["Project one"]
+    );
+    let mut other = fixture.catalog.clone();
+    other.me = Some(other.agents["@qf-alice"]);
+    let other_query = fixture.query(resolve(&other, "favorite:me")?);
+    assert_eq!(
+        titles(&read_all(store, &other_query, 1).await?),
+        fixture.expect(|card| card.board_id == fixture.boards[2].board.id)
+    );
+
+    let selected = ["Signup flow", "Write docs", "API login token v2"];
+    for order in [
+        QueryOrder::Created(Direction::Asc),
+        QueryOrder::Updated(Direction::Desc),
+        QueryOrder::Title(Direction::Asc),
+        QueryOrder::Completed(Direction::Desc),
+        QueryOrder::Unified,
+        QueryOrder::Rank,
+    ] {
+        let boards = if order == QueryOrder::Rank {
+            vec![fixture.boards[0].board.id]
+        } else {
+            vec![]
+        };
+        let cards: Vec<_> = selected
+            .iter()
+            .map(|title| &fixture.tasks[*title])
+            .filter(|card| boards.is_empty() || boards.contains(&card.board_id))
+            .cloned()
+            .collect();
+        let expected = model_order(order, &fixture.boards, &cards)?;
+        let page = FilterQuery {
+            boards,
+            order,
+            ..query.clone()
+        };
+        let walk = FilterQuery {
+            filter: without_small_set(&query.filter),
+            ..page.clone()
+        };
+        let pages = pages_of(store, &[&page], 1).await?;
+        let ids: Vec<_> = pages
+            .iter()
+            .flat_map(|(items, _)| items.iter().copied())
+            .collect();
+        assert_eq!(ids, expected, "{order}");
+        assert_eq!(pages, pages_of(store, &[&walk], 1).await?);
+        assert_eq!(pages, pages_of(store, &[&page, &walk], 1).await?);
+        assert_eq!(pages, pages_of(store, &[&walk, &page], 1).await?);
+    }
+
+    let groups = store
+        .query_groups(
+            crate::GroupQuery {
+                query: query.clone(),
+                group_by: Grouping::Board,
+                sub_group_by: None,
+            },
+            PageRequest::new(Some(1), None)?,
+        )
+        .await?;
+    let web = groups
+        .groups
+        .iter()
+        .find(|group| group.key == fixture.boards[0].board.id.to_string())
+        .ok_or_else(|| internal("missing group"))?;
+    assert_eq!(web.total, 2);
+    assert_eq!(titles(&web.items), ["Signup flow"]);
+    assert!(web.next.is_some());
+    let mut narrowed = query;
+    let group = Grouping::Board.key_condition(&web.key).map_err(internal)?;
+    narrowed
+        .filter
+        .all
+        .push(board_core::filter::ResolvedTerm::Condition(group));
+    let continuation = store
+        .query_items(narrowed, PageRequest::new(Some(1), web.next.clone())?)
+        .await?;
+    assert_eq!(titles(&continuation.items), ["Write docs"]);
+    assert!(continuation.next.is_none());
+    let high = fixture.query(resolve(&fixture.catalog, "favorite:me priority:high")?);
+    let facets = store.facet_counts(high, Grouping::Priority).await?;
+    assert_eq!(facets.total, 1);
+    assert_eq!(facets.hidden_by_filters, 8);
+    assert_eq!(
+        facets.values.iter().map(|value| value.count).sum::<u64>(),
+        3
     );
     Ok(())
 }
@@ -2162,6 +2292,9 @@ async fn member_scoped_queries(
     let mut visible = input(visible_board, "Visible task")?;
     visible.dependencies.push(task_id(hidden.id)?);
     let visible = store.create_item(admin, visible, None).await?.value.item;
+    for item in [visible.id, hidden.id] {
+        store.favorite(&reader, ItemRef::Id(item)).await?;
+    }
     let duplicate = board_core::input::MarkDuplicate {
         repoint_deps: false,
         message: None,
@@ -2225,8 +2358,10 @@ async fn member_scoped_queries(
             ("", granted),
             ("is:blocked", false),
             ("-is:blocked", granted),
+            ("favorite:me", granted),
+            ("favorite:me is:blocked", false),
         ] {
-            let filter = resolve(&Catalog::new(None, Timestamp(0)), text)?;
+            let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
             let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
             let query = resolver(filter.clone());
             let group_query = resolver(filter.clone());
