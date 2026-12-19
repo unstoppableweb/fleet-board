@@ -335,8 +335,9 @@ messages and enforces ownership.
   digest folding, inbox reads, marks, counts, private inbox streams,
   inbox hooks, and store-level hosted inbox filtering and
   item-reference scoping, while PostgreSQL daemon hosted mode stays
-  off; push delivery (no outbox row is written) and read-message or
-  30-day inbox-event retention pruning are deferred to follow-on work.
+  off; push delivery (no outbox row is written) is deferred to
+  follow-on work. Read-message and 30-day inbox-event retention
+  pruning are served on PostgreSQL.
   A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient

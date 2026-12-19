@@ -158,8 +158,9 @@ mod items {
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
         // Direct inbox: send, list, read, mark, hook, ack, pagination,
-        // idempotency replay and settings patch.
+        // idempotency replay, settings patch and retention pruning.
         inbox_direct_contract,
+        inbox_retention_horizon_contract,
         send_message_expired_recipient_contract,
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,

@@ -475,6 +475,7 @@ pub(super) fn write_once<T: Serialize>(
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
     fence: &WriteFence,
+    last_pruned: &AtomicI64,
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
@@ -516,6 +517,7 @@ pub(super) fn write_once<T: Serialize>(
         }
         None => replay(&mut c, ctx)?,
     };
+    let mut pruned_at: Option<i64> = None;
     let outcome = if let Some(outcome) = replayed {
         outcome
     } else {
@@ -541,6 +543,12 @@ pub(super) fn write_once<T: Serialize>(
         });
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
+        let ts = ctx.now.0;
+        let lp = last_pruned.load(Ordering::Relaxed);
+        if ts.saturating_sub(lp) >= 3_600_000 {
+            super::inbox::prune(&mut m)?;
+            pruned_at = Some(ts);
+        }
         let cursor = head(&mut m.c, store_id)?;
         let inbox_cursor = m
             .inbox_events
@@ -594,6 +602,9 @@ pub(super) fn write_once<T: Serialize>(
         }
     };
     commit(tx, fence)?;
+    if let Some(ts) = pruned_at {
+        last_pruned.store(ts, Ordering::Relaxed);
+    }
     Ok(outcome)
 }
 
