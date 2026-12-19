@@ -3,6 +3,7 @@ use crate::{
     Result,
     db::{self, Mutation},
 };
+use board_core::inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT};
 use board_core::{
     Agent, AgentId, AgentName, AgentRef, BoardId, DeliveryChannel, DeliveryChannelRegistration,
     DeliveryChannelState, DeliveryFailure, DeliveryFailureReason, DeliveryLane, DeliveryPayload,
@@ -315,14 +316,31 @@ fn event_transition(conn: &Connection, seq: Seq) -> Result<Option<(String, Strin
     Ok(from_name.zip(to_name))
 }
 
-fn wait_target(
-    conn: &Connection,
-    reference: &MessageRef,
-    recipient: AgentId,
-) -> Result<Option<AgentName>> {
-    let (Some(seq), Some(item_id)) = (reference.seq, reference.item) else {
+fn resolve_wait_target(conn: &Connection, notice: &Message) -> Result<Option<AgentName>> {
+    let Some(reference) = &notice.reference else {
         return Ok(None);
     };
+    let (Some(seq), Some(item_id), Some(board)) = (reference.seq, reference.item, reference.board)
+    else {
+        return Ok(None);
+    };
+    if notice
+        .subject
+        .as_ref()
+        .is_none_or(|subject| matches!(subject.as_str(), DELETED_BOARD_TEXT | DELETED_ITEM_TEXT))
+    {
+        return Ok(None);
+    }
+    let board_exists = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM boards WHERE id=?)",
+            [board.to_string()],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(db::error)?;
+    if !board_exists {
+        return Ok(None);
+    }
     let Some(EventBody::ItemUpdated {
         item,
         changes: Some(changes),
@@ -331,7 +349,7 @@ fn wait_target(
     else {
         return Ok(None);
     };
-    if item.id != item_id {
+    if item.id != item_id || item.board_id != board {
         return Ok(None);
     }
     // A legacy replacement can have no wait IDs. Its previous answerer gets a clear notice.
@@ -343,7 +361,7 @@ fn wait_target(
             ..
         } if target.wait_id == reference.wait
             && from.as_ref().is_none_or(|previous| {
-                previous.agent.id != recipient || previous.agent.id == target.agent.id
+                previous.agent.id != notice.recipient || previous.agent.id == target.agent.id
             }) =>
         {
             Some(target.agent.name)
@@ -484,11 +502,18 @@ fn scope_item_names_checked(
             if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
             }
-            if wait_target.is_some()
+            // A source grant can exist only while its board exists.
+            if message.topic == Some(Topic::WaitingOn)
+                && message.item_title.is_some()
                 && let Some(source) = reference.board
                 && (source == board || db::is_board_member(conn, source, member)?)
             {
                 message.wait_target = wait_target;
+                if message.wait_target.is_none()
+                    && let Some(notice) = read_message_record(conn, message.id)?
+                {
+                    message.wait_target = resolve_wait_target(conn, &notice)?;
+                }
             }
         }
     }
@@ -654,8 +679,12 @@ fn event_names_readable(
     Ok(Some(true))
 }
 
-fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
-    for message in &mut payload.messages {
+fn enrich_payload(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    notices: &[Message],
+) -> Result<()> {
+    for (message, notice) in payload.messages.iter_mut().zip(notices) {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
                 Some(sender) => conn
@@ -690,11 +719,8 @@ fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()
                 }
             }
         }
-        if message.topic == Some(Topic::WaitingOn)
-            && message.item_title.is_some()
-            && let Some(reference) = &message.reference
-        {
-            message.wait_target = wait_target(conn, reference, payload.agent.id)?;
+        if message.topic == Some(Topic::WaitingOn) && message.item_title.is_some() {
+            message.wait_target = resolve_wait_target(conn, notice)?;
         }
         if message.topic == Some(Topic::Status)
             && let Some(seq) = message
@@ -1652,7 +1678,7 @@ fn claim_head(
             crate::inbox::unread(m.conn, agent.id)?,
             channel.registration.content(),
         );
-        enrich_payload(m.conn, &mut payload)?;
+        enrich_payload(m.conn, &mut payload, &messages)?;
         if m.admin_grants_only {
             let summary_mode =
                 channel.registration.content() == board_core::DeliveryContent::Summary;
