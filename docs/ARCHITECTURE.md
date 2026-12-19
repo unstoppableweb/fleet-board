@@ -6831,7 +6831,9 @@ mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
 transitions when it freezes the batch. Comment notices and mentions in
 comments use the author's `@name` in the Fleet text and in `sender_name`
-for exec and webhook payloads.
+for exec and webhook payloads. The Fleet text for an active wait names its
+answerer. The answerer's inbox subject names the answerer after "Waiting on
+you". Hooks and push summaries use that subject.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches

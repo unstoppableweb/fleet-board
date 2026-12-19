@@ -84,6 +84,9 @@ Fleet's default text prompt has a framed header, one metadata line per message
 with its sender, topic, item reference and title, and the status transition for
 status notices. Comment notices use the author's `@name` on this line.
 Exec and webhook payloads carry that handle in `sender_name`.
+An active wait notice shows `waiting on you (@name)` to the answerer and
+`waiting on @name` to other recipients. The answerer's inbox subject shows
+`Waiting on you (@name)`. Hooks and push summaries use that subject.
 A `mentioned` or `comment` notice includes the full `cmt_…` ID
 on that message's metadata line when it references a comment. Notices
 without a comment reference omit it. The prompt ends with a ready-to-run
