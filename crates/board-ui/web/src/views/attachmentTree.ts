@@ -1,18 +1,15 @@
 import { attachmentPath, type Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
+import { foldText } from "../search/fold";
 
 export function attachmentSearchLimit(count: number): number {
   return Math.max(0, 1000 - count);
 }
 
-function fold(text: string): string {
-  return text.toLowerCase().replaceAll("ς", "σ");
-}
-
 export function attachmentIndex(files: readonly Attachment[], paths?: boolean) {
   return files.map(file => {
     const full = attachmentPath(file, paths);
-    const path = fold(redactText(full ?? file.name));
+    const path = foldText(redactText(full ?? file.name));
     const parts = full?.split("/") ?? [];
     const folders: string[] = [];
     if (parts.length <= 8 && parts.at(-1) === file.name && !parts.some(part => !part || /^\.+$|\\/.test(part))) {
@@ -28,7 +25,7 @@ export function attachmentIndex(files: readonly Attachment[], paths?: boolean) {
 
 export function attachmentGroups(index: ReturnType<typeof attachmentIndex>, query: string) {
   const groups = new Map<string, (string | Attachment)[]>();
-  const match = fold(query);
+  const match = foldText(query);
   for (const { file, path, folders } of index) {
     if (!path.includes(match)) continue;
     let parent = "";
