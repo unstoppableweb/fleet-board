@@ -834,7 +834,7 @@ export class ItemController {
   }
 
   /** Requests the next attachment page (the item's and its comments'); like `loadMoreComments`, never rejects. */
-  async loadMoreAttachments(limit = ATTACHMENT_PAGE): Promise<void> {
+  async loadMoreAttachments(limit = Infinity): Promise<void> {
     const set = this.store.attachments;
     const id = this.store.id;
     if (this.transport === undefined || this.disposed || this.reloadPending || this.attachmentsEpoch === this.epoch || set.complete || id === null) return;
@@ -844,8 +844,15 @@ export class ItemController {
     this.store.touch();
     try {
       const after = set.next;
-      const page = await this.call("list_attachments", { item: id, limit: Math.min(ATTACHMENT_PAGE, limit), ...(after !== undefined ? { after } : {}) });
-      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyAttachmentsPage(page);
+      const cap = set.size + limit;
+      const page = await this.call("list_attachments", { item: id, limit: Math.min(ATTACHMENT_PAGE, limit), after });
+      if (epoch !== this.epoch || !this.sameStore(page.cursor)) return;
+      const remaining = Math.max(0, cap - set.size);
+      if (page.items.length > remaining) {
+        page.items.length = remaining;
+        page.next = after;
+      }
+      this.store.applyAttachmentsPage(page);
     } catch (error) {
       if (epoch === this.epoch && !this.disposed) this.attachmentsError = error;
     } finally {
