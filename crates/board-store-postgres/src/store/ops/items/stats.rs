@@ -22,7 +22,7 @@ use super::{Query, resolve_item};
 use crate::store::{
     Conn, Result,
     db::{col, head, invalid},
-    ops,
+    hosted, ops,
 };
 
 const DAY_MS: i64 = 86_400_000;
@@ -46,12 +46,29 @@ struct ItemFilter {
 impl ItemFilter {
     /// Resolves the references of `query` in the read's transaction.
     fn resolve(c: &mut Conn<'_, '_>, query: &StatsQuery) -> Result<Self> {
-        let boards = match &query.boards {
-            None => None,
-            Some(references) => {
+        let boards = match (&query.boards, query.member) {
+            (None, None) => None,
+            (None, Some(member)) => {
+                let rows = c.rows(
+                    "SELECT b.id FROM @.board_members m \
+                     JOIN @.boards b ON b.id=m.board_id \
+                     WHERE m.agent_id=$1 ORDER BY b.slug COLLATE \"C\"",
+                    &[&member.to_string()],
+                )?;
+                let ids: Result<Vec<String>> = rows
+                    .iter()
+                    .map(|row| col::<&str>(row, 0).map(str::to_owned))
+                    .collect();
+                Some(ids?)
+            }
+            (Some(references), member) => {
                 let mut ids = Vec::with_capacity(references.len());
                 for reference in references {
-                    ids.push(ops::resolve_board(c, reference)?.to_string());
+                    let id = match member {
+                        Some(m) => hosted::board(c, reference, m)?,
+                        None => ops::resolve_board(c, reference)?,
+                    };
+                    ids.push(id.to_string());
                 }
                 Some(ids)
             }
@@ -61,7 +78,14 @@ impl ItemFilter {
         } else {
             let mut ids = Vec::with_capacity(query.projects.len());
             for reference in &query.projects {
-                let id = resolve_item(c, reference, None)?;
+                let id = if let Some(member) = query.member {
+                    resolve_item(c, reference, Some(member)).map_err(|e| match e {
+                        StoreError::NotFound { .. } => StoreError::NotFound { what: "project" },
+                        e => e,
+                    })?
+                } else {
+                    resolve_item(c, reference, None)?
+                };
                 if !matches!(id, ItemId::Project(_)) {
                     return Err(StoreError::Invalid("expected a project item".into()));
                 }
@@ -196,6 +220,102 @@ pub(in crate::store) fn stats(
     })
 }
 
+fn walk_scoped(
+    c: &mut Conn<'_, '_>,
+    query: &StatsQuery,
+    filter: &ItemFilter,
+    series: &mut [StatsDay],
+    boards: &[String],
+    start: i64,
+    end: i64,
+) -> Result<Option<StatsTruncated>> {
+    let cap = i64::try_from(query.max_events).unwrap_or(i64::MAX);
+    let mut probe = Query::default();
+    probe.bind(
+        "SELECT DISTINCT e.seq, e.at FROM @.event_scope_boards esb \
+         JOIN @.events e ON e.seq=esb.seq \
+         WHERE esb.board_id=ANY(?::text[])",
+        boards.to_vec(),
+    );
+    probe.bind(" AND e.at>=?", start - limits::STATS_SLACK_MS);
+    probe.bind(" AND e.at<?", end + limits::STATS_SLACK_MS);
+    if let Some(member) = query.member {
+        probe.bind(
+            " AND NOT EXISTS(SELECT 1 FROM @.event_scope_boards u \
+               WHERE u.seq=e.seq AND NOT EXISTS( \
+                 SELECT 1 FROM @.board_members bm \
+                 WHERE bm.board_id=u.board_id AND bm.agent_id=?))",
+            member.to_string(),
+        );
+    }
+    probe.push(" AND e.kind IN ('comment_added','item_moved') ORDER BY e.seq");
+    probe.bind(" LIMIT ?", cap.saturating_add(1));
+    let all_rows = probe.rows(c)?;
+    let truncated = i64::try_from(all_rows.len()).unwrap_or(i64::MAX) > cap;
+    let cut = usize::try_from(cap)
+        .unwrap_or(all_rows.len())
+        .min(all_rows.len());
+    let seq_rows = &all_rows[..cut];
+    if seq_rows.is_empty() {
+        return Ok(None);
+    }
+    let walked_until_at: i64 = if truncated {
+        col(&all_rows[cut - 1], 1)?
+    } else {
+        0
+    };
+    let from_seq: i64 = col(&seq_rows[0], 0)?;
+    let until_seq: i64 = col(&seq_rows[cut - 1], 0).map(|s: i64| s + 1)?;
+    let mut sql = Query::default();
+    sql.bind(
+        &format!(
+            "SELECT (e.at-?)/{DAY_MS},\
+             count(*) FILTER (WHERE e.kind='comment_added'),\
+             count(*) FILTER (WHERE e.kind='item_moved' \
+             AND (e.data::jsonb->>'from_status') \
+             IS DISTINCT FROM (e.data::jsonb->'item'->>'status_id')) \
+             FROM @.events e JOIN @.items i ON i.id=e.item_id \
+             WHERE e.kind IN ('comment_added','item_moved')"
+        ),
+        start,
+    );
+    sql.bind(" AND e.seq>=?", from_seq);
+    sql.bind(" AND e.seq<?", until_seq);
+    sql.bind(" AND e.at>=?", start);
+    sql.bind(" AND e.at<?", end);
+    sql.bind(
+        " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+          WHERE esb.seq=e.seq AND esb.board_id=ANY(?::text[]))",
+        boards.to_vec(),
+    );
+    if let Some(member) = query.member {
+        sql.bind(
+            " AND NOT EXISTS(SELECT 1 FROM @.event_scope_boards u \
+               WHERE u.seq=e.seq AND NOT EXISTS( \
+                 SELECT 1 FROM @.board_members bm \
+                 WHERE bm.board_id=u.board_id AND bm.agent_id=?))",
+            member.to_string(),
+        );
+    }
+    sql.push(" AND ");
+    filter.apply(&mut sql);
+    sql.push(" GROUP BY 1");
+    for row in &sql.rows(c)? {
+        let (day, comments, moves): (i64, i64, i64) = (col(row, 0)?, col(row, 1)?, col(row, 2)?);
+        if let Some(entry) = usize::try_from(day).ok().and_then(|d| series.get_mut(d)) {
+            entry.comments = count_of(comments);
+            entry.status_changes = count_of(moves);
+        }
+    }
+    if !truncated {
+        return Ok(None);
+    }
+    Ok(Some(StatsTruncated {
+        reason: StatsTruncation::EventCap,
+        walked_until: Timestamp(walked_until_at),
+    }))
+}
+
 /// Counts `comments` and `status_changes` into `series`.
 fn walk(
     c: &mut Conn<'_, '_>,
@@ -203,8 +323,14 @@ fn walk(
     filter: &ItemFilter,
     series: &mut [StatsDay],
 ) -> Result<Option<StatsTruncated>> {
+    if filter.boards.as_deref() == Some(&[]) {
+        return Ok(None);
+    }
     let start = start_of(query);
     let end = start + query.days * DAY_MS;
+    if let Some(boards) = filter.boards.as_deref() {
+        return walk_scoped(c, query, filter, series, boards, start, end);
+    }
     let Some((lowest, highest)) = event_bounds(c)? else {
         return Ok(None);
     };
@@ -307,7 +433,7 @@ fn first_at_or_after(
 ) -> Result<Option<i64>> {
     let mut found: Option<i64> = None;
     while low <= high {
-        let middle = low + (high - low) / 2;
+        let middle = i64::midpoint(low, high);
         let Some(row) = c.opt(
             "SELECT seq,at FROM @.events WHERE seq>=$1 ORDER BY seq LIMIT 1",
             &[&middle],

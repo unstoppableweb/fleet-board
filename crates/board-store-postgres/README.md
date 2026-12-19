@@ -39,8 +39,8 @@ writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
 off). Push delivery (no outbox row is written), read-message and 30-day
-inbox-event retention pruning, and item groups, facets and filter
-parsing remain deferred.
+inbox-event retention pruning, notices are deferred with the inbox, and
+item groups, facets and filter parsing remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
 does not serve PostgreSQL. The store serves `find_items` (also by title

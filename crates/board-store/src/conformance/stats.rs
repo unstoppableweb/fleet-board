@@ -222,6 +222,7 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         days: 3,
         tz_offset_min: 0,
         max_events: 100_000,
+        member: None,
     };
     let all = store.stats(query(None)).await?;
     let days: Vec<DueDate> = all.days.iter().map(|d| d.day).collect();
@@ -421,5 +422,358 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
             other => return Err(internal(format!("{what}: {other:?}"))),
         }
     }
+    Ok(())
+}
+
+/// Stats reads scoped to a hosted member's grants.
+///
+/// - `boards: None` with a member returns only items on the member's boards.
+/// - An explicit board the member holds resolves and counts correctly.
+/// - An explicit board the member does not hold returns `NotFound`.
+/// - A project on an ungranted board returns `NotFound`.
+/// - A project on a granted board returns the correct counts.
+/// - `owners` resolves by agent identity, independent of board membership.
+pub async fn stats_member_scoping_contract(store: Arc<dyn Store>) -> CaseResult {
+    let from = DueDate::parse("2026-02-10")?;
+    let start = from.days() * DAY;
+    let admin = context(store.as_ref(), MINUTE).await?;
+    let statuses = || -> CaseResult<_> {
+        Ok(Some(vec![
+            status_input("Todo", StatusCategory::Backlog)?,
+            status_input("Done", StatusCategory::Done)?,
+        ]))
+    };
+    let visible = store
+        .create_board(&admin, board_input("sv-visible", statuses()?)?)
+        .await?
+        .value;
+    let hidden = store
+        .create_board(&admin, board_input("sv-hidden", statuses()?)?)
+        .await?
+        .value;
+
+    let member_ctx = context_as(store.as_ref(), "sv-member", MINUTE).await?;
+    let member: AgentId = member_ctx
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing member id"))?;
+    store.join_board(&member_ctx, visible.board.id).await?;
+
+    let outsider_ctx = context_as(store.as_ref(), "sv-outsider", MINUTE).await?;
+    let outsider: AgentId = outsider_ctx
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing outsider id"))?;
+
+    let at = |now: i64| context(store.as_ref(), now);
+    let todo_visible = visible
+        .task_statuses
+        .first()
+        .map(|s| s.id)
+        .ok_or_else(|| internal("no visible status"))?;
+    let todo_hidden = hidden
+        .task_statuses
+        .first()
+        .map(|s| s.id)
+        .ok_or_else(|| internal("no hidden status"))?;
+
+    // One task on the visible board, one on the hidden board, same day.
+    let task_v = store
+        .create_item(
+            &at(start + HOUR).await?,
+            item_input(
+                visible.board.id,
+                Some(todo_visible),
+                "Visible task",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let task_h = store
+        .create_item(
+            &at(start + HOUR).await?,
+            item_input(
+                hidden.board.id,
+                Some(todo_hidden),
+                "Hidden task",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+
+    // A project on the visible board (for project-scoping tests).
+    let mut proj_input = item_input(
+        visible.board.id,
+        None,
+        "Visible project",
+        board_core::input::Position::Bottom,
+        None,
+        None,
+    )?;
+    proj_input.kind = ItemKind::Project;
+    proj_input.status = None;
+    let project_v = store
+        .create_item(&at(start + 2 * HOUR).await?, proj_input, None)
+        .await?
+        .value
+        .item;
+    let project_v_id = project_v.id;
+
+    // A project on the hidden board.
+    let mut proj_hidden = item_input(
+        hidden.board.id,
+        None,
+        "Hidden project",
+        board_core::input::Position::Bottom,
+        None,
+        None,
+    )?;
+    proj_hidden.kind = ItemKind::Project;
+    proj_hidden.status = None;
+    let project_h = store
+        .create_item(&at(start + 2 * HOUR).await?, proj_hidden, None)
+        .await?
+        .value
+        .item;
+
+    let base = StatsQuery {
+        boards: None,
+        projects: Vec::new(),
+        owners: Vec::new(),
+        kind: ItemKind::Task,
+        from,
+        days: 1,
+        tz_offset_min: 0,
+        max_events: 100_000,
+        member: None,
+    };
+
+    // No member: sees both boards (2 tasks created).
+    let all = store.stats(base.clone()).await?;
+    if all.days[0].created != 2 {
+        return Err(internal(format!(
+            "no member: created={}, want 2",
+            all.days[0].created
+        )));
+    }
+
+    // Member, all boards (None): sees only the granted board (1 task).
+    let scoped = store
+        .stats(StatsQuery {
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if scoped.days[0].created != 1 {
+        return Err(internal(format!(
+            "member all-boards: created={}, want 1",
+            scoped.days[0].created
+        )));
+    }
+
+    // Member, explicit granted board: same as above.
+    let explicit_granted = store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(visible.board.id)]),
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if explicit_granted.days[0].created != 1 {
+        return Err(internal(format!(
+            "member explicit granted: created={}, want 1",
+            explicit_granted.days[0].created
+        )));
+    }
+
+    // Member, explicit ungranted board: NotFound.
+    match store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(hidden.board.id)]),
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+    {
+        Err(StoreError::NotFound { .. }) => {}
+        other => {
+            return Err(internal(format!(
+                "member ungranted board: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Member, project on granted board: resolves, counts tasks in that project.
+    let proj_scoped = store
+        .stats(StatsQuery {
+            kind: ItemKind::Project,
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if proj_scoped.days[0].scope == 0 {
+        return Err(internal(format!(
+            "member project kind: scope={}, want >0",
+            proj_scoped.days[0].scope
+        )));
+    }
+
+    // Member, explicit project filter on the granted board: resolves.
+    store
+        .stats(StatsQuery {
+            projects: vec![ItemRef::Id(project_v_id)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+        .map_err(|e| internal(format!("member granted project: {e:?}")))?;
+
+    // Member, project on hidden board via ItemRef: NotFound.
+    match store
+        .stats(StatsQuery {
+            projects: vec![ItemRef::Id(project_h.id)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+    {
+        Err(StoreError::NotFound { .. }) => {}
+        other => {
+            return Err(internal(format!(
+                "member hidden project: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Member, owner filter: resolves the agent whether or not on member's boards.
+    store
+        .stats(StatsQuery {
+            owners: vec![AgentLookup::Id(outsider)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+        .map_err(|e| internal(format!("member outsider owner: {e:?}")))?;
+
+    // Task on visible board with member as owner: counted in scoped stats.
+    let mut owned_input = item_input(
+        visible.board.id,
+        Some(todo_visible),
+        "Owned by member",
+        board_core::input::Position::Bottom,
+        None,
+        None,
+    )?;
+    owned_input.owner = Some(member);
+    store
+        .create_item(&at(start + 3 * HOUR).await?, owned_input, None)
+        .await?;
+    let member_owned = store
+        .stats(StatsQuery {
+            owners: vec![AgentLookup::Id(member)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if member_owned.days[0].created == 0 {
+        return Err(internal(
+            "member owner filter on granted board: expected >0 items",
+        ));
+    }
+
+    // A task on the hidden board passed in projects: returns NotFound, not Invalid.
+    match store
+        .stats(StatsQuery {
+            projects: vec![ItemRef::Id(task_h.id)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+    {
+        Err(StoreError::NotFound { .. }) => {}
+        other => {
+            return Err(internal(format!(
+                "task on hidden board as project: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Hidden-board events do not count against the member's event cap.
+    let scope_day = DueDate::parse("2026-02-20")?;
+    let scope_start = scope_day.days() * DAY;
+    for i in 0..5_i64 {
+        store
+            .add_comment(
+                &at(scope_start + (i + 1) * HOUR).await?,
+                task_h.id,
+                CommentBody::parse("note")?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    store
+        .add_comment(
+            &at(scope_start + HOUR).await?,
+            task_v.id,
+            CommentBody::parse("note")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let scoped_walk = store
+        .stats(StatsQuery {
+            from: scope_day,
+            days: 1,
+            max_events: 2,
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if scoped_walk.days[0].comments != 1 {
+        return Err(internal(format!(
+            "scoped walk: comments={}, want 1",
+            scoped_walk.days[0].comments
+        )));
+    }
+    if scoped_walk.truncated.is_some() {
+        return Err(internal(format!(
+            "scoped walk: truncated={:?}, want None",
+            scoped_walk.truncated
+        )));
+    }
+
+    // A member with zero board grants sees all-zero counts and no truncation.
+    let zero_ctx = context_as(store.as_ref(), "sv-zero-grants", MINUTE).await?;
+    let zero_id: AgentId = zero_ctx
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing zero-grants id"))?;
+    let zero_stats = store
+        .stats(StatsQuery {
+            member: Some(zero_id),
+            ..base.clone()
+        })
+        .await?;
+    if zero_stats.days[0].created != 0 || zero_stats.truncated.is_some() {
+        return Err(internal(format!(
+            "zero grants: created={}, truncated={:?}, want 0 and None",
+            zero_stats.days[0].created, zero_stats.truncated
+        )));
+    }
+
+    let _ = task_v;
     Ok(())
 }

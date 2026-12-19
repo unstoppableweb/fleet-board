@@ -2064,8 +2064,8 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     filter_catalog_cases(store, true).await
 }
 
-/// Filter catalog reads without `*_in_scope` query assertions, for a
-/// store that serves `filter_catalog` and `find_items` before `query_items`.
+/// Filter catalog reads without `query_items_in_scope` assertions, for a
+/// store that serves `filter_catalog` and `find_items` before `query_items_in_scope`.
 #[doc(hidden)]
 pub async fn filter_catalog_without_queries_contract(store: Arc<dyn Store>) -> CaseResult {
     filter_catalog_cases(store, false).await
@@ -2717,6 +2717,37 @@ async fn member_scoped_queries(
                 assert_eq!(local.items.len(), usize::from(blocked));
                 assert_eq!(scoped.items.len(), usize::from(!blocked));
             }
+            // Positive: a blocker on a granted board counts as blocked for the member.
+            let v_blocker = store
+                .create_item(admin, input(visible_board, "v-blocker")?, None)
+                .await?
+                .value
+                .item;
+            let mut v_blocked_in = input(visible_board, "v-blocked")?;
+            v_blocked_in.dependencies.push(task_id(v_blocker.id)?);
+            let v_blocked = store
+                .create_item(admin, v_blocked_in, None)
+                .await?
+                .value
+                .item;
+            list.blocked = Some(true);
+            let refs = crate::ItemListRefs::default();
+            let scoped = store
+                .list_items_for_member(list.clone(), refs, first(), member)
+                .await?;
+            assert!(
+                scoped.items.iter().any(|c| c.id == v_blocked.id),
+                "granted-board blocker: blocked item appears in is:blocked",
+            );
+            list.blocked = Some(false);
+            let refs = crate::ItemListRefs::default();
+            let scoped_unblocked = store
+                .list_items_for_member(list, refs, first(), member)
+                .await?;
+            assert!(
+                !scoped_unblocked.items.iter().any(|c| c.id == v_blocked.id),
+                "granted-board blocker: blocked item absent from -is:blocked",
+            );
         }
     }
     Ok(())

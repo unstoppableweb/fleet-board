@@ -158,7 +158,7 @@ pub use group::{
 mod newest_first;
 pub use newest_first::newest_first_contract;
 mod stats;
-pub use stats::stats_contract;
+pub use stats::{stats_contract, stats_member_scoping_contract};
 mod title_search;
 pub use title_search::title_search_contract;
 mod regressions;
@@ -3546,6 +3546,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::stats_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn stats_member_scoping_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::stats_member_scoping_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

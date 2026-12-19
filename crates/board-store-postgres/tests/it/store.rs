@@ -196,7 +196,8 @@ mod items {
         // the other steps.
         query_items_filter_without_groups_contract, query_items_order_contract,
         query_items_small_set_contract, query_items_paging_race_without_delete_contract,
-        query_items_scope_snapshot_contract, stats_contract, unified_column_contract,
+        query_items_scope_snapshot_contract, stats_contract, stats_member_scoping_contract,
+        unified_column_contract,
     }
 }
 

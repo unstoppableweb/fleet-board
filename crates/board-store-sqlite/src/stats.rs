@@ -47,6 +47,7 @@ fn start_of(query: &StatsQuery) -> i64 {
 struct ItemFilter {
     sql: String,
     values: Vec<Value>,
+    boards: Option<Vec<String>>,
 }
 
 /// The ids that the references of a query name.
@@ -59,13 +60,35 @@ struct Resolved {
 /// Resolves the references of `query` on the read's own connection. The
 /// deadline is checked before each reference.
 fn resolve(conn: &Connection, query: &StatsQuery, deadline: &Deadline) -> Result<Resolved> {
-    let boards = match &query.boards {
-        None => None,
-        Some(references) => {
+    let boards = match (&query.boards, query.member) {
+        (None, None) => None,
+        (None, Some(member)) => {
+            deadline.check(Step::Stats, conn)?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT b.id FROM board_members m \
+                     JOIN boards b ON b.id=m.board_id \
+                     WHERE m.agent_id=? ORDER BY b.slug",
+                )
+                .map_err(db::error)?;
+            let rows = stmt
+                .query_map([member.to_string()], |row| row.get::<_, String>(0))
+                .map_err(db::error)?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row.map_err(db::error)?);
+            }
+            Some(ids)
+        }
+        (Some(references), member) => {
             let mut ids = Vec::with_capacity(references.len());
             for reference in references {
                 deadline.check(Step::Stats, conn)?;
-                ids.push(queries::resolve_board(conn, reference)?.to_string());
+                let id = match member {
+                    Some(m) => queries::hosted_board(conn, reference, m)?,
+                    None => queries::resolve_board(conn, reference)?,
+                };
+                ids.push(id.to_string());
             }
             Some(ids)
         }
@@ -73,7 +96,14 @@ fn resolve(conn: &Connection, query: &StatsQuery, deadline: &Deadline) -> Result
     let mut projects = Vec::with_capacity(query.projects.len());
     for reference in &query.projects {
         deadline.check(Step::Stats, conn)?;
-        let id = queries::item(conn, reference)?;
+        let id = if let Some(member) = query.member {
+            queries::hosted_item(conn, reference, member).map_err(|e| match e {
+                StoreError::NotFound { .. } => StoreError::NotFound { what: "project" },
+                e => e,
+            })?
+        } else {
+            queries::item(conn, reference)?
+        };
         if !matches!(id, ItemId::Project(_)) {
             return Err(StoreError::Invalid("expected a project item".into()));
         }
@@ -105,9 +135,11 @@ fn agent_id(conn: &Connection, reference: &AgentLookup) -> Result<String> {
 
 impl ItemFilter {
     fn new(query: &StatsQuery, resolved: Resolved) -> Self {
+        let boards = resolved.boards.clone();
         let mut filter = Self {
             sql: "i.kind=?".to_owned(),
             values: vec![Value::Text(query.kind.as_str().to_owned())],
+            boards,
         };
         if let Some(boards) = resolved.boards {
             filter.any("i.board_id", boards.into_iter());
@@ -258,8 +290,14 @@ fn walk(
     series: &mut [StatsDay],
     deadline: &Deadline,
 ) -> Result<Option<StatsTruncated>> {
+    if filter.boards.as_deref() == Some(&[]) {
+        return Ok(None);
+    }
     let start = start_of(query);
     let end = start + query.days * DAY_MS;
+    if let Some(boards) = filter.boards.as_deref() {
+        return walk_scoped(conn, query, filter, series, deadline, boards, (start, end));
+    }
     deadline.check(Step::Stats, conn)?;
     let Some((lowest, highest)) = event_bounds(conn)? else {
         return Ok(None);
@@ -332,6 +370,120 @@ fn walk(
     Ok(Some(StatsTruncated {
         reason: StatsTruncation::EventCap,
         walked_until: Timestamp(walked_until),
+    }))
+}
+
+fn walk_scoped(
+    conn: &Connection,
+    query: &StatsQuery,
+    filter: &ItemFilter,
+    series: &mut [StatsDay],
+    deadline: &Deadline,
+    boards: &[String],
+    (start, end): (i64, i64),
+) -> Result<Option<StatsTruncated>> {
+    let marks = vec!["?"; boards.len()].join(",");
+    let cap = i64::try_from(query.max_events).unwrap_or(i64::MAX);
+    let member_guard = if query.member.is_some() {
+        " AND NOT EXISTS(SELECT 1 FROM event_scope_boards u \
+            WHERE u.seq=e.seq AND NOT EXISTS( \
+                SELECT 1 FROM board_members bm \
+                WHERE bm.board_id=u.board_id AND bm.agent_id=?))"
+    } else {
+        ""
+    };
+    deadline.check(Step::Stats, conn)?;
+    let mut probe = conn
+        .prepare(&format!(
+            "SELECT DISTINCT e.seq, e.at FROM event_scope_boards esb \
+             JOIN events e ON e.seq=esb.seq \
+             WHERE esb.board_id IN ({marks}) \
+               AND e.at>=? AND e.at<? \
+               AND e.kind IN ('comment_added','item_moved'){member_guard} \
+             ORDER BY e.seq LIMIT ?"
+        ))
+        .map_err(db::error)?;
+    let mut probe_values: Vec<Value> = boards.iter().map(|b| Value::Text(b.clone())).collect();
+    probe_values.push(Value::Integer(start - limits::STATS_SLACK_MS));
+    probe_values.push(Value::Integer(end + limits::STATS_SLACK_MS));
+    if let Some(member) = query.member {
+        probe_values.push(Value::Text(member.to_string()));
+    }
+    probe_values.push(Value::Integer(cap.saturating_add(1)));
+    let all_rows: Vec<(i64, i64)> = probe
+        .query_map(params_from_iter(&probe_values), |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))
+        })
+        .map_err(db::error)?
+        .collect::<std::result::Result<_, _>>()
+        .map_err(db::error)?;
+    let truncated = i64::try_from(all_rows.len()).unwrap_or(i64::MAX) > cap;
+    let cut = usize::try_from(cap)
+        .unwrap_or(all_rows.len())
+        .min(all_rows.len());
+    let seq_rows = &all_rows[..cut];
+    if seq_rows.is_empty() {
+        return Ok(None);
+    }
+    let walked_until_at = if truncated {
+        seq_rows.last().map_or(start, |(_, at)| *at)
+    } else {
+        0
+    };
+    let from_seq = seq_rows[0].0;
+    let until_seq = seq_rows.last().map_or(from_seq + 1, |(seq, _)| seq + 1);
+    deadline.check(Step::Stats, conn)?;
+    let mut count_stmt = conn
+        .prepare(&format!(
+            "SELECT (e.at-?)/{DAY_MS}, \
+                    sum(e.kind='comment_added'), \
+                    sum(e.kind='item_moved' AND json_extract(e.data,'$.from_status') \
+                        IS NOT json_extract(e.data,'$.item.status_id')) \
+             FROM events e CROSS JOIN items i ON i.id=e.item_id \
+             WHERE e.seq>=? AND e.seq<? \
+               AND e.kind IN ('comment_added','item_moved') \
+               AND e.at>=? AND e.at<? \
+               AND EXISTS( \
+                   SELECT 1 FROM event_scope_boards esb \
+                   WHERE esb.seq=e.seq AND esb.board_id IN ({marks})){member_guard} \
+               AND {} GROUP BY 1",
+            filter.sql
+        ))
+        .map_err(db::error)?;
+    let mut count_values = vec![
+        Value::Integer(start),
+        Value::Integer(from_seq),
+        Value::Integer(until_seq),
+        Value::Integer(start),
+        Value::Integer(end),
+    ];
+    count_values.extend(boards.iter().map(|b| Value::Text(b.clone())));
+    if let Some(member) = query.member {
+        count_values.push(Value::Text(member.to_string()));
+    }
+    count_values.extend(filter.with(&[]));
+    let rows = count_stmt
+        .query_map(params_from_iter(&count_values), |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        })
+        .map_err(db::error)?;
+    for row in rows {
+        let (day, comments, moves) = row.map_err(db::error)?;
+        if let Some(entry) = usize::try_from(day).ok().and_then(|d| series.get_mut(d)) {
+            entry.comments = count_of(comments);
+            entry.status_changes = count_of(moves);
+        }
+    }
+    if !truncated {
+        return Ok(None);
+    }
+    Ok(Some(StatsTruncated {
+        reason: StatsTruncation::EventCap,
+        walked_until: Timestamp(walked_until_at),
     }))
 }
 
