@@ -70,6 +70,8 @@ export function Button(props: ButtonProps): JSX.Element {
 }
 
 export interface IconButtonProps extends Common {
+  "aria-pressed"?: boolean;
+  "aria-keyshortcuts"?: string;
   /** The action's name: the accessible name and the tooltip (Close, More actions). */
   label: string;
   icon: () => JSX.Element;
@@ -88,6 +90,8 @@ export function IconButton(props: IconButtonProps): JSX.Element {
         data-testid={props.testid}
         disabled={props.disabled}
         aria-label={props.label}
+        aria-pressed={props["aria-pressed"]}
+        aria-keyshortcuts={props["aria-keyshortcuts"]}
         aria-disabled={props.busy === true ? true : undefined}
         aria-expanded={props["aria-expanded"]}
         aria-controls={props["aria-controls"]}

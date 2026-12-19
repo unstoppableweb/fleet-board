@@ -2,7 +2,7 @@ import { createContext, createEffect, createMemo, createSignal, on, onCleanup, S
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
-import { hasFavoritesView } from "../features";
+import { hasFavorites, hasFavoritesView } from "../features";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -23,6 +23,7 @@ interface Account {
 }
 
 export const Navigation = createContext<{
+  favoritesInbox: InboxUi | null;
   bind(next?: Account, previous?: Account): void;
   opener(): JSX.Element;
 }>();
@@ -132,6 +133,7 @@ export function Shell(props: {
   onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
+      favoritesInbox: props.client.agent && hasFavorites(props.client.manifest) ? props.inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       opener: () => <Show when={!wide() && !pageOpen()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,

@@ -11,7 +11,10 @@ import type { PresenceUi } from "./Presence";
 import { InboxIcon } from "../ui/icons";
 import { Count } from "../ui/Marker";
 
+import type { Favorites } from "../store/favorites";
+
 export interface InboxUi {
+  favorites?: Favorites;
   controller: InboxController;
   /** Read to track any change of the inbox (messages, read state, count, names). */
   tick(): void;
@@ -73,6 +76,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   });
   void controller.load().catch(fail);
   onCleanup(() => {
+    inbox.favorites?.dispose();
     offReloaded();
     unsubscribe();
     events?.close();
@@ -87,7 +91,8 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     resetListeners.add(fn);
     return () => resetListeners.delete(fn);
   };
-  return { controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
+  const inbox: InboxUi = { controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
+  return inbox;
 }
 
 /** The header button: "Inbox" with the unread count. */

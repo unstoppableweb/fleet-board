@@ -33,3 +33,7 @@ export const ChevronUpIcon = (): JSX.Element => svg(<path d="M3.5 10l4.5-4.5 4.5
 export const HashIcon = (): JSX.Element => svg(<path d="M6.25 2.5l-1.5 11M11.25 2.5l-1.5 11M3 6h10.5M2.5 10h10.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" />);
 export const BranchIcon = (): JSX.Element => svg(<><circle cx="4.5" cy="3.75" r="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><circle cx="4.5" cy="12.25" r="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><circle cx="11.5" cy="5.25" r="1.5" fill="none" stroke="currentColor" stroke-width="1.4" /><path d="M4.5 5.25v5.5M11.5 6.75c0 2.5-2.5 2.75-7 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" /></>);
 export const LinkIcon = (): JSX.Element => svg(<path d="M6.75 9.25a2.5 2.5 0 003.5 0l2.25-2.25a2.5 2.5 0 00-3.5-3.5l-1 1M9.25 6.75a2.5 2.5 0 00-3.5 0L3.5 9a2.5 2.5 0 003.5 3.5l1-1" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />);
+
+export const StarIcon = (filled: boolean): JSX.Element => svg(
+  <path d="M8 1.3l2.1 4.3 4.7.7-3.4 3.3.8 4.7L8 12.1l-4.2 2.2.8-4.7-3.4-3.3 4.7-.7Z" fill={filled ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.4" stroke-linejoin="round" />,
+);

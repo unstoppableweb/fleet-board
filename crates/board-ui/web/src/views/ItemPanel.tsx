@@ -6,7 +6,7 @@
 // comment editors; mentions render with the agent's current name.
 // Live from the board view's stream. Every agent-written string is text or
 // markdown built as DOM (`Markdown`), never HTML.
-import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
@@ -44,6 +44,7 @@ import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
 import { addForm } from "./addForm";
 import { panelItemRefs } from "../relations";
+import { Navigation } from "./Navigation";
 import { PageHeader, pageSiblings } from "./TaskPage";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
@@ -702,6 +703,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
 
   // The same button in either header (the page's or the peek's), a node of its own in each.
+  const inbox = useContext(Navigation)?.favoritesInbox;
+  const favoriteButton = (): JSX.Element => (
+    <Show when={inbox && props.self && !blocked() && !store.deleted && card()?.id} keyed>
+      {(item) => <FavoriteButton item={item} inbox={inbox!} rpc={props.rpc} onUnauthorized={props.onUnauthorized}
+        disabled={reloading() || moving() || writing() > 0} notify={setNotice} />}
+    </Show>
+  );
   const moveButton = (): JSX.Element => (
     <Show when={!blocked() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
       <Button
@@ -753,6 +761,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Show>
           <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
+          {favoriteButton()}
           {moveButton()}
           <Show when={props.expand}>
             {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
@@ -786,6 +795,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               </span>
             )}
           </Show>
+          {favoriteButton()}
           {moveButton()}
         </PageHeader>
       </Show>
@@ -1039,6 +1049,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 }
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
+const FavoriteButton = lazyPanel(() => import("./FavoriteButton").then((module) => module.default), "favorite");
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
 type ConfirmDialogComponent = typeof import("../ui/ConfirmDialog")["ConfirmDialog"];
 let confirmDialogLoad: Promise<ConfirmDialogComponent> | undefined;
