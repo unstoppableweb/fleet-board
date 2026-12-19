@@ -831,9 +831,9 @@ impl GcsCore {
             .map_err(|_| unavailable("blob storage store_id read failed"))?
         {
             if bytes.len().saturating_add(chunk.len()) > STORE_ID_MAX_BYTES {
-                return Err(BlobError::TooLarge {
-                    limit: STORE_ID_MAX_BYTES as u64,
-                });
+                return Err(BlobError::Corrupt(
+                    "store_id marker is too large".to_owned(),
+                ));
             }
             bytes.extend_from_slice(&chunk);
         }
@@ -1583,7 +1583,7 @@ impl BlobStore for GcsBlobStore {
 /// Checks the Cloud Storage bucket name rules: 3 to 63 characters, or up to
 /// 222 with dots and at most 63 between dots; a letter or digit at each end;
 /// not an IPv4 address; no `goog` prefix and no `google` or `g00gle`.
-fn validate_bucket(name: &str) -> Result<(), BlobError> {
+pub fn validate_bucket(name: &str) -> Result<(), BlobError> {
     let max = if name.contains('.') { 222 } else { 63 };
     let valid = (3..=max).contains(&name.len())
         && name.bytes().all(|byte| {
@@ -1626,7 +1626,7 @@ async fn build_client(
 
 fn loopback_host(endpoint: &Url) -> bool {
     match endpoint.host() {
-        Some(Host::Domain(host)) => host == "localhost",
+        Some(Host::Domain(_)) => false,
         Some(Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
         Some(Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
         None => false,
@@ -2129,10 +2129,13 @@ fn transport(error: reqwest::Error) -> BlobError {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
-        BucketReply, Generation, Obj, ObjectMeta, Page, UploadReply, Version, bucket_settings,
-        crc32c_base64, crc32c_update, http_date_nanos, parse_generation,
-        soft_delete_policy_required, unix_nanos, validate_bucket, validate_endpoint,
+        BlobError, BucketReply, GcsBlobStore, GcsConfig, GcsCore, Generation, Obj, ObjectMeta,
+        Page, STORE_ID_MAX_BYTES, UploadReply, Version, bucket_settings, crc32c_base64,
+        crc32c_update, http_date_nanos, parse_generation, soft_delete_policy_required, unix_nanos,
+        validate_bucket, validate_endpoint,
     };
     use serde_json::json;
 
@@ -2415,7 +2418,6 @@ mod tests {
             "https://storage.googleapis.com/",
             "https://storage.example.test/prefix/",
             "http://127.0.0.1:9/",
-            "http://localhost:9/",
             "http://[::1]:9/",
         ] {
             let url = endpoint.parse().expect("valid URL");
@@ -2428,6 +2430,10 @@ mod tests {
             "https://storage.example.test/?x=1",
             "https://storage.example.test/#x",
             "data:text/plain,x",
+            // DNS names are not accepted; literal IP only.
+            "http://localhost:9/",
+            // IPv4-mapped addresses are not loopback.
+            "http://[::ffff:127.0.0.1]:9/",
         ]) {
             let url = endpoint.parse().expect("valid URL");
             assert!(validate_endpoint(&url).is_err(), "case {case}");
@@ -2468,5 +2474,151 @@ mod tests {
         ] {
             assert!(validate_bucket(&name).is_err(), "accepted {name:?}");
         }
+    }
+
+    // Helper: a GcsCore pointed at a mock server with no token provider.
+    fn test_core(endpoint: Url) -> Arc<GcsCore> {
+        Arc::new(GcsCore {
+            client: reqwest::Client::new(),
+            config: GcsConfig::without_auth(
+                endpoint,
+                "fixture-bucket",
+                "ws".parse().expect("workspace"),
+            ),
+        })
+    }
+
+    type ReplyQueue = std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<(u16, Vec<u8>)>>>;
+
+    // A minimal response-sequence server: each request pops the next
+    // pre-canned (status, body) reply from a shared queue.
+    async fn serve_sequence(replies: Vec<(u16, Vec<u8>)>) -> (Url, tokio::task::JoinHandle<()>) {
+        use axum::{Router, body::Body, extract::State, response::Response};
+
+        let queue: ReplyQueue =
+            std::sync::Arc::new(std::sync::Mutex::new(replies.into_iter().collect()));
+
+        async fn pop_reply(State(q): State<ReplyQueue>) -> Response<Body> {
+            let (status, body) = q.lock().unwrap().pop_front().unwrap_or((503, Vec::new()));
+            // Include a Date header so bucket-settings checks find a
+            // valid service time.
+            Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .header("date", "Mon, 01 Jun 2026 00:00:00 GMT")
+                .body(Body::from(body))
+                .unwrap()
+        }
+
+        let app = Router::new().fallback(pop_reply).with_state(queue);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("port").port();
+        let task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let url = format!("http://127.0.0.1:{port}/").parse().expect("url");
+        (url, task)
+    }
+
+    // Builds a minimal GCS listing page JSON body.
+    fn list_page_body(items: &[&str], next_page_token: Option<&str>) -> Vec<u8> {
+        let items_json: Vec<serde_json::Value> = items
+            .iter()
+            .map(|name| serde_json::json!({ "name": name, "updated": "2026-01-01T00:00:00Z" }))
+            .collect();
+        let mut obj = serde_json::json!({ "items": items_json });
+        if let Some(token) = next_page_token {
+            obj["nextPageToken"] = serde_json::json!(token);
+        }
+        obj.to_string().into_bytes()
+    }
+
+    #[tokio::test]
+    async fn oversized_store_id_marker_is_corrupt() {
+        // A marker body that exceeds STORE_ID_MAX_BYTES bytes returns Corrupt.
+        let big = vec![b'a'; STORE_ID_MAX_BYTES + 1];
+        let (url, _task) = serve_sequence(vec![(200, big)]).await;
+        let core = test_core(url);
+        let result = core.read_store_id_inner().await;
+        assert!(
+            matches!(result, Err(BlobError::Corrupt(_))),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_store_id_marker_is_corrupt() {
+        // An empty marker body returns Corrupt.
+        let (url, _task) = serve_sequence(vec![(200, Vec::new())]).await;
+        let core = test_core(url);
+        let result = core.read_store_id_inner().await;
+        assert!(
+            matches!(result, Err(BlobError::Corrupt(_))),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_store_id_refuses_a_foreign_marker() {
+        // write_store_id_inner installs (using a 412 to simulate an existing
+        // marker), then reads back. If the read returns a different id, the
+        // result is Corrupt.
+        use board_core::StoreId;
+
+        let own_id = StoreId::new();
+        let other_id = StoreId::new();
+        // A valid private bucket-settings body for check_permanent_erasure.
+        let bucket_ok = serde_json::json!({
+            "timeCreated": "2026-01-01T00:00:00Z",
+            "softDeletePolicy": {
+                "retentionDurationSeconds": "0",
+                "effectiveTime": "2026-01-01T00:00:00Z",
+            },
+            "defaultEventBasedHold": false,
+            "iamConfiguration": {
+                "publicAccessPrevention": "enforced",
+                "uniformBucketLevelAccess": { "enabled": true },
+            },
+        })
+        .to_string()
+        .into_bytes();
+        // Sequence: bucket check → 200; POST → 412 (marker exists, skip second check);
+        // GET marker → 200 with other id.
+        let foreign_body = other_id.to_string().into_bytes();
+        let (url, _task) = serve_sequence(vec![
+            (200, bucket_ok),
+            (412, Vec::new()),
+            (200, foreign_body),
+        ])
+        .await;
+        let core = test_core(url);
+        let result = core.write_store_id_inner(own_id).await;
+        assert!(
+            matches!(result, Err(BlobError::Corrupt(_))),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_page_inner_counts_unexpected_entries_across_pages() {
+        // Page 1: one valid key and one unexpected name, plus a next token.
+        // Page 2: one valid key and no token (last page).
+        // list_page_inner follows the token and counts names it cannot parse.
+        let valid1 = format!("ws/sha256/{}", "a".repeat(64));
+        let valid2 = format!("ws/sha256/{}", "b".repeat(64));
+        let unexpected = "ws/sha256/not-a-digest";
+        let page1 = list_page_body(&[valid1.as_str(), unexpected], Some("token-page-2"));
+        let page2 = list_page_body(&[valid2.as_str()], None);
+        let (url, _task) = serve_sequence(vec![(200, page1), (200, page2)]).await;
+        let core = test_core(url);
+        let page = core
+            .list_page_inner(None, 10)
+            .await
+            .expect("list_page_inner");
+        assert_eq!(page.keys.len(), 2, "two valid keys across two pages");
+        assert_eq!(page.unexpected, 1, "one unexpected entry counted");
     }
 }

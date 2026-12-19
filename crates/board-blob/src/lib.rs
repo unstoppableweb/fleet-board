@@ -31,7 +31,7 @@ pub use local::{
 
 pub use gcs::{
     BearerCredential, BearerTokenProvider, DEFAULT_GCS_ENDPOINT, GcpMetadataTokenProvider,
-    GcsBlobStore, GcsConfig, StaticToken,
+    GcsBlobStore, GcsConfig, StaticToken, validate_bucket,
 };
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};

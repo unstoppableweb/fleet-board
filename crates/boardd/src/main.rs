@@ -779,7 +779,7 @@ async fn run_owned(
     // that the backend refuses ends the start with no listener. A store with
     // the attachments gap has no blob store: no directory, no attachment
     // collector.
-    let blobs = blob::open(blobs, owner.home(), has_blobs).await?;
+    let blobs = blob::open(blobs, owner.home(), has_blobs, store_id).await?;
     let listeners = Listeners::bind(&owner.socket(), address).await?;
     startup.phase("listening");
     let meta = DaemonMeta {

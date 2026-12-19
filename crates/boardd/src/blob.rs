@@ -16,8 +16,9 @@ use std::{
 use anyhow::Result;
 use board_blob::{
     BlobStore, DEFAULT_GCS_ENDPOINT, GcpMetadataTokenProvider, GcsBlobStore, GcsConfig,
-    LocalBlobStore, WorkspaceId,
+    LocalBlobStore, PinnedBlobRoot, WorkspaceId, validate_bucket,
 };
+use board_core::StoreId;
 
 use crate::database::Refused;
 
@@ -57,6 +58,15 @@ const NO_ATTACHMENTS: &str =
 
 /// The text of a metadata credential client that did not start.
 const CREDENTIAL_FAULT: &str = "could not set up the blob storage credential; run boardd with a GCP service account, or use --gcs-auth none with a loopback emulator";
+
+/// The text when `--gcs-auth metadata` is paired with a loopback HTTP
+/// endpoint. A bearer token must not travel in cleartext.
+const AUTH_METADATA_HTTP: &str =
+    "--gcs-auth metadata requires HTTPS; use --gcs-auth none for a loopback emulator";
+
+/// The text when the workspace marker belongs to a different store.
+const WORKSPACE_OWNER_BAD: &str = "the blob workspace belongs to a different store; \
+     check --gcs-workspace (BOARD_GCS_WORKSPACE)";
 
 /// The values of `--blob-store`.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -161,6 +171,9 @@ impl BlobArgs {
     /// one that is missing or bad.
     fn gcs(&self) -> Result<GcsStart, Refused> {
         let bucket = required(self.bucket.as_deref(), BUCKET_UNSET, BUCKET_BAD)?;
+        // Validate bucket naming before the run directory is locked so a
+        // bad name exits 2 and creates no files.
+        validate_bucket(bucket).map_err(|_| refused(BUCKET_BAD))?;
         let workspace = required(self.workspace.as_deref(), WORKSPACE_UNSET, WORKSPACE_BAD)?
             .parse::<WorkspaceId>()
             .map_err(|_| refused(WORKSPACE_BAD))?;
@@ -172,10 +185,14 @@ impl BlobArgs {
         let mut config = GcsConfig::from_endpoint_str(endpoint, bucket, workspace)
             .map_err(|_| refused(ENDPOINT_BAD))?;
         let auth = GcsAuthArg::parse(self.auth.as_deref())?;
-        // A request with no signature may go only to an emulator on this
-        // host, the same rule as `--database-sslmode disable`.
+        // A request with no signature may go only to a literal-IP loopback
+        // emulator, the same rule as `--database-sslmode disable`.
         if auth == GcsAuthArg::None && !config.is_loopback_http() {
             return Err(refused(AUTH_NONE_REMOTE));
+        }
+        // A bearer token must not travel in cleartext to a loopback emulator.
+        if auth == GcsAuthArg::Metadata && config.is_loopback_http() {
+            return Err(refused(AUTH_METADATA_HTTP));
         }
         if let Some(dir) = &self.staging_dir {
             if !dir.is_dir() {
@@ -242,13 +259,14 @@ pub(crate) fn backend(store: BlobStoreArg, args: &BlobArgs) -> Result<Blobs, Ref
 /// Opens the attachment store, or returns `None` for a store that has no
 /// attachments (no directory and no collector). `--blob-store gcs` with such
 /// a store is a refusal, never a silent local fallback. The hosted backend
-/// checks the bucket here: a refusal ends the start before the listeners
-/// bind and before discovery is published. `--blob-store gcs` never creates
-/// `$BOARD_HOME/attachments`.
+/// checks the bucket and verifies workspace ownership here: a refusal ends
+/// the start before the listeners bind and before discovery is published.
+/// `--blob-store gcs` never creates `$BOARD_HOME/attachments`.
 pub(crate) async fn open(
     blobs: Blobs,
     home: &Path,
     has_blobs: bool,
+    expected_store_id: StoreId,
 ) -> Result<Option<Arc<dyn BlobStore>>> {
     match (blobs, has_blobs) {
         (Blobs::Gcs(_), false) => Err(refused(NO_ATTACHMENTS).into()),
@@ -257,14 +275,14 @@ pub(crate) async fn open(
             let store = LocalBlobStore::open(home.join("attachments")).await?;
             Ok(Some(Arc::new(store)))
         }
-        (Blobs::Gcs(start), true) => Ok(Some(start.open().await?)),
+        (Blobs::Gcs(start), true) => Ok(Some(start.open(expected_store_id).await?)),
     }
 }
 
 impl GcsStart {
-    /// Opens the bucket. The text of a refusal is the fixed text of the
-    /// backend: it holds no endpoint, bucket response or credential.
-    async fn open(self) -> Result<Arc<dyn BlobStore>, Refused> {
+    /// Opens the bucket and verifies workspace ownership. The text of a
+    /// refusal is fixed and holds no endpoint, bucket response or credential.
+    async fn open(self, expected_store_id: StoreId) -> Result<Arc<dyn BlobStore>, Refused> {
         let Self { config, auth } = self;
         let config = match auth {
             GcsAuthArg::Metadata => {
@@ -280,6 +298,24 @@ impl GcsStart {
             code: 1,
             text: format!("could not open blob storage: {error}"),
         })?;
+        // Check whether the workspace is already owned by another store. An
+        // absent marker is accepted (the first write claims the workspace).
+        // A marker that cannot be read, or one that holds a different id,
+        // ends the start before listeners bind.
+        let pinned = store.pin_root().await.map_err(|_| Refused {
+            code: 1,
+            text: WORKSPACE_OWNER_BAD.to_owned(),
+        })?;
+        match pinned.read_store_id().await {
+            Ok(None) => {}
+            Ok(Some(found)) if found == expected_store_id => {}
+            _ => {
+                return Err(Refused {
+                    code: 1,
+                    text: WORKSPACE_OWNER_BAD.to_owned(),
+                });
+            }
+        }
         Ok(Arc::new(store))
     }
 }

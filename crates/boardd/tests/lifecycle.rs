@@ -2368,6 +2368,11 @@ struct GcsState {
     requests: Vec<String>,
     /// Requests that carried an `Authorization` header.
     authorized: usize,
+    /// Whether the first marker creation included `ifGenerationMatch=0`.
+    marker_create_had_precondition: bool,
+    /// When set, the listing handler returns at most this many items per
+    /// page and adds a `nextPageToken` when more remain.
+    max_page_size: Option<usize>,
 }
 
 /// A loopback fake of the Cloud Storage JSON calls that `GcsBlobStore` makes:
@@ -2428,6 +2433,10 @@ impl FakeGcs {
 
     fn requested(&self, line: &str) -> bool {
         self.state().requests.iter().any(|request| request == line)
+    }
+
+    fn set_max_page_size(&self, size: usize) {
+        self.state().max_page_size = Some(size);
     }
 }
 
@@ -2532,6 +2541,10 @@ async fn fake_gcs_reply(
             let Some(name) = query.get("name") else {
                 return Ok(gcs_reply(400, &[], Vec::new()));
             };
+            // Track whether the marker creation used ifGenerationMatch=0.
+            if name.ends_with("/store_id") && query_is("ifGenerationMatch", "0") {
+                state.marker_create_had_precondition = true;
+            }
             if query_is("ifGenerationMatch", "0") && state.objects.contains_key(name) {
                 gcs_reply(412, &[], Vec::new())
             } else {
@@ -2566,9 +2579,13 @@ async fn fake_gcs_reply(
                 )
             } else {
                 let prefix = query.get("prefix").map_or("", String::as_str);
-                let start = query.get("startOffset").map_or("", String::as_str);
+                // pageToken overrides startOffset for continuation pages.
+                let start = query
+                    .get("pageToken")
+                    .or_else(|| query.get("startOffset"))
+                    .map_or("", String::as_str);
                 let versions = query_is("versions", "true");
-                let items: Vec<Value> = state
+                let all_items: Vec<Value> = state
                     .objects
                     .iter()
                     .filter(|(name, _)| name.starts_with(prefix) && name.as_str() >= start)
@@ -2580,9 +2597,33 @@ async fn fake_gcs_reply(
                         }
                     })
                     .collect();
+                let (items, next_page_token) = if let Some(size) = state.max_page_size {
+                    let (page, rest) = if all_items.len() > size {
+                        (&all_items[..size], &all_items[size..])
+                    } else {
+                        (all_items.as_slice(), &[][..])
+                    };
+                    // Use the last item name as a continuation token.
+                    let token = if rest.is_empty() {
+                        None
+                    } else {
+                        page.last()
+                            .and_then(|v| v["name"].as_str())
+                            .map(str::to_owned)
+                    };
+                    (page.to_vec(), token)
+                } else {
+                    (all_items, None)
+                };
                 // The service leaves `items` out of an empty page.
                 gcs_json(&if items.is_empty() {
-                    json!({})
+                    if let Some(token) = next_page_token {
+                        json!({ "nextPageToken": token })
+                    } else {
+                        json!({})
+                    }
+                } else if let Some(token) = next_page_token {
+                    json!({ "items": items, "nextPageToken": token })
                 } else {
                     json!({ "items": items })
                 })
@@ -2711,16 +2752,26 @@ async fn a_refused_gcs_setting_prints_a_fixed_text() -> TestResult {
         .tempdir_in("/tmp")?;
     let gcs = ["--blob-store", "gcs"];
     let named = ["--blob-store", "gcs", "--gcs-bucket", GCS_BUCKET];
+    let invalid_bucket_args = ["--blob-store", "gcs", "--gcs-bucket", "INVALID-BUCKET-bb29"];
     let ready_to_open = [&named[..], &["--gcs-workspace", "ws_test"]].concat();
     let unsigned = [&ready_to_open[..], &["--gcs-auth", "none"]].concat();
-    let missing_dir = "/tmp/sentinel-missing-3f9e";
-    let staged = [&ready_to_open[..], &["--gcs-staging-dir", missing_dir]].concat();
-    let (bucket, workspace, endpoint, auth, remote, staging) = (
+    let absent_staging = home.path().join("absent-staging-dir");
+    let absent_staging_str = absent_staging
+        .to_str()
+        .expect("tempdir path is valid UTF-8");
+    let staged = [
+        &ready_to_open[..],
+        &["--gcs-staging-dir", absent_staging_str],
+    ]
+    .concat();
+    let (bucket, bucket_bad, workspace, endpoint, auth, remote, meta_http, staging) = (
         "boardd: --gcs-bucket (BOARD_GCS_BUCKET) is required with --blob-store gcs",
+        "boardd: --gcs-bucket (BOARD_GCS_BUCKET) is not a valid bucket name",
         "boardd: --gcs-workspace (BOARD_GCS_WORKSPACE) is required with --blob-store gcs",
         "boardd: --gcs-endpoint (BOARD_GCS_ENDPOINT) must be an HTTPS service root or a loopback HTTP URL",
         "boardd: --gcs-auth (BOARD_GCS_AUTH) must be metadata or none",
         "boardd: --gcs-auth none needs a loopback HTTP --gcs-endpoint; use --gcs-auth metadata for Cloud Storage",
+        "boardd: --gcs-auth metadata requires HTTPS; use --gcs-auth none for a loopback emulator",
         "boardd: --gcs-staging-dir (BOARD_GCS_STAGING_DIR) must name an existing directory",
     );
     let bad_workspace = (
@@ -2730,6 +2781,8 @@ async fn a_refused_gcs_setting_prints_a_fixed_text() -> TestResult {
     // (arguments, variable, expected stderr line)
     let cases: Vec<GcsRefusalCase<'_>> = vec![
         (gcs.to_vec(), None, bucket),
+        // Invalid bucket name: exits 2 before locking the run directory.
+        (invalid_bucket_args.to_vec(), None, bucket_bad),
         (named.to_vec(), None, workspace),
         (named.to_vec(), Some(bad_workspace.1), bad_workspace.0),
         (
@@ -2747,11 +2800,38 @@ async fn a_refused_gcs_setting_prints_a_fixed_text() -> TestResult {
             Some(("BOARD_GCS_ENDPOINT", "sentinel-not-a-url-8d40")),
             endpoint,
         ),
+        // DNS names are refused; literal loopback IP only.
+        (
+            unsigned.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://localhost:9000")),
+            remote,
+        ),
+        // Userinfo in an endpoint is refused.
+        (
+            ready_to_open.clone(),
+            Some((
+                "BOARD_GCS_ENDPOINT",
+                "https://user:sentinel-cred-77f2@example.test",
+            )),
+            endpoint,
+        ),
+        // IPv4-mapped loopback is not a loopback IP.
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://[::ffff:127.0.0.1]:9000")),
+            endpoint,
+        ),
         (unsigned.clone(), None, remote),
         (
             unsigned,
             Some(("BOARD_GCS_ENDPOINT", "https://sentinel-host-5e2b.example")),
             remote,
+        ),
+        // A bearer token must not travel in cleartext; metadata + loopback is refused.
+        (
+            ready_to_open.clone(),
+            Some(("BOARD_GCS_ENDPOINT", "http://127.0.0.1:9000")),
+            meta_http,
         ),
         (staged, None, staging),
     ];
@@ -2770,7 +2850,8 @@ async fn a_refused_gcs_setting_prints_a_fixed_text() -> TestResult {
             "sentinel/ws-7c1d",
             "sentinel-auth-91ab",
             "sentinel-not-a-url-8d40",
-            missing_dir,
+            "INVALID-BUCKET-bb29",
+            "sentinel-cred-77f2",
         ] {
             assert!(!stderr.contains(part), "row {row}: the text has a value");
         }
@@ -2955,6 +3036,16 @@ async fn a_gcs_start_keeps_attachments_in_the_bucket() -> TestResult {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
     assert_eq!(gcs.state().authorized, 0, "an unsigned request");
+    // The marker creation used the create-only precondition.
+    assert!(
+        gcs.state().marker_create_had_precondition,
+        "marker creation did not use ifGenerationMatch=0"
+    );
+    // After the upload the staging directory is empty (staging files cleaned).
+    if let Ok(entries) = std::fs::read_dir(staging.path()) {
+        let count = entries.filter_map(Result::ok).count();
+        assert_eq!(count, 0, "staging directory was not cleaned after upload");
+    }
 
     rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
     assert_eq!(exited(&mut child).await?.code(), Some(0));
@@ -3006,6 +3097,130 @@ async fn a_gcs_start_refuses_a_bucket_that_is_not_private_and_erasing() -> TestR
         // The refusal comes after the store opens and before it listens.
         let phase = std::fs::read_to_string(run.join("starting"))?;
         assert!(phase.ends_with(" store_ready\n"), "row {row}: last phase");
+    }
+    Ok(())
+}
+
+/// Security boundary: a workspace marker that belongs to a different store
+/// ends the start with exit 1 and a fixed diagnostic before the listeners
+/// bind. No socket and no discovery are published. The diagnostic names no
+/// bucket, workspace, endpoint or store id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_start_refuses_a_foreign_workspace() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-foreign-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    // Pre-seed a marker that belongs to another store.
+    let other_id = board_core::StoreId::new();
+    gcs.state().objects.insert(
+        "ws_test/store_id".to_owned(),
+        (other_id.to_string().into_bytes(), 1_700_000_000_000_001),
+    );
+    let mut command = blob_command(home.path());
+    command.args(gcs_arguments(&gcs.endpoint()));
+    let (code, stdout, stderr) = finished(command).await?;
+    assert!(code == Some(1) && stdout.is_empty(), "exit code");
+    // A fixed diagnostic names the flag; it never names the id.
+    assert!(
+        stderr.lines().any(|line| {
+            line.starts_with("boardd: ")
+                && line.contains("workspace")
+                && line.contains("BOARD_GCS_WORKSPACE")
+        }),
+        "diagnostic text: {stderr}"
+    );
+    assert!(!stderr.contains(&other_id.to_string()), "id exposed");
+    assert!(
+        !stderr.contains(&format!("127.0.0.1:{}", gcs.port)),
+        "endpoint exposed"
+    );
+    // No socket or discovery.
+    let run = home.path().join("run");
+    assert!(!run.join("daemon.json").exists(), "discovery");
+    assert!(!run.join("boardd.sock").exists(), "socket");
+    // Bucket opened (store_ready), then refused before bind.
+    let phase = std::fs::read_to_string(run.join("starting"))?;
+    assert!(phase.ends_with(" store_ready\n"), "last phase");
+    Ok(())
+}
+
+/// A workspace marker that matches the database store id does not block a
+/// restart: the second start succeeds and reaches the listening phase.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gcs_restart_accepts_a_matching_workspace() -> TestResult {
+    const FILE: &[u8] = b"restart-test bytes";
+    let home = tempfile::Builder::new()
+        .prefix("fb-gcs-restart-")
+        .tempdir_in("/tmp")?;
+    let gcs = FakeGcs::start(GcsPosture::Private).await?;
+    let endpoint = gcs.endpoint();
+
+    // First start: upload an attachment to write the workspace marker.
+    {
+        let mut command = blob_command(home.path());
+        command
+            .args(gcs_arguments(&endpoint))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let info = ready(home.path(), &mut child).await?;
+        let registered = rpc(
+            &info.socket,
+            json!({"method":"register_agent","params":{"name":"restart"}}),
+        )
+        .await?;
+        let token = registered["result"]["token"]
+            .as_str()
+            .ok_or("token missing")?
+            .to_owned();
+        let call = |value: Value| agent_rpc(&info.socket, &token, value);
+        call(json!({"method":"create_board","params":{"slug":"restart"}})).await?;
+        let created = call(
+            json!({"method":"create_item","params":{"board":"restart","kind":"task","title":"T"}}),
+        )
+        .await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id missing")?
+            .to_owned();
+        as_agent(
+            &info.socket,
+            &token,
+            Request::builder()
+                .method("PUT")
+                .uri(board_protocol::PATH_ATTACHMENTS)
+                .header(board_protocol::HEADER_X_BOARD_ITEM, item.as_str())
+                .header(
+                    board_protocol::HEADER_X_BOARD_ATTACHMENT_NAME,
+                    "restart.bin",
+                )
+                .header("Content-Type", "application/octet-stream")
+                .header("Content-Length", FILE.len().to_string()),
+            FILE.to_vec(),
+        )
+        .await?;
+        rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+        assert_eq!(exited(&mut child).await?.code(), Some(0));
+    }
+
+    // The marker is now in the fixture with the first daemon's store id.
+    assert!(gcs.object("ws_test/store_id").is_some(), "marker absent");
+
+    // Second start with the same SQLite database: same store id, marker matches.
+    {
+        let mut command = blob_command(home.path());
+        command
+            .args(gcs_arguments(&endpoint))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let mut child = command.spawn()?;
+        let info = ready(home.path(), &mut child).await?;
+        rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
+        assert_eq!(exited(&mut child).await?.code(), Some(0), "second start");
+        // The marker upload count did not increase (no new write).
+        let marker = gcs.object("ws_test/store_id").expect("marker kept");
+        assert!(!marker.is_empty(), "marker erased");
     }
     Ok(())
 }

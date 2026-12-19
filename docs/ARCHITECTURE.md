@@ -2284,15 +2284,25 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `--blob-store gcs`, exits 2 with a fixed text: the daemon never
     falls back to local files. A start with `--blob-store gcs` never
     makes `$BOARD_HOME/attachments`.
-  - **Current limits.** `presign_get` returns no URL, and the store identity
-    calls keep their defaults. `boardd --blob-store gcs` opens the
-    backend (see "Daemon configuration"), but it is not ready for
-    production use. The PostgreSQL store has no attachments feature
-    yet, so `--store postgres` with `--blob-store gcs` is refused.
-    PostgreSQL migration 0005 provides the
-    per-digest blob state and pending-erasure tables. Production readiness
-    requires store integration for same-generation reuse and removal and
-    conformance against a disposable Cloud Storage bucket under the
+  - **Workspace identity.** `GcsBlobStore` implements `pin_root`,
+    `read_store_id`, `write_store_id`, and the pinned marker methods on
+    `<workspace>/store_id`. At startup, `boardd` reads the existing
+    `<workspace>/store_id` marker and compares it to the database
+    `store_id` after the bucket opens and before the listeners bind. An
+    absent marker is allowed (the first write claims the workspace). A
+    marker that belongs to a different store, or one that fails to read,
+    ends the start with exit 1 and a fixed diagnostic. `--gcs-auth none`
+    requires a literal loopback IP address over plain HTTP (IPv4
+    `127.0.0.0/8` or IPv6 `::1`, with optional path prefix and no
+    userinfo, query, or fragment; DNS names including `localhost` are
+    refused). `--gcs-auth metadata` requires HTTPS; a loopback HTTP
+    endpoint with `metadata` is refused. An invalid bucket name exits 2
+    before the run directory is locked.
+  - **Deferred.** `presign_get` returns no URL. `boardd --blob-store
+    gcs` opens the backend (see "Daemon configuration"), but it is not
+    ready for production use. Production readiness requires object
+    generation matching on reuse and removal and conformance against a
+    disposable Cloud Storage bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
