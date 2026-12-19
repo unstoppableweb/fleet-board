@@ -6,7 +6,7 @@ import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
 import { ChevronDownIcon } from "../ui/icons";
-import { boardResource } from "./BoardPicker";
+import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
 import type { InboxUi } from "./Inbox";
@@ -42,9 +42,7 @@ export default function LeftNav(props: {
   });
   const enabled = createMemo(() => destination() !== undefined && (hosted || open()));
   const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
-  const list = () => boards.error ? undefined : boards();
-  const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
-  const ids = createMemo(() => [...byId().keys()]);
+  const { list, byId, ids } = boardRows(boards);
   if (hosted) createEffect(on(ids, (_ids, previous) => {
     if (previous?.some((id) => !byId().has(id))) resetSearch();
   }));
