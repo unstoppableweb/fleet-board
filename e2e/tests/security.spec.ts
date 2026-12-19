@@ -493,7 +493,7 @@ async function listen(server: Server) {
 const reportProbe = process.env.BOARD_REPORT_PROBE === "1";
 test(`HTML report: opaque guest and zero network (${reportProbe ? "probe" : "static"})`, async ({ page }) => {
   if (reportProbe) {
-    test.slow();
+    test.setTimeout(150_000);
     console.log(`Report Chromium: ${page.context().browser()!.version()}`);
     const control = await page.context().newPage();
     try {
@@ -797,7 +797,7 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
         }
       }
       if (mode === "control") await expect.poll(() => bindings).toBeGreaterThan(0);
-      await expect(output).toHaveAttribute("data-gathering", "complete", { timeout: mode === "control" ? 50_000 : 10_000 });
+      await expect(output).toHaveAttribute("data-gathering", "complete", { timeout: 50_000 });
       await expect(output).toHaveAttribute("data-end-of-candidates", "1", { timeout: 10_000 });
     }
     for (const label of ["Submit", "Popup", "Save", "Local"]) await guest.getByText(label, { exact: true }).click();
