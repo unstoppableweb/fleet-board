@@ -966,6 +966,8 @@ test("sign-in tokens in titles, subjects, file names, fields and display names s
   await panel.getByRole("tab", { selected: true }).press("Escape");
   await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
 
+  await panel.getByTestId("item-close").click();
+
   // The inbox: the list's subject and sender, then the message.
   await page.locator('[data-testid="inbox-toggle"]').click();
   await expect(page.locator('[data-testid="inbox-item"]')).toHaveCount(1);
@@ -1547,6 +1549,8 @@ test("a structured wait's questions, options and context show no token, to the w
   await form.locator('[data-testid="question-option"]').first().locator("input").check();
   await showsText(form.locator('[data-testid="question-form-preview-line"]'), "Deploy key → bat_…", "equals", "preview: the label redacted");
   expect(await tokenOnPage(page, secrets), "the form with a pick").toEqual({ text: false, html: false, values: false, copied: false });
+
+  await panel.getByTestId("item-close").click();
 
   // The Waiting on you list's form.
   await page.locator('[data-testid="waiting-toggle"]').click();

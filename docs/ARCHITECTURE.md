@@ -6303,8 +6303,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   either order; the item panel then opens on it. Nothing is created
   optimistically.
 - **Board settings** (`#/b/<slug>/settings[/<section>]`, a lazy page inside
-  the task view, sharing its controller and stream; the header's gear opens
-  it): General (name, description, move policy, the slug behind a typed
+  the task view, sharing its controller and stream). Open **Settings** under
+  the current board in the navigation rail or narrow drawer. Shared
+  navigation keeps Settings beside Tasks and Projects across views and
+  leaves the header for local actions. Sections: General (name,
+  description, move policy, the slug behind a typed
   confirmation, and board deletion), Instructions (the editor), Members
   (roles), Statuses (both kinds: create, edit, reorder, delete with a move)
   and Labels. Only a known admin edits; anyone else, and a viewer whose
@@ -6441,7 +6444,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 336,541 B (about 328.7 KB)
+  and the total JS and CSS stays at or below 343,543 B (about 335.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

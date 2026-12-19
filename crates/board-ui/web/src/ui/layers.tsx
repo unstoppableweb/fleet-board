@@ -36,3 +36,19 @@ export function within(layer: string | undefined, ancestor: string): boolean {
   for (let at = layer; at !== undefined; at = parents.get(at)) if (at === ancestor) return true;
   return false;
 }
+
+export const FIELDS = "a[href],button:enabled,input:enabled,select:enabled,textarea:enabled";
+export const FOCUSABLE = `${FIELDS},[tabindex]:not([tabindex='-1'])`;
+
+export function wrapTab(event: KeyboardEvent, dialog: HTMLElement, selector = FOCUSABLE): void {
+  const candidates = [...dialog.querySelectorAll<HTMLElement>(selector)];
+  const visible = (node: HTMLElement) => node.tabIndex >= 0 && node.getClientRects().length > 0;
+  const first = candidates.find(visible);
+  const last = candidates.findLast(visible);
+  const active = document.activeElement;
+  if (!first || !last) event.preventDefault();
+  else if (event.shiftKey ? active === first || active === dialog : active === last) {
+    event.preventDefault();
+    (event.shiftKey ? last : first).focus();
+  }
+}
