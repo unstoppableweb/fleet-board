@@ -7,6 +7,7 @@ mod favorites;
 mod gaps;
 mod hosted;
 mod inbox;
+mod notify;
 mod ops;
 mod store_impl;
 #[cfg(feature = "pg-tests")]

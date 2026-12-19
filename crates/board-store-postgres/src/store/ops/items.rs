@@ -1,6 +1,7 @@
 //! PostgreSQL item operations, as in the SQLite store: the stored rows,
 //! their events and the helpers that reads, writes, moves and ownership
-//! changes share. Inbox notices of item events come with the inbox.
+//! changes share. The inbox notices of an item event follow it in the same
+//! transaction (see `notify`).
 
 mod attachments;
 mod board_move;
@@ -31,7 +32,7 @@ pub(in crate::store) use board_move::move_item_board;
 pub(in crate::store) use deps::counts as dependency_counts;
 pub(in crate::store) use find::find_items;
 pub(in crate::store) use query::query_items;
-pub(in crate::store) use relations::{mark_duplicate, relate_items, unrelate_items};
+pub(in crate::store) use relations::{mark_duplicate, relate_items, related_item, unrelate_items};
 pub(in crate::store) use stats::stats;
 pub(in crate::store) use waits::{
     WaitMode, answer_wait, check_replay, clear_waiting, mark_expired_waits, reactivate_wait,
@@ -40,7 +41,7 @@ pub(in crate::store) use waits::{
 pub(in crate::store) use write::remove_label;
 
 pub(in crate::store) use comment_edits::{
-    comment_revisions, edit_comment, hydrate_reactions, list_reactions, react,
+    comment_revisions, edit_comment, hydrate_reactions, list_reactions, react, reaction_recipient,
 };
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
@@ -572,7 +573,7 @@ fn emit_chunk(
     let mut scopes = Vec::with_capacity(seqs.len());
     for ((seq, actor_parent), (tag, board, item, body)) in seqs.into_iter().zip(rows) {
         scopes.push((seq, body.board_scope(Some(board))));
-        m.events.push(Arc::new(board_core::Event {
+        let event = board_core::Event {
             seq: board_core::Seq(crate::store::db::unsigned(seq)?),
             tag,
             at: m.ctx.now,
@@ -588,9 +589,60 @@ fn emit_chunk(
             surface,
             client_session: client_session.map(str::to_owned),
             redacted: false,
-        }));
+        };
+        // The event is in the log before its notices read the write's state,
+        // as in the SQLite store.
+        record_mentions(m, &event)?;
+        crate::store::notify::notify(m, &event)?;
+        m.events.push(Arc::new(event));
     }
     crate::store::db::insert_event_scopes(&mut m.c, scopes)
+}
+
+/// Records an event that changes mentions: the activity filter and the
+/// rate limits of the `mentioned` notices read it. The row holds the
+/// time of the event (`ctx.now`), not the write time (`now_at_write`):
+/// the rate windows of the notices compare against `ctx.now` too, as in
+/// the SQLite store.
+fn record_mentions(m: &mut Mutation<'_, '_>, event: &board_core::Event) -> Result<()> {
+    let (EventBody::ItemCreated {
+        changes: Some(changes),
+        ..
+    }
+    | EventBody::ItemUpdated {
+        changes: Some(changes),
+        ..
+    }
+    | EventBody::CommentAdded {
+        changes: Some(changes),
+        ..
+    }
+    | EventBody::CommentEdited {
+        changes: Some(changes),
+        ..
+    }) = &event.body
+    else {
+        return Ok(());
+    };
+    if !changes
+        .iter()
+        .any(|change| matches!(change, ItemChange::Mentions { .. }))
+    {
+        return Ok(());
+    }
+    let item = event
+        .item
+        .ok_or_else(|| StoreError::Internal("mention event requires an item".into()))?;
+    m.c.exec(
+        "INSERT INTO @.mention_events(seq,item,actor,at) VALUES($1,$2,$3,$4)",
+        &[
+            &integer(event.seq.0)?,
+            &item.to_string(),
+            &event.actor.map(|actor| actor.to_string()),
+            &event.at.0,
+        ],
+    )?;
+    Ok(())
 }
 
 /// Moves the child counters of a parent task or the task counters of a
