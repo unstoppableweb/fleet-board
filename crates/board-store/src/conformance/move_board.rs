@@ -9,7 +9,7 @@ use board_core::{
     ActivityQuery, ActivityScope, AgentKind, AgentName, BoardId, BoardWatchLevel, ContentType,
     Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName, LabelRef,
     NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
-    SubscriptionLevel, TokenDigest, Topic,
+    SubscriptionLevel, TokenDigest, Topic, WaitQuestion, WaitingQuestion,
     input::{ItemPatch, MarkDuplicate, NewLabel, Position, Precondition, SetOwner, SetWaiting},
 };
 
@@ -2059,6 +2059,196 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
         .relations
         .duplicates;
     assert_eq!(duplicates.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
+    // Task with Duplicate-role status but no duplicate_of maps to Done
+    // via normal category matching after the canonical is deleted.
+    let no_canon = make_item(&store, source.board.id, None, "orphan", 7)
+        .await?
+        .item;
+    let phantom = make_item(&store, source.board.id, None, "phantom", 8)
+        .await?
+        .item;
+    store
+        .mark_duplicate(
+            &actor,
+            no_canon.id,
+            phantom.id,
+            MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    match store
+        .delete_item(&actor, phantom.id, false, false, Precondition::default())
+        .await
+    {
+        Ok(_) => {}
+        Err(StoreError::Unsupported(_)) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    let no_canon_card = store.get_item(no_canon.id).await?.value.card;
+    assert!(no_canon_card.duplicate_of.is_none());
+    let moved_no_canon = move_task(
+        store.as_ref(),
+        &actor,
+        no_canon.id,
+        target.board.id,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+    let moved_status = store
+        .list_statuses(target.board.id, ItemKind::Task)
+        .await?
+        .value
+        .into_iter()
+        .find(|s| s.id == moved_no_canon.value.item.status_id)
+        .ok_or_else(|| StoreError::Internal("moved status not found".into()))?;
+    assert_eq!(moved_status.category, StatusCategory::Done);
+    assert!(moved_status.role.is_none());
+    Ok(())
+}
+
+/// A move is blocked when an active wait names a sibling attachment.
+#[doc(hidden)]
+pub async fn move_board_wait_context_attachment_contract(store: Arc<dyn Store>) -> CaseResult {
+    let actor = context(store.as_ref(), 1).await?;
+    let other = context_as(store.as_ref(), "wait-target", 2).await?;
+    let source = make_board(&store, "move-wait-att-src", 3).await?;
+    let target = make_board(&store, "move-wait-att-tgt", 4).await?;
+
+    let task = make_item(&store, source.board.id, None, "mover", 5)
+        .await?
+        .item;
+    let sibling = make_item(&store, source.board.id, None, "sibling", 6)
+        .await?
+        .item;
+
+    let att = store
+        .add_attachment(&actor, attachment_input(sibling.id, "sibling", 32)?)
+        .await?
+        .value;
+
+    let other_id = actor_id(&other)?;
+    store
+        .set_waiting(
+            &actor,
+            task.id,
+            SetWaiting {
+                agent: other_id,
+                question: WaitingQuestion::parse("confirm")?,
+                questions: Some(vec![WaitQuestion {
+                    id: "q1".into(),
+                    header: "confirm".into(),
+                    question: "confirm the attachment context".into(),
+                    options: vec![],
+                    multi_select: false,
+                    recommended: None,
+                    context: Some(att.id.to_string()),
+                }]),
+            },
+            Precondition::default(),
+        )
+        .await?;
+
+    let res = move_task(
+        store.as_ref(),
+        &actor,
+        task.id,
+        target.board.id,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await;
+    assert!(
+        matches!(
+            &res,
+            Err(StoreError::Conflict(ConflictReason::WaitContextOtherItem))
+        ),
+        "expected WaitContextOtherItem, got: {res:?}"
+    );
+
+    // Positive (i): own-attachment context does not block the move.
+    let own_att = store
+        .add_attachment(&actor, attachment_input(task.id, "own", 16)?)
+        .await?
+        .value;
+    store
+        .set_waiting(
+            &actor,
+            task.id,
+            SetWaiting {
+                agent: other_id,
+                question: WaitingQuestion::parse("confirm own")?,
+                questions: Some(vec![WaitQuestion {
+                    id: "q2".into(),
+                    header: "confirm own".into(),
+                    question: "confirm own attachment context".into(),
+                    options: vec![],
+                    multi_select: false,
+                    recommended: None,
+                    context: Some(own_att.id.to_string()),
+                }]),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    move_task(
+        store.as_ref(),
+        &actor,
+        task.id,
+        target.board.id,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+
+    // Positive (ii): clearing the sibling-context wait allows the move.
+    let task2 = make_item(&store, source.board.id, None, "mover2", 7)
+        .await?
+        .item;
+    store
+        .set_waiting(
+            &actor,
+            task2.id,
+            SetWaiting {
+                agent: other_id,
+                question: WaitingQuestion::parse("confirm")?,
+                questions: Some(vec![WaitQuestion {
+                    id: "q1".into(),
+                    header: "confirm".into(),
+                    question: "confirm the attachment context".into(),
+                    options: vec![],
+                    multi_select: false,
+                    recommended: None,
+                    context: Some(att.id.to_string()),
+                }]),
+            },
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .clear_waiting(&actor, task2.id, None, Precondition::default())
+        .await?;
+    move_task(
+        store.as_ref(),
+        &actor,
+        task2.id,
+        target.board.id,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+
     Ok(())
 }
 
