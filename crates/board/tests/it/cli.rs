@@ -1691,6 +1691,82 @@ fn board_update_instruction_replacement_guard() -> Result<()> {
 }
 
 #[test]
+fn board_update_instruction_blank_bom_is_refused() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    let original = format!("\u{feff}{}", "Review workflow.\n".repeat(10));
+    fs::write(&path, &original)?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    let cli = board.cli();
+    let replace = ["--json", "board", "update", "web", "--instructions", file];
+    let blank = "\u{feff} \t\r\n";
+    for input in ["\u{feff}", blank] {
+        fs::write(&path, input)?;
+        let refused = cli.run(&replace)?;
+        assert_eq!(
+            refused.status.code(),
+            Some(64),
+            "blank instructions with a BOM must be refused: {input:?}"
+        );
+        assert_eq!(refused.stdout, b"");
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+        assert_eq!(
+            board.json(&["board", "show", "web"])?["board"]["instructions"],
+            original
+        );
+    }
+
+    let mut args = replace.to_vec();
+    args.push("--allow-empty");
+    let allowed = board.output(&args, 0)?;
+    let updated: Value = serde_json::from_slice(&allowed.stdout)?;
+    assert_eq!(updated["board"]["instructions"], blank);
+    let warning = String::from_utf8(allowed.stderr)?;
+    assert!(
+        warning.contains("shrank from 169 to 0 characters"),
+        "{warning}"
+    );
+    Ok(())
+}
+
+#[test]
+fn board_update_instruction_success_survives_closed_stderr() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let path = board.home.path().join("instructions.md");
+    let file = path.to_str().context("instructions path")?;
+    fs::write(&path, "Review workflow.\n".repeat(10))?;
+    board.json(&["board", "update", "web", "--instructions", file])?;
+
+    let replacement = "Read this.\n";
+    fs::write(&path, replacement)?;
+    let (reader, writer) = std::io::pipe()?;
+    drop(reader);
+    let out = board
+        .cli()
+        .command()
+        .args(["--json", "board", "update", "web", "--instructions", file])
+        .stderr(writer)
+        .output()?;
+    assert_eq!(
+        board.json(&["board", "show", "web"])?["board"]["instructions"],
+        replacement
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "committed update must succeed with closed stderr"
+    );
+    let updated: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(updated["board"]["instructions"], replacement);
+    Ok(())
+}
+
+#[test]
 fn board_update_instruction_replay_after_alias_release() -> Result<()> {
     let board = Board::new()?;
     board.board()?;

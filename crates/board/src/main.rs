@@ -16,7 +16,7 @@ mod query;
 mod wait;
 mod wiki;
 
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
@@ -1076,13 +1076,25 @@ async fn instructions(source: Option<String>, allow_empty: bool) -> Result<Optio
         return Ok(None);
     };
     let text = instruction_text(source).await?;
-    if !allow_empty && text.trim().is_empty() {
+    if !allow_empty && trimmed_instructions(&text).is_empty() {
         return Err(ApiError::invalid_request(
             "instructions are empty or whitespace-only. Pass --allow-empty to clear them intentionally.",
         )
         .into());
     }
     Ok(Some(Instructions::parse(&text)?))
+}
+
+fn trimmed_instructions(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text).trim()
+}
+
+fn warn_instruction_replacement(message: std::fmt::Arguments<'_>) {
+    // A failed warning write must not hide the result of a committed update.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "board: warning: {message}. Revisions linked from inbox notifications can be used for rollback."
+    );
 }
 
 /// Reads instruction text from a file, or stdin for `-`.
@@ -1347,16 +1359,20 @@ async fn dispatch(
                     if updated.board.instructions_version
                         > current.board.instructions_version.saturating_add(1)
                     {
-                        eprintln!(
-                            "board: warning: instructions changed concurrently before this replacement. Revisions linked from inbox notifications can be used for rollback."
-                        );
+                        warn_instruction_replacement(format_args!(
+                            "instructions changed concurrently before this replacement"
+                        ));
                     } else {
-                        let old_len = current.board.instructions.as_str().trim().chars().count();
-                        let new_len = updated.board.instructions.as_str().trim().chars().count();
+                        let old_len = trimmed_instructions(current.board.instructions.as_str())
+                            .chars()
+                            .count();
+                        let new_len = trimmed_instructions(updated.board.instructions.as_str())
+                            .chars()
+                            .count();
                         if old_len >= 100 && new_len * 4 < old_len {
-                            eprintln!(
-                                "board: warning: instructions shrank from {old_len} to {new_len} characters. Revisions linked from inbox notifications can be used for rollback."
-                            );
+                            warn_instruction_replacement(format_args!(
+                                "instructions shrank from {old_len} to {new_len} characters"
+                            ));
                         }
                     }
                 }
