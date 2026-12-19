@@ -343,7 +343,9 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
-      emptyText={p.kind === "project" || p.kind === "parent" ? (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.") : p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
+      // The "none" row is always there, so `emptyText` never shows for these two: the hint is the footer.
+      footer={p.kind === "project" || p.kind === "parent" ? () => (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.") : undefined}
+      emptyText={p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
       create={p.kind === "labels" ? { label: (query) => redactText(query.includes("/") ? `Create “${query.trim()}” (group/label)` : `Create label “${query.trim()}”`), run: create } : undefined}
       testid={`${p.kind}-menu`}
     />

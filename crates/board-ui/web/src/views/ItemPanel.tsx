@@ -12,7 +12,7 @@ import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
-import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, TITLE_SEARCH_FEATURE, type UpdateItemParams } from "../api/types";
+import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
@@ -136,6 +136,8 @@ export interface ItemPanelProps {
    * board…" in the header, and the dialog reads its own.
    */
   features?: readonly string[] | undefined;
+  /** Title search works: the manifest has `item.title_search` and `find_items` (`hasTitleSearch`); without it the pickers take typed references only. */
+  titleSearch?: boolean;
   /** The per-board attachment quota (manifest `limits.attachment_board_quota_bytes`), for the move's preview. */
   attachmentQuota?: number | undefined;
   /**
@@ -864,7 +866,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <PullRequestsSection controller={controller} track={track} write={write} />
                 </Show>
               );
-              const titleSearch = props.features?.includes(TITLE_SEARCH_FEATURE) === true;
+              const titleSearch = props.titleSearch === true;
               const deps = (
                 <Show when={props.dependencies && c().kind === "task"}>
                   <DependenciesShell
@@ -1747,7 +1749,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={() => setMenu(null)}
-              titleSearch={props.features?.includes(TITLE_SEARCH_FEATURE) === true}
+              titleSearch={props.titleSearch === true}
             />
           );
         }}

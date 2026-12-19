@@ -1241,6 +1241,7 @@ export function BoardView(props: {
             relations={relationsFeature}
             boardSlug={boardSlug}
             features={props.client.manifest?.features}
+            titleSearch={hasTitleSearch(props.client.manifest)}
             attachmentQuota={props.client.manifest?.limits?.attachment_board_quota_bytes}
             relocate={(to, number, toSlug) => followItem(itemHash(toSlug ?? boardSlug(to) ?? to, "task", number))}
             onMoved={(fn) => controller.onMoved(fn)}
