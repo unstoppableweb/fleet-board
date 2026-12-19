@@ -10,8 +10,8 @@ queued writes (`WriteFence`). A store that is paired with a
 connection right before COMMIT. A missing lock row, or a failed
 check, trips the fence and rolls back with no COMMIT sent. A loss
 after the last check can apply: the runbook lists the cases. It requires
-PostgreSQL 17 and a UTF8 database. Version 9 matches the ported tables of
-SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
+PostgreSQL 17 and a UTF8 database. Version 10 matches the ported tables of
+SQLite schema 49 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
 
 | Migration | Schema changes |
@@ -25,6 +25,7 @@ ID and existing rows.
 | `0007_favorites.sql` | Private favorites and the reverse item index |
 | `0008_events_actor.sql` | Activity index on `events(actor, seq)` |
 | `0009_item_waits.sql` | Active waits by recipient and item wait history |
+| `0010_event_scope_boards.sql` | Boards of each event (`event_scope_boards`), matching SQLite schema 49. The migrator writes the rows of stored events. |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -113,8 +114,9 @@ value, because a reload can change it. Store errors
 hold the SQLSTATE only, server notices are dropped, and the driver's debug
 log shows each bind value as `<hidden>`.
 
-Run the `0009` wait upgrade offline. Stop workspace traffic and automatic
-restarts. Drain and close all reader and writer pools for the workspace.
+Run the `0009` wait upgrade and the `0010` event board backfill offline.
+Stop workspace traffic and automatic restarts. Drain and close all reader
+and writer pools for the workspace.
 Run the migration with the migrator role. The wait backfill checks the
 logging settings and sets `log_parameter_max_length_on_error` to zero in
 the transaction. On success, start only clients for the new schema version.
@@ -174,4 +176,4 @@ columns accept validated UTF-8 bytes as `bytea`.
 | `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items` |
 | `SELECT, INSERT, UPDATE` | `blob_states`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
 | `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
-| `SELECT, INSERT` | `blob_erasure_sources`, `item_aliases`, `item_key_aliases` |
+| `SELECT, INSERT` | `blob_erasure_sources`, `event_scope_boards`, `item_aliases`, `item_key_aliases` |

@@ -4228,8 +4228,8 @@ One database file `$BOARD_HOME/board.db`.
   `deliveries.seq` and `mention_events.seq`). It may renumber the rowid of
   every other table that has one. These tables are: `agents`,
   `attachments`, `board_members`, `boards`, `comment_reactions`,
-  `comments`, `delivery_channels`, `hook_cursors`, `idempotency`,
-  `inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
+  `comments`, `delivery_channels`, `event_scope_boards`, `hook_cursors`,
+  `idempotency`, `inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
   `instruction_revisions`, `item_labels`, `item_links`, `item_subscribers`,
   `items`, `labels`, `meta`, `settings`, `sqlite_sequence` and `statuses`.
   **Nothing may depend on the rowids of these tables**: no column, cursor,
@@ -4671,7 +4671,18 @@ One database file `$BOARD_HOME/board.db`.
   - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
     actor can seek by sequence without scanning other actors' events.
     The index adds no text columns to the token pass.
-    `CURRENT_SCHEMA_VERSION = 48` (exported as
+  - `0049` adds `event_scope_boards(seq, board_id)`, with primary key
+    `(seq, board_id)`, a cascading foreign key to `events(seq)` and index
+    `event_scope_boards_board_seq(board_id, seq DESC)`. It has one row
+    for each distinct board in `Event::board_scope()`, so a read can seek
+    the events of one board. An event with an empty scope has no row.
+    Every event insert writes its rows in the same transaction. The
+    migration decodes the stored events in `seq` order, 1,000 at a time,
+    and writes the rows of each; it keeps data, the `store_id` and cursors.
+    The table adds one text column (`board_id`, an id) to the token pass.
+    PostgreSQL migration `0010` adds the same table and index. Redaction
+    rewrites an event payload and leaves its rows as they were.
+    `CURRENT_SCHEMA_VERSION = 49` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4759,6 +4770,25 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **49 → 48 downgrade (event board index).** Stop the daemon and every agent
+  that can start it. Keep the schema 48 backup. Use the file-based
+  procedure above. This step removes only the derived index table. The
+  next upgrade builds it again from the events.
+
+  ```sql
+  -- 49 → 48: drop the event board index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 49" CHECK (v=49));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP TABLE event_scope_boards;
+  PRAGMA user_version=48;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -5290,7 +5320,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 49 → 48, 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
