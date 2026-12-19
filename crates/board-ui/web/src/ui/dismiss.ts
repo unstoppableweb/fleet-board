@@ -6,7 +6,7 @@ import { createEffect, createSignal, onCleanup } from "solid-js";
  * from a shortcut or a click). Call it inside the effect that runs while the
  * menu is open; the listeners go when that effect re-runs or is disposed.
  */
-function dismissOutside(root: HTMLElement | undefined, close: () => void): void {
+export function dismissOutside(root: HTMLElement | undefined, close: () => void): void {
   const outside = (e: Event): void => {
     if (root && e.target instanceof Node && !root.contains(e.target)) close();
   };
