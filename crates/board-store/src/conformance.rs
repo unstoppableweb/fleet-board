@@ -187,6 +187,8 @@ pub use pull_requests::{
     pull_request_add_race_contract, pull_request_mutations_contract, pull_request_search_contract,
     waiting_on_search_contract,
 };
+mod event_scope;
+pub use event_scope::event_scope_scenario;
 mod updates;
 pub use updates::item_patch_and_timestamps_contract;
 mod dependencies;

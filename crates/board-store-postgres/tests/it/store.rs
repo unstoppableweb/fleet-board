@@ -42,7 +42,7 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
-    hosted_board_scope_contract, hosted_inbox_board_filter_contract,
+    hosted_board_scope_contract, event_scope_index_contract, hosted_inbox_board_filter_contract,
     hosted_inbox_scope_direct_redaction, send_message_refuses_expired_recipient_atomically,
     token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,

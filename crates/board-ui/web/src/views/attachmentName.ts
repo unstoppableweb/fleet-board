@@ -1,17 +1,21 @@
 import { redactText } from "../safeLinks";
 
-export function attachmentName(leaf: string): string {
-  const name = redactText(leaf);
-  return !name || /[/\\\p{Cc}\p{Bidi_Control}]|[. ]$/u.test(name) ? "attachment" : name;
+function attachmentFileName(headers?: Headers): string {
+  const disposition = headers?.get("Content-Disposition") ?? "";
+  const encoded = /^attachment; filename\*=UTF-8''([-\w.!#$&+^`|~%]+)$/i.exec(disposition)?.[1];
+  try {
+    return decodeURIComponent(encoded ?? "attachment");
+  } catch {
+    return "attachment";
+  }
 }
 
-/** Hands a Blob to the browser as a download named `name`; the object URL is revoked right after. */
-export function saveBlob(blob: Blob, name: string): void {
+/** Saves a Blob with the daemon's suggested filename. */
+export function saveBlob(blob: Blob, headers?: Headers): void {
   const url = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = url;
-  // The suggested name is agent-written: no token in the DOM (PR #106 gate).
-  link.download = attachmentName(name);
+  link.download = redactText(attachmentFileName(headers));
   link.rel = "noopener";
   link.hidden = true;
   document.body.append(link);
