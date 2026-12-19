@@ -102,9 +102,9 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     props.waiting.tick();
     return feed;
   };
-  const slugOf = (card: ItemCard): string => {
+  const slugOf = (board: string): string | undefined => {
     props.waiting.tick();
-    return feed.slug(card.board_id) ?? card.board_id;
+    return feed.slug(board);
   };
   // The view's pages once read; the feed's page until then (disabled during resets).
   const [pagesTick, setPagesTick] = createSignal(0, { equals: false });
@@ -768,7 +768,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                       const questions = row().card.waiting_questions?.length ?? 0;
                       return mark() ?? (questions > 0 ? questionCount(questions) : undefined);
                     };
-                    const slug = createMemo(() => redactText(slugOf(row().card)));
+                    const slug = createMemo(() => redactText(slugOf(row().card.board_id) ?? ""));
                     return (
                       <li
                         id={`waiting-row-${row().card.id}`}
@@ -869,10 +869,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   kind={opened.kind}
                   addressBoard={opened.boardId}
                   waitingSlug={waitingSlug}
-                  slug={() => {
-                    props.waiting.tick();
-                    return feed.slug(opened.boardId) ?? opened.boardId;
-                  }}
+                  slug={() => slugOf(opened.boardId) ?? opened.boardId}
                   boardSlug={(bid) => feed.slug(bid)}
                   rpc={paneRpc}
                   agents={agents}
