@@ -1511,7 +1511,7 @@ the daemon and the client can be built in parallel.
   that finds it taken exits with code 5 and a text that names the
   schema: code 3 keeps its one meaning for a spawner, that another
   boardd owns this data root. `boardd migrate` takes the same lock and
-  exits 3. The lock does not fence the writer through COMMIT (see
+  exits 3. The lock is checked at the COMMIT boundary (see
   section 6); on loss the lock thread trips the shared `WriteFence`.
   The lock session checks its own `pg_locks` row every 5 seconds. A
   missing row or a closed session ends the lock in one check. A check
@@ -1519,8 +1519,10 @@ the daemon and the client can be built in parallel.
   the lock. A call that gets no answer in 6 seconds closes the socket,
   which ends the lock in one check. That makes 11 seconds from the
   loss to the detection for a server that stops answering, and about
-  17 for two failed checks (an estimate: two ticks, two server timeouts
-  and up to 1 second of scheduling). On loss the lock thread trips the
+  14 for two failed checks (an estimate, on a fixed clock: up to 5
+  seconds to the first check, 5 to the start of the second, 3 for its
+  server timeout and up to 1 second of scheduling). On loss the lock
+  thread trips the
   shared `WriteFence` under the discovery guard (so no `daemon.json` or
   readiness publishes after a loss) and arms the exit watchdog directly,
   without waiting on Tokio. The monitor starts with the lock: it repeats
@@ -2182,10 +2184,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     A change found before an upload returns `Unavailable` with no upload. A
     change found after it, or an upload reply that does not match, returns
     `Unavailable` and leaves the object: another caller may already use that
-    generation, so the backend never deletes it. The PostgreSQL store does not
-    yet implement the per-key state row or same-generation reuse and erasure
-    guards, so such objects are not reconciled until that store-side follow-up
-    lands.
+    generation, so the backend never deletes it. The PostgreSQL store
+    locks one state row for each key, counts the publications of the key
+    and ties an erasure acknowledgement to the generation that the
+    daemon checked. It does not pass object generations into that state.
+    So such objects are not reconciled before the hosted storage slice
+    wires the backend into the daemon.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
     So after each delete the backend lists the object name with
     `versions=true`, then with `softDeleted=true`, each for at most 1,000
@@ -2252,8 +2256,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Current limits.** `presign_get` returns no URL, and the store identity
     calls keep their defaults. The backend is not wired into `boardd` and
     is not ready for production use. PostgreSQL migration 0005 provides the
-    per-digest blob state and pending-erasure tables. Production readiness
-    requires store integration for same-generation reuse and removal and
+    per-digest blob state and pending-erasure tables. `PgStore` keeps
+    the state row locks, a publication counter and generation-bound
+    acknowledgements. Production readiness requires object generation
+    matching (`ifGenerationMatch`) for reuse and removal, and
     conformance against a disposable Cloud Storage bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
@@ -5768,28 +5774,48 @@ it to the end of the process (the daemon's `KeptLock`). `boardd
 migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
-a proxy. The lock is not a fence through COMMIT: a boardd whose
-session ends keeps its writer to the moment the lock thread detects it
-(about 14 seconds at most). Then the shared `WriteFence` stops queued,
-pending-capacity, reconnect, and new writes across every decision point:
-submission awaits `WriteFence::wait` in biased select while waiting on a
-full channel, the writer loop checks `is_tripped()` before running jobs
-and across cached or fresh reconnect failures, and `db::unfenced` checks
-at each retry attempt and before `db::commit` (rolling back any
-transaction that did not send COMMIT). A write between a check and its
-action, and a COMMIT already sent, can apply; enforcement through COMMIT
-is follow-up work.
+a proxy. The store checks the lock at the COMMIT boundary. On an idle
+daemon the lock thread detects a missing lock row in about 5 seconds
+(one check), or in about 14 seconds at most when two checks fail. A
+store that is paired with the lock also checks `pg_catalog.pg_locks`
+on the transaction connection of each write, right before COMMIT
+(matching the lock session's exact backend PID, current database OID,
+and advisory lock key). At commit:
+
+- A missing row, a failed query or an unreadable result trips the
+  shared `WriteFence` (waking waiters and arming the exit watchdog)
+  and rolls back with no COMMIT sent. The write returns the fixed
+  fence text, which is not the retry text, so no retry runs it again.
+- A fence trip that the local `db::unfenced` check after the
+  `pg_locks` check sees rolls back with no COMMIT sent.
+- A loss after the last check, and before the server ends COMMIT, can
+  apply on the server. The stale transaction keeps the row lock of
+  `settings.postgres_write_lock` to its end, so that write is ordered
+  before the first write of a successor.
+- A COMMIT with a disrupted reply leaves the caller without a
+  result.
+
+`WriteFence::trip` changes the state and notifies the attached arm on
+its first call only. `boardd migrate` checks the fence flag before its
+COMMIT, not `pg_locks`: a loss that no check has seen yet is not
+found. Across every decision point, `WriteFence` stops queued,
+pending-capacity, reconnect, and new writes: submission awaits
+`WriteFence::wait` in biased select while waiting on a full channel,
+the writer loop checks `is_tripped()` before running jobs and across
+cached or fresh reconnect failures, and `db::unfenced` checks at each
+retry attempt.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
 `PgStore::close` ends its writer thread and readers. `boardd --store
 postgres` opens it as the runtime role, with hosted mode off. The start
-is for internal use only: the writer is not fenced through COMMIT (see
-above). The store's gaps
+is for internal use only. The store's gaps
 (`Store::gaps`) leave the delivery worker off, drop the gap methods and
 features from the manifest, and answer a gap method with `unsupported`
-and no write. The daemon opens no blob store: it has no attachments and
-no attachment collector.
+and no write. The daemon opens the local `$BOARD_HOME/attachments`
+directory and runs the attachment service and the collector. The
+manifest lists `attachments` and `attachment.paths`. `backup` stays
+deferred.
 The crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
@@ -5870,18 +5896,35 @@ stored JSON. Title order uses `lower(title COLLATE pg_catalog."C")` to match
 SQLite's ASCII case folding.
 
 The hosted workspace schema has one `blob_states` row per canonical
-`sha256/<hex>` key. Its nullable `generation` holds a positive unsigned
-64-bit object generation in a `numeric` column. Keep the row when the
-object is absent. Upload, reuse, collection and erasure take a row lock on
-this key. Under that lock, check `attachments.blob_key` for live references
-using the index. The foreign key gives each attachment one state row, and the
-attachment digest must match the key. Attachment changes and pending-erasure
-changes go through the same lock. `blob_erasures` holds the specific
-generation that a pending delete targets and `blob_erasure_sources` keeps
-the delete source ID (comment, item, or board). Under the lock,
-a retry rechecks the object generation and valid references before it calls
-conditional delete. A stale erasure record can survive a generation change
-until the retry reconciles it.
+`sha256/<hex>` key. Its nullable `generation` is a counter that the
+store keeps in a `numeric` column. It counts the publications of the
+key and never returns to `NULL`. A first reference to a key with no live
+attachment starts the next publication. The row stays when no object
+exists. Upload, reuse and erasure take a row lock on this key, in key
+order when a write names several keys. Under that lock, check
+`attachments.blob_key` for live references using the index. The foreign
+key gives each attachment one state row, and the attachment digest must
+match the key. Attachment changes and pending-erasure changes go
+through the same lock.
+
+`blob_erasures.generation` is the value of that counter when the key
+got no live reference. A new delete of the key moves it to the current
+value. `blob_erasure_sources` keeps the delete source ID (comment,
+item, or board). The daemon reads each record with its generation and
+its reference check in one snapshot
+(`checked_blob_erasures_with_generation`) and names that generation in
+its `ErasedAt` acknowledgement. The store removes the record only when
+the named generation is the generation of the record and of the state
+row, and no attachment uses the key. So an acknowledgement for a past
+generation keeps a newer record, also when no attachment uses the key.
+
+`checked_blob_erasures_with_generation` and
+`attachment_keys_referenced` are snapshot reads and take no row lock.
+The exclusive blob lock of the daemon orders erasure against uploads.
+The counter is not an object generation. Passing object generations
+into `blob_states` and matching them with `ifGenerationMatch` is future
+work for the hosted Cloud Storage slice, when that backend is wired
+into `boardd`.
 
 The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
 traffic and automatic restarts, drain and close all workspace pools, and

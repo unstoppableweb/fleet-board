@@ -101,6 +101,11 @@ impl Store for GateStore {
     async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
         self.inner.checked_blob_erasures().await
     }
+    async fn checked_blob_erasures_with_generation(
+        &self,
+    ) -> Result<Vec<(String, bool, Option<i64>)>, StoreError> {
+        self.inner.checked_blob_erasures_with_generation().await
+    }
     async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>, StoreError> {
         self.inner.comment_blob_erasures(comment).await
     }

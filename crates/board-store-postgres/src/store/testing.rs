@@ -2224,6 +2224,217 @@ pub fn reconnect_failure_during_loss_returns_fenced(new: NewFixture<'_>) -> Test
     Ok(())
 }
 
+/// A store paired with a workspace lock on a new workspace, after one
+/// write that landed. The fields drop in this order: runtime, store,
+/// lock, connector, workspace.
+struct Locked {
+    rt: tokio::runtime::Runtime,
+    store: Arc<PgStore>,
+    lock: crate::lock::WorkspaceLock,
+    connector: crate::connect::Connector,
+    workspace: Fixture,
+}
+
+fn locked(new: NewFixture<'_>) -> Result<Locked, Box<dyn Error>> {
+    use crate::{TlsMode, connect::Connector, lock::WorkspaceLock};
+    let workspace = new()?;
+    let connector = Connector::new(TlsMode::Disable, None)?;
+    let lock = WorkspaceLock::take(
+        &workspace.runtime,
+        &connector,
+        &workspace.schema,
+        Duration::from_secs(60),
+        None,
+    )?;
+    let store = Arc::new(PgStore::open_with_fence(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        None,
+        lock.fence().clone(),
+    )?);
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    rt.block_on(agent(&*store, "before-loss"))?;
+    assert_eq!(agent_count(&workspace)?, 1, "normal write did not land");
+    Ok(Locked {
+        rt,
+        store,
+        lock,
+        connector,
+        workspace,
+    })
+}
+
+/// One agent registration that keeps the store's own error type.
+async fn register_typed(store: &dyn Store, name: &str) -> Result<(), StoreError> {
+    agent(store, name)
+        .await
+        .map(|_| ())
+        .map_err(|e| match e.downcast::<StoreError>() {
+            Ok(e) => *e,
+            Err(e) => StoreError::Internal(e.to_string()),
+        })
+}
+
+/// A lock check that fails with a database error trips the fence and
+/// returns `FENCED`, which no retry runs again. The write rolls back,
+/// the arm gets one message and the next write is refused with no wait.
+pub fn lock_check_error_trips_fence_and_refuses_next_write(new: NewFixture<'_>) -> TestResult {
+    let s = locked(new)?;
+    let head_before = s.rt.block_on(s.store.head())?;
+    let (arm_tx, arm_rx) = mpsc::channel();
+    s.lock.attach_arm(arm_tx);
+    let fence = s.store.test_fence();
+    fence.arm_probe_failure();
+    let err =
+        s.rt.block_on(register_typed(&*s.store, "probe-err"))
+            .err()
+            .ok_or("the write should fail")?;
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED, got {err:?}"
+    );
+    assert!(!fence.take_probe_failure(), "the fault was not consumed");
+    assert!(fence.is_tripped(), "the fence was not tripped");
+    assert_eq!(agent_count(&s.workspace)?, 1, "the write committed");
+    assert_eq!(s.rt.block_on(s.store.head())?, head_before);
+    assert!(
+        arm_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "exit watchdog not armed"
+    );
+    // The next write is refused before it starts: no retry, no wait.
+    let begun = Instant::now();
+    let again =
+        s.rt.block_on(register_typed(&*s.store, "after-err2"))
+            .err()
+            .ok_or("the second write should fail")?;
+    assert!(
+        matches!(&again, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED, got {again:?}"
+    );
+    assert!(begun.elapsed() < Duration::from_secs(1), "refusal was late");
+    assert_eq!(agent_count(&s.workspace)?, 1, "the second write committed");
+    assert!(arm_rx.try_recv().is_err(), "the arm got a second message");
+    Ok(())
+}
+
+/// A fence trip between the lock check and COMMIT sends no COMMIT: the
+/// write returns `FENCED` and rolls back.
+pub fn fence_trip_after_lock_check_sends_no_commit(new: NewFixture<'_>) -> TestResult {
+    let s = locked(new)?;
+    let head_before = s.rt.block_on(s.store.head())?;
+    let (arm_tx, arm_rx) = mpsc::channel();
+    s.lock.attach_arm(arm_tx);
+    let fence = s.store.test_fence();
+    let guard = fence.arm_post_probe();
+    let store_th = Arc::clone(&s.store);
+    let write =
+        s.rt.spawn(async move { register_typed(&*store_th, "late-trip").await });
+    guard
+        .signal
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "writer never passed the lock check")?;
+    assert!(!fence.is_tripped(), "the lock check tripped the fence");
+    fence.trip();
+    guard.gate.send(()).map_err(|_| "writer channel closed")?;
+    let result = s.rt.block_on(write).map_err(|_| "writer task panicked")?;
+    let err = result.err().ok_or("the write should fail")?;
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED, got {err:?}"
+    );
+    assert_eq!(agent_count(&s.workspace)?, 1, "the write committed");
+    assert_eq!(s.rt.block_on(s.store.head())?, head_before);
+    assert!(
+        arm_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "exit watchdog not armed"
+    );
+    assert!(arm_rx.try_recv().is_err(), "the arm got a second message");
+    Ok(())
+}
+
+/// A barrier at the pre-commit point lets a test terminate the lock
+/// session and confirm that `check_workspace_lock` trips the fence
+/// and rolls back the transaction. The agent row is never committed,
+/// and a store on the successor lock writes with no wait.
+pub fn lock_loss_at_commit_trips_fence_and_rolls_back(new: NewFixture<'_>) -> TestResult {
+    use crate::lock::WorkspaceLock;
+    let s = locked(new)?;
+    let (rt, store, lock, workspace) = (&s.rt, &s.store, &s.lock, &s.workspace);
+    let pid = lock.fence().lock_pid().ok_or("fence has no pid")?;
+    let head_before = rt.block_on(store.head())?;
+    let (arm_tx, arm_rx) = mpsc::channel();
+    lock.attach_arm(arm_tx);
+    let guard = store.test_fence().arm_barrier();
+    let store_th = Arc::clone(store);
+    let write = rt.spawn(async move { register_typed(&*store_th, "fenced-commit").await });
+    guard
+        .signal
+        .recv_timeout(Duration::from_secs(5))
+        .map_err(|_| "writer never reached the barrier")?;
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    admin.execute("SELECT pg_terminate_backend($1)", &[&pid])?;
+    // Check whether the lock row cleared before releasing the write.
+    let check = "SELECT NOT EXISTS(\
+         SELECT 1 FROM pg_catalog.pg_locks \
+         WHERE locktype = 'advisory' AND objsubid = 1 AND pid = $1)";
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let gone: bool = admin.query_one(check, &[&pid])?.try_get(0)?;
+        if gone {
+            break;
+        }
+        assert!(Instant::now() < deadline, "lock row never cleared");
+        thread::sleep(Duration::from_millis(5));
+    }
+    // A successor daemon takes the same schema advisory lock on a new
+    // PID; the stale writer's check must reject it via pid matching.
+    let successor = WorkspaceLock::take(
+        &workspace.runtime,
+        &s.connector,
+        &workspace.schema,
+        Duration::from_secs(60),
+        None,
+    )?;
+    guard.gate.send(()).map_err(|_| "writer channel closed")?;
+    let result = rt.block_on(write).map_err(|_| "writer task panicked")?;
+    let err = result.err().ok_or("the write should fail")?;
+    assert!(
+        matches!(&err, StoreError::Unavailable(m) if m == FENCED),
+        "expected FENCED error: {err:?}"
+    );
+    assert_eq!(agent_count(workspace)?, 1, "write committed after the loss");
+    assert_eq!(
+        rt.block_on(store.head())?,
+        head_before,
+        "event head moved after failed pre-commit lock check"
+    );
+    assert!(store.test_fence().is_tripped(), "the fence was not tripped");
+    // trip() sends the arm message before it returns, outside the state
+    // mutex; the 60-second tick keeps the lock monitor from tripping
+    // first.
+    assert!(
+        arm_rx.recv_timeout(Duration::from_secs(1)).is_ok(),
+        "exit watchdog not armed"
+    );
+    // The rolled-back transaction freed the write lock row: a store on
+    // the successor lock commits a write with no wait.
+    let successor_store = PgStore::open_with_fence(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        None,
+        successor.fence().clone(),
+    )?;
+    rt.block_on(agent(&successor_store, "after-loss"))?;
+    assert_eq!(agent_count(workspace)?, 2, "successor write did not land");
+    drop(successor_store);
+    drop(successor);
+    Ok(())
+}
+
 /// A reconnect thread that panics leaves the count: `close` returns and
 /// the count is zero.
 pub fn close_ends_after_a_panicking_reconnect(new: NewFixture<'_>) -> TestResult {

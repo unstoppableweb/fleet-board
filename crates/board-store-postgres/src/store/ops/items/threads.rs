@@ -56,6 +56,7 @@ pub(in crate::store) fn thread(
             &(i64::from(request.limit) + 1),
         ],
     )?;
+    super::attachments::hydrate_comments(c, &mut rows)?;
     hydrate_reactions(c, &mut rows)?;
     let cursor = head(c, store)?;
     page(rows, request, cursor, |comment: &Comment| {

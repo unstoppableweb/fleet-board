@@ -63,7 +63,7 @@ use board_protocol::rpc::{
     WatchBoardParams, WhoamiMethod, WhoamiParams,
 };
 use board_protocol::{ApiError, ErrorCode};
-use clap::{CommandFactory as _, FromArgMatches as _};
+use clap::CommandFactory as _;
 use futures::StreamExt as _;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -192,12 +192,7 @@ async fn main() -> ExitCode {
     // Whether -b/--board came from the command line rather than BOARD_SLUG:
     // the inbox filters by board only when asked to, since a default board
     // would hide direct messages and other boards' notifications.
-    let parsed = Cli::command().try_get_matches().and_then(|matches| {
-        let explicit =
-            matches.value_source("board") == Some(clap::parser::ValueSource::CommandLine);
-        Cli::from_arg_matches(&matches).map(|cli| (cli, explicit))
-    });
-    let (cli, board_explicit) = match parsed {
+    let (cli, board_explicit) = match Cli::parse_with_board_source() {
         Ok(parsed) => parsed,
         Err(error)
             if matches!(
@@ -620,6 +615,25 @@ fn notice_enabled(value: Option<&str>, terminal: bool) -> bool {
 
 async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCount) -> Result<u8> {
     attach::validate_command(&cli.command)?;
+    if let Command::Activity {
+        all_boards: false,
+        projects,
+        ..
+    } = &cli.command
+    {
+        if (board_explicit && !projects.is_empty()) || cli.board.len() > 1 || projects.len() > 1 {
+            return Err(ApiError::invalid_request(
+                "Select one --board or one --project. Use --all-boards to combine filters.",
+            )
+            .into());
+        }
+        if cli.board.is_empty() && projects.is_empty() {
+            return Err(ApiError::invalid_request(
+                "Select a scope with --board, --project or --all-boards.",
+            )
+            .into());
+        }
+    }
     if matches!(
         &cli.command,
         Command::Project {
@@ -1988,48 +2002,83 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
             "view",
         ),
         Command::Activity {
-            project,
+            all_boards,
+            projects,
+            source,
             kinds,
             since,
             page,
         } => {
-            let (board, project) = if let Some(project) = project {
-                if app.board_explicit {
-                    return Err(ApiError::invalid_request(
-                        "choose exactly one activity scope: -b BOARD or --project PROJECT",
-                    )
-                    .into());
-                }
-                (None, Some(app.item(&project)?))
+            let (board, project) = if all_boards {
+                (None, None)
+            } else if let Some(project) = projects.first() {
+                (None, Some(app.item(project)?))
             } else {
-                if app.boards.len() != 1 {
-                    return Err(ApiError::invalid_request(
-                        "activity requires exactly one board via -b/--board or one --project",
-                    )
-                    .into());
-                }
                 (Some(app.board()?), None)
             };
-            (
-                value::<ActivityMethod>(
-                    client,
-                    ActivityParams {
-                        all_boards: None,
-                        source: None,
-                        boards: None,
-                        projects: None,
-                        board,
-                        project,
-                        item: None,
-                        kinds: (!kinds.is_empty()).then_some(kinds),
-                        since,
-                        limit: page.limit,
-                        after: page.after.map(board_core::PageToken),
-                    },
+            let project_filters = if all_boards && !projects.is_empty() {
+                Some(
+                    projects
+                        .iter()
+                        .map(|project| project.parse())
+                        .collect::<Result<Vec<ItemRef>, _>>()?,
                 )
-                .await?,
-                "activity",
-            )
+            } else {
+                None
+            };
+            let params = ActivityParams {
+                all_boards: all_boards.then_some(true),
+                source,
+                boards: (all_boards && app.board_explicit).then(|| app.boards.clone()),
+                projects: project_filters,
+                board,
+                project,
+                item: None,
+                kinds: (!kinds.is_empty()).then_some(kinds),
+                since,
+                limit: page.limit,
+                after: page.after.map(board_core::PageToken),
+            };
+            let uses_filters = params.all_boards.is_some()
+                || params.source.is_some()
+                || params.boards.is_some()
+                || params.projects.is_some();
+            let activity = if uses_filters {
+                let unsupported = || ApiError::unsupported("activity filters are unavailable");
+                let mut hosted_without_filters = false;
+                let reply = client
+                    .call_checked::<ActivityMethod>(params, |manifest| {
+                        let supports_filters =
+                            manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS);
+                        hosted_without_filters = !supports_filters
+                            && manifest
+                                .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT);
+                        // Hosted daemons can return their own refusal.
+                        if supports_filters || hosted_without_filters {
+                            Ok(())
+                        } else {
+                            Err(unsupported().into())
+                        }
+                    })
+                    .await;
+                match (hosted_without_filters, reply) {
+                    (true, Ok(_)) => return Err(unsupported().into()),
+                    // Older hosted daemons ignore all_boards and require a single scope.
+                    (true, Err(ClientError::Api(error)))
+                        if all_boards
+                            && error
+                                == ApiError::invalid_request(
+                                    "exactly one of board, project or item is required",
+                                ) =>
+                    {
+                        return Err(unsupported().into());
+                    }
+                    (_, reply) => reply?,
+                }
+            } else {
+                client.call::<ActivityMethod>(params).await?
+            };
+            (serde_json::to_value(activity)?, "activity")
         }
         Command::Daemon { .. }
         | Command::Watch { .. }

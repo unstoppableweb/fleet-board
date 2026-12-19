@@ -745,11 +745,13 @@ pub(super) fn insert_mentions(
     Ok(())
 }
 
-/// One comment by id, as stored: a deleted comment is its tombstone,
-/// and the reactions are not read (see
+/// One comment by id, with its attachments; a deleted comment is its
+/// tombstone, and reactions are hydrated separately (see
 /// `comment_edits::hydrate_reactions`).
 pub(in crate::store) fn comment(c: &mut Conn<'_, '_>, id: CommentId) -> Result<Comment> {
-    c.data("comments", id, "comment")
+    let mut comment: Comment = c.data("comments", id, "comment")?;
+    super::attachments::hydrate_comments(c, std::slice::from_mut(&mut comment))?;
+    Ok(comment)
 }
 
 /// An item's comments in creation order, or newest first, keyset-paged by
@@ -789,6 +791,7 @@ pub(in crate::store) fn comments(
                 &[&item.to_string(), &limit],
             )?,
         };
+        super::attachments::hydrate_comments(c, &mut rows)?;
         hydrate_reactions(c, &mut rows)?;
         let cursor = head(c, store)?;
         return page(rows, request, cursor, |comment| {
@@ -802,6 +805,7 @@ pub(in crate::store) fn comments(
          ORDER BY created_at,id LIMIT $4",
         &[&item.to_string(), &at, &id, &limit],
     )?;
+    super::attachments::hydrate_comments(c, &mut rows)?;
     hydrate_reactions(c, &mut rows)?;
     let cursor = head(c, store)?;
     page(rows, request, cursor, key)

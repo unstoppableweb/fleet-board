@@ -2021,14 +2021,18 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let manifest = &welcome.manifest;
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
         assert!(manifest.methods.iter().any(|name| name == "send_message"));
-        for name in ["list_attachments", "query_items", "delete_comment"] {
+        assert!(manifest.methods.iter().any(|name| name == "list_attachments"));
+        for name in ["delete_board", "query_items", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
             assert!(manifest.has_feature(name), "{name}");
         }
-        for name in ["attachments", "inbox.delivery", "comment.delete"] {
+        for name in ["inbox.delivery", "comment.delete"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
+        }
+        for name in ["attachments", "attachment.paths"] {
+            assert!(manifest.has_feature(name), "{name}");
         }
         for name in [
             "list_thread",
@@ -2067,7 +2071,8 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
         assert!(!home.path().join("board.db").exists());
-        assert!(!home.path().join("attachments").exists());
+        // The daemon opens the local blob directory for attachments.
+        assert!(home.path().join("attachments").exists());
         // 3. The first agent registers over the socket as the local
         // administrator, and the list has it.
         let registered = rpc(
@@ -2113,12 +2118,15 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         )
         .await?;
         assert_eq!(sent["ok"], json!(true), "{sent}");
+        // Attachment listings succeed over PostgreSQL.
+        let listed = send("list_attachments", json!({"item":item})).await?;
+        assert_eq!(listed["ok"], json!(true), "{listed}");
+        assert_eq!(listed["result"]["items"], json!([]), "{listed}");
+        // Reaction listings succeed over PostgreSQL.
+        let reactions = send("list_reactions", json!({"item":item})).await?;
+        assert_eq!(reactions["ok"], json!(true), "{reactions}");
         // A gap method answers a typed error.
-        let refused = rpc(
-            &info.socket,
-            json!({"method":"list_attachments","params":{"item":item}}),
-        )
-        .await?;
+        let refused = send("delete_item", json!({"item":item})).await?;
         assert_eq!(refused["error"]["code"], json!("unsupported"), "{refused}");
         // 4. A second boardd, with another home, finds the lock taken.
         let command = postgres_command(other.path(), &schema, &runtime_file);
