@@ -2004,19 +2004,22 @@ sent WebRTC UDP packets from the interactive test guest. Script support
 requires stronger isolation and a probe with zero UDP arrivals.
 Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
 `token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
-ICE traffic. Check the exact list of static CSP failures separately. Count
+ICE traffic. Check the exact CSP failures for each mode separately. Count
 responses, unknown failures and pending requests as possible egress.
 Reject all guest traffic. Build once with `cargo build -p boardd`.
-Debug and release daemons always serve the static guest, even when
-`BOARD_REPORT_PROBE=1` is set at build time. From `e2e`, run
+Debug and release daemons always serve the static guest. Only the Playwright
+test reads `BOARD_REPORT_PROBE`. From `e2e`, run
 `BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
 For the static case, omit `BOARD_REPORT_PROBE`. Only the opt-in Playwright
 proxy changes the guest sandbox on the test page's first shell request.
 It makes no extra network call. Only the enforced response adds
-`Connection-Allowlist: ()`. Require a local offer in both runs. The control must retain one ICE
-server and send a STUN binding request. With the header intact, Chromium
-filters the server instead of rejecting the offer. Require an empty ICE server
-list, no non-host candidates for five seconds and zero traffic at fresh listeners.
+`Connection-Allowlist: ()`. Require a local offer, completed ICE gathering
+and the final candidate event in both runs. The control must retain one ICE
+server, gather a host candidate and send a STUN binding request. With the
+header, Chromium filters the server instead of rejecting the offer. Require
+an empty ICE server list and no non-host candidates. Keep fresh listeners
+active for five seconds after gathering and through frame detachment.
+Require zero traffic there.
 Production scripts require separate owner review and reliable refusal on unsupported browsers.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.

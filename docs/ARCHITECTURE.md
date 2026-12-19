@@ -7486,10 +7486,12 @@ default is a later step.
     must send a STUN binding request. With the header, Chromium accepts a
     local offer but filters the ICE server list to empty. Host candidates
     are allowed. Require zero UDP datagrams, TCP connections, remote HTTP
-    requests, guest API calls, other browser traffic, navigation escapes,
-    popups, dialogs and downloads through preview close and the final wait.
-    Production scripts require separate owner review and reliable refusal
-    on unsupported browsers.
+    requests and guest API calls at the loopback listeners. Require zero
+    other guest traffic, navigation escapes, popups, dialogs and downloads
+    in the browser. Measure through preview close and frame detachment.
+    Before interactive reports ship, the daemon itself must send
+    `Connection-Allowlist: ()`. Production scripts also require separate
+    owner review and reliable refusal on unsupported browsers.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
