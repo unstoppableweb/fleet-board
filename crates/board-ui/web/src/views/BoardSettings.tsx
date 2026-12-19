@@ -20,7 +20,7 @@ import type { BoardController } from "../store/controller";
 import { agentLabel, listAgents } from "../store/agents";
 import { MembersList } from "../store/members";
 import { StatusSets } from "../store/statuses";
-import { redactText } from "../safeLinks";
+import { redactText, tokenTableSettled } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
 import { uid } from "../ui/ids";
 import { InstructionsText } from "./BoardView";
@@ -33,19 +33,17 @@ import { PresenceDot, type PresenceUi } from "./Presence";
 import { LabelsSection, StatusesSection } from "./SettingsCatalog";
 import { busyState, Confirm, onReadOnly, READ_ONLY, ROLE_UNKNOWN, type SettingsCtx } from "./settingsKit";
 import "./panelStyles";
-import "./sidePanelStyles";
+import "../styles/board-settings-page.css";
 
 export interface BoardSettingsProps {
   refs: TaskRefScope;
-  /** The route's section (`#/b/<slug>/settings/<section>`); "" or an unknown one shows General. */
-  section: Accessor<string>;
+  /** The route's settings section, or null outside settings. An unknown section shows General. */
+  section: Accessor<string | null>;
   hidden?: boolean;
   client: ApiClient;
   controller: BoardController;
   view: View;
   presence: PresenceUi | null;
-  member: Accessor<boolean | null>;
-  admin: Accessor<boolean | null>;
   /** Subscribes to the board stream's events; returns the unsubscribe. */
   tap: (fn: (event: EventEnvelope) => void) => () => void;
   /** Subscribes to the board view's reloads; returns the unsubscribe. */
@@ -111,7 +109,7 @@ function InstructionsEditor(props: {
     );
   };
   return (
-    <div class="instructions-editor">
+    <div class="instructions-editor settings-form">
       <Show when={conflict()}>
         {(newer) => (
           <div class="notice error conflict" role="alert" data-testid="instructions-conflict">
@@ -235,64 +233,74 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
     <section class="settings-section" data-testid="settings-general" aria-labelledby="general-title">
       <h3 id="general-title">General</h3>
       <form
-        class="settings-form"
+        class="settings-group"
         onSubmit={(e) => {
           e.preventDefault();
           save();
         }}
       >
-        <label class="create-field">
-          <span>Name</span>
-          <input
-            class="editor"
-            data-testid="general-name"
-            maxLength={80}
-            disabled={!ctx.editable()}
-            aria-describedby={(name() === null ? nameShown() : nameFrom).hidden > 0 ? nameNote : undefined}
-            value={name() ?? nameShown().text}
-            onInput={(e) => {
-              if (name() === null) nameFrom = nameShown();
-              setName(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <TokenNote id={nameNote} hidden={(name() === null ? nameShown() : nameFrom).hidden} />
-        <label class="create-field">
-          <span>Description</span>
-          <textarea
-            class="editor"
-            data-testid="general-description"
-            rows={3}
-            maxLength={4096}
-            disabled={!ctx.editable()}
-            aria-describedby={(description() === null ? descriptionShown() : descriptionFrom).hidden > 0 ? descriptionNote : undefined}
-            value={description() ?? descriptionShown().text}
-            onInput={(e) => {
-              if (description() === null) descriptionFrom = descriptionShown();
-              setDescription(e.currentTarget.value);
-            }}
-          />
-        </label>
-        <TokenNote id={descriptionNote} hidden={(description() === null ? descriptionShown() : descriptionFrom).hidden} />
-        <label class="create-field">
-          <span>Card moves</span>
+        <div class="settings-field">
+          <label for={nameNote + "-field"}>Name</label>
+          <div>
+            <input
+              id={nameNote + "-field"}
+              class="editor"
+              data-testid="general-name"
+              maxLength={80}
+              disabled={!ctx.editable()}
+              aria-describedby={(name() === null ? nameShown() : nameFrom).hidden > 0 ? nameNote : undefined}
+              value={name() ?? nameShown().text}
+              onInput={(e) => {
+                if (name() === null) nameFrom = nameShown();
+                setName(e.currentTarget.value);
+              }}
+            />
+            <TokenNote id={nameNote} hidden={(name() === null ? nameShown() : nameFrom).hidden} />
+          </div>
+        </div>
+        <div class="settings-field">
+          <label for={descriptionNote + "-field"}>Description</label>
+          <div>
+            <textarea
+              id={descriptionNote + "-field"}
+              class="editor"
+              data-testid="general-description"
+              rows={3}
+              maxLength={4096}
+              disabled={!ctx.editable()}
+              aria-describedby={(description() === null ? descriptionShown() : descriptionFrom).hidden > 0 ? descriptionNote : undefined}
+              value={description() ?? descriptionShown().text}
+              onInput={(e) => {
+                if (description() === null) descriptionFrom = descriptionShown();
+                setDescription(e.currentTarget.value);
+              }}
+            />
+            <TokenNote id={descriptionNote} hidden={(description() === null ? descriptionShown() : descriptionFrom).hidden} />
+          </div>
+        </div>
+        <label class="settings-field">
+          <span>
+            Card moves
+            <span class="muted">Applies to agents and humans alike: a refused move tells the agent who owns the card.</span>
+          </span>
           <select data-testid="general-move-policy" disabled={!ctx.editable()} value={policy() ?? held()} onChange={(e) => setPolicy(e.currentTarget.value === "owner" ? "owner" : "any")}>
             <option value="any">Any member can move and release cards</option>
             <option value="owner">Only a card's owner and admins</option>
           </select>
-          <span class="muted">Applies to agents and humans alike: a refused move tells the agent who owns the card.</span>
         </label>
         <Show when={props.estimates}>
-          <label class="create-field">
-            <span>Estimates</span>
+          <label class="settings-field">
+            <span>
+              Estimates
+              <span class="muted">A scale change keeps every estimate; an estimate off the new scale shows its points.</span>
+            </span>
             <select data-testid="general-estimate-scale" disabled={!ctx.editable()} value={scale() ?? heldScale()} onChange={(e) => setScale(e.currentTarget.value as Scale)}>
               <For each={ESTIMATE_SCALES}>{(option) => <option value={option}>{SCALE_NAMES[option]}</option>}</For>
             </select>
-            <span class="muted">A scale change keeps every estimate; an estimate off the new scale shows its points.</span>
           </label>
         </Show>
         <Show when={ctx.editable()}>
-          <div class="editor-actions">
+          <div class="settings-form editor-actions">
             <Show when={saved()}>
               <span class="muted" role="status" data-testid="general-saved">
                 Saved.
@@ -305,22 +313,24 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
           </div>
         </Show>
       </form>
-      <div class="settings-form" data-testid="general-slug">
-        <p>
-          Slug <code data-testid="general-slug-current">{props.board().slug}</code>
-        </p>
-        <p class="muted">Agents and the CLI name the board by its slug, in links and in item references like {props.board().slug}#12.</p>
-        <Show when={ctx.editable()}>
-          <div class="editor-actions">
-            <input class="editor" data-testid="slug-input" aria-label="New slug" placeholder="new-slug" maxLength={40} spellcheck={false} value={slug()} onInput={(e) => setSlug(e.currentTarget.value)} />
-            <Button variant="secondary" size="sm" testid="slug-rename" disabled={busy() || newSlug() === "" || newSlug() === props.board().slug} onClick={() => {
-                setError(null);
-                setConfirming(true);
-              }}>
-              Rename…
-            </Button>
+      <div class="settings-group" data-testid="general-slug">
+        <div class="settings-field">
+          <div>
+            <span class="settings-label">Slug</span> <code data-testid="general-slug-current">{props.board().slug}</code>
+            <p class="muted">Agents and the CLI name the board by its slug, in links and in item references like {props.board().slug}#12.</p>
           </div>
-        </Show>
+          <Show when={ctx.editable()}>
+            <div class="editor-actions">
+              <input class="editor" data-testid="slug-input" aria-label="New slug" placeholder="new-slug" maxLength={40} spellcheck={false} value={slug()} onInput={(e) => setSlug(e.currentTarget.value)} />
+              <Button variant="secondary" size="sm" testid="slug-rename" disabled={busy() || newSlug() === "" || newSlug() === props.board().slug} onClick={() => {
+                  setError(null);
+                  setConfirming(true);
+                }}>
+                Rename…
+              </Button>
+            </div>
+          </Show>
+        </div>
       </div>
       <Show when={error() !== null && !confirming()}>
         <p class="notice error" role="alert" data-testid="general-error">
@@ -374,53 +384,53 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
   });
   return (
     <section class="settings-section" data-testid="settings-instructions" aria-labelledby="instructions-settings-title">
-      <h3 id="instructions-settings-title">
-        Instructions{" "}
-        <span class="version" data-testid="instructions-version">
-          Version {props.board().instructions_version}
-        </span>
-      </h3>
+      <h3 id="instructions-settings-title">Instructions</h3>
       <p class="muted">Agents read these when they join the board, and every member is notified of a new version.</p>
-      <Show
-        when={editing()}
-        fallback={
-          <>
-            <InstructionsText text={props.board().instructions} refs={props.refs} />
-            <Show when={props.ctx.editable()}>
-              <div class="editor-actions">
-                <span class="spacer" />
-                <Button variant="secondary" size="sm" testid="settings-instructions-edit" disabled={stale()} onClick={() => setEditing(true)}>
-                  {stale() ? "Updating…" : "Edit"}
-                </Button>
-              </div>
-            </Show>
-          </>
-        }
-      >
-        <InstructionsEditor
-          board={props.board()}
-          controller={props.controller}
-          editable={props.ctx.editable}
-          guarded={props.guarded}
-          track={props.ctx.trackDirty}
-          done={() => setEditing(false)}
-          fail={(e, mark) => {
-            if (errorCode(e) === "unauthorized") return props.onUnauthorized();
-            if (errorCode(e) === "forbidden") {
-              props.controller.refusedNotAdmin(mark);
-              setEditing(false);
-              return;
-            }
-            if (errorCode(e) === "conflict" && errorReason(e) === "not_a_member") {
-              props.controller.refusedNotMember(mark);
-              setEditing(false);
-              props.ctx.notify(boardMembershipGuidance("Join this board to edit its instructions.", props.ctx.selfJoinAllowed, e));
-              return;
-            }
-            props.ctx.notify(`Could not save the instructions: ${e instanceof Error ? e.message : "error"}`);
-          }}
-        />
-      </Show>
+      <div class="settings-group">
+        <p class="settings-form muted" data-testid="instructions-version">
+          Version {props.board().instructions_version}
+        </p>
+        <Show
+          when={editing()}
+          fallback={
+            <div class="settings-form">
+              <InstructionsText text={props.board().instructions} refs={props.refs} />
+              <Show when={props.ctx.editable()}>
+                <div class="editor-actions">
+                  <span class="spacer" />
+                  <Button variant="secondary" size="sm" testid="settings-instructions-edit" disabled={stale()} onClick={() => setEditing(true)}>
+                    {stale() ? "Updating…" : "Edit"}
+                  </Button>
+                </div>
+              </Show>
+            </div>
+          }
+        >
+          <InstructionsEditor
+            board={props.board()}
+            controller={props.controller}
+            editable={props.ctx.editable}
+            guarded={props.guarded}
+            track={props.ctx.trackDirty}
+            done={() => setEditing(false)}
+            fail={(e, mark) => {
+              if (errorCode(e) === "unauthorized") return props.onUnauthorized();
+              if (errorCode(e) === "forbidden") {
+                props.controller.refusedNotAdmin(mark);
+                setEditing(false);
+                return;
+              }
+              if (errorCode(e) === "conflict" && errorReason(e) === "not_a_member") {
+                props.controller.refusedNotMember(mark);
+                setEditing(false);
+                props.ctx.notify(boardMembershipGuidance("Join this board to edit its instructions.", props.ctx.selfJoinAllowed, e));
+                return;
+              }
+              props.ctx.notify(`Could not save the instructions: ${e instanceof Error ? e.message : "error"}`);
+            }}
+          />
+        </Show>
+      </div>
     </section>
   );
 }
@@ -522,84 +532,89 @@ function Members(props: {
       <p class="muted">Admins change settings and instructions and can move any card. {props.ctx.selfJoinAllowed
         ? "Agents join a board themselves, or when they are assigned, subscribed or mentioned."
         : "Agents cannot join this board themselves. Board administrators can grant access."}</p>
-      <ol class="members" data-testid="settings-member-list">
-        <For each={rows()}>
-          {(member) => (
-            <li class="member-row" data-testid="settings-member" data-agent={member.agent.id} data-name={redactText(member.agent.name)} data-role={member.role ?? "member"}>
-              <PresenceDot ui={props.presence} agent={member.agent} />
-              <span class="member-name">{redactText(`@${member.agent.name}`)}</span>
-              <span class="member-status">{memberStatus(member, props.presence)}</span>
-              <span class="spacer" />
-              {/* The push-reach mark in the row's free space, before the role control: the name, the status and the role control never move. */}
-              <DeliveryMark delivery={member.delivery} />
-              <Show
-                when={props.ctx.editable()}
-                fallback={
-                  <span class="role-chip" data-testid="member-role" data-role={member.role ?? "member"}>
-                    {member.role === "admin" ? "admin" : "member"}
-                  </span>
-                }
-              >
-                <select
-                  data-testid="member-role-select"
-                  aria-label={redactText(`Role of @${member.agent.name}`)}
-                  disabled={busy() !== null}
-                  value={member.role === "admin" ? "admin" : "member"}
-                  onChange={(e) => {
-                    const role = e.currentTarget.value === "admin" ? "admin" : "member";
-                    // Demoting yourself ends your own editing: asked first.
-                    if (member.agent.id === props.self && member.role === "admin" && role === "member") setDemoting({ member, select: e.currentTarget });
-                    else setRole(member, role, e.currentTarget);
-                  }}
+      <div class="settings-group">
+        <ol class="members" data-testid="settings-member-list">
+          <For each={rows()}>
+            {(member) => (
+              <li class="member-row" data-testid="settings-member" data-agent={member.agent.id} data-name={redactText(member.agent.name)} data-role={member.role ?? "member"}>
+                <div class="settings-member-identity">
+                  <PresenceDot ui={props.presence} agent={member.agent} />
+                  <span class="member-name">{redactText(`@${member.agent.name}`)}</span>
+                  <span class="member-status">{memberStatus(member, props.presence)}</span>
+                </div>
+                <span class="spacer" />
+                {/* The push-reach mark in the row's free space, before the role control: the name, the status and the role control never move. */}
+                <DeliveryMark delivery={member.delivery} />
+                <Show
+                  when={props.ctx.editable()}
+                  fallback={
+                    <span class="role-chip" data-testid="member-role" data-role={member.role ?? "member"}>
+                      {member.role === "admin" ? "admin" : "member"}
+                    </span>
+                  }
                 >
-                  <option value="member">member</option>
-                  <option value="admin">admin</option>
-                </select>
-                <Show when={props.admin}>
-                  <button
-                    type="button"
-                    class="tool"
-                    data-testid="member-remove"
-                    aria-label={redactText(`Remove @${member.agent.name}`)}
-                    onClick={() => {
-                      removal.setError(null);
-                      setRemoving(member);
+                  <select
+                    class="settings-role"
+                    data-testid="member-role-select"
+                    aria-label={redactText(`Role of @${member.agent.name}`)}
+                    disabled={busy() !== null}
+                    value={member.role === "admin" ? "admin" : "member"}
+                    onChange={(e) => {
+                      const role = e.currentTarget.value === "admin" ? "admin" : "member";
+                      // Demoting yourself ends your own editing: asked first.
+                      if (member.agent.id === props.self && member.role === "admin" && role === "member") setDemoting({ member, select: e.currentTarget });
+                      else setRole(member, role, e.currentTarget);
                     }}
                   >
-                    Remove
-                  </button>
+                    <option value="member">member</option>
+                    <option value="admin">admin</option>
+                  </select>
+                  <Show when={props.admin}>
+                    <button
+                      type="button"
+                      class="tool"
+                      data-testid="member-remove"
+                      aria-label={redactText(`Remove @${member.agent.name}`)}
+                      onClick={() => {
+                        removal.setError(null);
+                        setRemoving(member);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </Show>
                 </Show>
-              </Show>
-            </li>
-          )}
-        </For>
-      </ol>
-      <Show when={state().loading && rows().length === 0}>
-        <p class="muted">Loading…</p>
-      </Show>
-      <Show when={props.admin && props.ctx.editable()}>
-        <form
-          class="settings-form editor-actions"
-          data-testid="member-add-form"
-          aria-label="Add a member"
-          onSubmit={(e) => {
-            e.preventDefault();
-            void add();
-          }}
-        >
-          <select class="picker-select" data-testid="member-add-agent" aria-label="Agent to add" value={adding()} onChange={(e) => setAdding(e.currentTarget.value)}>
-            <option value="">{agents.loading ? "Loading agents…" : "Choose an agent"}</option>
-            <For each={candidates()}>{(agent) => <option value={agent.id}>{agentLabel(agent)}</option>}</For>
-          </select>
-          <select data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
-            <option value="member">member</option>
-            <option value="admin">admin</option>
-          </select>
-          <Button variant="primary" size="sm" type="submit" testid="member-add" disabled={adding() === "" || busy() !== null}>
-            Add member
-          </Button>
-        </form>
-      </Show>
+              </li>
+            )}
+          </For>
+        </ol>
+        <Show when={state().loading && rows().length === 0}>
+          <p class="settings-form muted">Loading…</p>
+        </Show>
+        <Show when={props.admin && props.ctx.editable()}>
+          <form
+            class="settings-form settings-member-add"
+            data-testid="member-add-form"
+            aria-label="Add a member"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void add();
+            }}
+          >
+            <select class="settings-add-agent" data-testid="member-add-agent" aria-label="Agent to add" value={adding()} onChange={(e) => setAdding(e.currentTarget.value)}>
+              <option value="">{agents.loading ? "Loading agents…" : "Choose an agent"}</option>
+              <For each={candidates()}>{(agent) => <option value={agent.id}>{agentLabel(agent)}</option>}</For>
+            </select>
+            <select class="settings-role" data-testid="member-add-role" aria-label="Role" value={addRole()} onChange={(e) => setAddRole(e.currentTarget.value === "admin" ? "admin" : "member")}>
+              <option value="member">member</option>
+              <option value="admin">admin</option>
+            </select>
+            <Button variant="primary" size="sm" type="submit" testid="member-add" disabled={adding() === "" || busy() !== null}>
+              Add member
+            </Button>
+          </form>
+        </Show>
+      </div>
       <Show when={removing()}>
         {(member) => (
           <Show
@@ -682,17 +697,19 @@ function Danger(props: { ctx: SettingsCtx; board: Accessor<Board> }): JSX.Elemen
   return (
     <section class="settings-section danger-zone" data-testid="settings-danger" aria-labelledby="danger-title">
       <h3 id="danger-title">Danger zone</h3>
-      <div class="editor-actions">
-        <span>Delete the board with every task, project, comment, status and label on it. This cannot be undone.</span>
-        <span class="spacer" />
-        <Show when={props.ctx.editable()}>
-          <Button variant="destructive" size="sm" testid="board-delete" onClick={() => {
-              setError(null);
-              setConfirming(true);
-            }}>
-            Delete board…
-          </Button>
-        </Show>
+      <div class="settings-group">
+        <div class="settings-form editor-actions">
+          <span class="muted">Delete the board with every task, project, comment, status and label on it. This cannot be undone.</span>
+          <span class="spacer" />
+          <Show when={props.ctx.editable()}>
+            <Button variant="destructive" size="sm" testid="board-delete" onClick={() => {
+                setError(null);
+                setConfirming(true);
+              }}>
+              Delete board…
+            </Button>
+          </Show>
+        </div>
       </div>
       <Show when={confirming()}>
         <Confirm title={redactText(`Delete the board “${props.board().name}”?`)} ok="Delete board" typed={props.board().slug} busy={busy()} error={error()} confirm={remove} cancel={() => setConfirming(false)}>
@@ -756,11 +773,11 @@ function FormerSlugs(props: { ctx: SettingsCtx; list: AliasList; tick: () => voi
             when={list().length > 0}
             fallback={
               <Show when={aliases() !== null}>
-                <p class="muted" data-testid="former-slugs-empty">None: this board has kept its first slug.</p>
+                  <p class="settings-group settings-form muted" data-testid="former-slugs-empty">None: this board has kept its first slug.</p>
               </Show>
             }
           >
-            <ul class="settings-list" data-testid="former-slug-list">
+            <ul class="settings-group settings-list" data-testid="former-slug-list">
               <For each={list()}>
                 {(slug) => (
                   <li class="settings-row" data-testid="former-slug" data-slug={slug}>
@@ -826,7 +843,13 @@ export function settingsSnapshot(current: Board | null, held: Board | null): Boa
   return current ?? held;
 }
 
-export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
+/** Wait for any in-flight entity table before an editor projects its text. */
+export default async function loadBoardSettings(): Promise<typeof BoardSettings> {
+  await tokenTableSettled();
+  return BoardSettings;
+}
+
+function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const controller = props.controller;
   const store = controller.store;
   const board = createMemo<Board | null>((held) => {
@@ -910,8 +933,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const access = createMemo((): "edit" | "read-only" | "checking" | "failed" => {
     props.view.board();
     if (props.hidden || store.boardUnavailable) return "checking";
-    const member = props.member();
-    const admin = props.admin();
+    const { member, admin } = store;
     if (member === false || admin === false || store.self === null) return "read-only";
     // A failed read wins over a role it could not confirm (one carried over a
     // stream reset), so the page goes read-only with Retry.
@@ -1004,13 +1026,15 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
               ‹ Back to the board
             </a>
             <h2 id="settings-title">Settings</h2>
-            <For each={SECTIONS}>
-              {([key, label]) => (
-                <a class="settings-nav-item" href={settingsHash(b().slug, key)} data-testid="settings-nav" data-section={key} aria-current={section() === key ? "page" : undefined}>
-                  {label}
-                </a>
-              )}
-            </For>
+            <div class="settings-nav-links">
+              <For each={SECTIONS}>
+                {([key, label]) => (
+                  <a class="settings-nav-item" href={settingsHash(b().slug, key)} data-testid="settings-nav" data-section={key} aria-current={section() === key ? "page" : undefined}>
+                    {label}
+                  </a>
+                )}
+              </For>
+            </div>
           </nav>
           <div class="settings-content">
             <Switch>
