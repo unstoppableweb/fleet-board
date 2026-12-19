@@ -1161,7 +1161,7 @@ mod tests {
                 failures.push(case.name.as_str());
             }
         }
-        assert!(failures.is_empty(), "cases that disagree: {failures:?}");
+        assert_eq!(failures, Vec::<&str>::new(), "cases that disagree");
         // Every required false positive is there (plan §3.4).
         for kind in [
             "false_positive",
@@ -1178,6 +1178,25 @@ mod tests {
                 "a {kind} case that expects no token"
             );
         }
+    }
+
+    #[test]
+    fn attachment_matcher_covers_shared_text_matches() {
+        let vectors: Vectors = serde_json::from_str(RAW).unwrap();
+        let missed: Vec<_> = vectors
+            .cases
+            .iter()
+            .filter(|case| {
+                let text = case.text();
+                holds_token(&text) && !holds_attachment_token(&text)
+            })
+            .map(|case| case.name.as_str())
+            .collect();
+        assert_eq!(
+            missed,
+            Vec::<&str>::new(),
+            "shared text matches missed in attachment names"
+        );
     }
 
     /// Whether `text` holds `bat_` and 52 base32 characters (any ASCII

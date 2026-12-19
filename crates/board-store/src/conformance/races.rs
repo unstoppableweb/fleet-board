@@ -2116,7 +2116,8 @@ pub async fn query_items_scope_snapshot_contract(store: Arc<dyn Store>) -> Resul
         })
         .await;
     assert!(
-        matches!(scoped, Err(StoreError::Conflict(board_core::ConflictReason::NotAMember { board })) if board == board_id)
+        matches!(scoped, Err(StoreError::NotFound { what: "board" })),
+        "{scoped:?}"
     );
     Ok(())
 }

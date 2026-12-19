@@ -41,8 +41,10 @@ push delivery, read-message and 30-day inbox-event retention pruning,
 and scoped item queries remain deferred.
 
 Wait writes and recipient searches are store operations only. The daemon
-does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
-so it is absent from the public method list. Expiry records a board event.
+does not serve PostgreSQL. The store serves `find_items` (also by title
+and for one member), `resolve_items` and `filter_catalog` to direct
+callers. A member-scoped catalog read that names an ungranted board gets
+`NotFound`, as for a missing board. Expiry records a board event.
 Private wait notices are deferred with the inbox, and the feature list
 omits `wait.target_expired`.
 

@@ -75,10 +75,17 @@ export function reportFileError(env: AttachmentsEnv, action: string, error: unkn
 /** Downloads an attachment to a file, reporting a failure on the panel. */
 export function download(env: AttachmentsEnv, attachment: Attachment, busy: (value: boolean) => void): void {
   busy(true);
-  Promise.all([env.controller.downloadAttachment(attachment.id), import("./attachmentName")]).then(
+  let headers: Headers | undefined;
+  Promise.all([
+    env.controller.downloadAttachment(attachment.id, undefined, response => {
+      headers = response.headers;
+      return response.blob();
+    }),
+    import("./attachmentName"),
+  ]).then(
     ([blob, { saveBlob }]) => {
       busy(false);
-      if (!env.controller.isDisposed) saveBlob(blob, attachment.name);
+      if (!env.controller.isDisposed) saveBlob(blob, headers);
     },
     (error: unknown) => {
       busy(false);
