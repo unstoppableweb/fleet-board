@@ -80,10 +80,9 @@ export function CardPrs(props: { refs: readonly string[] | undefined }): JSX.Ele
 }
 
 /** What the Find PR menu holds while closed: the text and the last answer, so it reopens as it was. */
-/** What the Find PR menu holds while closed: the text and the last answer, so it reopens as it was. */
 export interface FindMemory {
-  query: string;
-  state: FindState;
+  query?: string;
+  state?: FindState;
 }
 
 /** The menu (`FindPrMenu.tsx`), loaded the first time it opens. */
@@ -95,22 +94,23 @@ const FindPrMenu = lazyPanel(() => import("./FindPrMenu").then((m) => m.FindPrMe
  */
 export function FindPr(props: { rpc: Rpc; onUnauthorized: () => void }): JSX.Element {
   const [open, setOpen] = createSignal(false);
-  const memory: FindMemory = { query: "", state: { phase: "idle" } };
+  const memory: FindMemory = {};
+  const close = () => setOpen(false);
   let root: HTMLDivElement | undefined;
   createEffect(() => {
-    if (open()) dismissOutside(root, () => setOpen(false));
+    if (open()) dismissOutside(root, close);
   });
   return (
     <div
-      class="settings find-pr"
-      ref={root}
+      class="settings"
+      ref={(el) => (root = el)}
       // Esc closes the menu from anywhere in it, the toggle included: while the
       // menu's chunk loads, focus is still on the toggle.
       onKeyDown={(e) => {
         if (e.key === "Escape" && open()) {
           e.preventDefault();
           e.stopPropagation();
-          setOpen(false);
+          close();
         }
       }}
     >
@@ -136,7 +136,7 @@ export function FindPr(props: { rpc: Rpc; onUnauthorized: () => void }): JSX.Ele
           aria-label="Find tasks by pull request"
           data-testid="find-pr"
         >
-          <FindPrMenu rpc={props.rpc} onUnauthorized={props.onUnauthorized} close={() => setOpen(false)} memory={memory} />
+          <FindPrMenu rpc={props.rpc} onUnauthorized={props.onUnauthorized} close={close} memory={memory} />
         </div>
       </Show>
     </div>

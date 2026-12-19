@@ -1727,8 +1727,9 @@ card carries references.
 - **Find PR** (header, on board views and the board picker): `find_items`
   with `pull_request` (input containing `#` or `://`) or `repo`, across every
   board, paged with More (50 a page). Each result reads
-  `board#n Title [Status]` (board slug and status names from `get_board`,
-  once per board) and opens that item's detail panel on its board. The
+  the status glyph and name, then `board#n` and the task title. The menu
+  reads the slug and status details from `get_board` once per board.
+  Selecting a result opens that item's detail panel on its board. The
   daemon's error message shows for invalid input; only the latest search's
   answers apply.
 

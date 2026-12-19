@@ -3,25 +3,28 @@
 // load (`PullRequests.tsx`, `FindPr`).
 import { createEffect, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { isApiError } from "../api/client";
-import type { ItemCard, PageToken, Rpc } from "../api/types";
+import type { ItemCard, PageToken, Rpc, Status } from "../api/types";
 import { itemHash } from "../route";
 import type { FindMemory } from "./PullRequests";
 import { redactText } from "../safeLinks";
+import { Button } from "../ui/Button";
+import { StatusGlyph } from "../ui/StatusGlyph";
 import "../styles/find-pr-menu.css";
 
 const FIND_PAGE = 50;
 
 interface BoardNames {
   slug: string;
-  statuses: Map<string, string>;
+  statuses: Map<string, Status>;
 }
 
 interface FindRow {
-  key: string;
   slug: string;
   number: number;
   title: string;
   status: string;
+  category: Status["category"] | "duplicate";
+  color?: string;
 }
 
 export type FindState =
@@ -32,13 +35,13 @@ export type FindState =
 
 /**
  * `find_items` across every board by a reference (either form) or
- * `owner/repo`, listing `board#n Title [Status]`; each result opens that
+ * `owner/repo`, listing the status, reference, and title. Each result opens that
  * item's detail panel on its board. Only the latest search's answers apply.
  */
 export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close: () => void; memory: FindMemory }): JSX.Element {
   // Kept by the toggle while the menu is closed, so it reopens as it was.
-  const [query, setQuery] = createSignal(props.memory.query);
-  const [state, setState] = createSignal<FindState>(props.memory.state);
+  const [query, setQuery] = createSignal(props.memory.query ?? "");
+  const [state, setState] = createSignal<FindState>(props.memory.state ?? { phase: "idle" });
   const [paging, setPaging] = createSignal(false);
   const boards = new Map<string, Promise<BoardNames | null>>();
   const abort = new AbortController();
@@ -60,7 +63,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
     let found = boards.get(id);
     if (!found) {
       found = props.rpc("get_board", { board: id }, abort.signal).then(
-        (info) => ({ slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s.name])) }),
+        (info) => ({ slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) }),
         () => null,
       );
       boards.set(id, found);
@@ -71,12 +74,14 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
     Promise.all(
       items.map(async (item) => {
         const names = await boardNames(item.board_id);
+        const status = names?.statuses.get(item.status_id);
         return {
-          key: `${item.board_id}#${item.number}`,
           slug: names?.slug ?? item.board_id,
           number: item.number,
-          title: item.title,
-          status: names?.statuses.get(item.status_id) ?? "…",
+          title: redactText(item.title),
+          status: redactText(status?.name ?? "…"),
+          category: status?.role === "duplicate" ? "duplicate" : status?.category ?? item.status_category ?? "unknown",
+          color: status?.color,
         };
       }),
     );
@@ -130,7 +135,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
     <>
       <form class="find-pr-form" onSubmit={search}>
         <input
-          ref={field}
+          ref={(el) => (field = el)}
           type="text"
           data-testid="find-pr-input"
           aria-label="Pull request or repository"
@@ -139,9 +144,9 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
         />
-        <button type="submit" class="primary" data-testid="find-pr-submit" disabled={query().trim() === "" || state().phase === "loading"}>
+        <Button type="submit" variant="secondary" size="sm" testid="find-pr-submit" disabled={query().trim() === "" || state().phase === "loading"}>
           Find
-        </button>
+        </Button>
       </form>
       <Show when={state().phase === "loading"}>
         <p class="muted">Searching…</p>
@@ -158,21 +163,20 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
           <Show when={result().rows.length > 0} fallback={<p class="muted" data-testid="find-pr-empty">No tasks reference it.</p>}>
             <ul class="find-pr-results" data-testid="find-pr-results">
               <For each={result().rows}>
-                {(row) => (
-                  <li>
-                    <a
-                      href={itemHash(row.slug, "task", row.number)}
-                      data-testid="find-pr-result"
-                      data-ref={`${row.slug}#${row.number}`}
-                      onClick={() => props.close()}
-                    >
-                      <span class="find-ref">
-                        {row.slug}#{row.number}
-                      </span>{" "}
-                      <span class="find-title">{redactText(row.title)}</span> <span class="find-status">[{redactText(row.status)}]</span>
-                    </a>
-                  </li>
-                )}
+                {({ slug, number, title, status, category, color }) => {
+                  const href = itemHash(slug, "task", number);
+                  const ref = `${slug}#${number}`;
+                  return (
+                    <li>
+                      <a href={href} data-testid="find-pr-result" data-ref={ref} onClick={props.close}>
+                        <StatusGlyph category={category} color={color} />
+                        <span class="find-status" title={status}>{status}</span>{" "}
+                        <span class="find-ref">{ref}</span>{" "}
+                        <span class="find-title" title={title}>{title}</span>
+                      </a>
+                    </li>
+                  );
+                }}
               </For>
             </ul>
             <Show when={result().next !== undefined}>
