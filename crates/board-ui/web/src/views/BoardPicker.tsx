@@ -1,7 +1,7 @@
 import { createResource, For, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
-import { allowsBoardSelfJoin } from "../features";
+import { allowsBoardSelfJoin, hasFindItems } from "../features";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
@@ -45,7 +45,7 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
         identity={props.identity}
         title="Boards"
         actions={
-          <Show when={hasPullRequests(props.client.manifest)}>
+          <Show when={hasPullRequests(props.client.manifest) && hasFindItems(props.client.manifest)}>
             <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
           </Show>
         }

@@ -566,3 +566,37 @@ test("a refused Back or Forward keeps the history: after Keep editing and a save
   await page.goBack();
   await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));
 });
+
+test("manifest gaps: hides delete_board, find-pr, and waiting controls on picker, board, and settings", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-manifest-gaps");
+  const findItemCalls: string[] = [];
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = (await response.json()) as {
+      manifest: { methods: string[]; features: string[] };
+    };
+    welcome.manifest.methods = welcome.manifest.methods.filter(
+      (m) => m !== "delete_board" && m !== "find_items",
+    );
+    welcome.manifest.features = welcome.manifest.features.filter(
+      (f) => f !== "item.title_search",
+    );
+    await route.fulfill({ json: welcome });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postDataJSON() as { method?: string } | null;
+    if (body?.method === "find_items") findItemCalls.push(body.method);
+    await route.continue();
+  });
+  await openBoard(page, state, board);
+  await expect(page.locator('[data-testid="find-pr-toggle"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveCount(0);
+  await page.goto(`${state.httpUrl}/#/`);
+  await expect(page.locator('[data-testid="unified-entry"]')).toBeVisible();
+  await expect(page.locator('[data-testid="find-pr-toggle"]')).toHaveCount(0);
+  await expect(page.locator('[data-testid="waiting-toggle"]')).toHaveCount(0);
+  await openSettings(page, state, board);
+  await expect(page.locator('[data-testid="settings-danger"]')).toHaveCount(0);
+  expect(findItemCalls).toEqual([]);
+});

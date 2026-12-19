@@ -9,6 +9,7 @@ import { createEffect, createSignal, onCleanup, Show, type JSX } from "solid-js"
 import { isApiError, type ApiClient } from "../api/client";
 import { WAITING_FEATURE, type EventEnvelope, type Manifest } from "../api/types";
 import { waitingEntry, type Identity } from "../session";
+import { hasFindItems } from "../features";
 import { connectInbox, countText, WaitingFeed } from "../store/waiting";
 import { ago, type InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
@@ -33,7 +34,7 @@ export interface WaitingUi {
 /** Starts the session's "Waiting on you" feed (null without the feature or a signed-in agent). */
 export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauthorized: () => void): WaitingUi | null {
   const self = client.agent?.id;
-  if (!hasWaiting(client.manifest) || self === undefined) return null;
+  if (!hasWaiting(client.manifest) || !hasFindItems(client.manifest) || self === undefined) return null;
   const feed = new WaitingFeed(client.rpc, self);
   const [tick, setTick] = createSignal(0, { equals: false });
   const offFeed = feed.subscribe(() => {

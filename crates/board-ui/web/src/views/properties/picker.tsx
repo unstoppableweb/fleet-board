@@ -121,6 +121,7 @@ export function pickerController(env: PickerEnv): PickerController {
               anchor={() => (was.anchor.isConnected ? was.anchor : cardEl(was.id))}
               returnFocus={() => cardEl(was.id)}
               closed={() => setOpen(null)}
+              titleSearch={was.ctx.titleSearch}
             />
           );
         }}

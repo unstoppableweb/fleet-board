@@ -22,7 +22,7 @@ import { Column } from "./Column";
 import type { InboxUi } from "./Inbox";
 import type { WaitingUi } from "./Waiting";
 import { waitingEntry, type Identity } from "../session";
-import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasSubscriptionLevels } from "../features";
+import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance, hasActivity, hasAttachments, hasDependencies, hasFindItems, hasSubscriptionLevels, hasTitleSearch } from "../features";
 import { FindPr, hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
@@ -345,6 +345,7 @@ export function BoardView(props: {
     allEmpty: () => noMatches(),
     sortedByActivity,
     ids: (status) => columnIds().find((c) => c.id === status)?.ids() ?? rawIds(status),
+    titleSearch: hasTitleSearch(props.client.manifest),
   };
 
   const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
@@ -920,7 +921,7 @@ export function BoardView(props: {
               <SettingsMenu settings={settings} change={changeSettings} />
             </div>
             <TopbarMore items={moreItems} onSelect={moreSelect} />
-            <Show when={prFeature}>
+            <Show when={prFeature && hasFindItems(props.client.manifest)}>
               <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
             </Show>
           </>

@@ -32,6 +32,8 @@ export interface PropertyMenuProps {
   closed: () => void;
   /** A presence dot for an owner row, when the view has presence. */
   presence?: (agent: AgentRef) => JSX.Element;
+  /** The daemon supports item title search (manifest feature `item.title_search`). */
+  titleSearch?: boolean;
 }
 
 const LABEL: Record<PropertyKind, string> = {
@@ -267,7 +269,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       const current = shown(p.target, which);
       const none: MenuItem = { id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", checked: current === null, group: "none", testid: `${which}-none` };
       const text = query.trim();
-      if (text === "") return [none];
+      if (text === "" || !p.titleSearch) return [none];
       const self = card();
       const found = await searchItems(p.target.rpc, text, {
         preferBoard: p.target.boardId,
@@ -341,7 +343,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
-      emptyText={p.kind === "project" || p.kind === "parent" ? "Type part of a title." : p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
+      emptyText={p.kind === "project" || p.kind === "parent" ? (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.") : p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
       create={p.kind === "labels" ? { label: (query) => redactText(query.includes("/") ? `Create “${query.trim()}” (group/label)` : `Create label “${query.trim()}”`), run: create } : undefined}
       testid={`${p.kind}-menu`}
     />
