@@ -7801,13 +7801,22 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
             "{name}: {stopped:?}"
         );
     }
-    let view = tokio::time::timeout(
-        Duration::from_secs(2),
+    // `get_board_view` also takes a query permit under the page budget.
+    let busy_view = tokio::time::timeout(
+        Duration::from_secs(5),
         store.get_board_view(board, ItemKind::Task, 50),
     )
     .await
-    .map_err(|_| "a read without a budget waited for the budgeted pages")??;
-    assert_eq!(view.board.id, board);
+    .map_err(|_| "get_board_view wait did not count against the budget")?;
+    assert!(
+        matches!(busy_view, Err(StoreError::QueryBusy(_))),
+        "get_board_view: {busy_view:?}"
+    );
+    // An unbudgeted point read still finishes without waiting for query permits.
+    let found_board = tokio::time::timeout(Duration::from_secs(2), store.get_board(board))
+        .await
+        .map_err(|_| "a read without a budget waited for the budgeted pages")??;
+    assert_eq!(found_board.value.board.id, board);
     drop(gate);
     for handle in pages {
         assert_eq!(handle.await??.items.len(), 5);
@@ -8037,13 +8046,10 @@ async fn budgeted_pages_leave_read_connections_for_other_reads() -> TestResult {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // A read without a budget does not wait for the pages.
-    let view = tokio::time::timeout(
-        Duration::from_secs(2),
-        store.get_board_view(board, ItemKind::Task, 50),
-    )
-    .await
-    .map_err(|_| "a read without a budget waited for the budgeted pages")??;
-    assert_eq!(view.board.id, board);
+    let found_board = tokio::time::timeout(Duration::from_secs(2), store.get_board(board))
+        .await
+        .map_err(|_| "a read without a budget waited for the budgeted pages")??;
+    assert_eq!(found_board.value.board.id, board);
     assert_eq!(
         inside.load(Ordering::SeqCst),
         2,

@@ -4,7 +4,10 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -54,6 +57,81 @@ use board_blob::{BlobLock, BlobObject, BlobStore};
 const DELETE_WORKERS: usize = 4;
 const DELETE_PERMIT_WAIT: Duration = Duration::from_secs(10);
 
+/// TTL for each cached unread count entry.
+const UNREAD_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Maximum tracked agents in the unread count cache.
+const UNREAD_CACHE_MAX: usize = 10_000;
+
+/// In-memory cache of per-agent unread counts.
+///
+/// A generation counter (`AtomicU64`) guards against stale writes: the
+/// caller reads the generation before the store read and passes it to
+/// `set_if_gen`; a concurrent mutation bumps the generation first (before
+/// acquiring the entry lock), so `set_if_gen` sees the mismatch and
+/// discards the now-stale value.
+///
+/// Any dispatch that mutates state calls `invalidate_on_mutation`, which
+/// bumps the generation and clears all entries. This covers every method
+/// in `RequestBody::mutates()`: not only `mark_read`/`send_message` but
+/// also `add_comment`, `create_item`, `move_item`, `add_member`, and
+/// every other write that may change inbox counts for any agent.
+#[derive(Debug, Default)]
+struct UnreadCache {
+    generation: AtomicU64,
+    entries: Mutex<HashMap<AgentId, (u64, Instant)>>,
+}
+
+impl UnreadCache {
+    fn get(&self, agent: AgentId) -> Option<u64> {
+        let entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries
+            .get(&agent)
+            .and_then(|(count, at)| (at.elapsed() < UNREAD_CACHE_TTL).then_some(*count))
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Inserts `count` for `agent` only when the generation still matches
+    /// `expected_gen`. If a mutation invalidated the cache between the
+    /// store read and this call, the stale value is silently discarded.
+    fn set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // The generation bump in `invalidate_on_mutation` happens BEFORE
+        // the mutex is acquired there, so we see the new value here.
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        if entries.len() >= UNREAD_CACHE_MAX && !entries.contains_key(&agent) {
+            entries.retain(|_, (_, at)| at.elapsed() < UNREAD_CACHE_TTL);
+        }
+        if entries.len() < UNREAD_CACHE_MAX || entries.contains_key(&agent) {
+            entries.insert(agent, (count, Instant::now()));
+        }
+    }
+
+    /// Bumps the generation and clears all entries.
+    ///
+    /// The generation is incremented with `Release` ordering BEFORE the
+    /// mutex is acquired, so any concurrent `set_if_gen` that holds the
+    /// mutex will load the new generation and reject its write.
+    fn invalidate_on_mutation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        let mut entries = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        entries.clear();
+    }
+}
+
 /// Metadata shared by the daemon status endpoint and discovery record.
 #[derive(Debug, Clone)]
 pub struct DaemonMeta {
@@ -97,6 +175,7 @@ pub struct Board {
     #[cfg(feature = "test-support")]
     delete_committed_hook: Option<crate::attachments::HookSlot>,
     wiki_limits: WikiLimits,
+    unread_cache: Arc<UnreadCache>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
@@ -453,6 +532,7 @@ impl Board {
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
             wiki_limits: WikiLimits::default(),
+            unread_cache: Arc::default(),
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -464,6 +544,32 @@ impl Board {
     #[cfg(feature = "test-support")]
     pub(crate) fn hooks(&self) -> &crate::test_support::Hooks {
         &self.hooks
+    }
+
+    /// Returns the cache's current generation counter.
+    ///
+    /// Callers read this BEFORE the store read and pass it to
+    /// [`unread_cache_set_if_gen`] so a concurrent mutation can be detected.
+    pub fn unread_cache_generation(&self) -> u64 {
+        self.unread_cache.generation()
+    }
+
+    /// Returns the cached unread count for `agent`, or `None` on a miss.
+    pub fn unread_cache_get(&self, agent: AgentId) -> Option<u64> {
+        self.unread_cache.get(agent)
+    }
+
+    /// Stores a freshly read count for `agent`, provided the cache's
+    /// generation still matches `expected_gen`. Silently discards the write
+    /// when a mutation invalidated the cache during the store read.
+    pub fn unread_cache_set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
+        self.unread_cache.set_if_gen(agent, count, expected_gen);
+    }
+
+    /// Clears the unread count cache so tests can exercise a cold store read.
+    #[cfg(feature = "test-support")]
+    pub fn clear_unread_cache(&self) {
+        self.unread_cache.invalidate_on_mutation();
     }
 
     /// Loads last-seen profiles into the daemon's in-memory presence registry.
@@ -1598,6 +1704,8 @@ impl Board {
         if self.gaps.methods.contains(&method) {
             return Err(ApiError::store_unsupported(gap_label(method)));
         }
+        // Capture before the request is moved into the dispatch future.
+        let is_mutating = request.body.mutates();
         let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch =
             Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
@@ -1606,6 +1714,12 @@ impl Board {
         } else {
             dispatch.await
         }?;
+        // Any mutation may change inbox counts for any agent (add_comment,
+        // create_item, move_item, add_member, send_message, …). Bump the
+        // generation and clear all cached counts so no stale value survives.
+        if is_mutating {
+            self.unread_cache.invalidate_on_mutation();
+        }
         if matches!(
             method,
             "list_inbox" | "read_messages" | "inbox_hook" | "inbox_after"

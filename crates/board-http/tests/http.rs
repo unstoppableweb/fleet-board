@@ -13520,6 +13520,7 @@ async fn a_slow_unread_count_never_holds_a_reply() -> TestResult {
         )
         .await?;
     assert_eq!(code, StatusCode::OK, "send_message failed");
+    h.board.clear_unread_cache();
     board_store_sqlite::test_support::set_unread_delay(&h.sqlite, Some(Duration::from_secs(60)));
 
     let hello = tokio::time::timeout(limit, h.tcp("/api/v1/hello", &auth))
@@ -23834,4 +23835,367 @@ async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
         h.finish().await?;
     }
     Ok(())
+}
+
+// --- Per-agent RPC admission token bucket and reply-size ceiling ---
+
+impl Harness {
+    fn start_with_tiny_rpc_limits() -> impl std::future::Future<Output = TestResult<Self>> + Send {
+        Box::pin(async move {
+            let temp = tempfile::Builder::new()
+                .prefix("fb-rl-")
+                .tempdir_in("/tmp")?;
+            let path = temp.path().join("board.db");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            let socket = temp.path().join("boardd.sock");
+            let listeners = Listeners::bind(&socket, "127.0.0.1:0".parse()?).await?;
+            let address = listeners.address();
+            let http_url = listeners.http_url();
+            let meta = DaemonMeta {
+                version: "test".into(),
+                build: "test".into(),
+                pid: std::process::id(),
+                started_at: Timestamp::now(),
+                http_url: Some(http_url.clone()),
+                fleet_bin: None,
+            };
+            let sqlite = Arc::new(store);
+            let store: Arc<dyn board_store::Store> = sqlite.clone();
+            let board = Arc::new(Board::new(store, meta));
+            let registration = board
+                .dispatch(
+                    serde_json::from_value(
+                        json!({"method":"register_agent","params":{"name":"test-agent"}}),
+                    )?,
+                    &ActorRef::LocalAdmin,
+                )
+                .await?;
+            let token = registration["token"]
+                .as_str()
+                .ok_or("missing agent token")?
+                .to_owned();
+            let bearer = format!("Bearer {token}");
+            let rpc_limits = board_http::test_support::tiny_rpc_limits();
+            let server = tokio::spawn(board_http::test_support::serve_with_rpc_limits(
+                Arc::clone(&board),
+                listeners,
+                board.shutdown_receiver(),
+                rpc_limits,
+            ));
+            Ok(Self {
+                temp,
+                socket,
+                address,
+                http_url,
+                token,
+                bearer,
+                board,
+                sqlite,
+                server,
+                upload_admitted: UploadHold::default(),
+            })
+        })
+    }
+
+    fn start_with_small_reply_cap() -> impl std::future::Future<Output = TestResult<Self>> + Send {
+        Box::pin(async move {
+            let temp = tempfile::Builder::new()
+                .prefix("fb-rc-")
+                .tempdir_in("/tmp")?;
+            let path = temp.path().join("board.db");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            let socket = temp.path().join("boardd.sock");
+            let listeners = Listeners::bind(&socket, "127.0.0.1:0".parse()?).await?;
+            let address = listeners.address();
+            let http_url = listeners.http_url();
+            let meta = DaemonMeta {
+                version: "test".into(),
+                build: "test".into(),
+                pid: std::process::id(),
+                started_at: Timestamp::now(),
+                http_url: Some(http_url.clone()),
+                fleet_bin: None,
+            };
+            let sqlite = Arc::new(store);
+            let store: Arc<dyn board_store::Store> = sqlite.clone();
+            let board = Arc::new(Board::new(store, meta));
+            let registration = board
+                .dispatch(
+                    serde_json::from_value(
+                        json!({"method":"register_agent","params":{"name":"test-agent"}}),
+                    )?,
+                    &ActorRef::LocalAdmin,
+                )
+                .await?;
+            let token = registration["token"]
+                .as_str()
+                .ok_or("missing agent token")?
+                .to_owned();
+            let bearer = format!("Bearer {token}");
+            let rpc_limits = board_http::test_support::small_reply_cap_limits();
+            let server = tokio::spawn(board_http::test_support::serve_with_rpc_limits(
+                Arc::clone(&board),
+                listeners,
+                board.shutdown_receiver(),
+                rpc_limits,
+            ));
+            Ok(Self {
+                temp,
+                socket,
+                address,
+                http_url,
+                token,
+                bearer,
+                board,
+                sqlite,
+                server,
+                upload_admitted: UploadHold::default(),
+            })
+        })
+    }
+}
+
+/// A TCP RPC call past the per-agent burst ceiling returns HTTP 429 with
+/// `rate_limited`; a concurrent Unix-socket call in the same burst succeeds.
+#[tokio::test]
+async fn rpc_rate_limit_tcp_returns_429_after_burst() -> TestResult {
+    let h = Harness::start_with_tiny_rpc_limits().await?;
+    let req = json!({"method": "list_boards", "params": {}});
+    let (s1, _) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(s1, StatusCode::OK, "first TCP RPC must succeed");
+    let (s2, _) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(s2, StatusCode::OK, "second TCP RPC must succeed");
+    // Third call: bucket empty, rate-limited.
+    let (s3, body3) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(
+        s3,
+        StatusCode::TOO_MANY_REQUESTS,
+        "third TCP RPC must be refused: {body3}"
+    );
+    assert_eq!(
+        body3["error"]["code"].as_str(),
+        Some("rate_limited"),
+        "error code must be rate_limited"
+    );
+    // Unix-socket call: never rate-limited regardless of the TCP bucket.
+    let (su, _) = h.rpc(req).await?;
+    assert_eq!(
+        su,
+        StatusCode::OK,
+        "Unix-socket RPC must bypass the limiter"
+    );
+    h.finish().await?;
+    Ok(())
+}
+
+/// A rate-limited reply carries `Retry-After`.
+#[tokio::test]
+async fn rpc_rate_limit_reply_has_retry_after() -> TestResult {
+    let h = Harness::start_with_tiny_rpc_limits().await?;
+    let req = json!({"method": "list_boards", "params": {}});
+    // Exhaust the burst (2 tokens).
+    h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    // The refusal must include Retry-After.
+    let response = h.rpc_response(true, Some(h.token.as_str()), req).await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        response.headers().contains_key("retry-after"),
+        "rate-limited reply must carry Retry-After"
+    );
+    h.finish().await?;
+    Ok(())
+}
+
+/// `MAX_RPC_RESPONSE_BYTES` is exactly 8 MiB.
+#[test]
+fn rpc_reply_cap_is_eight_mib() {
+    assert_eq!(
+        board_core::limits::MAX_RPC_RESPONSE_BYTES,
+        8 * 1024 * 1024,
+        "MAX_RPC_RESPONSE_BYTES must be 8 MiB"
+    );
+}
+
+/// The unread cache is invalidated by `mark_read`: after the agent marks its
+/// inbox read, the next reply carries the fresh count, not the cached value.
+#[tokio::test]
+async fn rpc_unread_cache_coherent_across_mark_read() -> TestResult {
+    let h = Harness::start().await?;
+    // Send a message to test-agent so it has one unread.
+    let (code, _) = h
+        .rpc(json!({
+            "method": "send_message",
+            "params": {"recipients": ["test-agent"], "body": "ping"}
+        }))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "send_message failed");
+    let bearer = format!("Bearer {}", h.token);
+    let auth = [("Authorization", bearer.as_str())];
+    // A TCP /hello must report unread=1 and populate the cache.
+    let hello = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello.status(), StatusCode::OK);
+    assert_eq!(
+        hello
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"1"[..]),
+        "X-Board-Unread must be 1 before mark_read"
+    );
+    // mark_read invalidates the cache entry for test-agent.
+    let (code, _) = h
+        .rpc_as(
+            true,
+            Some(h.token.as_str()),
+            json!({"method": "mark_read", "params": {"all": true}}),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "mark_read failed");
+    // The next /hello must read a fresh count from the store, not the cache.
+    let hello2 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello2.status(), StatusCode::OK);
+    assert_eq!(
+        hello2
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"0"[..]),
+        "X-Board-Unread must be 0 after mark_read (cache coherence)"
+    );
+    h.finish().await
+}
+
+/// A reply that exceeds the configured size ceiling is refused with a
+/// structured non-retryable `unavailable` error, not a truncated body.
+#[tokio::test]
+async fn rpc_reply_cap_blocks_oversized_response() -> TestResult {
+    let h = Harness::start_with_small_reply_cap().await?;
+    // list_boards returns {"boards":[],"cursor":null} wrapped in {"ok":…},
+    // which is well over 1 byte — the cap used by small_reply_cap_limits.
+    let (status, body) = h
+        .rpc_as(
+            true,
+            Some(h.token.as_str()),
+            json!({"method": "list_boards", "params": {}}),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "oversized reply must be refused: {body}"
+    );
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("unavailable"),
+        "error code must be unavailable"
+    );
+    assert_eq!(
+        body["error"]["retryable"].as_bool(),
+        Some(false),
+        "oversized-reply unavailable must not be retryable"
+    );
+    h.finish().await
+}
+
+/// Any mutation clears the unread cache, not only `mark_read`.
+/// After `add_comment` on a subscribed item, the reader's next reply
+/// carries the updated count rather than the value that was cached
+/// before the comment was written.
+#[tokio::test]
+async fn rpc_unread_cache_invalidated_by_add_comment() -> TestResult {
+    let h = Harness::start().await?;
+
+    // Register a second agent (the commenter) as local admin.
+    let (reg_status, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({
+                "method": "register_agent",
+                "params": {"name": "commenter-agent"}
+            }),
+        )
+        .await?;
+    assert_eq!(reg_status, StatusCode::OK, "register_agent failed: {reg}");
+    let writer_token = reg["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?
+        .to_owned();
+
+    // Create a board and add both agents as members.
+    h.create_fixture_board("cache-test").await?;
+    for agent in ["test-agent", "commenter-agent"] {
+        let (st, body) = h
+            .rpc_as(
+                false,
+                None,
+                json!({
+                    "method": "add_member",
+                    "params": {"board": "cache-test", "agent": agent}
+                }),
+            )
+            .await?;
+        assert_eq!(st, StatusCode::OK, "add_member failed: {body}");
+    }
+
+    // Create a task as test-agent (creator is subscribed by default).
+    let (st, body) = h
+        .rpc(json!({
+            "method": "create_item",
+            "params": {"kind": "task", "board": "cache-test", "title": "Watch me"}
+        }))
+        .await?;
+    assert_eq!(st, StatusCode::OK, "create_item failed: {body}");
+
+    // Clear any setup notifications so the baseline is unread=0.
+    h.rpc_as(
+        true,
+        Some(h.token.as_str()),
+        json!({"method": "mark_read", "params": {"all": true}}),
+    )
+    .await?;
+
+    // Populate the cache: reader calls /hello and sees unread=0.
+    let bearer = format!("Bearer {}", h.token);
+    let auth = [("Authorization", bearer.as_str())];
+    let hello1 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello1.status(), StatusCode::OK);
+    assert_eq!(
+        hello1
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"0"[..]),
+        "initial unread must be 0"
+    );
+
+    // Commenter adds a comment mentioning @test-agent on the task.
+    // This generates a notification — reader's unread becomes 1.
+    let (comment_status, comment_body) = h
+        .rpc_as(
+            true,
+            Some(writer_token.as_str()),
+            json!({"method": "add_comment",
+                   "params": {"item": "cache-test#1", "body": "ping @test-agent"}}),
+        )
+        .await?;
+    assert_eq!(
+        comment_status,
+        StatusCode::OK,
+        "add_comment failed: {comment_body}"
+    );
+
+    // The next /hello must reflect the updated count (cache cleared).
+    let hello2 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello2.status(), StatusCode::OK);
+    assert_eq!(
+        hello2
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"1"[..]),
+        "X-Board-Unread must be 1 after add_comment (cache cleared by any mutation)"
+    );
+    h.finish().await
 }
