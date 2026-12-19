@@ -673,7 +673,10 @@ impl Store for PgStore {
         agent: AgentId,
         mut messages: Vec<board_core::MessageSummary>,
     ) -> Result<Vec<board_core::MessageSummary>> {
-        self.read(move |c, _store| {
+        // The scoping read has its own 5 s budget, as on SQLite, and takes a
+        // query permit: `query_budget` or `query_busy` when it is spent.
+        let budget = Duration::from_secs(5);
+        self.lease(Some(budget), move |c, _store| {
             inbox::scope_names(c, &mut messages, agent)?;
             Ok(messages)
         })

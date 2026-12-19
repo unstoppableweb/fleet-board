@@ -98,8 +98,9 @@ GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
 GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
     SCHEMA.instruction_revisions TO RUNTIME;
 GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
-    SCHEMA.messages, SCHEMA.hook_cursors TO RUNTIME;
-GRANT DELETE ON SCHEMA.inbox_overflow_topics,
+    SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
+    SCHEMA.inbox_overflow_items TO RUNTIME;
+GRANT DELETE ON SCHEMA.messages, SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items TO RUNTIME;
 GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
 GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
@@ -115,11 +116,14 @@ insert, the generation update and the delete of a handled record.
 
 Keep `migration_lock`, `board_slug_locks` and `item_key_locks` private to the
 owner. A grant on one of them is refused by the schema check. When
-upgrading an existing workspace to direct inbox support, re-apply the
-runtime `GRANT` statements above so the runtime role receives `INSERT`
-and `UPDATE` on `messages` and `hook_cursors` and `DELETE` on
-`inbox_overflow_topics` and `inbox_overflow_items`. Keep `DELETE` off
-`messages` and `inbox_events` while retention pruning remains deferred.
+upgrading an existing workspace to notice fan-out, re-apply the runtime
+`GRANT` statements above so the runtime role receives `INSERT` and
+`UPDATE` on `messages`, `hook_cursors`, `inbox_overflow_topics` and
+`inbox_overflow_items`, and `DELETE` on `messages`,
+`inbox_overflow_topics` and `inbox_overflow_items`. The store deletes
+one kind of message: the unread overflow digest that a new digest
+replaces. Keep `DELETE` off `inbox_events`; read-message and event
+retention pruning is not implemented.
 
 ## Run `boardd migrate`
 
@@ -324,25 +328,26 @@ that the schema must have (the `store_id:` line of `boardd migrate`).
 Another id is exit 4. Set it: with no pin, a wrong schema name that
 names another workspace starts with no error.
 
-Direct inbox messaging, reads, marks, counts, private streams, and
-hooks are served on PostgreSQL, while notification fan-out across write
-operations, overflow digest folding, push delivery, and read-message or
-30-day inbox-event retention pruning remain deferred. The store has
-other gaps: delivery, favorites, queries and search, comment edits,
-deletes, reactions and threads, wiki pages, `delete_item`,
-`delete_board` and `backup`. The manifest does not list them, and a
-call answers `unsupported` and writes nothing. Hosted mode is off. Use
-`pg_dump` for the database, and back up `$BOARD_HOME/attachments` from
-the same recovery point. The first agent registers as on SQLite, over
-the socket with no token, and without delivery channels.
+Direct inbox messaging, the notices of board, item, comment, member and
+wait writes, overflow digest folding, reads, marks, counts, private
+streams, and hooks are served on PostgreSQL, while push delivery (the
+store writes no outbox row) and read-message or 30-day inbox-event
+retention pruning remain deferred. The store has other gaps: delivery,
+favorites, queries and search, comment edits, deletes, reactions and
+threads, wiki pages, `delete_item`, `delete_board` and `backup`. The
+manifest does not list them, and a call answers `unsupported` and writes
+nothing. Hosted mode is off. Use `pg_dump` for the database, and back up
+`$BOARD_HOME/attachments` from the same recovery point. The first agent
+registers as on SQLite, over the socket with no token, and without
+delivery channels.
 
 Attachment rows, the per-digest blob state and the erasure ledger are
 in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes
 in the `attachments` directory of its data root, on local disk.
 Object storage is not wired into `boardd`. A `pg_dump` does not
-include those bytes. Attachment deletes
-record the freed digest; comment, item and board deletes are gaps and do
-not record erasures. The `backup` method is a gap too.
+include those bytes. Attachment deletes record the freed digest;
+comment, item and board deletes are gaps and do not record erasures.
+The `backup` method is a gap too.
 
 | Exit | Meaning |
 |---|---|

@@ -88,8 +88,8 @@ pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
     inbox_direct_contract, inbox_keyed_replay_and_settings_patch_contract,
     inbox_notifications_contract, inbox_overflow_contract, inbox_races_contract,
-    inbox_retention_horizon_contract, settings_patch_contract,
-    structured_wait_answer_race_contract, structured_wait_contract,
+    inbox_retention_horizon_contract, send_message_expired_recipient_contract,
+    settings_patch_contract, structured_wait_answer_race_contract, structured_wait_contract,
     wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
     wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
     wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
@@ -3900,6 +3900,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::inbox_direct_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn send_message_expired_recipient_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::send_message_expired_recipient_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

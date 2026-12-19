@@ -130,6 +130,33 @@ pub(in crate::store) fn member_board_view(
     Ok(view)
 }
 
+/// The agents that the title and the description of an item mention, the
+/// title first, each source in text order.
+fn item_mentions(c: &mut Conn<'_, '_>, id: ItemId) -> Result<Vec<board_core::ItemMention>> {
+    c.rows(
+        "SELECT m.source_kind,a.data,m.start,m.len FROM @.mentions m \
+         JOIN @.agents a ON a.id=m.agent WHERE m.item=$1 AND m.source_kind IN ('title','description') \
+         ORDER BY CASE m.source_kind WHEN 'title' THEN 0 ELSE 1 END,m.start",
+        &[&id.to_string()],
+    )?
+    .iter()
+    .map(|row| {
+        let source = match col::<&str>(row, 0)? {
+            "title" => board_core::MentionSource::Title,
+            "description" => board_core::MentionSource::Description,
+            _ => return Err(StoreError::Internal("invalid item mention source".into())),
+        };
+        let agent: board_core::Agent = crate::store::db::decode(col(row, 1)?)?;
+        Ok(board_core::ItemMention {
+            source,
+            agent: AgentRef::from(&agent),
+            start: usize::try_from(col::<i64>(row, 2)?).map_err(invalid)?,
+            len: usize::try_from(col::<i64>(row, 3)?).map_err(invalid)?,
+        })
+    })
+    .collect()
+}
+
 /// An item, its subscriptions, relations and dependencies. A hosted reader
 /// must be a member of its board, and sees the related tasks of its boards
 /// only.
@@ -143,7 +170,7 @@ pub(in crate::store) fn item_snapshot(
     if let Some(member) = member {
         crate::store::ops::require_member(c, detail.card.board_id, member).map_err(hidden)?;
     }
-    detail.mentions.clear();
+    detail.mentions = item_mentions(c, id)?;
     detail.active_waits = super::waits::active_wait_views(c, id)?;
     detail.subscribers = subscribers(c, id)?;
     relations::relations(c, &mut detail, member)?;

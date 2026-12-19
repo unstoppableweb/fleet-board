@@ -7544,6 +7544,63 @@ pub async fn wait_reactivate_attachment_context_board_contract(
     Ok(())
 }
 
+/// A send to several recipients checks each one at the write time: a
+/// recipient whose `expires_at` is the write time is expired, though its
+/// stored state is active, and the whole send is refused with no change
+/// to any inbox. One tick before the expiry the same send goes through.
+pub async fn send_message_expired_recipient_contract(store: Arc<dyn Store>) -> CaseResult {
+    let base_now = Timestamp::now().0;
+    let mut sender = context_as(store.as_ref(), "exp-send", base_now).await?;
+    let active = context_as(store.as_ref(), "exp-active", base_now).await?;
+    let target = expiring_context(
+        store.as_ref(),
+        "exp-target",
+        AgentKind::Agent,
+        base_now,
+        3600,
+        7,
+    )
+    .await?;
+    let (active_id, target_id) = (actor_id(&active)?, actor_id(&target)?);
+    let expiry = store
+        .get_agent(&AgentLookup::Id(target_id))
+        .await?
+        .expires_at
+        .ok_or_else(|| StoreError::Internal("the target has no expiry".into()))?;
+    let to_both = || -> CaseResult<SendMessage> {
+        Ok(SendMessage {
+            recipients: vec![active_id, target_id],
+            subject: Some(MessageSubject::parse("Atomic send")?),
+            body: MessageBody::parse("body")?,
+            reference: None,
+            urgent: false,
+        })
+    };
+
+    sender.now = Timestamp(expiry.0 - 1);
+    store.send_message(&sender, to_both()?).await?;
+    assert_eq!(store.unread_count(active_id).await?, 1);
+    assert_eq!(store.unread_count(target_id).await?, 1);
+    let active_head = store.inbox_head(active_id).await?;
+    let target_head = store.inbox_head(target_id).await?;
+
+    sender.now = expiry;
+    let refused = store.send_message(&sender, to_both()?).await;
+    assert!(
+        matches!(refused, Err(StoreError::Invalid(_))),
+        "expected Invalid for an expired recipient, got {refused:?}"
+    );
+    assert_eq!(store.unread_count(active_id).await?, 1);
+    assert_eq!(store.unread_count(target_id).await?, 1);
+    assert_eq!(store.inbox_head(active_id).await?, active_head);
+    assert_eq!(store.inbox_head(target_id).await?, target_head);
+
+    store.send_message(&sender, direct(active_id)?).await?;
+    assert_eq!(store.unread_count(active_id).await?, 2);
+    assert_eq!(store.unread_count(target_id).await?, 1);
+    Ok(())
+}
+
 /// Retention uses injected time, preserves unread rows, and keeps latest cursor valid.
 pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResult {
     let mut a = context_as(store.as_ref(), "sender", 100).await?;

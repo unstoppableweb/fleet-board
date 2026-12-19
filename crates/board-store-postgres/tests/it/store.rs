@@ -43,7 +43,7 @@ cases! {
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
     hosted_board_scope_contract, hosted_inbox_board_filter_contract,
-    hosted_inbox_scope_direct_redaction, send_message_refuses_expired_recipient_atomically,
+    hosted_inbox_scope_contract, send_message_refuses_expired_recipient_atomically,
     token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction,
@@ -156,6 +156,7 @@ mod items {
         // Direct inbox: send, list, read, mark, hook, ack, pagination,
         // idempotency replay and settings patch.
         inbox_direct_contract,
+        send_message_expired_recipient_contract,
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
         delivery_hook_ack_race_contract,
@@ -167,6 +168,18 @@ mod items {
         attachment_owner_activity_contract, attachment_permissions_contract,
         attachment_storage_full_contract, attachment_total_usage_contract,
         idempotency_method_contract, move_board_dependencies_and_quota_contract,
+        // Inbox notices of item, board and member events, the overflow
+        // digest and mentions. The cases that need push delivery, item
+        // or board deletes, or comment threads stay out.
+        inbox_overflow_contract, inbox_notifications_contract, inbox_races_contract,
+        wait_reactivate_contract,
+        structured_wait_answer_race_contract, dependency_notifications_contract,
+        duplicate_mark_and_reopen_contract, move_board_people_notifications_contract,
+        board_watch_levels_and_membership_contract, board_watch_deduplication_contract,
+        admin_on_behalf_of_event_and_self_notice_contract, board_watch_create_race_contract,
+        creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
+        mentions_concurrent_subscriber_limit_contract,
+        mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
     }
 }
 

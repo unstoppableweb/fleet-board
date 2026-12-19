@@ -259,7 +259,7 @@ pub(crate) fn send(m: &mut Mutation<'_>, mut command: SendMessage) -> Result<Mes
         check_urgent_sender(m.conn, sender)?;
     }
     for &recipient in &command.recipients {
-        db::active_agent(m.conn, recipient)?;
+        db::active_agent_at(m.conn, recipient, m.ctx.now)?;
         if regular_unread(m.conn, recipient)? >= UNREAD_LIMIT {
             return Err(StoreError::Conflict(
                 board_core::ConflictReason::InboxFull { recipient },
