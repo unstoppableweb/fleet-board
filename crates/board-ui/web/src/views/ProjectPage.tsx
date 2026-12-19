@@ -147,6 +147,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() }, PROJECT_ACTIVITY_PAGE);
   const actors = new ActivityActors(props.rpc, p.agent);
+  createEffect(() => actors.setActive(tab() === "activity"));
   onCleanup(() => actors.dispose());
   const [tick, setTick] = createSignal(0, { equals: false });
   const track = (): void => void tick();

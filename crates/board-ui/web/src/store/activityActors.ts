@@ -1,41 +1,49 @@
-import { batch, createSignal, type Accessor, type Setter } from "solid-js";
+import { createSignal, type Accessor, type Setter } from "solid-js";
 import type { Agent, Rpc } from "../api/types";
 
 const CONCURRENT_READS = 4;
+const MAX_VERIFIED_NAMES = 5_000;
 export const ACTOR_REFRESH_MS = 60_000;
+
+interface VerifiedName {
+  display: string | undefined;
+  at: number;
+}
+
+// A verified name, including a cleared display name, can seed the next drawer.
+const verifiedNames = new WeakMap<Rpc, Map<string, VerifiedName>>();
 
 interface ActorName {
   read: Accessor<string | undefined>;
   write: Setter<string | undefined>;
   users: number;
-  pending: boolean;
 }
 
 /** One name signal per actor, shared by their mounted activity rows. */
 export class ActivityActors {
   private readonly names = new Map<string, ActorName>();
-  private readonly queued = new Map<string, ActorName>();
-  private readonly seeds = new WeakSet<Agent>();
-  private readonly abort = new AbortController();
-  private reading = false;
+  private readonly queued = new Set<string>();
+  private readonly inFlight = new Map<string, AbortController>();
+  private readonly verified: Map<string, VerifiedName>;
+  private active = true;
+  private disposed = false;
   private timer?: ReturnType<typeof setInterval>;
 
-  constructor(private readonly rpc: Rpc, private readonly known: (id: string) => Agent | undefined) {}
+  constructor(private readonly rpc: Rpc, private readonly known: (id: string) => Agent | undefined) {
+    this.verified = verifiedNames.get(rpc) ?? new Map();
+    verifiedNames.set(rpc, this.verified);
+  }
 
   watch(id: string): Accessor<string | undefined> {
     let name = this.names.get(id);
     if (!name) {
-      const known = this.known(id);
-      const seed = known && !this.seeds.has(known) ? known : undefined;
-      const [read, write] = createSignal(seed?.display_name);
-      name = { read, write, users: 0, pending: false };
+      const verified = this.verified.get(id);
+      const [read, write] = createSignal(verified ? verified.display : this.known(id)?.display_name);
+      name = { read, write, users: 0 };
       this.names.set(id, name);
-      if (seed) this.seeds.add(seed);
-      else this.enqueue(id, name);
-      // Profile changes are global events, outside the board stream.
-      this.timer ??= setInterval(() => {
-        for (const [id, name] of this.names) this.enqueue(id, name);
-      }, ACTOR_REFRESH_MS);
+      if (!verified || Date.now() - verified.at >= ACTOR_REFRESH_MS) this.queued.add(id);
+      this.startTimer();
+      this.pump();
     }
     name.users += 1;
     return name.read;
@@ -48,51 +56,89 @@ export class ActivityActors {
     if (name.users !== 0) return;
     this.names.delete(id);
     this.queued.delete(id);
-    if (this.names.size === 0) {
-      clearInterval(this.timer);
-      this.timer = undefined;
+    const request = this.inFlight.get(id);
+    this.inFlight.delete(id);
+    request?.abort();
+    if (this.names.size === 0) this.stopTimer();
+    this.pump();
+  }
+
+  setActive(active: boolean): void {
+    if (this.disposed || this.active === active) return;
+    this.active = active;
+    if (!active) {
+      this.stopTimer();
+      for (const [id, request] of this.inFlight) {
+        this.queued.add(id);
+        request.abort();
+      }
+      this.inFlight.clear();
+      return;
     }
+    const now = Date.now();
+    for (const [id, name] of this.names) {
+      const verified = this.verified.get(id);
+      if (!verified || now - verified.at >= ACTOR_REFRESH_MS) this.queued.add(id);
+      else name.write(verified.display);
+    }
+    this.startTimer();
+    this.pump();
   }
 
   dispose(): void {
-    this.abort.abort();
-    clearInterval(this.timer);
+    this.setActive(false);
+    this.disposed = true;
     this.names.clear();
     this.queued.clear();
   }
 
-  private enqueue(id: string, name: ActorName): void {
-    if (name.pending) return;
-    name.pending = true;
-    this.queued.set(id, name);
-    if (!this.reading) void this.drain();
+  private startTimer(): void {
+    if (!this.active || this.names.size === 0) return;
+    // Profile changes are global events, outside the board stream.
+    this.timer ??= setInterval(() => {
+      for (const id of this.names.keys()) {
+        if (!this.inFlight.has(id)) this.queued.add(id);
+      }
+      this.pump();
+    }, ACTOR_REFRESH_MS);
   }
 
-  private async drain(): Promise<void> {
-    this.reading = true;
-    // Let rows mounted together share a batch.
-    await Promise.resolve();
-    const signal = this.abort.signal;
-    while (!signal.aborted && this.queued.size > 0) {
-      const reads = [];
-      for (const [id, name] of this.queued) {
-        this.queued.delete(id);
-        reads.push(this.rpc("get_agent", { agent: id }, signal).then(
-          ({ agent }) => ({ id, name, agent }),
-          () => ({ id, name, agent: undefined }),
-        ));
-        if (reads.length === CONCURRENT_READS) break;
-      }
-      const results = await Promise.all(reads);
-      if (signal.aborted) break;
-      batch(() => {
-        for (const { id, name, agent } of results) {
-          if (this.names.get(id) !== name) continue;
-          name.pending = false;
-          if (agent) name.write(agent.display_name);
-        }
-      });
+  private stopTimer(): void {
+    clearInterval(this.timer);
+    this.timer = undefined;
+  }
+
+  private pump(): void {
+    if (!this.active) return;
+    for (const id of this.queued) {
+      if (this.inFlight.size >= CONCURRENT_READS) break;
+      this.queued.delete(id);
+      const request = new AbortController();
+      this.inFlight.set(id, request);
+      void this.read(id, request);
     }
-    this.reading = false;
+  }
+
+  private async read(id: string, request: AbortController): Promise<void> {
+    try {
+      const { agent } = await this.rpc("get_agent", { agent: id }, request.signal);
+      if (request.signal.aborted) return;
+      const display = agent.display_name;
+      this.verified.delete(id);
+      this.verified.set(id, { display, at: Date.now() });
+      if (this.verified.size > MAX_VERIFIED_NAMES) {
+        const oldest = this.verified.keys().next();
+        if (!oldest.done) this.verified.delete(oldest.value);
+      }
+      this.names.get(id)?.write(display);
+    } catch {
+      // Leave the last value in place. A later refresh can retry.
+    } finally {
+      // Cancellation already freed this slot, possibly for a new read of the same actor.
+      if (this.inFlight.get(id) === request) {
+        this.inFlight.delete(id);
+        this.pump();
+      }
+    }
   }
 }
