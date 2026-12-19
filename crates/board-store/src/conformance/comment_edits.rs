@@ -243,6 +243,17 @@ async fn edits(store: Arc<dyn Store>, inbox: bool) -> CaseResult {
             1,
             "an added mention is notified once"
         );
+        // The newly auto-subscribed agent gets exactly the mention
+        // notice; the subscription change fires no additional notice.
+        assert_eq!(
+            store
+                .list_inbox(second_id, InboxFilter::default(), all()?)
+                .await?
+                .items
+                .len(),
+            1,
+            "one notice for the newly subscribed mention, no subscription duplicate"
+        );
     }
     assert_eq!(
         comment_mentions(store.as_ref(), first_id, comment.id).await?,

@@ -47,17 +47,18 @@ The store sends the private wait notices of a write, and the feature
 list omits `wait.target_expired`.
 
 Comment threads, edits, revision reads and reactions are store
-operations with their events. They send no inbox notice (reply,
-mention, reaction): the notices come with the inbox, and
-`comment_reaction_notices` stays unwritten while notices remain
-deferred. An edit checks
-agent expiry for its mentions at the time of the write. Comment deletes
-and revision purges are deferred: they redact stored text in place, so
-they wait for the delete work. These operations need no grant not
-already listed: a resolve or an edit updates `comments`, an edit trims
-`comment_revisions` and derives `comment_thread_participants` and
-`mentions` again with `DELETE` and `INSERT`, and a reaction inserts or
-deletes in `comment_reactions`.
+operations with their events. An edit sends reply, mention and
+subscription inbox notices. A reaction on a comment sends a
+reaction notice to the comment's author (one per reactor, comment
+and name; a self-reaction sends none). An edit checks agent
+expiry for its mentions at the time of the write. Comment deletes
+and revision purges are deferred: they redact stored text in place,
+so they wait for the delete work. These operations need no grant
+not already listed: a resolve or an edit updates `comments`, an
+edit trims `comment_revisions` and derives
+`comment_thread_participants` and `mentions` again with `DELETE`
+and `INSERT`, and a reaction inserts or deletes in
+`comment_reactions`.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not

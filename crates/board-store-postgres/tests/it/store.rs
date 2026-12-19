@@ -184,7 +184,7 @@ mod items {
         mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
         // Comment threads, edits, revisions and reactions: the slices
         // of these contracts that need no comment delete.
-        comment_edit_without_inbox_contract, comment_reactions_without_inbox_contract,
+        comment_edit_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
     }
 }
