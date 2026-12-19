@@ -9,9 +9,10 @@ use board_core::{
     Agent, AgentId, AgentLookup, AgentRef, AgentState, Board, BoardChange, BoardId, BoardRef,
     BoardSlug, ConflictReason, EventBody, ItemKind, MovePolicy, NewAgent, Page, PageRequest,
     PageToken, Status, StatusCategory, StatusId, StatusRole, Timestamp, TokenDigest,
+    filter::{CatalogBoard, CatalogLabel, CatalogStatus},
     input::{BoardPatch, NewBoard, NewStatus, StatusPatch},
 };
-use board_store::{AgentListQuery, BoardWithStatuses, StoreError};
+use board_store::{AgentListQuery, BoardWithStatuses, CatalogQuery, ScopeCatalog, StoreError};
 use postgres::types::ToSql;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -1198,4 +1199,145 @@ pub(crate) fn lookup_idempotency(
             .map(|cursor| cursor.parse().map_err(invalid))
             .transpose()?,
     }))
+}
+
+// --- Catalog ----------------------------------------------------------------
+
+/// The board id and current slug for a board reference, following aliases.
+fn catalog_board(c: &mut Conn<'_, '_>, reference: &BoardRef) -> Result<(BoardId, String)> {
+    let row = match reference {
+        BoardRef::Id(id) => c.opt(
+            "SELECT id,slug FROM @.boards WHERE id=$1",
+            &[&id.to_string()],
+        )?,
+        BoardRef::Slug(slug) => c.opt(
+            "SELECT b.id,b.slug FROM @.boards b \
+             WHERE b.id=COALESCE(\
+             (SELECT id FROM @.boards WHERE lower(slug)=lower($1)),\
+             (SELECT board_id FROM @.board_aliases WHERE lower(slug)=lower($1)))",
+            &[&slug.as_str()],
+        )?,
+    };
+    let row = row.ok_or(StoreError::NotFound { what: "board" })?;
+    Ok((
+        col::<&str>(&row, 0)?.parse().map_err(invalid)?,
+        col::<&str>(&row, 1)?.to_owned(),
+    ))
+}
+
+/// A board that the agent has not joined reads as a missing board: the same
+/// `NotFound`, with no board id.
+fn ungranted_board(error: StoreError) -> StoreError {
+    match error {
+        StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what: "board" }
+        }
+        error => error,
+    }
+}
+
+/// The boards, their statuses and labels, and resolved item names for a
+/// catalog query. Explicit board references are resolved in request order
+/// with duplicates (by id) skipped. A member-scoped read leaves out
+/// ungranted boards, and an explicit reference to one is `NotFound`, the
+/// same as a missing board. Item names that do not parse or resolve are
+/// silently dropped.
+pub(crate) fn filter_catalog(c: &mut Conn<'_, '_>, query: &CatalogQuery) -> Result<ScopeCatalog> {
+    let member = query.member;
+    let mut catalog = ScopeCatalog::default();
+    if let Some(boards) = &query.boards {
+        if boards.len() > board_core::limits::MAX_UNIFIED_BOARDS {
+            return Err(invalid("too many board references"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for reference in boards {
+            let (id, slug) = catalog_board(c, reference)?;
+            if !seen.insert(id) {
+                continue;
+            }
+            if let Some(agent) = member {
+                require_member(c, id, agent).map_err(ungranted_board)?;
+            }
+            catalog.boards.push(CatalogBoard { id, slug });
+        }
+    } else if let Some(agent) = member {
+        let rows = c.rows(
+            "SELECT b.id,b.slug FROM @.board_members m \
+             JOIN @.boards b ON b.id=m.board_id \
+             WHERE m.agent_id=$1 ORDER BY b.slug COLLATE \"C\"",
+            &[&agent.to_string()],
+        )?;
+        for row in &rows {
+            catalog.boards.push(CatalogBoard {
+                id: col::<&str>(row, 0)?.parse().map_err(invalid)?,
+                slug: col::<&str>(row, 1)?.to_owned(),
+            });
+        }
+    } else {
+        let rows = c.rows(
+            "SELECT id,slug FROM @.boards ORDER BY slug COLLATE \"C\"",
+            &[],
+        )?;
+        for row in &rows {
+            catalog.boards.push(CatalogBoard {
+                id: col::<&str>(row, 0)?.parse().map_err(invalid)?,
+                slug: col::<&str>(row, 1)?.to_owned(),
+            });
+        }
+    }
+    if let Some(agent) = member {
+        let default_board = match catalog.boards.as_slice() {
+            [board] => Some(BoardRef::Id(board.id)),
+            _ => None,
+        };
+        for name in &query.item_names {
+            let Ok(reference) =
+                board_core::ItemRef::parse_with_default(name, default_board.as_ref())
+            else {
+                continue;
+            };
+            match items::member_item(c, &reference, agent) {
+                Ok(id) => {
+                    catalog.items.insert(name.clone(), id);
+                }
+                Err(StoreError::NotFound { .. } | StoreError::Invalid(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    for board in &catalog.boards {
+        let id = board.id.to_string();
+        if query.statuses {
+            for kind in [ItemKind::Task, ItemKind::Project] {
+                let rows = c.rows(
+                    "SELECT id,name FROM @.statuses \
+                     WHERE board_id=$1 AND kind=$2 ORDER BY position,id COLLATE \"C\"",
+                    &[&id, &enum_text(&kind)?],
+                )?;
+                for row in &rows {
+                    catalog.statuses.push(CatalogStatus {
+                        id: col::<&str>(row, 0)?.parse().map_err(invalid)?,
+                        name: col::<String>(row, 1)?,
+                    });
+                }
+            }
+        }
+        if query.labels {
+            let rows = c.rows(
+                "SELECT id,name,group_id FROM @.labels \
+                 WHERE board_id=$1 ORDER BY name_fold COLLATE \"C\",id COLLATE \"C\"",
+                &[&id],
+            )?;
+            for row in &rows {
+                catalog.labels.push(CatalogLabel {
+                    id: col::<&str>(row, 0)?.parse().map_err(invalid)?,
+                    name: col::<String>(row, 1)?,
+                    group: col::<Option<&str>>(row, 2)?
+                        .map(|g| g.parse().map_err(invalid))
+                        .transpose()?,
+                });
+            }
+        }
+    }
+    Ok(catalog)
 }
