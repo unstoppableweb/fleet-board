@@ -335,6 +335,8 @@ Hosted daemons refuse `--all-boards` and `--source` with `unsupported` (exit 1).
 The CLI returns the same code if a local daemon lacks `activity.filters`.
 If a hosted daemon without this feature returns a page, the CLI discards it
 and returns `unsupported`.
+The CLI also returns `unsupported` if an older hosted daemon asks for a
+single scope in response to `--all-boards`.
 Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
 `snapshot_required`, start again without `--after`. A subscriber add or remove is written as two events (a `subscribers_changed` event and an `item_updated` with `subscribers` and `subscription_level` changes); text output shows it once, keeping an existing subscriber's level change made by the same request, while `--json` returns both, so a JSON reader of `--kind edits` should skip an `item_updated` whose only changes are `subscribers` and `subscription_level` entries that add or remove an agent (`from` or `to` null). A comment mention's auto-subscription (at `status`) is written once, as `subscribers_changed`; the `comment_added` event carries only its `mentions` change.

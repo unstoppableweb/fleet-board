@@ -2045,27 +2045,36 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 || params.projects.is_some();
             let activity = if uses_filters {
                 let unsupported = || ApiError::unsupported("activity filters are unavailable");
-                let mut supports_filters = false;
-                let page = client
+                let mut hosted_without_filters = false;
+                let reply = client
                     .call_checked::<ActivityMethod>(params, |manifest| {
-                        supports_filters =
+                        let supports_filters =
                             manifest.has_feature(board_protocol::feature::ACTIVITY_FILTERS);
+                        hosted_without_filters = !supports_filters
+                            && manifest
+                                .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT);
                         // Hosted daemons can return their own refusal.
-                        if supports_filters
-                            || manifest
-                                .has_feature(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT)
-                        {
+                        if supports_filters || hosted_without_filters {
                             Ok(())
                         } else {
                             Err(unsupported().into())
                         }
                     })
-                    .await?;
-                // An older hosted daemon can ignore the filters and return a page.
-                if !supports_filters {
-                    return Err(unsupported().into());
+                    .await;
+                match (hosted_without_filters, reply) {
+                    (true, Ok(_)) => return Err(unsupported().into()),
+                    // Older hosted daemons ignore all_boards and require a single scope.
+                    (true, Err(ClientError::Api(error)))
+                        if all_boards
+                            && error
+                                == ApiError::invalid_request(
+                                    "exactly one of board, project or item is required",
+                                ) =>
+                    {
+                        return Err(unsupported().into());
+                    }
+                    (_, reply) => reply?,
                 }
-                page
             } else {
                 client.call::<ActivityMethod>(params).await?
             };

@@ -424,6 +424,7 @@ The `--all-boards` and `--source` flags require `activity.filters`.
 Hosted daemons refuse these flags with `unsupported`.
 The CLI returns `unsupported` if a local daemon lacks this feature.
 If a hosted daemon without this feature returns a page, the CLI discards it and returns `unsupported`.
+The CLI also returns `unsupported` if an older hosted daemon asks for a single scope in response to `--all-boards`.
 Keep the same identity,
 scope and filters when you pass `next` as `--after`. If the daemon returns
 `snapshot_required`, start again without `--after`.

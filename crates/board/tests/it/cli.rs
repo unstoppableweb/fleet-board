@@ -11,6 +11,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail};
+use board_protocol::{ApiError, Response};
 use serde_json::{Value, json};
 
 const INVOCATION_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1611,27 +1612,43 @@ fn activity_filters_require_the_feature_on_the_request_connection() -> Result<()
     }
 
     let source_me = ["--json", "activity", "-b", "web", "--source", "me"];
-    {
-        let _proxy = TestProxy::start(board.home.path(), ProxyMode::HostedActivity(None))?;
-        let out = board.output_as("test", &source_me, 1)?;
+    let all_boards = ["--json", "activity", "--all-boards"];
+    let hosted_refusal = ApiError::unsupported("this hosted server refuses activity filters");
+    let missing_scope =
+        ApiError::invalid_request("exactly one of board, project or item is required");
+    let unsupported = ApiError::unsupported("activity filters are unavailable");
+    let invalid_limit = ApiError::invalid_request("invalid limit: must be between 1 and 500");
+    for (args, refusal, expected, exit) in [
+        (source_me.as_slice(), &hosted_refusal, &hosted_refusal, 1),
+        (all_boards.as_slice(), &hosted_refusal, &hosted_refusal, 1),
+        (all_boards.as_slice(), &missing_scope, &unsupported, 1),
+        (source_me.as_slice(), &missing_scope, &missing_scope, 64),
+        (
+            &["--json", "activity", "--all-boards", "--limit", "501"],
+            &invalid_limit,
+            &invalid_limit,
+            64,
+        ),
+    ] {
+        let _proxy = TestProxy::start(
+            board.home.path(),
+            ProxyMode::HostedActivity(Arc::new(Response::Err(refusal.clone()))),
+        )?;
+        let out = board.output_as("test", args, exit)?;
         assert_eq!(out.stdout, b"");
         let error: Value = serde_json::from_slice(&out.stderr)?;
-        assert_eq!(error["error"]["code"], "unsupported", "{error}");
-        assert_eq!(
-            error["error"]["message"],
-            "this hosted server refuses activity filters"
-        );
+        assert_eq!(error["error"], serde_json::to_value(expected)?, "{args:?}");
     }
 
     // The older hosted daemon can return a valid page with another agent's events.
     let unfiltered = board.json(&["-b", "web", "activity"])?;
     let _proxy = TestProxy::start(
         board.home.path(),
-        ProxyMode::HostedActivity(Some(Arc::new(unfiltered))),
+        ProxyMode::HostedActivity(Arc::new(Response::Ok(unfiltered))),
     )?;
     for args in [
         source_me.as_slice(),
-        &["--json", "activity", "--all-boards"],
+        all_boards.as_slice(),
         &[
             "--json",
             "activity",
@@ -8140,9 +8157,8 @@ enum ProxyMode {
     NoNewestFirst,
     /// Removes `activity.filters` from the request connection's hello.
     NoActivityFilters(Arc<AtomicUsize>),
-    /// Advertises hosted board grants without activity filters. Returns a
-    /// page if supplied and a refusal otherwise.
-    HostedActivity(Option<Arc<Value>>),
+    /// Advertises hosted board grants without activity filters.
+    HostedActivity(Arc<Response>),
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -8665,8 +8681,8 @@ fn proxy(
             features.push(json!(board_protocol::feature::BOARD_JOIN_REQUIRES_GRANT));
         }
     }
-    if let ProxyMode::HostedActivity(page) = mode {
-        return hosted_activity(client, &welcome, page.as_deref());
+    if let ProxyMode::HostedActivity(reply) = mode {
+        return hosted_activity(client, &welcome, reply);
     }
     reply_with(&mut client, status, &serde_json::to_vec(&welcome)?)
 }
@@ -8675,7 +8691,7 @@ fn proxy(
 fn hosted_activity(
     mut client: std::os::unix::net::UnixStream,
     welcome: &Value,
-    page: Option<&Value>,
+    reply: &Response,
 ) -> std::io::Result<()> {
     reply_with(
         &mut client,
@@ -8693,19 +8709,15 @@ fn hosted_activity(
     {
         return Err(std::io::Error::other("expected filtered activity"));
     }
-    if let Some(page) = page {
-        return reply_with(
-            &mut client,
-            b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
-            &serde_json::to_vec(&json!({"ok": true, "result": page}))?,
-        );
-    }
-    let refusal =
-        board_protocol::ApiError::unsupported("this hosted server refuses activity filters");
+    let status = match reply {
+        Response::Ok(_) => 200,
+        Response::Err(error) => error.code.http_status(),
+    };
     reply_with(
         &mut client,
-        b"HTTP/1.1 501 Not Implemented\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
-        &serde_json::to_vec(&json!({"ok": false, "error": refusal}))?,
+        format!("HTTP/1.1 {status} Activity\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n")
+            .as_bytes(),
+        &serde_json::to_vec(reply)?,
     )
 }
 
