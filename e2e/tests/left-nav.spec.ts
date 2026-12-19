@@ -1,5 +1,5 @@
 import { test, expect } from "../backstop";
-import { createBoard, createTask, openBoard, readState } from "../helpers";
+import { createBoard, createTask, openBoard, readState, rpc, uniqueSlug } from "../helpers";
 
 test("resize the rail and navigate boards with the rail and drawer", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -52,6 +52,17 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await page.setViewportSize({ width: 1280, height: 844 });
   await expect(current).toHaveText("All tasks");
   await expect(nav).toBeVisible();
+  await expect(page.getByTestId("unified")).toBeVisible();
+  await expect(page.getByTestId("unified-loading")).toHaveCount(0, { timeout: 15_000 });
+  await expect(nav.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 15_000 });
+  const renamed = uniqueSlug("nav-renamed");
+  await rpc(state, "update_board", { board: second, slug: renamed, name: "New board name" });
+  await expect(board).toHaveCount(0);
+  const updated = nav.locator(`[data-testid="nav-board"][data-slug="${renamed}"]`);
+  await expect(updated).toHaveText("New board name");
+  await expect(updated.locator("..").getByRole("link", { name: "Tasks" })).toHaveAttribute("href", `#/b/${renamed}`);
+  await rpc(state, "delete_board", { board: renamed });
+  await expect(updated).toHaveCount(0);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(`${state.httpUrl}/`);

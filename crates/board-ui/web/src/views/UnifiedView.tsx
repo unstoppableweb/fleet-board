@@ -265,6 +265,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const controller = new BoardController(props.client.rpc, summary.id, {
       kind: "task", self: props.client.agent?.id ?? null, roles,
       onUnavailable: selfJoinAllowed ? undefined : () => {
+        props.client.onBoardsChanged?.();
         stream.queueRestart();
         queueServerReset();
         queuePrune();
