@@ -23,8 +23,8 @@ interface Active {
   refresh?: boolean;
 }
 
-export function sessionFavorites(inbox: InboxUi, rpc: Rpc, unauthorized: () => void): Favorites {
-  return inbox.favorites ??= new Favorites(inbox, rpc, unauthorized);
+export function sessionFavorites(inbox: InboxUi): Favorites {
+  return inbox.favorites ??= new Favorites(inbox, inbox.rpc, inbox.onUnauthorized);
 }
 
 export class Favorites {
@@ -104,7 +104,7 @@ export class Favorites {
     try {
       const { writeFavorite } = await import("../views/favoriteAction");
       if (this.disposed) return;
-      await writeFavorite(this.rpc, item, !before);
+      if (generation === record.generation) await writeFavorite(this.rpc, item, !before);
     } catch (error) {
       failed = true;
       if (!this.disposed && errorCode(error) === "unauthorized") this.unauthorized();

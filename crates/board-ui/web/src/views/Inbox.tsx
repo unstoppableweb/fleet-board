@@ -5,16 +5,17 @@
 import { createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import { EventStream, type ConnectionState } from "../api/sse";
-import type { InboxEventEnvelope } from "../api/types";
+import type { InboxEventEnvelope, Rpc } from "../api/types";
 import { InboxController } from "../store/inboxController";
 import type { PresenceUi } from "./Presence";
 import { InboxIcon } from "../ui/icons";
 import { Count } from "../ui/Marker";
-
 import type { Favorites } from "../store/favorites";
 
 export interface InboxUi {
   favorites?: Favorites;
+  rpc: Rpc;
+  onUnauthorized: () => void;
   controller: InboxController;
   /** Read to track any change of the inbox (messages, read state, count, names). */
   tick(): void;
@@ -91,7 +92,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     resetListeners.add(fn);
     return () => resetListeners.delete(fn);
   };
-  const inbox: InboxUi = { controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
+  const inbox: InboxUi = { rpc: client.rpc, onUnauthorized, controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
   return inbox;
 }
 

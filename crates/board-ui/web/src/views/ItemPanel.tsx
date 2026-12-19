@@ -542,6 +542,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   createEffect(() => {
     track();
+    if (!reportedDeleted && location.hash.startsWith("#/favorites/") && errorCode(controller.loadError) === "not_found") {
+      reportedDeleted = true;
+      props.close();
+    }
     if (store.deleted && !reportedDeleted) {
       reportedDeleted = true;
       props.deleted(itemRef());
@@ -706,7 +710,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const inbox = useContext(Navigation)?.favoritesInbox;
   const favoriteButton = (): JSX.Element => (
     <Show when={inbox && props.self && !blocked() && !store.deleted && card()?.id} keyed>
-      {(item) => <FavoriteButton item={item} inbox={inbox!} rpc={props.rpc} onUnauthorized={props.onUnauthorized}
+      {(item) => <FavoriteButton item={item} inbox={inbox!}
         disabled={reloading() || moving() || writing() > 0} notify={setNotice} />}
     </Show>
   );
