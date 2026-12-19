@@ -7487,7 +7487,9 @@ default is a later step.
     ICE gathering and the final candidate event prove the observer works.
     With the header, Chromium 158 accepted a local offer, filtered out the
     ICE server and stayed in `gathering` with zero candidate events for at
-    least 50 seconds. Require gathering to start and allow only host candidates.
+    least 50 seconds. Require gathering to start. Allow only host candidates
+    because the probe sets no remote description, so ICE runs no connectivity
+    checks. Loopback listeners cannot detect local network mDNS traffic.
     After five seconds, record `gathering` without a final event or
     `complete` with a final event. Require zero UDP datagrams, TCP connections,
     remote HTTP requests and guest API calls at the loopback listeners. Require zero

@@ -2010,15 +2010,19 @@ Reject all guest traffic. Build once with `cargo build -p boardd`.
 Debug and release daemons always serve the static guest. Only the Playwright
 test reads `BOARD_REPORT_PROBE`. From `e2e`, run
 `BOARD_REPORT_PROBE=1 BOARDD_BIN=../target/debug/boardd npx playwright test tests/security.spec.ts -g 'opaque guest and zero network'`.
-For the static case, omit `BOARD_REPORT_PROBE`. Only the opt-in Playwright
+For the static case, omit `BOARD_REPORT_PROBE`. CI runs only the static case.
+Rerun the probe manually after Chromium or Playwright upgrades and after
+changes to the report shell or its CSP. Only the opt-in Playwright
 proxy changes the guest sandbox on the test page's first shell request.
 It makes no extra network call. Only the enforced response adds
 `Connection-Allowlist: ()`. Require a local offer in both runs. The control
 proves the observer works: require one ICE server, a STUN binding request,
 a host candidate, completed gathering and the final candidate event.
-With the header, Chromium 158 stayed in `gathering` with zero candidate
-events for at least 50 seconds. Require an empty ICE server list and allow
-only host candidates. After five seconds, record `gathering` (incomplete,
+With the header, Chromium 158.0.8127.18 stayed in `gathering` with zero
+candidate events for at least 50 seconds. Require an empty ICE server list.
+Allow only host candidates because ICE runs no connectivity checks without
+a remote description. Loopback listeners cannot detect local network mDNS
+traffic. After five seconds, record `gathering` (incomplete,
 no final event) or `complete` (final event required). Reject `new`.
 Require zero guest traffic at the fresh loopback listeners and in the
 browser through frame detachment.

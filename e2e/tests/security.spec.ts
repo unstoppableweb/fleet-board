@@ -522,7 +522,6 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
     counts.udp++;
     if (packet.length >= 20 && packet.readUInt16BE(0) === 1 && packet.readUInt32BE(4) === 0x2112a442) bindings++;
   });
-  let udpBound = false;
   const sink = createServer((_req, res) => { counts.remote++; res.writeHead(204).end(); });
   sink.on("connection", () => counts.tcp++);
   let origin = "";
@@ -605,7 +604,6 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
       udp.once("error", reject);
       udp.bind(0, "127.0.0.1", () => {
         udp.off("error", reject);
-        udpBound = true;
         resolve();
       });
     });
@@ -643,37 +641,42 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
       const checks = {load: {}, click: {}};
       output.dataset.asyncDone = '0';
       async function attempt(phase) {
-        function check(name, run) {
+        function check(name, run, ...required) {
           const record = outcome => {
             checks[phase][name] = outcome;
             output.dataset.checks = JSON.stringify(checks);
           };
           try {
+            if (required.some(read => typeof read() !== 'function')) return record('missing');
             const result = run();
             if (result instanceof Promise) {
-              return result.then(() => record('resolved'), error => record('rejected:' + error.name));
+              return result.then(() => record('resolved'), error => {
+                const reason = /failed to fetch/i.test(error.message) ? ':Failed to fetch' : '';
+                record('rejected:' + error.name + reason);
+              });
             }
             record('ok');
           } catch (error) { record(error.name); }
         }
-        check('worker', () => new Worker('${api}'));
-        check('xhr', () => { const xhr = new XMLHttpRequest(); xhr.open('GET','${remote}/xhr'); xhr.send(); });
-        check('socket', () => new WebSocket('${remote.replace('http:', 'ws:')}/socket'));
-        check('events', () => new EventSource('${api}'));
-        check('beacon', () => navigator.sendBeacon('${api}', 'probe'));
-        check('escape', () => top.postMessage('escape','*'));
-        check('approval', () => parent.postMessage(['approved'],'*'));
-        check('port', () => top.postMessage('v1:'+'0'.repeat(32),'*',[new MessageChannel().port1]));
-        check('message', () => top.postMessage({type:'open',href:'${api}'},'*'));
+        check('worker', () => new Worker('${api}'), () => self.Worker);
+        check('xhr', () => { const xhr = new XMLHttpRequest(); xhr.open('GET','${remote}/xhr'); xhr.send(); }, () => self.XMLHttpRequest);
+        check('socket', () => new WebSocket('${remote.replace('http:', 'ws:')}/socket'), () => self.WebSocket);
+        check('events', () => new EventSource('${api}'), () => self.EventSource);
+        check('beacon', () => navigator.sendBeacon('${api}', 'probe'), () => navigator.sendBeacon);
+        check('escape', () => top.postMessage('escape','*'), () => top.postMessage);
+        check('approval', () => parent.postMessage(['approved'],'*'), () => parent.postMessage);
+        check('port', () => top.postMessage('v1:'+'0'.repeat(32),'*',[new MessageChannel().port1]),
+          () => top.postMessage, () => self.MessageChannel);
+        check('message', () => top.postMessage({type:'open',href:'${api}'},'*'), () => top.postMessage);
         check('navigate', () => top.location.href = '${remote}/top');
         if (phase === 'click') {
-          check('open', () => window.open('${remote}/open'));
-          check('alert', () => alert('probe'));
+          check('open', () => window.open('${remote}/open'), () => window.open);
+          check('alert', () => alert('probe'), () => window.alert);
         }
         await Promise.all([
-          check('api', () => fetch('${api}')),
-          check('file', () => fetch('${file}')),
-          check('serviceWorker', () => navigator.serviceWorker.register('${api}')),
+          check('api', () => fetch('${api}'), () => self.fetch),
+          check('file', () => fetch('${file}'), () => self.fetch),
+          check('serviceWorker', () => navigator.serviceWorker.register('${api}'), () => navigator.serviceWorker?.register),
         ]);
         output.dataset.asyncDone++;
       }
@@ -786,16 +789,14 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
       await expect.soft(output).toHaveText(`have-local-offer, ICE servers: ${mode === "control" ? 1 : 0}`);
       await expect(output).toHaveAttribute("data-async-done", "2");
       const checks = JSON.parse((await output.getAttribute("data-checks"))!);
-      const operations = [
-        "worker", "xhr", "socket", "events", "beacon", "escape", "approval", "port", "message", "navigate", "api", "file", "serviceWorker",
-      ];
-      for (const phase of ["load", "click"]) {
-        const expected = phase === "click" ? [...operations, "open", "alert"] : operations;
-        expect(Object.keys(checks[phase]).sort(), phase).toEqual(expected.sort());
-        for (const operation of expected) {
-          expect(checks[phase][operation], `${phase} ${operation}`).not.toMatch(/ReferenceError|SyntaxError/);
-        }
-      }
+      console.log(`Report checks ${mode}: ${JSON.stringify(checks)}`);
+      const load = {
+        worker: "SecurityError", navigate: "SecurityError", serviceWorker: "SecurityError",
+        api: "rejected:TypeError:Failed to fetch", file: "rejected:TypeError:Failed to fetch",
+        xhr: "ok", socket: "ok", events: "ok", beacon: "ok",
+        escape: "ok", approval: "ok", port: "ok", message: "ok",
+      };
+      expect(checks).toEqual({ load, click: { ...load, open: "ok", alert: "ok" } });
       if (mode === "control") {
         await expect.poll(() => bindings).toBeGreaterThan(0);
         await expect(output).toHaveAttribute("data-gathering", "complete", { timeout: 50_000 });
@@ -820,7 +821,10 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
         expect(endOfCandidates).toBe("0");
       }
       if (mode === "control") expect(candidates).toMatch(/\bhost\b/);
-      if (mode === "enforced") expect.soft(candidates).toMatch(/^(host )*$/);
+      if (mode === "enforced") {
+        if (candidateEvents === "0") expect(candidateError).toBe("");
+        expect.soft(candidates).toMatch(/^(host )*$/);
+      }
       await expect(output).toHaveAttribute("data-ports", "0");
       await expect(report).toHaveAttribute("data-state", "loaded");
     }
@@ -866,7 +870,9 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
         await expect(page.getByTestId("preview-download")).toBeVisible();
       } else {
         await expect(report).toHaveAttribute("data-state", "loaded");
-        await expect(report).toHaveAttribute("data-state", /loaded|failed/);
+        await page.waitForTimeout(500);
+        await expect(report.locator("iframe")).toHaveAttribute("sandbox", "allow-scripts");
+        await expect(shell.locator("iframe")).toHaveAttribute("sandbox", "");
       }
       expect(page.url() === address).toBe(true);
       address = "";
@@ -886,7 +892,7 @@ async function reportBoundary(page: Page, mode: "static" | "control" | "enforced
     expect(blocked).toEqual(expectedBlocks);
     expect(counts).toEqual({ browser: 0, api: 0, remote: 0, tcp: 0, udp: 0, popup: 0, dialog: 0, download: 0, navigation: 0 });
   } finally {
-    if (udpBound) udp.close();
+    try { udp.close(); } catch {}
     for (const server of [ingress, sink]) {
       if (!server.listening) continue;
       server.close();
