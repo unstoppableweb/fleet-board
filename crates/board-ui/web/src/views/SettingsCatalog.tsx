@@ -12,13 +12,14 @@ import { attachDnd } from "../dnd/dnd";
 import { STATUS_CATEGORIES } from "../filters";
 import { redactText } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
+import { Button } from "../ui/Button";
 import { uid } from "../ui/ids";
 import { busyState, ColorField, Confirm, KIND_NAME, onReadOnly, Swatch, type SettingsCtx } from "./settingsKit";
 import { TokenNote } from "./TokenNote";
-import "./panelStyles";
 
-/** Height of one status row (row + gap); must match `.status-row` in styles.css. */
+/** Height of a status row plus its gap, as set in `board-settings-page.css`. */
 const STATUS_ROW = 44;
+const STATUS_KINDS = ["task", "project"] as const;
 const CATEGORY_TEXT: Record<string, string> = { backlog: "Backlog", queued: "Queued", active: "Active", review: "Review", blocked: "Blocked", done: "Done" };
 const PROTECTED = "The Duplicate status is protected: it cannot be deleted, and its category stays done.";
 
@@ -130,6 +131,10 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
     props.tick();
     return ctx.statuses.loaded(kind());
   };
+  const reordering = (): boolean => {
+    props.tick();
+    return ctx.statuses.reordering(kind());
+  };
   const reorder = (moved: string, index: number): void => {
     const current = kind();
     const order = list()
@@ -153,7 +158,7 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
       row: STATUS_ROW,
       ids: () => list().map((status) => status.id),
       statuses: () => ["list"],
-      canDrag: () => ctx.editable() && !busy() && !ctx.statuses.reordering(kind()),
+      canDrag: () => ctx.editable() && !busy() && !reordering(),
       drop: (id, _list, index) => reorder(id, index),
       label: (id) => redactText(list().find((status) => status.id === id)?.name ?? "status"),
       statusName: () => `${KIND_NAME[kind()]} statuses`,
@@ -218,17 +223,31 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
   return (
     <section class="settings-section" data-testid="settings-statuses" aria-labelledby="statuses-title">
       <h3 id="statuses-title">Statuses</h3>
-      <div class="settings-tabs" role="tablist" aria-label="Status set">
-        <For each={["task", "project"] as ItemKind[]}>
+      <div
+        class="settings-tabs"
+        role="tablist"
+        aria-label="Status set"
+        onKeyDown={(e) => {
+          const key = e.key;
+          if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+          e.preventDefault();
+          const next = key === "Home" ? "task" : key === "End" ? "project" : kind() === "task" ? "project" : "task";
+          const tab = e.currentTarget.querySelector<HTMLButtonElement>(`[data-kind="${next}"]`);
+          tab?.focus();
+          tab?.click();
+        }}
+      >
+        <For each={STATUS_KINDS}>
           {(k) => (
             <button
               type="button"
               role="tab"
-              class="tool"
+              id={`status-tab-${k}`}
               data-testid="status-tab"
               data-kind={k}
               aria-selected={kind() === k}
               aria-controls="statuses-panel"
+              tabindex={kind() === k ? 0 : -1}
               onClick={() => {
                 setKind(k);
                 setEditing(null);
@@ -240,8 +259,8 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
           )}
         </For>
       </div>
-      <div id="statuses-panel" role="tabpanel" aria-labelledby="statuses-title" data-kind={kind()}>
-        <p class="muted">
+      <div class="settings-group" id="statuses-panel" role="tabpanel" aria-labelledby={`status-tab-${kind()}`} data-kind={kind()}>
+        <p class="settings-form muted">
           Columns in board order. Categories drive <code>task next</code>, dependencies and what counts as done, for agents and the board alike.
           <Show when={ctx.editable()}> Drag to reorder, or focus a status, press Shift+Space, use the arrow keys and press Space again.</Show>
         </p>
@@ -254,12 +273,12 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
           </p>
         </Show>
         <Show when={!loaded() && !props.loadError}>
-          <p class="muted">Loading…</p>
+          <p class="settings-form muted">Loading…</p>
         </Show>
         <div class="status-box" ref={box}>
           <div data-status="list">
             <div data-scroll>
-              <ol class="status-list" data-space data-testid="status-list" aria-busy={ctx.statuses.reordering(kind())}>
+              <ol class="status-list" data-space data-testid="status-list" aria-busy={reordering()}>
                 <For each={ids()}>
                   {(id, index) => {
                     // The status as held now; the last one seen while the row is being removed.
@@ -297,10 +316,10 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
                       </Show>
                       <span class="spacer" />
                       <Show when={ctx.editable()}>
-                        <button
-                          type="button"
-                          class="tool"
-                          data-testid="status-edit"
+                        <Button
+                          variant="ghost"
+                          size="sm"
+                          testid="status-edit"
                           disabled={busy()}
                           onClick={() => {
                             const shown = projectTokens(status().name);
@@ -308,12 +327,12 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
                           }}
                         >
                           Edit
-                        </button>
+                        </Button>
                         <Show when={status().role !== "duplicate"}>
-                          <button
-                            type="button"
-                            class="tool"
-                            data-testid="status-delete"
+                          <Button
+                            variant="ghost-destructive"
+                            size="sm"
+                            testid="status-delete"
                             disabled={busy()}
                             onClick={() => {
                               setMoveTo("");
@@ -322,7 +341,7 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
                             }}
                           >
                             Delete
-                          </button>
+                          </Button>
                         </Show>
                       </Show>
                     </li>
@@ -554,103 +573,105 @@ export function LabelsSection(props: { ctx: SettingsCtx }): JSX.Element {
     <section class="settings-section" data-testid="settings-labels" aria-labelledby="labels-title">
       <h3 id="labels-title">Labels</h3>
       <p class="muted">Agents set and filter labels by name. A label in a group excludes the group's other labels on an item.</p>
-      <Show when={labels().length > 0} fallback={<p class="muted">This board has no labels yet.</p>}>
-        <ul class="settings-list" data-testid="label-list">
-          <For each={labels()}>
-            {(label) => (
-              <li class="settings-row" data-testid="label-row" data-name={redactText(label.name)} data-group={redactText(groupName(label) ?? "") || undefined} data-applies={label.applies_to}>
-                <Swatch color={label.color} />
-                <span class="status-name">{redactText(groupName(label) ? `${groupName(label)} › ${label.name}` : label.name)}</span>
-                <Show when={label.applies_to === "task" || label.applies_to === "project"}>
-                  <span class="role-chip">{label.applies_to === "task" ? "tasks" : "projects"}</span>
-                </Show>
-                <span class="spacer" />
-                <Show when={ctx.editable()}>
-                  <button
-                    type="button"
-                    class="tool"
-                    data-testid="label-edit"
-                    disabled={busy()}
-                    onClick={() => {
-                      const shown = projectTokens(label.name);
-                      setEditing({
-                        label,
-                        draft: { name: shown.text, shown, color: label.color ?? null, group: label.group ?? "", applies: label.applies_to === "unknown" ? "any" : label.applies_to },
-                      });
-                    }}
-                  >
-                    Edit
+      <div class="settings-group">
+        <Show when={labels().length > 0} fallback={<p class="settings-form muted">This board has no labels yet.</p>}>
+          <ul class="settings-list" data-testid="label-list">
+            <For each={labels()}>
+              {(label) => (
+                <li class="settings-row" data-testid="label-row" data-name={redactText(label.name)} data-group={redactText(groupName(label) ?? "") || undefined} data-applies={label.applies_to}>
+                  <Swatch color={label.color} />
+                  <span class="status-name">{redactText(groupName(label) ? `${groupName(label)} › ${label.name}` : label.name)}</span>
+                  <Show when={label.applies_to === "task" || label.applies_to === "project"}>
+                    <span class="role-chip">{label.applies_to === "task" ? "tasks" : "projects"}</span>
+                  </Show>
+                  <span class="spacer" />
+                  <Show when={ctx.editable()}>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      testid="label-edit"
+                      disabled={busy()}
+                      onClick={() => {
+                        const shown = projectTokens(label.name);
+                        setEditing({
+                          label,
+                          draft: { name: shown.text, shown, color: label.color ?? null, group: label.group ?? "", applies: label.applies_to === "unknown" ? "any" : label.applies_to },
+                        });
+                      }}
+                    >
+                      Edit
+                    </Button>
+                    <Button
+                      variant="ghost-destructive"
+                      size="sm"
+                      testid="label-delete"
+                      disabled={busy()}
+                      onClick={() => {
+                        setError(null);
+                        setDeleting(label);
+                      }}
+                    >
+                      Delete
+                    </Button>
+                  </Show>
+                </li>
+              )}
+            </For>
+          </ul>
+        </Show>
+        <Show when={error() !== null && deleting() === null}>
+          <p class="notice error" role="alert" data-testid="labels-error">
+            {redactText(error() ?? "")}
+          </p>
+        </Show>
+        <Show when={editing()}>
+          {(open) => (
+            <form
+              class="settings-form"
+              data-testid="label-edit-form"
+              aria-label={redactText(`Edit the label ${open().label.name}`)}
+              onSubmit={(e) => {
+                e.preventDefault();
+                save();
+              }}
+            >
+              <h4>Edit “{redactText(open().label.name)}”</h4>
+              <LabelForm draft={open().draft} set={(draft) => setEditing({ label: open().label, draft })} self={open().label.id} groups={groups()} busy={busy()} prefix="label-edit">
+                <div class="editor-actions">
+                  <span class="spacer" />
+                  <button type="button" class="tool" disabled={busy()} onClick={() => setEditing(null)}>
+                    Cancel
                   </button>
-                  <button
-                    type="button"
-                    class="tool"
-                    data-testid="label-delete"
-                    disabled={busy()}
-                    onClick={() => {
-                      setError(null);
-                      setDeleting(label);
-                    }}
-                  >
-                    Delete
+                  <button type="submit" class="primary" data-testid="label-save" disabled={busy() || !ctx.editable()}>
+                    Save
                   </button>
-                </Show>
-              </li>
-            )}
-          </For>
-        </ul>
-      </Show>
-      <Show when={error() !== null && deleting() === null}>
-        <p class="notice error" role="alert" data-testid="labels-error">
-          {redactText(error() ?? "")}
-        </p>
-      </Show>
-      <Show when={editing()}>
-        {(open) => (
+                </div>
+              </LabelForm>
+            </form>
+          )}
+        </Show>
+        <Show when={ctx.editable()}>
           <form
             class="settings-form"
-            data-testid="label-edit-form"
-            aria-label={redactText(`Edit the label ${open().label.name}`)}
+            data-testid="label-create-form"
+            aria-label="New label"
             onSubmit={(e) => {
               e.preventDefault();
-              save();
+              create();
             }}
           >
-            <h4>Edit “{redactText(open().label.name)}”</h4>
-            <LabelForm draft={open().draft} set={(draft) => setEditing({ label: open().label, draft })} self={open().label.id} groups={groups()} busy={busy()} prefix="label-edit">
+            <h4>New label</h4>
+            <LabelForm draft={creating()} set={setCreating} groups={groups()} busy={busy()} prefix="label-new">
               <div class="editor-actions">
                 <span class="spacer" />
-                <button type="button" class="tool" disabled={busy()} onClick={() => setEditing(null)}>
-                  Cancel
-                </button>
-                <button type="submit" class="primary" data-testid="label-save" disabled={busy() || !ctx.editable()}>
-                  Save
+                <button type="submit" class="primary" data-testid="label-create" disabled={busy() || creating().name.trim() === ""}>
+                  Add label
                 </button>
               </div>
             </LabelForm>
           </form>
-        )}
-      </Show>
-      <Show when={ctx.editable()}>
-        <form
-          class="settings-form"
-          data-testid="label-create-form"
-          aria-label="New label"
-          onSubmit={(e) => {
-            e.preventDefault();
-            create();
-          }}
-        >
-          <h4>New label</h4>
-          <LabelForm draft={creating()} set={setCreating} groups={groups()} busy={busy()} prefix="label-new">
-            <div class="editor-actions">
-              <span class="spacer" />
-              <button type="submit" class="primary" data-testid="label-create" disabled={busy() || creating().name.trim() === ""}>
-                Add label
-              </button>
-            </div>
-          </LabelForm>
-        </form>
-      </Show>
+        </Show>
+      </div>
       <Show when={deleting()}>
         {(label) => (
           <Confirm title={redactText(`Delete the label “${label().name}”?`)} ok="Delete label" busy={busy()} error={error()} confirm={remove} cancel={() => setDeleting(null)}>
