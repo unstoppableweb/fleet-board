@@ -153,13 +153,14 @@ mod items {
         owner_activity_list_contract,
         // Resolve refs, title search and filter catalog.
         resolve_items_without_delete_contract, title_search_contract,
-        filter_catalog_without_queries_contract,
+        filter_catalog_contract,
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
         // Direct inbox: send, list, read, mark, hook, ack, pagination,
-        // idempotency replay and settings patch.
+        // idempotency replay, settings patch and retention pruning.
         inbox_direct_contract,
+        inbox_retention_horizon_contract,
         send_message_expired_recipient_contract,
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
@@ -190,13 +191,12 @@ mod items {
         comment_edit_without_delete_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
         // Item queries, the unified column and stats. Not here: the
-        // group and facet steps of the filter case, and the deletes of
-        // the paging race case (they need `query_groups`,
-        // `facet_counts` and `delete_item`). The `without` cases hold
-        // the other steps.
-        query_items_filter_without_groups_contract, query_items_order_contract,
+        // deletes of the paging race case (needs `delete_item`).
+        query_items_filter_with_comment_mentions_contract, query_items_order_contract,
         query_items_small_set_contract, query_items_paging_race_without_delete_contract,
-        query_items_scope_snapshot_contract, stats_contract, unified_column_contract,
+        query_items_scope_snapshot_contract, stats_contract, stats_member_scoping_contract,
+        unified_column_contract, query_groups_contract, facet_counts_contract,
+        grouped_paging_change_contract, grouped_scope_snapshot_contract,
     }
 }
 
@@ -4193,5 +4193,155 @@ mod statements {
             assert!(error.to_string().contains("overflowed"), "{error}");
             Ok(())
         }))
+    }
+}
+
+/// Checks that inbox event pruning deletes only the contiguous
+/// expired prefix below the first retained seq, and that the
+/// hourly prune gate fires when the clock steps backward.
+mod prune {
+    use std::error::Error;
+
+    use board_core::{
+        ActorRef, Cursor, InboxEventBody, MessageBody, MessageRemovalReason, MessageSubject,
+        PageRequest, Timestamp,
+    };
+    use board_store::{InboxFilter, SendMessage, StoreError, WriteCtx};
+    use board_store_postgres::conformance_store;
+
+    use super::{
+        fixtures::agent,
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    fn msg(to: board_core::AgentId) -> Result<SendMessage, StoreError> {
+        Ok(SendMessage {
+            recipients: vec![to],
+            subject: Some(
+                MessageSubject::parse("hi").map_err(|e| StoreError::Invalid(e.to_string()))?,
+            ),
+            body: MessageBody::parse("body").map_err(|e| StoreError::Invalid(e.to_string()))?,
+            reference: None,
+            urgent: false,
+        })
+    }
+
+    /// Per-recipient prefix deletion:
+    /// - `b`: expired seq=1, retained seq=2, out-of-order expired seq=3.
+    ///   After prune: seq=1 deleted, seq=2 and seq=3 kept.
+    /// - `c`: only one retained event (seq=1 at >= cutoff).
+    ///   Its recent seq=1 must NOT block deletion of `b`'s expired seq=1.
+    /// - `d`: only expired events (all at < cutoff). All deleted.
+    #[test]
+    fn prune_keeps_inbox_events_after_retained_seq() -> TestResult {
+        let workspace = workspace()?;
+        let cfg = workspace.runtime_config();
+        let store = conformance_store(&cfg, &workspace.schema, None)?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            const ER: i64 = 30 * 86_400_000;
+            let mut a = agent(&store, "pr-h1-s", 220).await?;
+            let b = agent(&store, "pr-h1-r", 221).await?;
+            let c = agent(&store, "pr-h1-c", 224).await?;
+            let d = agent(&store, "pr-h1-d", 225).await?;
+            let b_id = b.actor.id().ok_or("id")?;
+            let c_id = c.actor.id().ok_or("id")?;
+            let d_id = d.actor.id().ok_or("id")?;
+            let store_id = store.store_id();
+            a.now = Timestamp(100);
+            store.send_message(&a, msg(b_id)?).await?; // b.seq=1 at=100
+            store.send_message(&a, msg(d_id)?).await?; // d.seq=1 at=100
+            a.now = Timestamp(ER + 1);
+            store.send_message(&a, msg(b_id)?).await?; // b.seq=2 at=ER+1
+            store.send_message(&a, msg(c_id)?).await?; // c.seq=1 at=ER+1
+            a.now = Timestamp(200);
+            store.send_message(&a, msg(b_id)?).await?; // b.seq=3 at=200
+            let mut b2 = b.clone();
+            b2.now = Timestamp(2 * ER);
+            store.mark_read(&b2, Some(vec![])).await?;
+            let start = Cursor::start(store_id);
+            let b_events = store.inbox_after(b_id, &start, 100).await?;
+            let b_seqs: Vec<u64> = b_events.iter().map(|e| e.seq.0).collect();
+            assert_eq!(b_events.len(), 2, "b: expected seq=2,3; got {b_seqs:?}");
+            assert!(
+                b_seqs.contains(&2) && b_seqs.contains(&3),
+                "b: seq=2 and seq=3 must remain; got {b_seqs:?}"
+            );
+            let c_events = store.inbox_after(c_id, &start, 100).await?;
+            assert_eq!(c_events.len(), 1, "c: seq=1 must remain; got {c_events:?}");
+            let d_events = store.inbox_after(d_id, &start, 100).await?;
+            assert_eq!(
+                d_events.len(),
+                0,
+                "d: all expired, must be empty; got {d_events:?}"
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
+
+    /// Prune runs when `ts < last_pruned` (backward clock step) and
+    /// the `MessagesRemoved` event names the correct message.
+    #[test]
+    fn prune_runs_on_backward_clock_step() -> TestResult {
+        let workspace = workspace()?;
+        let cfg = workspace.runtime_config();
+        let store = conformance_store(&cfg, &workspace.schema, None)?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(0),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            };
+            let mut settings = store.get_settings().await?.value;
+            settings.inbox.read_retention = 3600;
+            store.set_settings(&admin, (&settings).into()).await?;
+            let mut a = agent(&store, "pr-m1-s", 222).await?;
+            let mut b = agent(&store, "pr-m1-r", 223).await?;
+            let b_id = b.actor.id().ok_or("id")?;
+            a.now = Timestamp(100);
+            store.send_message(&a, msg(b_id)?).await?;
+            b.now = Timestamp(100);
+            store.mark_read(&b, None).await?;
+            b.now = Timestamp(7_200_001);
+            store.mark_read(&b, Some(vec![])).await?;
+            a.now = Timestamp(100);
+            store.send_message(&a, msg(b_id)?).await?;
+            let list = store
+                .list_inbox(b_id, InboxFilter::default(), PageRequest::first())
+                .await?;
+            let msg2_id = list.items[0].id;
+            b.now = Timestamp(100);
+            store.read_messages(&b, vec![msg2_id]).await?;
+            let head = store.inbox_head(b_id).await?;
+            a.now = Timestamp(7_200_000);
+            store.send_message(&a, msg(b_id)?).await?;
+            let events = store.inbox_after(b_id, &head, 100).await?;
+            assert_eq!(
+                events.len(),
+                2,
+                "prune must run on backward clock; got {events:?}"
+            );
+            let removed = events.iter().find_map(|e| {
+                if let InboxEventBody::MessagesRemoved { ids, reason } = &e.body {
+                    Some((ids, reason))
+                } else {
+                    None
+                }
+            });
+            let (ids, reason) = removed.ok_or("no MessagesRemoved event")?;
+            assert!(ids.contains(&msg2_id), "ids must contain msg2; got {ids:?}");
+            assert_eq!(
+                *reason,
+                MessageRemovalReason::Expired,
+                "reason must be Expired"
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
     }
 }

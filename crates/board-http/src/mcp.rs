@@ -2733,7 +2733,12 @@ impl Backend for HttpBackend {
                             Ok(event) if filter.matches_access_loss(&event) => break true,
                             Ok(event) => {
                                 if let Some(grants) = &mut grants {
+                                    let before = grants.len();
                                     filter.update_grants(grants, &event);
+                                    // A new grant can make withheld events readable.
+                                    if grants.len() > before {
+                                        break true;
+                                    }
                                     if event.board.is_none_or(|board| !grants.contains(&board)) {
                                         continue;
                                     }

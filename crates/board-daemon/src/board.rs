@@ -4345,10 +4345,7 @@ impl Board {
             // Boxed: the query's future stays out of the dispatch future's size.
             RequestBody::QueryItems(params) => Box::pin(self.query_items(ctx, params)).await,
             RequestBody::FacetCounts(params) => Box::pin(self.facet_counts(ctx, params)).await,
-            RequestBody::Stats(params) => {
-                self.require_unscoped_read(&ctx.actor)?;
-                Box::pin(self.stats(params)).await
-            }
+            RequestBody::Stats(params) => Box::pin(self.stats(ctx, params)).await,
             RequestBody::GetBoardView(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
                 let board = self.resolve_read_board(&params.board, member).await?;
@@ -5544,7 +5541,7 @@ impl Board {
     /// `stats`: checks the request, then one store read. The store resolves
     /// the boards, projects and owners inside that read, under its permit
     /// and its deadline.
-    async fn stats(&self, params: rpc::StatsParams) -> Result<Value, ApiError> {
+    async fn stats(&self, ctx: &WriteCtx, params: rpc::StatsParams) -> Result<Value, ApiError> {
         if params.all_boards != params.boards.is_empty() {
             return Err(ApiError::invalid_request(
                 "stats: send either boards or all_boards",
@@ -5574,6 +5571,7 @@ impl Board {
                 limits::STATS_MAX_DAYS
             )));
         }
+        let member = self.hosted_read_member(&ctx.actor);
         value_capped(
             &self
                 .store
@@ -5586,9 +5584,10 @@ impl Board {
                     days,
                     tz_offset_min: params.tz_offset_min.unwrap_or(0),
                     max_events: limits::STATS_MAX_EVENTS,
+                    member,
                 })
                 .await
-                .map_err(map_store_error)?,
+                .map_err(|error| map_read_error(member, error, "stats"))?,
         )
     }
 

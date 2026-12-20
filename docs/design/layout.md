@@ -89,30 +89,33 @@ Can whitespace, alignment or type express the grouping?
 - Corners nest. A rounded control inside a rounded surface uses the
   surface's radius minus its inset, or is a full capsule.
 
+## The shell
+
+At 900 px or wider, reserve the [left nav](views.md#left-nav) before
+its board list loads. The other track is `minmax(0, 1fr)`. Keep at least
+600 px for the view. The rail starts at 240 px. Its range is 200–360 px,
+so at 900 px the maximum is 300 px. Restore the preferred width when
+space returns. Drag the outside edge to resize it without animation.
+There is no desktop toggle, hidden mode or hover preview.
+
+Use warm background roles, muted group headings and 28 px rows. Use the
+accent foreground and selected overlay for the current link. Keep the
+focus ring visible. Use spacing, not rules, between groups. Scroll the
+board tree separately and let the entire rail scroll on short screens.
+
+Below 900 px, give the view the whole width. Open the same navigation
+in a modal drawer, `min(280px, 85vw)` wide. Use 44 px targets. A full
+item page always gets the whole width. A Waiting pane is not a full page.
+
 ## The top bar
 
-One row at every width: the page never scrolls
-sideways, the indicators never overlap, and nothing the wide bar offers is
-lost when it narrows (`views/Topbar.tsx`, `styles/shell.css`).
-
-- **Order:** the brand and the title on the left (the title takes what is
-  left, down to 48 px, and ends in an ellipsis with its full text in a
-  `title`), then the view's actions, then the always-visible group: Find PR,
-  Waiting on you, Inbox, the identity and the connection.
-- **Below 1280 px** the board's slug hides.
-- **Below 1100 px** the view's actions (Instructions, Activity, Members,
-  board settings, the viewer setting) collapse into one ⋯ "More actions"
-  `Menu` (as in Linear). Its rows are synchronous; a panel toggle closes
-  it, the viewer setting is a checkbox row that keeps it open. Find PR's and
-  Waiting on you's dropdowns then hang from the viewport's right edge
-  rather than from their buttons, so they never pass its left edge. A long
-  display name gives way (its ellipsis) before the bar overflows.
-- **Below 768 px** Find PR, Waiting on you and Inbox show an icon and their
-  count, the identity its initials and the connection a dot. Their names
-  stay as accessible names and titles.
-- **Below 480 px** the brand is its icon (still the link to all boards).
-- The toolbar under it keeps one row below 768 px and scrolls inside that
-  row; the board's columns scroll inside the board.
+Keep one slim row for the current view. Only a narrow screen has an
+Open navigation button. Keep the title at least 48 px wide. Truncate it
+with an ellipsis and put the full text in its title. Use the heading's
+content width, not the window width. Below 700 px omit the slug or count.
+Below 540 px move Instructions, Activity and Members into More actions.
+Keep search, layouts and filters in the toolbar below. Wide columns
+scroll inside the board, never on the page.
 
 ## The item panel
 

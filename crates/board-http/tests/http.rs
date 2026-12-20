@@ -4833,7 +4833,13 @@ fn deadline_stop_probe() -> board_store_sqlite::test_support::Probe {
     }
     Arc::new(|step, _| match step {
         Step::EventScan => {
-            if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+            let count = CHECKS.with(|checks| {
+                let current = checks.get();
+                checks.set(current + 1);
+                current
+            });
+            if count == 2 {
+                CHECKS.with(|checks| checks.set(0));
                 std::thread::sleep(Duration::from_millis(110));
             }
         }
@@ -5243,8 +5249,17 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
         .await;
     let settled = match first {
         // The first read of the paused scan is a read of the stream's log
-        // watch at the stream's cursor.
-        Ok(first) if first.from == first.after => wake_scan_end(&mut reads).await.map(|_| ()),
+        // watch at the stream's cursor and must stop at the query deadline.
+        Ok(first) if first.from == first.after => {
+            use board_http::test_support::McpWakeOutcome;
+            match first.outcome {
+                McpWakeOutcome::Stopped => wake_scan_end(&mut reads).await.map(|_| ()),
+                other => Err(format!(
+                    "expected first wake read to stop at deadline, got: {other:?}"
+                )
+                .into()),
+            }
+        }
         Ok(first) => {
             Err(format!("the first wake read is not at the stream's cursor: {first:?}").into())
         }
@@ -5254,10 +5269,9 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
         set_query_probe(&h.sqlite, None);
     }
     settled?;
-    // The same grants again. The beat starts the next wake scan, which
-    // reads the recount.
+    // Regrant the board without sending a heartbeat: the stream wakes from
+    // the MemberJoined feed event and reads the recount.
     assert_eq!(member("add_member").await?.0, StatusCode::OK);
-    beat.beat();
     let recount = next_within(&mut stream, Duration::from_secs(20), |message| {
         notification(message) == "notifications/events/event"
     })
