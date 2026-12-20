@@ -19,6 +19,12 @@ interface FavoriteContext {
   discover: (board: string, signal: AbortSignal) => void;
 }
 
+export function favoriteBoardGroup(board: Pick<Entry, "id" | "store">, name: string, rows: string[], total: number): ListGroup {
+  const order = { rows };
+  return { id: board.id, category: "unknown", rowCategory: (card) => categoryOf(board.store, card),
+    name, rows, rowOrder: () => order, count: `${rows.length}/${total}` };
+}
+
 export async function loadFavoriteSource() {
   const { sessionFavorites } = await import("./FavoriteButton");
   return (props: UnifiedViewProps, context: FavoriteContext) =>
@@ -99,9 +105,7 @@ export function createFavoriteSource(props: UnifiedViewProps, context: FavoriteC
     for (const [id, entries] of rows()) {
       const entry = boards().get(id);
       if (!entry) continue;
-      const order = { rows: entries.map((row) => row.id) };
-      list.push({ id, category: "unknown", name: entry.ctx.slug(), rows: order.rows, rowOrder: () => order,
-        count: `${order.rows.length}/${group(id)?.total ?? 0}` });
+      list.push(favoriteBoardGroup(entry, entry.ctx.slug(), entries.map((row) => row.id), group(id)?.total ?? 0));
     }
     return list;
   });

@@ -1,7 +1,9 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createRoot, createSignal } from "solid-js";
 import type { ApiClient } from "../api/client";
-import type { Board, BoardInfo, BoardSummary } from "../api/types";
+import type { Board, BoardInfo, BoardSummary, ItemCard, Status } from "../api/types";
+import { BoardStore } from "../store/board";
+import { favoriteBoardGroup } from "./FavoritesView";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
@@ -260,6 +262,15 @@ it.each(["grant", "denial", "dispose", "inventory"] as const)("settles a transie
   } finally {
     stream.dispose();
   }
+});
+
+it("keeps the board heading neutral and uses each favorite's own status glyph", () => {
+  const store = new BoardStore();
+  vi.spyOn(store, "status").mockReturnValue({ category: "active" } as Status);
+  const group = favoriteBoardGroup({ id: "brd_a", store }, "orchard", ["tsk_1", "tsk_2"], 2);
+  expect(group.category).toBe("unknown");
+  expect(group.rowCategory?.({ id: "tsk_1", status_category: "done" } as ItemCard)).toBe("done");
+  expect(group.rowCategory?.({ id: "tsk_2", status_id: "sts_a" } as ItemCard)).toBe("active");
 });
 
 it("replaces an unavailable favorite address but pushes an explicit close", async () => {
