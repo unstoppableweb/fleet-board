@@ -3330,6 +3330,9 @@ pub struct StatsQuery {
     /// Most events the read walks
     /// ([`board_core::limits::STATS_MAX_EVENTS`] for the daemon).
     pub max_events: u64,
+    /// A hosted member: limits boards to that agent's grants, returns
+    /// `NotFound` for boards and projects on ungranted boards.
+    pub member: Option<AgentId>,
 }
 
 /// The scope of a filter catalog read ([`Store::filter_catalog`]).

@@ -335,8 +335,9 @@ messages and enforces ownership.
   digest folding, inbox reads, marks, counts, private inbox streams,
   inbox hooks, and store-level hosted inbox filtering and
   item-reference scoping, while PostgreSQL daemon hosted mode stays
-  off; push delivery (no outbox row is written) and read-message or
-  30-day inbox-event retention pruning are deferred to follow-on work.
+  off; push delivery (no outbox row is written) is deferred to
+  follow-on work. Read-message and 30-day inbox-event retention
+  pruning are served on PostgreSQL.
   A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
@@ -401,7 +402,7 @@ messages and enforces ownership.
   fleet mention preview, makes an attempt stale when a grant ends or an
   item moves. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
-  membership grants. Statistics and HTTP MCP task waits remain unavailable.
+  membership grants. HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
@@ -1937,7 +1938,7 @@ before replying (§9). The method is a read and writes no event.
 feature, methods and event kind. Direct calls and filters using the field
 return `unsupported` on that store. PostgreSQL implements favorites at the
 store layer only. The daemon omits the feature, methods and event kind
-because PostgreSQL lacks inbox event pruning and filter queries.
+while PostgreSQL lacks filter queries.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
@@ -2443,10 +2444,10 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` includes every board and a named board counts for any caller. A missing board returns `not_found`. With hosted read scoping enabled, `query_items` and `facet_counts` follow the [board membership rule](#boards-membership-and-orchestration-instructions). Statistics are unavailable to hosted agents.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` includes every board and a named board counts for any caller. A missing board returns `not_found`. With hosted read scoping enabled, `query_items`, `facet_counts` and `stats` follow the [board membership rule](#boards-membership-and-orchestration-instructions).
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
-  - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
+  - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them. When `member` is set, the walk uses `event_scope_boards` to count only events whose scope boards are all granted to the member; the binary search bounds that probe to the date window via the `(board_id, seq)` index on `event_scope_boards`, so it does not scan the full board history. An admin read uses the global seq-range walk even when a board filter is present and matches the item's current board, not the event's scope boards.
   - The read stops after 50,000 events or after a time budget of 2 seconds. A range that needs more than 50,000 events returns `truncated: {reason: "event_cap", walked_until}`, the same result each time; the event counts for the events written after the last event walked are missing. `walked_until` is the `at` of that last event. An event's `at` can be a little out of write order (see the slack above), so it is a close guide and not a strict time boundary. A read that uses its 2 seconds fails as `query_budget` (retryable) and returns no result; the other stop rules are those of a `query_items` page (`query_busy`). At most one `stats` read runs at a time: it holds its own permit and one read connection, never a query permit, so `query_items` keeps its two.
 - **Paging and consistency:**
   - A token holds the last card's full sort key and its id, as values, for example `["updated_desc", <updated_at>, <id>]`. The unified order keeps the token of `get_unified_column`. A token of another order is `invalid_request`. The daemon wraps a group's token with its group and sub-group, `["group", <group>, <sub_group>, <token>]`, so a token sent with another group or sub-group, or with no group, is `invalid_request`. Clients pass every token back as is.

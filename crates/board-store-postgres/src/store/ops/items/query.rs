@@ -717,6 +717,9 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
                 .key
                 .as_deref()
                 .ok_or_else(|| unsupported(condition))?;
+            if key.contains('\0') {
+                return Err(StoreError::Invalid("field key contains NUL".into()));
+            }
             let wanted: &[String] = match values {
                 ResolvedValues::FieldValues(values) => values,
                 ResolvedValues::None => &[],
@@ -736,6 +739,9 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
                 op,
                 FilterOp::Is | FilterOp::AnyOf | FilterOp::IsNot | FilterOp::NoneOf
             ) {
+                if wanted.iter().any(|v| v.contains('\0')) {
+                    return Err(StoreError::Invalid("field value contains NUL".into()));
+                }
                 sql.bind(" AND t.value = ANY(?::text[])", wanted.to_vec());
             }
             sql.push(")");
@@ -743,7 +749,11 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
         }
         (FilterField::Title, ResolvedValues::Text(texts)) if op == FilterOp::Contains => {
             let text = texts.first().ok_or_else(|| unsupported(condition))?;
-            // Validated here, so a bad criterion is `Invalid`, not a SQL error.
+            if text.contains('\0') {
+                return Err(StoreError::Invalid("title filter contains NUL".into()));
+            }
+            // Validated here, so a bad criterion is `Invalid`, not a
+            // SQL error.
             board_core::TitleQuery::parse(text).map_err(invalid)?;
             // LIKE with an escaped pattern lets pg_trgm's GIN index on
             // lower(title COLLATE "default") accelerate the search. Both
@@ -846,24 +856,120 @@ fn waiting_agents(query: &FilterQuery) -> Option<Vec<String>> {
 }
 
 /// The distinct boards of the scope, as ids. A board that does not
-/// exist is `NotFound`.
-fn scope(c: &mut Conn<'_, '_>, query: &FilterQuery) -> Result<Vec<String>> {
+/// exist is `NotFound`. With a `member`, a board the member has not
+/// joined is also `NotFound`.
+fn scope(
+    c: &mut Conn<'_, '_>,
+    query: &FilterQuery,
+    member: Option<AgentId>,
+) -> Result<Vec<String>> {
     let boards: BTreeSet<BoardId> = query.boards.iter().copied().collect();
     let ids: Vec<String> = boards.iter().map(ToString::to_string).collect();
     if ids.is_empty() {
         return Ok(ids);
     }
-    let found: i64 = col(
-        &c.row(
+    let (sql, params): (&str, &[&(dyn ToSql + Sync)]) = if let Some(ref m) = member {
+        (
+            "SELECT count(*) FROM @.boards b \
+             JOIN @.board_members bm ON bm.board_id=b.id AND bm.agent_id=$2 \
+             WHERE b.id = ANY($1::text[])",
+            &[&ids, &m.to_string()],
+        )
+    } else {
+        (
             "SELECT count(*) FROM @.boards WHERE id = ANY($1::text[])",
             &[&ids],
-        )?,
-        0,
-    )?;
+        )
+    };
+    let found: i64 = col(&c.row(sql, params)?, 0)?;
     if found != i64::try_from(ids.len()).map_err(invalid)? {
         return Err(StoreError::NotFound { what: "board" });
     }
     Ok(ids)
+}
+
+/// Exposes the board scope check for sibling modules.
+pub(super) fn board_scope(
+    c: &mut Conn<'_, '_>,
+    query: &FilterQuery,
+    member: Option<AgentId>,
+) -> Result<Vec<String>> {
+    scope(c, query, member)
+}
+
+/// Compiles one status-level condition (`status`, `status-category`, or
+/// `board`) against `statuses s`.
+fn status_condition_sql(condition: &ResolvedCondition, sql: &mut Query) -> Result<()> {
+    match (condition.field, &condition.values) {
+        (FilterField::Status, ResolvedValues::Statuses(ids)) => {
+            single("s.id", "text", condition.op, strings(ids), condition, sql)
+        }
+        (FilterField::StatusCategory, ResolvedValues::Categories(categories)) => single(
+            "s.category",
+            "text",
+            condition.op,
+            enum_texts(categories)?,
+            condition,
+            sql,
+        ),
+        (FilterField::Board, ResolvedValues::Boards(ids)) => single(
+            "s.board_id",
+            "text",
+            condition.op,
+            strings(ids),
+            condition,
+            sql,
+        ),
+        _ => Err(unsupported(condition)),
+    }
+}
+
+/// Appends status-level filter terms (`status`, `status-category`, `board`)
+/// onto a query over `statuses s JOIN boards b`.
+pub(super) fn apply_status_terms(filter: &[ResolvedTerm], sql: &mut Query) -> Result<()> {
+    let on_status = |c: &ResolvedCondition| {
+        matches!(
+            c.field,
+            FilterField::Status | FilterField::StatusCategory | FilterField::Board
+        )
+    };
+    for term in filter {
+        match term {
+            ResolvedTerm::Condition(condition) if on_status(condition) => {
+                sql.push(" AND (");
+                status_condition_sql(condition, sql)?;
+                sql.push(")");
+            }
+            ResolvedTerm::Any { any } if any.iter().all(on_status) => {
+                sql.push(" AND (");
+                if any.is_empty() {
+                    sql.push("FALSE");
+                } else {
+                    for (at, condition) in any.iter().enumerate() {
+                        if at > 0 {
+                            sql.push(" OR ");
+                        }
+                        sql.push("(");
+                        status_condition_sql(condition, sql)?;
+                        sql.push(")");
+                    }
+                }
+                sql.push(")");
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Exposes the filter terms compiler for sibling modules.
+pub(super) fn apply_terms(
+    filter: &[board_core::filter::ResolvedTerm],
+    now: i64,
+    member: Option<AgentId>,
+    sql: &mut super::Query,
+) -> Result<()> {
+    terms(filter, Ctx { now, member }, sql)
 }
 
 /// Lists the cards a [`FilterQuery`] matches (`query_items`) in one
@@ -877,7 +983,25 @@ pub(in crate::store) fn query_items(
     member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate(page)?;
-    let boards = scope(c, query)?;
+    let boards = scope(c, query, member)?;
+    let (items, next) = query_cards(c, query, &boards, page, member)?;
+    Ok(Page {
+        items,
+        next,
+        cursor: head(c, store)?,
+    })
+}
+
+/// Runs the card page query in an already-validated board scope without
+/// re-checking `scope` or reading `head`. Used by `query_items` and
+/// `groups::query_groups`.
+pub(super) fn query_cards(
+    c: &mut Conn<'_, '_>,
+    query: &FilterQuery,
+    boards: &[String],
+    page: &PageRequest,
+    member: Option<AgentId>,
+) -> Result<(Vec<ItemCard>, Option<PageToken>)> {
     let keys = keys(query.order);
     let unified = query.order == QueryOrder::Unified;
     let tag = (!unified).then(|| query.order.to_string());
@@ -905,7 +1029,7 @@ pub(in crate::store) fn query_items(
     }
     sql.bind(" WHERE i.kind=?", enum_text(&query.kind)?);
     if !boards.is_empty() {
-        sql.bind(" AND i.board_id = ANY(?::text[])", boards);
+        sql.bind(" AND i.board_id = ANY(?::text[])", boards.to_vec());
     }
     if let Some(member) = member {
         sql.bind(
@@ -940,11 +1064,7 @@ pub(in crate::store) fn query_items(
     if let Some(member) = member {
         relations::redact(c, &mut items, member)?;
     }
-    Ok(Page {
-        items,
-        next,
-        cursor: head(c, store)?,
-    })
+    Ok((items, next))
 }
 
 #[cfg(test)]
