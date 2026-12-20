@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { InboxEventEnvelope, MessageSummary, MethodName, ParamsOf, Rpc } from "../api/types";
 import { InboxStore } from "./inbox";
 import { InboxController } from "./inboxController";
+import { inboxDetails } from "./inboxDetails";
 
 const store = "dbs_a";
 const cursor = (seq: number, storeId = store): string => `${storeId}.${seq}.t${seq}`;
@@ -371,17 +372,22 @@ describe("InboxController", () => {
 
   it("names senders once, and system as system", async () => {
     const { r, c } = await loaded([], 0);
-    expect(c.senderName("system")).toBe("system");
-    expect(c.senderName("agt_bob")).toBeUndefined();
-    expect(c.senderName("agt_bob")).toBeUndefined();
-    // The "all" page from the short unread list, then the single lookup.
+    expect(inboxDetails(c).senderName("system")).toBe("system");
+    expect(inboxDetails(c).senderName("agt_bob")).toBeUndefined();
+    expect(inboxDetails(c).senderName("agt_bob")).toBeUndefined();
     expect(r.calls.filter((call) => call.method === "get_agent")).toHaveLength(1);
     await r.answer("get_agent", { agent: { id: "agt_bob", name: "bob" } });
-    expect(c.senderName("agt_bob")).toBe("@bob");
+    expect(inboxDetails(c).senderName("agt_bob")).toBe("@bob");
+
+    const other = await loaded([], 0);
+    expect(inboxDetails(other.c).senderName("agt_bob")).toBeUndefined();
+    await other.r.fail("get_agent", { code: "not_found" });
+    expect(inboxDetails(other.c).senderName("agt_bob")).toBe("agt_bob");
+    expect(inboxDetails(c).senderName("agt_bob")).toBe("@bob");
   });
 });
 
-describe("InboxController ref links", () => {
+describe("Inbox reference links", () => {
   const rpcFor = (items: Record<string, { number: number } | null>): Rpc =>
     (async (method: MethodName, params: unknown) => {
       if (method === "get_board") return { board: { slug: "web" } };
@@ -394,9 +400,9 @@ describe("InboxController ref links", () => {
     }) as Rpc;
 
   it("links a message about an item to that item's detail panel, in its kind's view", async () => {
-    const c = new InboxController(rpcFor({ tsk_a: { number: 4 }, prj_b: { number: 1 } }));
-    expect(await c.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/web/i/4", label: "web#4" });
-    expect(await c.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/web/projects/i/1", label: "web#1" });
+    const details = inboxDetails(new InboxController(rpcFor({ tsk_a: { number: 4 }, prj_b: { number: 1 } })));
+    expect(await details.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/web/i/4", label: "web#4" });
+    expect(await details.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/web/projects/i/1", label: "web#1" });
   });
 
   it("links a moved task on its current board, never the message's board with the new number", async () => {
@@ -407,13 +413,13 @@ describe("InboxController ref links", () => {
       if (method === "get_item") return { item: { id: "tsk_a", board_id: "brd_web", number: 42 } };
       throw new Error(`unexpected ${method}`);
     }) as Rpc;
-    const c = new InboxController(rpc);
-    expect(await c.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/web/i/42", label: "web#42" });
+    const details = inboxDetails(new InboxController(rpc));
+    expect(await details.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/web/i/42", label: "web#42" });
   });
 
   it("falls back to the board view when the item is gone, or there is none", async () => {
-    const c = new InboxController(rpcFor({ tsk_gone: null }));
-    expect(await c.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
-    expect(await c.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
+    const details = inboxDetails(new InboxController(rpcFor({ tsk_gone: null })));
+    expect(await details.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
+    expect(await details.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
   });
 });

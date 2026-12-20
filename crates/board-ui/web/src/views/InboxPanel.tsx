@@ -5,6 +5,7 @@ import { createEffect, createResource, createSignal, For, onCleanup, Show, type 
 import { Button } from "../ui/Button";
 import { isApiError } from "../api/client";
 import type { Message, MessageSummary, Topic } from "../api/types";
+import { inboxDetails } from "../store/inboxDetails";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ago } from "../time";
 import type { InboxUi } from "./Inbox";
@@ -37,6 +38,7 @@ function topicName(message: MessageSummary): string {
 /** The inbox panel; same placement as the board's instructions panel. */
 export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null }): JSX.Element {
   const controller = props.inbox.controller;
+  const { senderName } = inboxDetails(controller);
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
@@ -66,7 +68,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
   /** The sender as shown: agent-written (a display name), so with no sign-in token. */
   const sender = (message: MessageSummary): string => {
     props.inbox.tick();
-    return redactText(controller.senderName(message.sender) ?? message.sender);
+    return redactText(senderName(message.sender) ?? message.sender);
   };
   /** The sender's presence dot (agents only, not `system`). */
   const senderDot = (message: MessageSummary): JSX.Element => (
@@ -230,7 +232,7 @@ function MessageView(props: {
   };
   const [link] = createResource(
     () => full()?.ref ?? summary()?.ref,
-    (ref) => controller.refLink(ref),
+    inboxDetails(controller).refLink,
   );
   return (
     <article class="inbox-message" data-testid="inbox-message" data-id={props.id}>

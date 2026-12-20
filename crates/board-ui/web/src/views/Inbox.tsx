@@ -102,6 +102,7 @@ export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
     props.inbox.tick();
     return props.inbox.controller.store.unread;
   };
+  const label = () => unread() > 0 ? `Inbox, ${unread()} unread` : "Inbox";
   return (
     <button
       type="button"
@@ -111,8 +112,8 @@ export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
       data-stream={props.inbox.stream()}
       aria-expanded={props.inbox.open()}
       aria-controls="inbox-panel"
-      aria-label={unread() > 0 ? `Inbox, ${unread()} unread` : "Inbox"}
-      title={unread() > 0 ? `Inbox, ${unread()} unread` : "Inbox"}
+      aria-label={label()}
+      title={label()}
       onClick={() => props.inbox.setOpen(!props.inbox.open())}
     >
       <InboxIcon />Inbox

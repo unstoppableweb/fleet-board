@@ -1,21 +1,17 @@
 // Drives an InboxStore: the first `list_inbox` page and `inbox_counts`, the
 // private stream's events, paging (unread messages first, then the rest),
-// reads, "mark all read", count corrections and the names of senders and
-// referenced items. Framework-agnostic and unit-tested.
+// reads, "mark all read", count corrections. Framework-agnostic and unit-tested.
+import { errorCode } from "../api/client";
 import {
   cursorStoreId,
-  kindOfId,
   type Cursor,
   type InboxEventEnvelope,
   type Message,
   type MessageId,
-  type MessageRef,
-  type MethodName,
   type ParamsOf,
   type ResultOf,
   type Rpc,
 } from "../api/types";
-import { boardHash, itemHash } from "../route";
 import { InboxStore, ids } from "./inbox";
 
 export interface InboxOptions {
@@ -29,12 +25,7 @@ export interface InboxOptions {
   clearTimer?: (handle: unknown) => void;
 }
 
-/** The board link of a message's `ref`. */
-export interface RefLink {
-  href: string;
-  label: string;
-}
-
+type InboxMethod = "list_inbox" | "inbox_counts" | "read_messages" | "mark_read" | "get_agent" | "get_item" | "get_board";
 type Phase = "unread" | "all" | "done";
 
 const RELOAD_BACKOFF_MS = 1_000;
@@ -62,11 +53,8 @@ export class InboxController {
   /** `sent()` when the last event was applied: a count from a request sent before it is stale. */
   private eventMark = 0;
   private readonly bodies = new Map<MessageId, Message>();
-  /** Sender id → name; null when the lookup failed. */
-  private readonly names = new Map<string, string | null>();
   /** Requests sent by this controller, the request clock when no `sent` is given. */
   private ownSent = 0;
-  private readonly links = new Map<string, Promise<RefLink | null>>();
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
 
   constructor(private readonly rpc: Rpc, options: InboxOptions = {}) {
@@ -147,7 +135,7 @@ export class InboxController {
     } catch (error) {
       if (epoch !== this.epoch || this.disposed) return;
       this.loading = false;
-      if (hasCode(error, "unauthorized")) throw error;
+      if (errorCode(error) === "unauthorized") throw error;
       this.reloadFailures += 1;
       const delay = Math.min(MAX_BACKOFF_MS, RELOAD_BACKOFF_MS * 2 ** (this.reloadFailures - 1));
       this.reloadTimer = this.setTimer(() => {
@@ -264,74 +252,7 @@ export class InboxController {
     this.store.markRead(result.ids, this.now());
   }
 
-  /**
-   * A sender's `@name`, `system` for notifications, or undefined while the
-   * name is looked up (once per sender; a failed lookup shows the id).
-   */
-  senderName(sender: string): string | undefined {
-    if (sender === "system") return "system";
-    const known = this.names.get(sender);
-    if (known !== undefined) return known === null ? sender : `@${known}`;
-    if (!this.lookups.has(sender) && !this.disposed) this.lookUp(sender);
-    return undefined;
-  }
-
-  private readonly lookups = new Set<string>();
-
-  private lookUp(sender: string): void {
-    this.lookups.add(sender);
-    this.call("get_agent", { agent: sender }).then(
-      (result) => {
-        if (this.disposed) return;
-        this.names.set(sender, result.agent.name);
-        this.store.changed();
-      },
-      () => {
-        if (this.disposed) return;
-        this.names.set(sender, null);
-        this.store.changed();
-      },
-    );
-  }
-
-  /** The board link of a message's `ref` (`slug#n` for an item), or null without a board. */
-  refLink(ref: MessageRef | undefined): Promise<RefLink | null> {
-    if (!ref?.board) return Promise.resolve(null);
-    const key = `${ref.board} ${ref.item ?? ""}`;
-    let link = this.links.get(key);
-    if (!link) {
-      link = this.resolveLink(ref.board, ref.item);
-      this.links.set(key, link);
-    }
-    return link;
-  }
-
-  private async resolveLink(board: string, item: string | undefined): Promise<RefLink | null> {
-    const kind = (item && kindOfId(item)) || "task";
-    // The item is read by its stable id and linked on the board it is on now:
-    // a task moved since the message (phase 17) is on another board, with
-    // that board's number, so the message's board never names it.
-    let found: { board_id?: string; number: number } | undefined;
-    if (item) {
-      try {
-        found = (await this.call("get_item", { item })).item;
-      } catch {
-        // The item is gone: the message's board is still worth a link.
-      }
-    }
-    const home = found?.board_id ?? board;
-    let slug = home;
-    try {
-      slug = (await this.call("get_board", { board: home })).board.slug;
-    } catch {
-      // A deleted board, or no access: link by id; the board view says what happened.
-    }
-    // The item's detail panel, over its board's view of its kind.
-    if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}` };
-    return { href: boardHash(slug, kind), label: slug };
-  }
-
-  private call<M extends MethodName>(method: M, params: ParamsOf<M>): Promise<ResultOf<M>> {
+  call<M extends InboxMethod>(method: M, params: ParamsOf<M>): Promise<ResultOf<M>> {
     this.ownSent += 1;
     return this.rpc(method, params, this.abort.signal);
   }
@@ -359,8 +280,4 @@ export class InboxController {
       // The next event or response header corrects the count.
     }
   }
-}
-
-function hasCode(error: unknown, code: string): boolean {
-  return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
 }
