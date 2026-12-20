@@ -33,7 +33,7 @@ import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { rowHeight, type BoardCtx } from "./context";
-import { BoardFilterController } from "../store/boardFilter";
+import type { BoardFilterController } from "../store/boardFilter";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
@@ -206,18 +206,27 @@ export function BoardView(props: {
   const sortedByActivity = (): boolean => ownerActivity && sortMode() === "activity";
   // Bumped by BoardFilterController.onChange so SolidJS memos re-read results.
   const [filterVersion, setFilterVersion] = createSignal(0);
-  const boardFilter = hasQueryFeature(props.client.manifest)
-    ? new BoardFilterController(
+  const serverFilterEnabled = hasQueryFeature(props.client.manifest);
+  let boardFilter: BoardFilterController | null = null;
+  let boardFilterLoad: Promise<BoardFilterController> | null = null;
+  let viewDisposed = false;
+  const ensureBoardFilter = (): Promise<BoardFilterController> => {
+    if (boardFilter !== null) return Promise.resolve(boardFilter);
+    boardFilterLoad ??= import("../store/boardFilter").then(({ BoardFilterController: Ctrl }) => {
+      const ctrl = new Ctrl(
         props.client.rpc,
-        // Use a getter: props.boardId is undefined on initial mount when opened
-        // by slug; store.board()?.id resolves once the first snapshot loads.
         () => store.board()?.id ?? props.boardId ?? props.slug,
         kind,
         (cards, cursor) => store.seedHeldCards(cards, cursor),
         () => setFilterVersion((v) => v + 1),
         (msg) => notify(msg),
-      )
-    : null;
+      );
+      if (viewDisposed) ctrl.dispose();
+      else boardFilter = ctrl;
+      return ctrl;
+    });
+    return boardFilterLoad;
+  };
   const drawer = createSignal<Drawer>(null);
   const [openDrawer, setDrawer] = drawer;
   /** The board activity panel (manifest feature `activity`). */
@@ -308,18 +317,18 @@ export function BoardView(props: {
     sortedByActivity,
     ids: (status) => columnIds().find((c) => c.id === status)?.ids() ?? rawIds(status),
     titleSearch: hasTitleSearch(props.client.manifest),
-    filterHasMore: boardFilter !== null ? (status: StatusId): boolean | undefined => {
+    filterHasMore: serverFilterEnabled ? (status: StatusId): boolean | undefined => {
       filterVersion();
-      if (!boardFilter.active) return undefined;
+      if (boardFilter === null || !boardFilter.active) return undefined;
       return boardFilter.hasMore(status);
     } : undefined,
-    filterTotal: boardFilter !== null ? (status: StatusId): number | undefined => {
+    filterTotal: serverFilterEnabled ? (status: StatusId): number | undefined => {
       filterVersion();
-      if (!boardFilter.active || boardFilter.loading) return undefined;
+      if (boardFilter === null || !boardFilter.active || boardFilter.loading) return undefined;
       return boardFilter.total(status);
     } : undefined,
-    loadMoreFiltered: boardFilter !== null ? (status: StatusId): void => {
-      void boardFilter.loadMoreFiltered(status);
+    loadMoreFiltered: serverFilterEnabled ? (status: StatusId): void => {
+      void boardFilter?.loadMoreFiltered(status);
     } : undefined,
   };
 
@@ -416,6 +425,7 @@ export function BoardView(props: {
     offMoved();
     offReloaded();
     controller.dispose();
+    viewDisposed = true;
     boardFilter?.dispose();
     disposeToast();
   });
@@ -452,10 +462,10 @@ export function BoardView(props: {
       return rawIds(status.id);
     }, undefined, { equals: false });
     const empty = createMemo(() => {
+      filterVersion();
       if (boardFilter !== null && boardFilter.active) {
         // Suppress the empty state while the first query for this filter is
         // still in flight to avoid a false "No matches" flash.
-        filterVersion();
         if (boardFilter.loading) return false;
         return ids().length === 0;
       }
@@ -584,8 +594,19 @@ export function BoardView(props: {
     if (project !== "" && project !== "none" && store.projectGone(project)) setProjectFilter("");
   });
 
-  // Forward filter changes to the server-side filter controller (if present).
-  createEffect(() => { void boardFilter?.setFilter(filters(), query()); });
+  // Forward filter changes to the lazily-loaded server-side filter controller.
+  createEffect(() => {
+    if (!serverFilterEnabled) return;
+    const f = filters();
+    const q = query();
+    if (boardFilter !== null) {
+      void boardFilter.setFilter(f, q);
+    } else if (filtering()) {
+      void ensureBoardFilter().then((ctrl) => {
+        if (!viewDisposed) void ctrl.setFilter(filters(), query());
+      });
+    }
+  });
 
   // Opening an item (a card, a link, an inbox message) closes them all.
   createEffect(() => {
