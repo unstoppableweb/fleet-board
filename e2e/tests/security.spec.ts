@@ -2821,7 +2821,14 @@ test("unified list row links redact a token-shaped search query", async ({ brows
   try {
     const page = await context.newPage();
     await authorize(page, state);
-    // Abort the fuzzy filter chunk so rows stay mounted while the search field holds the token.
+    // Disable server filtering and abort the fuzzy filter chunk so rows stay
+    // mounted while the search field holds the token.
+    await page.route("**/api/v1/hello", async (route) => {
+      const response = await route.fetch();
+      const welcome = await response.json();
+      welcome.manifest.features = welcome.manifest.features.filter((name: string) => name !== "query");
+      await route.fulfill({ response, json: welcome });
+    });
     await page.route("**/assets/filter-*.js", (route) => route.abort());
 
     await page.goto(`${state.httpUrl}/#/unified`);
