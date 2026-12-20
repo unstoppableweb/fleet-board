@@ -1,4 +1,4 @@
-import { errorCode } from "../api/client";
+import { errorCode, newIdempotencyKey } from "../api/client";
 import type { InboxEventEnvelope, ItemId, Rpc } from "../api/types";
 
 interface Feed {
@@ -102,8 +102,9 @@ export class Favorites {
     publish(record, intent);
     let failed = false;
     try {
-      const { writeFavorite } = await import("../views/favoriteAction");
-      if (!this.#disposed && record.state === intent) await writeFavorite(this.rpc, item, !before);
+      if (!this.#disposed && record.state === intent) {
+        await this.rpc(before ? "unfavorite" : "favorite", { item }, undefined, { idempotency_key: newIdempotencyKey() });
+      }
     } catch (error) {
       failed = true;
       if (!this.#disposed && errorCode(error) === "unauthorized") this.unauthorized();
