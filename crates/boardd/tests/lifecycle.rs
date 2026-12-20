@@ -2122,6 +2122,16 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert_eq!(reply["error"]["code"], "unsupported", "{method}");
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
+        // parse_filter and facet_counts with favorite:me succeed on PG:
+        // the store supports favorites even though the wire CRUD methods are not.
+        let fav_parse = send("parse_filter", json!({"text": "favorite:me"})).await?;
+        assert_eq!(fav_parse["ok"], true, "parse_filter(favorite:me): {fav_parse}");
+        let fav_facets = send(
+            "facet_counts",
+            json!({"boards":["stars"],"kind":"task","filter":"favorite:me","property":"status"}),
+        )
+        .await?;
+        assert_eq!(fav_facets["ok"], true, "facet_counts(favorite:me): {fav_facets}");
         // Direct inbox sends succeed over PostgreSQL.
         let sent = send(
             "send_message",

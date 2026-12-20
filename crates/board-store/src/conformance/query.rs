@@ -2737,6 +2737,44 @@ async fn member_scoped_queries(
                 if !granted {
                     assert!(sub_grouped.groups.is_empty(), "{text}");
                 }
+                if granted {
+                    // No hidden-board status appears as a group key.
+                    let hidden_statuses = store.list_statuses(hidden_board, ItemKind::Task).await?;
+                    let hidden_ids: HashSet<String> = hidden_statuses
+                        .value
+                        .iter()
+                        .map(|s| s.id.to_string())
+                        .collect();
+                    for g in &sub_grouped.groups {
+                        assert!(
+                            !hidden_ids.contains(&g.key),
+                            "{text}: hidden-board status in group key {}",
+                            g.key
+                        );
+                    }
+                    // Items in sub_groups match the flat query result.
+                    let sub_items: Vec<&ItemCard> = sub_grouped
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.sub_groups.iter())
+                        .flat_map(|sg| sg.items.iter())
+                        .collect();
+                    let sub_group_total: u64 = sub_grouped
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.sub_groups.iter())
+                        .map(|sg| sg.total)
+                        .sum();
+                    assert_eq!(sub_group_total, u64::from(matches), "{text}");
+                    sub_items.iter().copied().for_each(assert_card);
+                    assert_eq!(sub_items.len(), flat.items.len(), "{text}");
+                    for card in &sub_items {
+                        assert!(
+                            flat.items.iter().any(|fi| fi.id == card.id),
+                            "{text}: sub_group item not in flat"
+                        );
+                    }
+                }
             }
         }
         if granted {
