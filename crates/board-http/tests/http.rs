@@ -24623,6 +24623,50 @@ async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
         "LocalAdmin list_boards must omit viewer_role: {admin_row}"
     );
 
+    // An unrecognized persisted role ("observer") must serialize as "unknown"
+    // on both get_board_view and list_boards; the guard runs in the read path.
+    {
+        let db_path = h.temp.path().join("board.db");
+        let raw = board_store_sqlite::test_support::Connection::open(&db_path)?;
+        // board_id and admin_id are daemon-issued IDs (brd_…/agt_…); safe to
+        // inline here — no SQL-injection risk from these controlled values.
+        raw.execute_batch(&format!(
+            "UPDATE board_members SET role = 'observer' WHERE board_id = '{board_id}' AND agent_id = '{admin_id}'"
+        ))?;
+    }
+    let (st, unk_view) = h
+        .rpc_as(
+            true,
+            Some(&admin_token),
+            json!({"method":"get_board_view","params":{"board":board_id,"kind":"task","per_status":5}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK, "unrecognized role get_board_view: {unk_view}");
+    assert_eq!(
+        unk_view["result"]["viewer_role"],
+        json!("unknown"),
+        "unrecognized persisted role must serialize as 'unknown' on get_board_view"
+    );
+    let (st, unk_list) = h
+        .rpc_as(
+            true,
+            Some(&admin_token),
+            json!({"method":"list_boards","params":{}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK, "unrecognized role list_boards: {unk_list}");
+    let unk_row = unk_list["result"]["items"]
+        .as_array()
+        .ok_or("missing items in unrecognized role list_boards")?
+        .iter()
+        .find(|b| b["id"] == json!(board_id))
+        .ok_or("board missing from unrecognized role list_boards")?;
+    assert_eq!(
+        unk_row["viewer_role"],
+        json!("unknown"),
+        "unrecognized persisted role must serialize as 'unknown' on list_boards"
+    );
+
     h.finish().await?;
 
     // Non-hosted daemon dispatch: authenticated member gets viewer_role on

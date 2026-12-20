@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { Board, BoardView, Cursor, EventEnvelope, ItemCard, ItemId, MethodName, ParamsOf, Priority, Rpc, Status, StatusCategory, StatusId } from "../api/types";
+import type { Board, BoardSummary, BoardView, Cursor, EventEnvelope, ItemCard, ItemId, MethodName, ParamsOf, Priority, Rpc, Status, StatusCategory, StatusId } from "../api/types";
 import { BoardController } from "./controller";
 import { applyServerPage, categoryOf, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, type ServerColumn, type UnifiedBoard } from "./unified";
 
@@ -222,5 +222,113 @@ describe("the unified view's model", () => {
     expect(ids()).toContain(fresh.id);
     expect(serverHasMore(column)).toBe(false);
     expect(column.through).toBeUndefined();
+  });
+});
+
+function summary(id: string, slug: string): BoardSummary {
+  return {
+    id,
+    slug,
+    name: slug.toUpperCase(),
+    instructions_version: 1,
+    version: 1,
+    created_by: { id: "agt_test", name: "test" },
+    created_at: 1,
+    updated_at: 1,
+  };
+}
+
+function cardWithCategory(boardId: string, id: string, statusId: string, rank: string, category: StatusCategory): ItemCard {
+  return { ...card(boardId, id, statusId, rank), status_category: category };
+}
+
+describe("lazy board init (initFromSummary / applyLightBoard)", () => {
+  it("emits ZERO get_board_view calls when N boards are opened via initFromSummary", async () => {
+    let getBoardViewCalls = 0;
+    const rpc: Rpc = <M extends MethodName>(method: M) => {
+      if (method === "get_board_view") getBoardViewCalls++;
+      return new Promise(() => undefined) as ReturnType<Rpc>;
+    };
+    const sumA = summary("brd_a", "alpha");
+    const sumB = summary("brd_b", "beta");
+    const controllerA = new BoardController(rpc, sumA.id);
+    const controllerB = new BoardController(rpc, sumB.id);
+
+    // Simulate what applyServerPage callback does: call initFromSummary with
+    // a cursor from a get_unified_column page result.
+    const col: Cursor = "dbs_store1.5.test";
+    controllerA.initFromSummary(sumA, col);
+    controllerB.initFromSummary(sumB, col);
+
+    expect(getBoardViewCalls).toBe(0);
+    expect(controllerA.store.storeId).toBe("dbs_store1");
+    expect(controllerB.store.storeId).toBe("dbs_store1");
+    expect(controllerA.store.hasLightInit).toBe(true);
+    expect(controllerB.store.hasLightInit).toBe(true);
+    // The board field is set from the summary.
+    expect(controllerA.store.board()?.id).toBe(sumA.id);
+    expect(controllerB.store.board()?.id).toBe(sumB.id);
+
+    controllerA.dispose();
+    controllerB.dispose();
+  });
+
+  it("applyForeignCards merges cards into synthetic status columns after initFromSummary", () => {
+    let getBoardViewCalls = 0;
+    const rpc: Rpc = <M extends MethodName>(method: M) => {
+      if (method === "get_board_view") getBoardViewCalls++;
+      return new Promise(() => undefined) as ReturnType<Rpc>;
+    };
+    const sumA = summary("brd_a", "alpha");
+    const col: Cursor = "dbs_store1.5.test";
+    const controllerA = new BoardController(rpc, sumA.id);
+    controllerA.initFromSummary(sumA, col);
+
+    // Cards from a get_unified_column page carry status_category.
+    const c1 = cardWithCategory(sumA.id, "tsk_1", "sts_active1", "a0", "active");
+    const c2 = cardWithCategory(sumA.id, "tsk_2", "sts_queued1", "a0", "queued");
+    const result = controllerA.applyForeignCards([c1, c2], col);
+    expect(result).toBe(true);
+    expect(getBoardViewCalls).toBe(0);
+
+    // Synthetic statuses were created for each category seen.
+    const statuses = controllerA.store.statuses();
+    expect(statuses.some((s) => s.id === "sts_active1" && s.category === "active")).toBe(true);
+    expect(statuses.some((s) => s.id === "sts_queued1" && s.category === "queued")).toBe(true);
+
+    // Cards are held and can be found.
+    expect(controllerA.store.card(c1.id)).toBeDefined();
+    expect(controllerA.store.card(c2.id)).toBeDefined();
+
+    // unifiedColumn can enumerate them (synthetic statuses are populated).
+    const boards: UnifiedBoard[] = [{ id: sumA.id, slug: sumA.slug, name: sumA.name, order: 0, store: controllerA.store }];
+    const serverCol: ServerColumn = { ...newServerColumn(), through: undefined };
+    const activeIds = unifiedColumn(boards, "active", undefined, { kind: "server", through: serverCol.through }).map((e) => e.id);
+    expect(activeIds).toContain(c1.id);
+
+    controllerA.dispose();
+  });
+
+  it("hasLightInit clears when a full snapshot is applied", async () => {
+    const a = board("brd_a", "alpha");
+    const sumA = summary("brd_a", "alpha");
+    const aActive = status(a.id, "sts_aa", "Active", "active", 1);
+    const snapshot: BoardView = { board: a, cursor: "dbs_store1.10.snap", columns: [{ status: aActive, items: [], total: 0 }] };
+    let resolved = false;
+    const rpc: Rpc = <M extends MethodName>(method: M) =>
+      (method === "get_board_view" ? (resolved = true, Promise.resolve(snapshot)) : new Promise(() => undefined)) as ReturnType<Rpc>;
+
+    const col: Cursor = "dbs_store1.5.test";
+    const controllerA = new BoardController(rpc, sumA.id);
+    controllerA.initFromSummary(sumA, col);
+    expect(controllerA.store.hasLightInit).toBe(true);
+
+    // Trigger a full load; the snapshot clears lightInit.
+    await controllerA.load();
+    expect(resolved).toBe(true);
+    expect(controllerA.store.hasLightInit).toBe(false);
+    expect(controllerA.store.storeId).toBe("dbs_store1");
+
+    controllerA.dispose();
   });
 });

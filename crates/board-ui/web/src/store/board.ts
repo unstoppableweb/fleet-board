@@ -279,6 +279,13 @@ export class BoardStore {
   private currentCursor: Cursor | null = null;
   private currentLastSeq = 0;
   private currentBoard: Board | null = null;
+  /**
+   * True when the store was initialised from a `BoardSummary` only (no full
+   * snapshot yet).  Synthetic statuses built for each `status_category` seen
+   * in unified-column pages exist only while this flag is set; `applySnapshot`
+   * clears it via `clearBoardData`.
+   */
+  private lightInit = false;
   private currentBoardDeleted = false;
   private currentBoardUnavailable = false;
   /** The `instructions_version` the held instructions text belongs to. */
@@ -418,6 +425,8 @@ export class BoardStore {
   get outOfSync(): boolean { return this.currentOutOfSync; }
   /** A snapshot load is in flight while the held snapshot stays on screen. */
   get reloading(): boolean { return this.currentReloading; }
+  /** True while the store was seeded from a `BoardSummary` only (no full snapshot yet). */
+  get hasLightInit(): boolean { return this.lightInit; }
   /** Whether the signed-in agent is a member of the board; null until known. */
   get member(): boolean | null { return this.currentMember; }
   /**
@@ -616,6 +625,7 @@ export class BoardStore {
     this.changedBoard = true;
     this.changedLabels = true;
     this.changedProjects = true;
+    this.lightInit = false;
     this.labelGone.clear();
     this.statusById.clear();
     this.statusOrder = [];
@@ -647,6 +657,61 @@ export class BoardStore {
     this.overflow = false;
     this.incomplete.clear();
     this.floor.clear();
+  }
+
+  /**
+   * @internal Seeds the store from a `BoardSummary` and a cursor from a
+   * `get_unified_column` page, so `applyForeignCards` can run before a full
+   * snapshot lands.  Does nothing once the store already has an id.
+   * Sets `lightInit = true`; `applySnapshot` clears it via `clearBoardData`.
+   */
+  applyLightBoard(summary: BoardSummary, cursor: Cursor, role?: BoardRole): void {
+    if (this.currentStoreId !== null) return;
+    const storeId = cursorStoreId(cursor);
+    this.batch(() => {
+      this.currentTimeline += 1;
+      this.currentStoreId = storeId;
+      this.currentCursor = cursor;
+      this.currentLastSeq = cursorSeq(cursor);
+      this.currentBoard = { ...summary, instructions: "" };
+      this.instructionsTextVersion = 0;
+      this.currentBoardDeleted = false;
+      this.currentBoardUnavailable = false;
+      this.currentOutOfSync = false;
+      this.currentReloading = false;
+      this.lightInit = true;
+      this.changedBoard = true;
+    });
+    if (role !== undefined && this.self !== null) {
+      this.applyMembership(true, cursorSeq(cursor), role);
+    }
+  }
+
+  /**
+   * Synthetic label for a status created in light mode so `keyOf` and
+   * `unifiedColumn` work before the board's full snapshot loads.
+   * The names match the category display labels so `statusNote` returns
+   * `undefined` (no note needed) for these statuses.
+   */
+  private static readonly SYNTHETIC_STATUS_NAMES: Readonly<Record<string, string>> = {
+    backlog: "Backlog", queued: "Queued", active: "Active",
+    review: "Review", blocked: "Blocked", done: "Done", unknown: "Unknown",
+  };
+
+  /**
+   * Creates a minimal synthetic `Status` and its column when in light-init
+   * mode and the status is not yet known.  Safe to call repeatedly for the
+   * same `statusId` (no-op once the entry exists).
+   */
+  private ensureLightStatus(statusId: StatusId, category: StatusCategory, boardId: string): void {
+    if (!this.lightInit || this.statusById.has(statusId)) return;
+    const name = BoardStore.SYNTHETIC_STATUS_NAMES[category] ?? "Unknown";
+    const synthetic: Status = { id: statusId, board_id: boardId, kind: "task", name, category, position: 0 };
+    this.statusById.set(statusId, synthetic);
+    this.statusOrder = [...this.statusOrder, synthetic];
+    this.columns.set(statusId, newColumn(this.nextGeneration(), 0, undefined));
+    this.changedBoard = true;
+    this.markColumn(statusId);
   }
 
   /**
@@ -1073,7 +1138,13 @@ export class BoardStore {
    * bumps no version (the column page rule).
    */
   applyHeldCard(item: ItemCard, cursor: Cursor): void {
-    this.batch(() => { this.mergeCard(cardOf(item), cursorSeq(cursor), this.staleRank.has(item.id)); });
+    this.batch(() => {
+      if (this.lightInit && item.status_category !== undefined) {
+        const boardId = item.board_id ?? this.currentBoard?.id;
+        if (boardId !== undefined) this.ensureLightStatus(item.status_id, item.status_category, boardId);
+      }
+      this.mergeCard(cardOf(item), cursorSeq(cursor), this.staleRank.has(item.id));
+    });
   }
 
   /** @internal */

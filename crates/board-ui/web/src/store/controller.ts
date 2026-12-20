@@ -2,6 +2,7 @@ import {
   cursorStoreId,
   cursorSeq,
   type AgentRef,
+  type BoardSummary,
   type Cursor,
   type AgentId,
   type CreateItemParams,
@@ -513,6 +514,19 @@ export class BoardController {
     this.reloadOnOverflow();
     this.repullIncomplete(this.epoch, true);
     return true;
+  }
+
+  /**
+   * Seeds the store from a `BoardSummary` and a cursor from a
+   * `get_unified_column` page, so `applyForeignCards` can run before a full
+   * snapshot lands.  Does nothing once the board has a snapshot, is loading
+   * one, or is disposed.  Does NOT fire reload listeners (calling code queues
+   * the stream restart explicitly when needed).
+   */
+  initFromSummary(summary: BoardSummary, cursor: Cursor): void {
+    if (this.disposed || this.snapshotLoading || this.store.storeId !== null) return;
+    this.board = summary.id;
+    this.store.applyLightBoard(summary, cursor, summary.viewer_role);
   }
 
   onReloaded(fn: (cursor: Cursor) => void): () => void {

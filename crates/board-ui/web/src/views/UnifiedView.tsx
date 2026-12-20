@@ -165,6 +165,7 @@ export default UnifiedView;
 
 /** One board in the view: its controller, store bridge and card context. */
 interface Entry extends UnifiedBoard {
+  summary: BoardSummary;
   controller: BoardController;
   view: View;
   ctx: BoardCtx;
@@ -252,6 +253,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       slug: summary.slug,
       name: summary.name,
       order,
+      summary,
       store: controller.store,
       controller,
       view,
@@ -417,8 +419,16 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       added.push(entry);
     }
     if (added.length === 0) return;
-    setLoading((n) => n + added.length);
     setEntries((held) => [...held, ...added]);
+    if (serverOrder) {
+      // In server-order mode cards arrive via get_unified_column pages; each
+      // board's snapshot loads lazily on demand (item panel, drag, settings).
+      // The server pages call initFromSummary and queueRestart when any board
+      // first gets a cursor, so the SSE stream starts then.
+      queueServerReset();
+      return;
+    }
+    setLoading((n) => n + added.length);
     for (const entry of added) {
       void stream.load(entry).catch((error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
@@ -465,7 +475,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const column = server.get(category);
     if (closed || column === undefined || !serverOrder || !boardsReady() || column.loading || !serverHasMore(column)) return;
     if (column.failed && !manual) return;
-    const shown = included().filter((entry) => entry.store.cursor !== null);
+    // In server-order mode boards start in the light state (no cursor yet);
+    // use all visible, non-deleted, non-unavailable entries as the shown set
+    // so the first pages can run before any snapshot lands.
+    const shown = included().filter((entry) => !entry.store.boardDeleted && !entry.store.boardUnavailable);
     if (shown.length === 0) {
       // No board to show: nothing more to load (the next page, if any, was another selection's).
       column.through = null;
@@ -495,6 +508,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             const page = await props.client.rpc("get_unified_column", params);
             const now = current();
             if (now === undefined) return;
+            let anyNewInit = false;
             applyServerPage(
               now,
               page,
@@ -502,8 +516,16 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                 const entry = byId.get(id);
                 return entry !== undefined && shownIds.has(id) && visible(entry) ? entry : undefined;
               },
-              (board, cards, cursor) => (board as Entry).controller.applyForeignCards(cards, cursor),
+              (board, cards, cursor) => {
+                const entry = board as Entry;
+                if (entry.controller.store.storeId === null) {
+                  entry.controller.initFromSummary(entry.summary, cursor);
+                  anyNewInit = true;
+                }
+                return entry.controller.applyForeignCards(cards, cursor);
+              },
             );
+            if (anyNewInit) stream.queueRestart();
             setServerTick(0);
           } catch (error: unknown) {
             const now = current();
@@ -651,6 +673,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const label = `${entry.ctx.slug()}#${card.number}`;
     if (categoryOf(entry.store, card) === category) {
       notify(`Cards keep their board's order here: reorder ${label} on its board.`);
+      return;
+    }
+    // A light-init board has only synthetic statuses; load the full snapshot
+    // before attempting the move so `targetStatus` can resolve a real status.
+    if (serverOrder && entry.controller.store.hasLightInit) {
+      void stream.load(entry).catch(() => undefined);
+      notify(`Loading board ${entry.ctx.slug()}, please drop again in a moment.`);
       return;
     }
     const target = targetStatus(entry.store, category);
@@ -865,6 +894,19 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     open();
     queuePrune();
   });
+  // In server-order mode: when an item panel opens for a board that is still
+  // in the light state, trigger a full snapshot so the panel has statuses,
+  // labels and member information.
+  if (serverOrder) {
+    createEffect(() => {
+      const current = open();
+      if (current === null) return;
+      const { entry } = current;
+      if (entry.controller.store.hasLightInit) {
+        void stream.load(entry).catch(() => undefined);
+      }
+    });
+  }
   const opener = itemOpener({
     root: () => root,
     drawer: drawer[0],
