@@ -7,14 +7,14 @@
 // sees it read-only. Every write carries an idempotency key. Laid out like
 // Linear's team settings: a section nav on the left, one section at a time,
 // the danger zone at the end of General.
-import { createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
 import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member } from "../api/types";
 import { scaleOf } from "../estimate";
-import { countEdits, navigateAnyway, registerDraft } from "../navGuard";
+import { countEdits, navigateAnyway, navigationBlocked, registerDraft } from "../navGuard";
 import { boardHash, parseRoute, settingsHash } from "../route";
 import type { BoardController } from "../store/controller";
 import { agentLabel, listAgents } from "../store/agents";
@@ -1016,27 +1016,53 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     },
   };
 
-  const section = (): Section => SECTIONS.find(([key]) => key === props.section())?.[0] ?? "general";
+  const section = createMemo((): Section => SECTIONS.find(([key]) => key === props.section())?.[0] ?? "general");
   const smallScreen = matchMedia("(width < 600px)");
   const [mobile, setMobile] = createSignal(smallScreen.matches);
   const resize = (): void => { setMobile(smallScreen.matches); };
   smallScreen.addEventListener("change", resize);
   onCleanup(() => smallScreen.removeEventListener("change", resize));
 
+  const [tabStrip, setTabStrip] = createSignal<HTMLDivElement>();
+  let keyboardMove: { from: HTMLAnchorElement; to: HTMLAnchorElement } | undefined;
+  createEffect(() => {
+    const active = section();
+    const strip = tabStrip();
+    const move = keyboardMove;
+    keyboardMove = undefined;
+    if (!mobile() || !strip || props.hidden) return;
+    const tab = strip.querySelector<HTMLAnchorElement>(`[data-section="${active}"]`);
+    if (!tab) return;
+
+    const { left, right } = tab.getBoundingClientRect();
+    const start = strip.getBoundingClientRect().left + strip.clientLeft;
+    const end = start + strip.clientWidth;
+    if (left < start) strip.scrollLeft += left - start;
+    else if (right > end) strip.scrollLeft += right - end;
+
+    if (move?.to === tab && document.activeElement === move.from) tab.focus({ preventScroll: true });
+  });
+
   const onSectionKey = (e: KeyboardEvent & { currentTarget: HTMLDivElement }): void => {
     if (!mobile() || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const tabs = [...e.currentTarget.querySelectorAll<HTMLAnchorElement>("[role=tab]")];
-    const at = tabs.findIndex((tab) => tab === e.target);
+    const at = tabs.findIndex((tab) => tab.dataset.section === section());
     if (at < 0) return;
     const next = e.key === "ArrowRight" ? (at + 1) % tabs.length
       : e.key === "ArrowLeft" ? (at + tabs.length - 1) % tabs.length
       : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : e.key === " " ? at : -1;
     if (next < 0) return;
     e.preventDefault();
+    const current = tabs[at];
     const tab = tabs[next];
-    tab?.focus();
-    // Keep link activation on App's existing history and draft-guard path.
-    if (tab?.dataset.section !== section()) tab?.click();
+    if (!current || !tab || current === tab) return;
+    // The prompt restores its opener on cancel. Record the handoff only when navigation goes ahead.
+    current.focus({ preventScroll: true });
+    const go = (): void => {
+      keyboardMove = { from: current, to: tab };
+      navigateAnyway(tab.hash);
+    };
+    if (!navigationBlocked(tab.hash, go)) go();
   };
 
   return (
@@ -1048,7 +1074,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
               ‹ Back to the board
             </a>
             <h2 id="settings-title">Settings</h2>
-            <div class="settings-nav-links" role={mobile() ? "tablist" : undefined} aria-labelledby={mobile() ? "settings-title" : undefined} onKeyDown={onSectionKey}>
+            <div ref={setTabStrip} class="settings-nav-links" role={mobile() ? "tablist" : undefined} aria-labelledby={mobile() ? "settings-title" : undefined} onKeyDown={onSectionKey}>
               <For each={SECTIONS}>
                 {([key, label]) => (
                   <a

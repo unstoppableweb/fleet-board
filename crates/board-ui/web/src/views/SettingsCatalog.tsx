@@ -228,6 +228,7 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
         role="tablist"
         aria-label="Status set"
         onKeyDown={(e) => {
+          if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
           const key = e.key;
           if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
           e.preventDefault();
