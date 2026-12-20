@@ -36,6 +36,8 @@ macro_rules! cases {
 
 cases! {
     board_status_contract, estimate_scale_contract, list_boards_member_filter_contract,
+    wiki_append_contract, wiki_revision_keyed_replay_contract, wiki_revision_byte_limits_contract,
+    wiki_revision_expiry_contract, wiki_revision_rollback_contract,
     hosted_event_scan_continuation_contract, concurrent_event_order_contract, idempotent_board_replay_contract,
     slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,

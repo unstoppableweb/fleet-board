@@ -4,6 +4,7 @@ pub(super) mod agents;
 pub(super) mod items;
 pub(super) mod labels;
 pub(super) mod members;
+pub(super) mod wiki;
 
 use board_core::{
     Agent, AgentId, AgentLookup, AgentRef, AgentState, Board, BoardChange, BoardId, BoardRef,

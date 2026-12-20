@@ -112,6 +112,73 @@ pub fn list_boards_member_filter_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::list_boards_member_filter_contract)
 }
 
+pub fn wiki_append_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::wiki::wiki_append_contract)
+}
+
+pub fn wiki_revision_keyed_replay_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::wiki::wiki_revision_keyed_replay_contract)
+}
+
+pub fn wiki_revision_byte_limits_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::wiki::wiki_revision_byte_limits_contract)
+}
+
+pub fn wiki_revision_expiry_contract(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    let clock = Arc::clone(&store);
+    run(async move {
+        Ok(conformance::wiki::wiki_revision_expiry_contract(
+            store,
+            move |time| {
+                clock.test_clock.store(time.0, Ordering::Relaxed);
+            },
+        )
+        .await?)
+    })
+}
+
+pub fn wiki_revision_rollback_contract(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let schema = workspace.schema.clone();
+    let mut setup = workspace.migrator.connect(NoTls)?;
+    setup.batch_execute(&format!(
+        "CREATE TABLE {s}.wiki_fault(enabled bool NOT NULL); \
+         INSERT INTO {s}.wiki_fault VALUES(false); \
+         CREATE FUNCTION {s}.wiki_event_fault() RETURNS trigger LANGUAGE plpgsql AS \
+         $$ BEGIN IF (SELECT enabled FROM {s}.wiki_fault LIMIT 1) THEN \
+         RAISE EXCEPTION 'fb-wiki-event-inject'; END IF; RETURN NEW; END $$; \
+         CREATE TRIGGER wiki_event_fault BEFORE INSERT ON {s}.events \
+         FOR EACH ROW EXECUTE FUNCTION {s}.wiki_event_fault()",
+        s = schema
+    ))?;
+    let ctrl = Arc::new(Mutex::new(setup));
+    let store: Arc<dyn Store> = Arc::new(store);
+    run(async move {
+        Ok(conformance::wiki::wiki_revision_rollback_contract(
+            store,
+            {
+                let ctrl = Arc::clone(&ctrl);
+                let schema = schema.clone();
+                move |enable| {
+                    let val = if enable { "true" } else { "false" };
+                    let mut client = ctrl
+                        .lock()
+                        .map_err(|e| StoreError::Internal(e.to_string()))?;
+                    client
+                        .batch_execute(&format!(
+                            "UPDATE {schema}.wiki_fault SET enabled = {val}"
+                        ))
+                        .map_err(|e| StoreError::Internal(format!("fault toggle: {e}")))
+                }
+            },
+            |e| matches!(e, StoreError::Internal(msg) if msg.contains("P0001")),
+        )
+        .await?)
+    })
+}
+
 fn admin(now: i64) -> WriteCtx {
     WriteCtx {
         actor: ActorRef::LocalAdmin,

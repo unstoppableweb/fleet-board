@@ -15,6 +15,8 @@ use board_core::{
     Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind,
     ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page, PageRequest, ProjectId,
     RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest,
+    WikiLimits, WikiPath,
+    id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
         NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -28,7 +30,8 @@ use board_store::{
     InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
     MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ScopeCatalog,
     ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
-    StoredResult, ThreadChanged, WaitAnswered, WriteCtx, Written,
+    StoredResult, ThreadChanged, WaitAnswered, WikiPage, WikiPageHead, WikiRevision, WriteCtx,
+    Written,
 };
 
 use board_store::write_scope;
@@ -37,7 +40,7 @@ use super::{
     PgStore, Result,
     db::{self, deferred},
     favorites, hosted, inbox,
-    ops::{self, agents, items, labels, members},
+    ops::{self, agents, items, labels, members, wiki},
 };
 
 #[async_trait]
@@ -986,6 +989,91 @@ impl Store for PgStore {
     }
     async fn attachment_bytes_total(&self) -> Result<u64> {
         self.read(|c, _| items::attachment_total(c)).await
+    }
+    async fn create_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        path: WikiPath,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>> {
+        let ctx = wiki::bind_key(ctx, board, wiki::ReplayTarget::Create(&path), &markdown);
+        self.write(&ctx, (board, path, markdown, limits), wiki::create_wiki_page)
+            .await
+    }
+    async fn update_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: WikiPageId,
+        expected_revision: u64,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>> {
+        let ctx =
+            wiki::bind_key(ctx, board, wiki::ReplayTarget::Update(page, expected_revision), &markdown);
+        self.write(&ctx, (board, page, expected_revision, markdown, limits), wiki::update_wiki_page)
+            .await
+    }
+    async fn append_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: WikiPageId,
+        expected_revision: u64,
+        suffix: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>> {
+        let ctx =
+            wiki::bind_key(ctx, board, wiki::ReplayTarget::Append(page, expected_revision), &suffix);
+        self.write(&ctx, (board, page, expected_revision, suffix, limits), wiki::append_wiki_page)
+            .await
+    }
+    async fn read_wiki_page(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        path: &WikiPath,
+        _now: Timestamp,
+    ) -> Result<Snapshot<WikiPage>> {
+        let (actor, path) = (actor.clone(), path.clone());
+        let grants_only = self.grants_only();
+        self.read(move |c, store| {
+            db::authorize_reader(c, &actor)?;
+            wiki::read_wiki_page(c, store, grants_only, &actor, board, &path)
+        })
+        .await
+    }
+    async fn list_wiki_pages(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: PageRequest,
+        _now: Timestamp,
+    ) -> Result<Page<WikiPageHead>> {
+        let actor = actor.clone();
+        let grants_only = self.grants_only();
+        self.read(move |c, store| {
+            db::authorize_reader(c, &actor)?;
+            wiki::list_wiki_pages(c, store, grants_only, &actor, board, &page)
+        })
+        .await
+    }
+    async fn list_wiki_revisions(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: WikiPageId,
+        _now: Timestamp,
+    ) -> Result<Snapshot<Vec<WikiRevision>>> {
+        let actor = actor.clone();
+        let grants_only = self.grants_only();
+        self.read(move |c, store| {
+            db::authorize_reader(c, &actor)?;
+            wiki::list_wiki_revisions(c, store, grants_only, &actor, board, page)
+        })
+        .await
     }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
 }
