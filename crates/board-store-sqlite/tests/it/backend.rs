@@ -23725,11 +23725,7 @@ async fn expired_idempotency_key_can_be_reused() -> TestResult {
         agent_id,
         "create_item",
         Target::Board(BoardRef::Id(board)),
-        store.create_item(
-            &first_ctx,
-            task_input(board, "First expired")?,
-            None,
-        ),
+        store.create_item(&first_ctx, task_input(board, "First expired")?, None),
     )
     .await?
     .value
@@ -23754,11 +23750,7 @@ async fn expired_idempotency_key_can_be_reused() -> TestResult {
         agent_id,
         "create_item",
         Target::Board(BoardRef::Id(board)),
-        store.create_item(
-            &second_ctx,
-            task_input(board, "Second after expiry")?,
-            None,
-        ),
+        store.create_item(&second_ctx, task_input(board, "Second after expiry")?, None),
     )
     .await?
     .value
@@ -23774,8 +23766,11 @@ async fn expired_idempotency_key_can_be_reused() -> TestResult {
 /// member is refused with `ProposedOwnerNotMember`.
 #[tokio::test]
 async fn hosted_claim_item_refuses_non_member_proposed_owner() -> TestResult {
-    use board_core::{AgentLookup, BoardRef, ItemRef};
-    use board_store::{ForbiddenReason, write_scope::{Target, run}};
+    use board_core::{AgentLookup, ItemRef};
+    use board_store::{
+        ForbiddenReason,
+        write_scope::{Target, run},
+    };
 
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("board.db"))?;
@@ -23829,7 +23824,9 @@ async fn hosted_claim_item_refuses_non_member_proposed_owner() -> TestResult {
     assert!(
         matches!(
             result,
-            Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember { .. }))
+            Err(StoreError::Forbidden(
+                ForbiddenReason::ProposedOwnerNotMember { .. }
+            ))
         ),
         "expected ProposedOwnerNotMember, got {result:?}"
     );
@@ -23842,7 +23839,10 @@ async fn hosted_claim_item_refuses_non_member_proposed_owner() -> TestResult {
 #[tokio::test]
 async fn hosted_claim_next_task_refuses_non_member_proposed_owner() -> TestResult {
     use board_core::{AgentLookup, BoardRef, ClaimNext, ClaimNextOwner};
-    use board_store::{ForbiddenReason, write_scope::{Target, run}};
+    use board_store::{
+        ForbiddenReason,
+        write_scope::{Target, run},
+    };
 
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("board.db"))?;
@@ -23893,7 +23893,9 @@ async fn hosted_claim_next_task_refuses_non_member_proposed_owner() -> TestResul
     assert!(
         matches!(
             result,
-            Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember { .. }))
+            Err(StoreError::Forbidden(
+                ForbiddenReason::ProposedOwnerNotMember { .. }
+            ))
         ),
         "expected ProposedOwnerNotMember, got {result:?}"
     );
@@ -23946,11 +23948,7 @@ async fn hosted_legacy_ledger_row_replays_successfully() -> TestResult {
         agent_id,
         "create_item",
         Target::Board(BoardRef::Id(board)),
-        store.create_item(
-            &idem_ctx,
-            task_input(board, "Legacy replay item")?,
-            None,
-        ),
+        store.create_item(&idem_ctx, task_input(board, "Legacy replay item")?, None),
     )
     .await?
     .value
@@ -23972,11 +23970,7 @@ async fn hosted_legacy_ledger_row_replays_successfully() -> TestResult {
         agent_id,
         "create_item",
         Target::Board(BoardRef::Id(board)),
-        store2.create_item(
-            &idem_ctx,
-            task_input(board, "Legacy replay item")?,
-            None,
-        ),
+        store2.create_item(&idem_ctx, task_input(board, "Legacy replay item")?, None),
     )
     .await?
     .value
@@ -24032,11 +24026,7 @@ async fn hosted_create_item_replay_allows_created_item_in_scope() -> TestResult 
         agent_id,
         "create_item",
         Target::Board(BoardRef::Id(board)),
-        store.create_item(
-            &idem_ctx,
-            task_input(board, "Scope replay item")?,
-            None,
-        ),
+        store.create_item(&idem_ctx, task_input(board, "Scope replay item")?, None),
     )
     .await?
     .value

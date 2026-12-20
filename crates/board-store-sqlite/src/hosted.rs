@@ -237,7 +237,10 @@ impl<'a> HostedGate<'a> {
             // Reconstruct the proof from the live authorization; refuse if
             // the target was already removed (current is None for deletes).
             let proof = current.as_ref().ok_or_else(item_missing)?.clone();
-            Ledger { hosted_scope: proof, payload: raw_value }
+            Ledger {
+                hosted_scope: proof,
+                payload: raw_value,
+            }
         };
         let created_item_id = if method == "create_item" {
             keyed_create_id(&saved.payload)
@@ -246,17 +249,12 @@ impl<'a> HostedGate<'a> {
         };
         if matched
             && let Some(current) = current
-            && (!current
-                .items
+            && (!current.items.iter().all(|item| {
+                saved.hosted_scope.items.contains(item) || created_item_id == Some(*item)
+            }) || !current
+                .named
                 .iter()
-                .all(|item| {
-                    saved.hosted_scope.items.contains(item)
-                        || created_item_id == Some(*item)
-                })
-                || !current
-                    .named
-                    .iter()
-                    .all(|board| saved.hosted_scope.named.contains(board)))
+                .all(|board| saved.hosted_scope.named.contains(board)))
         {
             return Err(item_missing());
         }

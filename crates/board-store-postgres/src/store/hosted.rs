@@ -104,9 +104,15 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
         StoreError::Conflict(
             ConflictReason::SlugReserved { board }
             | ConflictReason::LastAdmin { board }
-            | ConflictReason::NotAMember { board },
+            | ConflictReason::NotAMember { board }
+            | ConflictReason::WikiVaultNotEmpty { board, .. },
         )
-        | StoreError::Forbidden(ForbiddenReason::AdminRequired { board }) => *board,
+        | StoreError::Forbidden(
+            ForbiddenReason::AdminRequired { board }
+            | ForbiddenReason::AttachmentRemoval { board }
+            | ForbiddenReason::CommentDeleteRequired { board }
+            | ForbiddenReason::ProposedOwnerNotMember { board },
+        ) => *board,
         _ => return error,
     };
     match (ops::require_member(c, board, member), error) {

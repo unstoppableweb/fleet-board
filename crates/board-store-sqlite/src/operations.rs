@@ -6978,10 +6978,13 @@ impl Store for SqliteStore {
             let mine = claim.owner == ClaimNextOwner::Mine;
             db::active_agent(m.conn,owner)?;
             if !mine && m.admin_grants_only {
-                db::require_board_member(m.conn, claim.board, owner).map_err(|_| {
-                    StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
-                        board: claim.board,
-                    })
+                db::require_board_member(m.conn, claim.board, owner).map_err(|err| match err {
+                    StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                        StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                            board: claim.board,
+                        })
+                    }
+                    other => other,
                 })?;
             }
             project_check(m,claim.board,claim.project)?;
@@ -8451,9 +8454,11 @@ fn claim_one(
     let owner = db::active_agent(m.conn, claim.owner)?;
     if !was_done && t.card.owner.as_ref().map(|o| o.id) == Some(claim.owner) {
         if m.admin_grants_only && !db::is_board_member(m.conn, t.card.board_id, claim.owner)? {
-            return Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
-                board: t.card.board_id,
-            }));
+            return Err(StoreError::Forbidden(
+                ForbiddenReason::ProposedOwnerNotMember {
+                    board: t.card.board_id,
+                },
+            ));
         }
         return Ok(ItemTransition {
             item: t.card,
@@ -8487,10 +8492,13 @@ fn claim_one(
         None
     };
     if m.admin_grants_only {
-        db::require_board_member(m.conn, t.card.board_id, owner.id).map_err(|_| {
-            StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
-                board: t.card.board_id,
-            })
+        db::require_board_member(m.conn, t.card.board_id, owner.id).map_err(|err| match err {
+            StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                    board: t.card.board_id,
+                })
+            }
+            other => other,
         })?;
     } else {
         join(m, t.card.board_id, owner.id, true)?;

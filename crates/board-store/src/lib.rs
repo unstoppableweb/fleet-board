@@ -3693,9 +3693,7 @@ pub enum ForbiddenReason {
     #[error("only the agents in delivery.urgent_senders may send an urgent message")]
     UrgentSenderRequired,
     /// The proposed owner of an item is not a member of the board.
-    #[error(
-        "the proposed owner is not a board member; ask a board administrator to add them"
-    )]
+    #[error("the proposed owner is not a board member; ask a board administrator to add them")]
     ProposedOwnerNotMember {
         /// Board the proposed owner must join.
         board: BoardId,
