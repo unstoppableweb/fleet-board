@@ -2022,7 +2022,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert!(manifest.methods.iter().any(|name| name == "register_agent"));
         assert!(manifest.methods.iter().any(|name| name == "send_message"));
         assert!(manifest.methods.iter().any(|name| name == "list_attachments"));
-        for name in ["delete_board", "query_items", "delete_comment"] {
+        for name in ["query_items", "stats", "get_unified_column", "parse_filter", "facet_counts"] {
+            assert!(manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        for name in ["stats", "board.unified_column", "query", "query.due", "query.waiting_order"] {
+            assert!(manifest.has_feature(name), "{name}");
+        }
+        for name in ["delete_board", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
@@ -2057,19 +2063,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(reaction_names.len(), 8, "reaction count");
         assert!(!manifest.has_feature("favorites.v1"));
         assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
-        let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});
-        let mut facets = query.clone();
-        facets["property"] = json!("board");
-        for (method, params) in [
-            ("parse_filter", json!({"text":"favorite:me"})),
-            ("query_items", query),
-            ("facet_counts", facets),
-        ] {
-            assert!(!manifest.has_method(method), "{method}");
-            let reply = rpc(&info.socket, json!({"method":method,"params":params})).await?;
-            assert_eq!(reply["error"]["code"], "unsupported");
-            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
-        }
+        let unfav = rpc(
+            &info.socket,
+            json!({"method":"list_favorites","params":{}}),
+        )
+        .await?;
+        assert_eq!(unfav["error"]["code"], "unsupported");
+        assert_eq!(unfav["error"]["details"]["reason"], "store_unsupported");
         assert!(!home.path().join("board.db").exists());
         // The daemon opens the local blob directory for attachments.
         assert!(home.path().join("attachments").exists());
@@ -2098,6 +2098,10 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             )
             .await
         };
+        let parsed = send("parse_filter", json!({"text":"priority:high"})).await?;
+        assert_eq!(parsed["ok"], true, "{parsed}");
+        let bad_filter = send("parse_filter", json!({"text":"priority:bogus"})).await?;
+        assert_eq!(bad_filter["error"]["code"], "invalid_request", "{bad_filter}");
         let board = send("create_board", json!({"slug":"stars"})).await?;
         assert_eq!(board["ok"], true);
         let task = json!({"board":"stars","kind":"task","title":"Star"});
@@ -2105,12 +2109,29 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let item = created["result"]["item"]["id"]
             .as_str()
             .ok_or("item id missing")?;
+        let facets = send(
+            "facet_counts",
+            json!({"boards":["stars"],"kind":"task","filter":"","property":"status"}),
+        )
+        .await?;
+        assert_eq!(facets["ok"], true, "{facets}");
+        assert_eq!(facets["result"]["total"], json!(1), "{facets}");
         for method in ["favorite", "unfavorite", "list_favorites"] {
             assert!(!manifest.has_method(method), "{method}");
             let reply = send(method, json!({"item":item})).await?;
             assert_eq!(reply["error"]["code"], "unsupported", "{method}");
             assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
         }
+        // parse_filter and facet_counts with favorite:me succeed on PG:
+        // the store supports favorites even though the wire CRUD methods are not.
+        let fav_parse = send("parse_filter", json!({"text": "favorite:me"})).await?;
+        assert_eq!(fav_parse["ok"], true, "parse_filter(favorite:me): {fav_parse}");
+        let fav_facets = send(
+            "facet_counts",
+            json!({"boards":["stars"],"kind":"task","filter":"favorite:me","property":"status"}),
+        )
+        .await?;
+        assert_eq!(fav_facets["ok"], true, "facet_counts(favorite:me): {fav_facets}");
         // Direct inbox sends succeed over PostgreSQL.
         let sent = send(
             "send_message",

@@ -1408,3 +1408,38 @@ test("captures the project page's Overview, Activity and Tasks at 1440 and 390 p
     }
   }
 });
+
+test("captures the persistent rail and navigation drawer in light and dark", async ({ browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  test.setTimeout(120_000);
+  const state = readState();
+  const board = uniqueSlug("ui-nav");
+  await rpc(state, "create_board", { slug: board, name: "Release 2.1" });
+  await rpc(state, "create_board", { slug: uniqueSlug("ui-nav-docs"), name: "Docs site" });
+  for (const title of ["Paginate the search endpoint", "Cache board views", "Release notes for 2.1"]) await createTask(state, board, title);
+  for (const scheme of ["light", "dark"] as const) {
+    const suffix = scheme === "dark" ? "-dark" : "";
+    for (const width of [1440, 390]) {
+      const context = await browser.newContext({ viewport: { width, height: width > 600 ? 900 : 844 }, colorScheme: scheme, reducedMotion: "reduce" });
+      try {
+        const page = await context.newPage();
+        await openBoard(page, state, board);
+        const toggle = page.getByTestId("nav-open");
+        const row = page.locator(`[data-testid="nav-board"][data-slug="${board}"]`);
+        const capture = (mode: string) => page.screenshot({ path: join(output, `left-nav-${mode}-${width}${suffix}.png`), animations: "disabled" });
+        if (width < 900) {
+          await toggle.click();
+          await expect(row).toBeVisible();
+          await capture("drawer");
+        } else {
+          await expect(row).toBeVisible();
+          await capture("docked");
+        }
+      } finally {
+        await context.close();
+      }
+    }
+  }
+});
