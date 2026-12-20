@@ -4125,4 +4125,93 @@ describe("BoardFilterController", () => {
       vi.useRealTimers();
     }
   });
+
+  it("never resurrects an item deleted while refresh re-paging is awaiting page 2", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_rdel1", todo, "a0");
+    const c2 = card("tsk_rdel2", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    // Load page 2 so target depth is 2.
+    const load2 = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 2) });
+    await load2;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+
+    // Trigger refresh (page 1 resolves with c1 + next token, starting re-page for page 2).
+    ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_r2" }],
+      cursor: cursor(boardA, 3),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Delete c1 while refresh re-paging awaits page 2.
+    ctrl.applyEvent({ cursor: cursor(boardA, 4), seq: 4, at: 4, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c1.id, data: {} });
+    // Resolve refresh page 2 (with c2); commit-time tombstone filter must drop c1.
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 4) });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(ctrl.idsFor(todo)).toEqual([c2.id]);
+    expect(ctrl.total(todo)).toBe(1);
+    ctrl.dispose();
+  });
+
+  it("seeds each refresh page with its own cursor so page 1 cannot overwrite newer counters", async () => {
+    const fake = deferredRpc();
+    const store = new BoardStore();
+    const c1v1: ItemCard = { ...card("tsk_cur1", todo, "a0"), version: 1, comment_count: 1 };
+    const c1v2: ItemCard = { ...card("tsk_cur1", todo, "a0"), version: 1, comment_count: 5 };
+    const c2: ItemCard = { ...card("tsk_cur2", todo, "b0"), version: 1, comment_count: 0 };
+    store.applySnapshot(snapshot(boardA, 9, [{ status: status(todo, 0), items: [c1v1, c2], total: 2 }]));
+
+    const ctrl = new BoardFilterController(
+      fake.rpc,
+      () => boardId,
+      "task",
+      (cards, cur) => store.seedHeldCards(cards, cur),
+      () => {},
+    );
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1v1],
+      groups: [{ key: todo, total: 2, items: [c1v1], next: "tok_p2" }],
+      cursor: cursor(boardA, 9),
+    });
+    await setting;
+
+    const load2 = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 9) });
+    await load2;
+
+    // Refresh page 1 answers at seq 10 with stale comment_count=1.
+    ctrl.applyEvent({ cursor: cursor(boardA, 10), seq: 10, at: 10, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    fake.resolve("query_items", {
+      items: [c1v1],
+      groups: [{ key: todo, total: 2, items: [c1v1], next: "tok_r2" }],
+      cursor: cursor(boardA, 10),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Before page 2 arrives, store advances c1's counters at seq 11 (comment_count=5).
+    store.seedHeldCards([c1v2], cursor(boardA, 11));
+    expect(store.card(c1v1.id)?.comment_count).toBe(5);
+
+    // Refresh page 2 answers at seq 12; page 1 must still be seeded at seq 10, keeping seq 11's count.
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 12) });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(store.card(c1v1.id)?.comment_count).toBe(5);
+    ctrl.dispose();
+  });
 });

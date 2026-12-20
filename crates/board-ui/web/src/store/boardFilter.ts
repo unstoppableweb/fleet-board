@@ -399,30 +399,30 @@ export class BoardFilterController {
     this.currentError = null;
     const page = result.value as unknown as QueryGroupsPage;
     const newGroups = new Map<string, GroupState>();
-    const cards: ItemCard[] = [];
-    let latestCursor: Cursor = page.cursor;
+    const batches: Array<[ItemCard[], Cursor]> = [];
+    const keep = (c: ItemCard): boolean => !this.deletedIds.has(c.id);
+    const firstCards: ItemCard[] = [];
 
     if (Array.isArray(page.groups)) {
       for (const group of page.groups) {
         const raw = group.items ?? [];
-        const live = raw.filter((c) => !this.deletedIds.has(c.id));
-        const dropped = raw.length - live.length;
+        const live = raw.filter(keep);
         const ids = live.map((c) => c.id);
         newGroups.set(group.key, {
           ids,
-          total: Math.max(ids.length, group.total - dropped),
+          total: Math.max(ids.length, group.total - (raw.length - live.length)),
           next: group.next,
         });
-        for (const card of live) cards.push(card);
+        firstCards.push(...live);
       }
     }
+    if (firstCards.length > 0) batches.push([firstCards, page.cursor]);
 
     // Preserve loaded page depth on refresh by re-paging from the server using
     // the fresh continuation token so membership and totals stay authoritative.
     if (!isFirst) {
       for (const [k, g] of newGroups) {
-        const prev = this.groups.get(k);
-        const target = prev?.ids.length ?? 0;
+        const target = this.groups.get(k)?.ids.length ?? 0;
         let cur = g;
         let fetched = 0;
         while (cur.ids.length < target && cur.next !== undefined && fetched < MAX_REFRESH_PAGES) {
@@ -434,17 +434,15 @@ export class BoardFilterController {
             ) as unknown as { items?: ItemCard[]; next?: string; cursor: Cursor };
             if (myEpoch !== this.epoch || mySeq !== this.querySeq || signal.aborted) return;
             const rawExtra = extra.items ?? [];
-            const liveExtra = rawExtra.filter((c) => !this.deletedIds.has(c.id));
-            const dropped = rawExtra.length - liveExtra.length;
+            const liveExtra = rawExtra.filter(keep);
             const seen = new Set(cur.ids);
             const merged = [...cur.ids, ...liveExtra.map((c) => c.id).filter((id) => !seen.has(id))];
             cur = {
               ids: merged,
-              total: Math.max(merged.length, cur.total - dropped),
+              total: Math.max(merged.length, cur.total - (rawExtra.length - liveExtra.length)),
               next: extra.next,
             };
-            for (const card of liveExtra) cards.push(card);
-            latestCursor = extra.cursor;
+            if (liveExtra.length > 0) batches.push([liveExtra, extra.cursor]);
           } catch (err) {
             if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
             this.groupErrors.set(k, err instanceof Error ? err.message : String(err));
@@ -456,12 +454,22 @@ export class BoardFilterController {
     }
 
     if (myEpoch !== this.epoch || mySeq !== this.querySeq || signal.aborted) return;
+    if (this.deletedIds.size > 0) {
+      for (const g of newGroups.values()) {
+        const liveIds = g.ids.filter((id) => !this.deletedIds.has(id));
+        g.total = Math.max(liveIds.length, g.total - (g.ids.length - liveIds.length));
+        g.ids = liveIds;
+      }
+    }
     this.refreshGen++;
     this.pagingAbort?.abort();
     this.pagingAbort = null;
     this.paging.clear();
     this.groups = newGroups;
-    if (cards.length > 0) this.seedCards(cards, latestCursor);
+    for (const [bCards, bCur] of batches) {
+      const liveBatch = bCards.filter(keep);
+      if (liveBatch.length > 0) this.seedCards(liveBatch, bCur);
+    }
     this.onChange();
 
     this.scheduleClock(text);
