@@ -167,7 +167,7 @@ user-facing guards. Two growth guards follow:
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
   current cap is the measured total with board settings
-  (351,833 B) plus 100 B of room (above main's 350,714 B / 350,814 B cap). An earlier cap was main's CI-measured total after the description editor font
+  (351,988 B) plus 100 B of room (above main's 350,838 B / 350,938 B cap). An earlier cap was main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
   plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
