@@ -2,10 +2,13 @@
 //! [`super::PgStore`], matching the SQLite store's pre-commit fence contract.
 
 use std::collections::{HashMap, HashSet};
+#[cfg(feature = "pg-tests")]
+use std::sync::atomic::AtomicU8;
 use std::sync::{
     Arc, Weak,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use board_core::{AgentId, AttachmentId, BoardId, Event, EventBody, ItemId, Seq};
 use board_store::{
@@ -14,6 +17,13 @@ use board_store::{
 use tokio::sync::Notify;
 
 use super::db::{Conn, col};
+
+#[cfg(feature = "pg-tests")]
+pub(super) const PROBE_FAIL_READERS: u8 = 1;
+#[cfg(feature = "pg-tests")]
+pub(super) const PROBE_ROLLBACK: u8 = 2;
+#[cfg(feature = "pg-tests")]
+pub(super) const PROBE_UNCERTAIN: u8 = 3;
 
 /// Tracks comment/item/board redactions across commits so buffered readers
 /// (SSE replay pages, delivery batches) reload once a redaction settles.
@@ -24,6 +34,21 @@ pub(super) struct RedactionState {
     pub(super) committed: AtomicU64,
     pub(super) committed_except_item_deletes: AtomicU64,
     pub(super) settled: Notify,
+    #[cfg(feature = "pg-tests")]
+    pub(super) probe: AtomicU8,
+}
+
+#[cfg(feature = "pg-tests")]
+impl RedactionState {
+    pub(super) fn arm_probe(&self, mode: u8) {
+        self.probe.store(mode, Ordering::SeqCst);
+    }
+
+    pub(super) fn take_probe(&self, expected: u8) -> bool {
+        self.probe
+            .compare_exchange(expected, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
 }
 
 impl RedactionState {
@@ -86,8 +111,14 @@ fn follows_item_moves(scope: &VisibilityScope) -> bool {
     matches!(
         scope,
         VisibilityScope::Hosted {
+            items: ItemVisibility::WriteReply,
+            ..
+        }
+    ) || matches!(
+        scope,
+        VisibilityScope::Hosted {
             boards,
-            items: ItemVisibility::AllItemMoves | ItemVisibility::WriteReply,
+            items: ItemVisibility::AllItemMoves,
             ..
         } if boards.is_empty()
     )
@@ -223,7 +254,13 @@ impl ReadRevocation {
         }));
     }
 
-    pub(super) fn read_readers(changes: &mut [Revocation], c: &mut Conn<'_, '_>) {
+    pub(super) fn read_readers(
+        changes: &mut [Revocation],
+        c: &mut Conn<'_, '_>,
+        redaction: &RedactionState,
+    ) {
+        #[cfg(not(feature = "pg-tests"))]
+        let _ = redaction;
         for (_, change) in changes {
             if let Self::ItemBoard {
                 board: Some(board),
@@ -231,18 +268,7 @@ impl ReadRevocation {
             }
             | Self::PeerBoard { board, readers } = change
             {
-                let read = c
-                    .rows(
-                        "SELECT agent_id FROM @.board_members WHERE board_id=$1",
-                        &[&board.to_string()],
-                    )
-                    .ok()
-                    .and_then(|rows| {
-                        rows.iter()
-                            .map(|row| col::<&str>(row, 0).ok()?.parse::<AgentId>().ok())
-                            .collect::<Option<HashSet<_>>>()
-                    });
-                *readers = read;
+                *readers = read_board_readers(c, *board, redaction);
             }
         }
     }
@@ -378,4 +404,72 @@ pub(super) fn begin_pending(
         }
     }
     pending
+}
+
+static LAST_READER_WARN_SECS: AtomicU64 = AtomicU64::new(0);
+
+fn warn_member_read(board: BoardId, class: &'static str) {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let prev = LAST_READER_WARN_SECS.load(Ordering::Relaxed);
+    if now.saturating_sub(prev) >= 60
+        && LAST_READER_WARN_SECS
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        log::warn!(
+            "watch.read_readers fallback to conservative match board={board} reason={class}"
+        );
+    }
+}
+
+/// Reads board members inside a savepoint so a SQL error never aborts the
+/// enclosing write transaction; any failure falls back conservatively to
+/// `None` (matching every watch over all read boards).
+fn read_board_readers(
+    c: &mut Conn<'_, '_>,
+    board: BoardId,
+    redaction: &RedactionState,
+) -> Option<HashSet<AgentId>> {
+    #[cfg(not(feature = "pg-tests"))]
+    let _ = redaction;
+    if c.exec("SAVEPOINT watch_readers", &[]).is_err() {
+        warn_member_read(board, "savepoint");
+        return None;
+    }
+    #[cfg(feature = "pg-tests")]
+    let rows = if redaction.take_probe(PROBE_FAIL_READERS) {
+        // Real PostgreSQL statement error inside the savepoint.
+        c.rows("SELECT 1 / 0", &[])
+    } else {
+        c.rows(
+            "SELECT agent_id FROM @.board_members WHERE board_id=$1",
+            &[&board.to_string()],
+        )
+    };
+    #[cfg(not(feature = "pg-tests"))]
+    let rows = c.rows(
+        "SELECT agent_id FROM @.board_members WHERE board_id=$1",
+        &[&board.to_string()],
+    );
+    if let Ok(rows) = rows {
+        if c.exec("RELEASE SAVEPOINT watch_readers", &[]).is_err() {
+            warn_member_read(board, "release");
+            return None;
+        }
+        let parsed = rows
+            .iter()
+            .map(|row| col::<&str>(row, 0).ok()?.parse::<AgentId>().ok())
+            .collect::<Option<HashSet<_>>>();
+        if parsed.is_none() {
+            warn_member_read(board, "decode");
+        }
+        parsed
+    } else {
+        let _ = c.exec("ROLLBACK TO SAVEPOINT watch_readers", &[]);
+        let _ = c.exec("RELEASE SAVEPOINT watch_readers", &[]);
+        warn_member_read(board, "query");
+        None
+    }
 }

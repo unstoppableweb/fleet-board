@@ -215,6 +215,24 @@ impl PgStore {
         Self::open_core(config, tls, schema, expected, WriteFence::new(), 1)
     }
 
+    /// Forces the next pre-commit watch reader query to fail inside its savepoint (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_watch_reader_query(&self) {
+        self.redaction.arm_probe(watches::PROBE_FAIL_READERS);
+    }
+
+    /// Forces the next write COMMIT to roll back definitively (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_commit_as_rollback(&self) {
+        self.redaction.arm_probe(watches::PROBE_ROLLBACK);
+    }
+
+    /// Forces the next write COMMIT to commit on PG but return an uncertain error (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_commit_as_uncertain(&self) {
+        self.redaction.arm_probe(watches::PROBE_UNCERTAIN);
+    }
+
     /// Opens the writer and the readers as the runtime role; each session
     /// passes [`crate::open_runtime`]'s checks with the same `store_id` (with `expected`, that
     /// one), also when it opens again after a loss. Blocks: call it off Tokio

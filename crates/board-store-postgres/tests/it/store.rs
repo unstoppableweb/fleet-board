@@ -191,7 +191,8 @@ mod items {
         mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
         // Comment threads, edits, revisions and reactions; full delete contract.
         comment_delete_contract, wait_answered_comment_delete_contract,
-        comment_edit_without_delete_contract, comment_reactions_contract,
+        comment_edit_contract, comment_edit_participants_contract,
+        commit_generation_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
         // Item queries, the unified column and stats. Not here: the
         // deletes of the paging race case (needs `delete_item`).
@@ -4931,6 +4932,214 @@ mod query_groups_sub_pair_cap {
                 Err(ScopedQueryError::Store(StoreError::Invalid(_)))
             ),
             "cross-member favorite query_items must be rejected: {cross_query:?}"
+        );
+
+        Ok(())
+    }
+
+    /// Covers the three PostgreSQL watch-fencing failure paths:
+    /// 1. A SQL error inside `read_readers`'s savepoint leaves the enclosing
+    ///    write transaction usable and conservatively ends the watch.
+    /// 2. A confirmed COMMIT rollback reopens pending watches and leaves
+    ///    `redaction.committed` unchanged while settling `finished`.
+    /// 3. An uncertain COMMIT outcome conservatively ends pending watches and
+    ///    advances `redaction.committed` so buffered readers reload.
+    #[test]
+    fn watch_fencing_savepoint_rollback_and_uncertain_commit() -> TestResult {
+        use board_store::{ItemVisibility, Store, VisibilityScope, WriteCtx};
+
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        workspace.grant_store_access()?;
+        let store =
+            board_store_postgres::PgStore::open(&workspace.runtime_config(), NoTls, schema, None)?;
+        let rt = runtime()?;
+
+        let admin_ctx = WriteCtx {
+            actor: board_core::ActorRef::LocalAdmin,
+            idempotency: None,
+            now: Timestamp(100),
+            surface: None,
+            client_session: None,
+        };
+        let register =
+            |name: &str, seed: u8| -> Result<board_core::AgentRef, Box<dyn std::error::Error>> {
+                let digest = board_core::TokenDigest::new([seed; 32]);
+                Ok(board_core::AgentRef::from(
+                    &rt.block_on(store.register_agent(
+                        &admin_ctx,
+                        serde_json::from_value(serde_json::json!({
+                            "name": name,
+                            "kind": "agent"
+                        }))?,
+                        digest,
+                    ))?
+                    .value,
+                ))
+            };
+        let alice = register("wf-alice", 21)?;
+        let bob = register("wf-bob", 22)?;
+        let alice_ctx = WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: alice.clone(),
+                token_digest: board_core::TokenDigest::new([21; 32]),
+            },
+            ..admin_ctx.clone()
+        };
+        let board = rt
+            .block_on(store.create_board(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "slug": "wf-board",
+                    "name": "Watch Fence"
+                }))?,
+            ))?
+            .value
+            .board
+            .id;
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+        let item = rt
+            .block_on(store.create_item(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "board": board,
+                    "kind": "task",
+                    "title": "Comment host",
+                    "creator_level": "none"
+                }))?,
+                None,
+            ))?
+            .value
+            .item
+            .id;
+        let c1 = rt
+            .block_on(store.add_comment(
+                &alice_ctx,
+                item,
+                board_core::CommentBody::parse("first comment")?,
+                board_core::CommentKind::Comment,
+                None,
+                board_core::input::Precondition::default(),
+            ))?
+            .value
+            .comment
+            .id;
+        let c2 = rt
+            .block_on(store.add_comment(
+                &alice_ctx,
+                item,
+                board_core::CommentBody::parse("second comment")?,
+                board_core::CommentKind::Comment,
+                None,
+                board_core::input::Precondition::default(),
+            ))?
+            .value
+            .comment
+            .id;
+
+        // 1. Savepoint recovery in read_readers: SQL error (1/0) inside
+        //    SAVEPOINT watch_readers recovers the tx so remove_member commits
+        //    cleanly and conservatively ends the PeerLeftSharedBoard watch.
+        let peer_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            alice.id,
+            vec![],
+            ItemVisibility::PeerLeftSharedBoard,
+        )))?;
+        store.fail_next_watch_reader_query();
+        rt.block_on(store.remove_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            false,
+        ))?;
+        assert!(!peer_watch.is_open(), "savepoint fallback must end watch");
+        assert!(
+            rt.block_on(peer_watch.revoked()),
+            "savepoint fallback watch must resolve revoked"
+        );
+
+        // Re-add bob for rollback and uncertain-commit checks.
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+
+        // 2. Confirmed COMMIT rollback: watch reopens and redaction.committed
+        //    stays unchanged while redaction.finished settles.
+        let grant_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::Items(vec![]),
+        )))?;
+        store.fail_next_commit_as_rollback();
+        assert!(
+            rt.block_on(store.remove_member(
+                &alice_ctx,
+                board,
+                board_core::AgentLookup::Id(bob.id),
+                false,
+            ))
+            .is_err()
+        );
+        assert!(
+            grant_watch.is_open(),
+            "confirmed rollback must reopen pending grant watch"
+        );
+
+        let before_rb = store.redaction_generation();
+        store.fail_next_commit_as_rollback();
+        assert!(rt.block_on(store.delete_comment(&alice_ctx, c1)).is_err());
+        let after_rb = store.redaction_generation();
+        assert!(
+            after_rb.started > before_rb.started && after_rb.settled(),
+            "rollback must settle redaction counters: {before_rb:?} -> {after_rb:?}"
+        );
+        assert_eq!(
+            after_rb.committed, before_rb.committed,
+            "confirmed rollback must not advance redaction.committed"
+        );
+
+        // 3. Uncertain COMMIT outcome: watch ends conservatively AND
+        //    redaction.committed advances so buffered readers reload.
+        let uncertain_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::Items(vec![]),
+        )))?;
+        store.fail_next_commit_as_uncertain();
+        assert!(
+            rt.block_on(store.remove_member(
+                &alice_ctx,
+                board,
+                board_core::AgentLookup::Id(bob.id),
+                false,
+            ))
+            .is_err()
+        );
+        assert!(
+            !uncertain_watch.is_open(),
+            "uncertain commit must conservatively end grant watch"
+        );
+        assert!(
+            rt.block_on(uncertain_watch.revoked()),
+            "uncertain commit watch must resolve revoked"
+        );
+
+        let before_unc = store.redaction_generation();
+        store.fail_next_commit_as_uncertain();
+        assert!(rt.block_on(store.delete_comment(&alice_ctx, c2)).is_err());
+        let after_unc = store.redaction_generation();
+        assert!(
+            after_unc.settled() && after_unc.committed > before_unc.committed,
+            "uncertain commit must advance redaction.committed: {before_unc:?} -> {after_unc:?}"
         );
 
         Ok(())

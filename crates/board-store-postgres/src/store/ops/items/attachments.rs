@@ -736,7 +736,16 @@ pub(in crate::store) fn remove_comment_attachments(
             .ok_or_else(|| StoreError::Internal("item attachment count underflow".into()))?;
         let mut redacted = attachment.clone();
         redacted.redact_file_metadata();
-        emit_change(m, item, &redacted, false)?;
+        save_counts(&mut m.c, item)?;
+        super::emit(
+            m,
+            redacted.board_id,
+            redacted.item_id,
+            EventBody::AttachmentRemoved {
+                item: item.card.clone(),
+                attachment: redacted,
+            },
+        )?;
     }
     record_unused(m, &keys, &[comment.to_string()])?;
     Ok(removed

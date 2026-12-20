@@ -416,8 +416,8 @@ Attachment rows, the per-digest blob state and the erasure ledger are
 in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes
 in the `attachments` directory of its data root, on local disk.
 Object storage is not wired into `boardd`. A `pg_dump` does not
-include those bytes. Attachment deletes record the freed digest;
-comment, item and board deletes are gaps and do not record erasures.
+include those bytes. Attachment and comment deletes record the freed
+digest; item and board deletes are gaps and do not record erasures.
 The `backup` method is a gap too.
 
 Comment threads, edits, revision reads, reactions, comment deletes and

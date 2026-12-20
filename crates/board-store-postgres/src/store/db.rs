@@ -622,9 +622,6 @@ pub(super) fn write_once<T: Serialize>(
             generation: 0,
         }
     };
-    if redacting {
-        redaction.started.fetch_add(1, Ordering::SeqCst);
-    }
     let mut readers_read = false;
     let mut peer_changes = revocations
         .iter()
@@ -639,7 +636,7 @@ pub(super) fn write_once<T: Serialize>(
             drop(watches);
             peers = super::watches::ReadRevocation::peer_boards(&revocations);
             let mut c = Conn::new(&mut tx, schema).with_capture(capture);
-            super::watches::ReadRevocation::read_readers(&mut peers, &mut c);
+            super::watches::ReadRevocation::read_readers(&mut peers, &mut c, redaction);
             peer_changes = false;
             continue;
         }
@@ -648,17 +645,24 @@ pub(super) fn write_once<T: Serialize>(
         }
         drop(watches);
         let mut c = Conn::new(&mut tx, schema).with_capture(capture);
-        super::watches::ReadRevocation::read_readers(&mut revocations, &mut c);
+        super::watches::ReadRevocation::read_readers(&mut revocations, &mut c, redaction);
         readers_read = true;
     };
+    if redacting {
+        redaction.started.fetch_add(1, Ordering::SeqCst);
+    }
     let pending = watch_fence
         .as_ref()
         .map(|watches| super::watches::begin_pending(watches, &revocations, &peers))
         .unwrap_or_default();
-    let committed = commit(tx, fence);
+    let commit_outcome = commit_with_outcome(tx, fence, redaction);
+    let may_have_committed = matches!(
+        commit_outcome,
+        CommitOutcome::Committed | CommitOutcome::Uncertain(_)
+    );
     if redacting {
         let started = redaction.started.load(Ordering::SeqCst);
-        if committed.is_ok() {
+        if may_have_committed {
             let item_delete = outcome
                 .events
                 .iter()
@@ -678,16 +682,68 @@ pub(super) fn write_once<T: Serialize>(
         redaction.settled.notify_waiters();
     }
     for (watch, marked, seqs) in pending {
-        watch.finish_end(marked, committed.is_ok(), &seqs);
+        watch.finish_end(marked, may_have_committed, &seqs);
     }
     drop(watch_fence);
-    committed?;
+    match commit_outcome {
+        CommitOutcome::Committed => {}
+        CommitOutcome::RolledBack(err) | CommitOutcome::Uncertain(err) => return Err(err),
+    }
     // Exact for this write: only the single writer thread raises `started`.
     outcome.generation = redaction.started.load(Ordering::SeqCst);
     if let Some(ts) = pruned_at {
         last_pruned.store(ts, Ordering::Relaxed);
     }
     Ok(outcome)
+}
+
+/// Outcome of the write transaction's COMMIT step, separating confirmed
+/// rollbacks from uncertain commits (lost acknowledgement after COMMIT).
+pub(super) enum CommitOutcome {
+    Committed,
+    RolledBack(StoreError),
+    Uncertain(StoreError),
+}
+
+fn commit_with_outcome(
+    mut tx: super::client::Tx<'_>,
+    fence: &WriteFence,
+    redaction: &super::watches::RedactionState,
+) -> CommitOutcome {
+    #[cfg(not(feature = "pg-tests"))]
+    let _ = redaction;
+    if let Err(err) = unfenced(fence) {
+        return CommitOutcome::RolledBack(err);
+    }
+    #[cfg(feature = "pg-tests")]
+    fence.pause_at_barrier();
+    if let Err(err) = check_workspace_lock(&mut tx, fence) {
+        return CommitOutcome::RolledBack(err);
+    }
+    #[cfg(feature = "pg-tests")]
+    fence.pause_post_probe();
+    if let Err(err) = unfenced(fence) {
+        return CommitOutcome::RolledBack(err);
+    }
+    #[cfg(feature = "pg-tests")]
+    if redaction.take_probe(super::watches::PROBE_ROLLBACK) {
+        drop(tx);
+        return CommitOutcome::RolledBack(StoreError::Unavailable(
+            "PostgreSQL transaction rolled back".into(),
+        ));
+    }
+    #[cfg(feature = "pg-tests")]
+    if redaction.take_probe(super::watches::PROBE_UNCERTAIN) {
+        let _ = tx.commit();
+        return CommitOutcome::Uncertain(StoreError::Unavailable(
+            "PostgreSQL connection closed".into(),
+        ));
+    }
+    match tx.commit() {
+        Ok(()) => CommitOutcome::Committed,
+        Err(pg_err) if pg_err.code().is_some() => CommitOutcome::RolledBack(error(pg_err)),
+        Err(pg_err) => CommitOutcome::Uncertain(error(pg_err)),
+    }
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
