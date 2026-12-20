@@ -7,13 +7,15 @@ export interface Filterable {
   label: string;
   /** Extra text the filter matches (a slug, an id). */
   keywords?: string;
+  /** Show this row only when the filter is empty. */
+  unfilteredOnly?: boolean;
 }
 
 /** Case-insensitive match of the filter in a label or its keywords. */
 export function matchesQuery(item: Filterable, query: string): boolean {
   const q = query.trim().toLowerCase();
   if (q === "") return true;
-  return item.label.toLowerCase().includes(q) || (item.keywords ?? "").toLowerCase().includes(q);
+  return !item.unfilteredOnly && (item.label.toLowerCase().includes(q) || (item.keywords ?? "").toLowerCase().includes(q));
 }
 
 /** A label split around the first match of the filter, for highlighting. */

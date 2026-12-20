@@ -27,17 +27,14 @@ import { uid } from "./ids";
 import type { Placement, Rect } from "./place";
 import { Popover, type CloseReason } from "./Popover";
 import { redactText } from "../safeLinks";
-import { highlight, matchesQuery } from "./menuFilter";
+import { highlight, matchesQuery, type Filterable } from "./menuFilter";
 import { keyLabel, shortcutKey } from "./shortcuts";
 import "./button.css";
 import "./menu.css";
 
-export interface MenuItem {
+export interface MenuItem extends Filterable {
   /** Unique within the list. */
   id: string;
-  label: string;
-  /** Extra text the filter matches (a slug, an id). */
-  keywords?: string;
   /** `action` (default), or a choice: `checkbox` (several) or `radio` (one). */
   kind?: "action" | "checkbox" | "radio";
   checked?: boolean;
