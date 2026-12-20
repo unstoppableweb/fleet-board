@@ -33,8 +33,7 @@ import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
-import { matchesPrFilter } from "../pullRequests";
-import { parsePrFilter } from "../pullRequests";
+import { matchesPrFilter, parsePrFilter } from "../pullRequests";
 import { hashQuery, itemHash, parseUnifiedRoute, UNIFIED_HASH, withAttachment, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
@@ -1034,7 +1033,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           <SearchField label="Search tasks" placeholder="Search tasks" shortcut="/" value={query()} onInput={setQuery} onEnter={() => setPaletteOpen(true)} testid="board-search" ref={(el) => (searchField = el)} />
         </div>
         {searchNotice()}
-        <BoardFilter
+        <BoardFilterMenu
           boards={listed}
           chosen={chosen}
           summary={() => (chosen().length === 0 ? "All" : `${included().length} of ${listed().length}`)}
@@ -1473,16 +1472,7 @@ function UnifiedColumn(props: {
   );
 }
 
-/**
- * The unified view's Board filter: a menu button over a checkbox menu, one
- * row per board (the shared `Menu`, docs/design/overlays.md). Rows are one
- * line, the slug truncated with the board's name and slug as the tooltip;
- * "All boards" (shown while some are chosen) clears the choice. The menu
- * stays open while toggling; typing filters the boards; Esc or a pick
- * returns focus to the trigger, and so does a live update that removes the
- * row with focus. Board names and slugs are agent-written: text only.
- */
-function BoardFilter(props: {
+function BoardFilterMenu(props: {
   boards: () => readonly Entry[];
   chosen: () => readonly string[];
   summary: () => string;
@@ -1490,23 +1480,29 @@ function BoardFilter(props: {
   clear: () => void;
 }): JSX.Element {
   const ALL = "all";
-  const items = (): MenuItem[] => [
-    ...props.boards().map((entry): MenuItem => {
-      const slug = entry.ctx.slug();
-      return {
-        id: entry.id,
-        label: slug,
-        keywords: entry.name,
-        kind: "checkbox",
-        checked: props.chosen().includes(entry.id),
-        title: redactText(entry.name === slug ? slug : `${entry.name} (${slug})`),
-        data: { board: entry.slug },
-        group: "boards",
-      };
-    }),
-    // Board ids are `brd_…`, so `all` names no board.
-    ...(props.chosen().length > 0 ? [{ id: ALL, label: "All boards", group: "reset", testid: "board-filter-all" }] : []),
-  ];
+  const items = (): MenuItem[] => {
+    const chosen = new Set(props.chosen());
+    return [
+      { id: ALL, label: "All boards", kind: "checkbox", checked: chosen.size === 0, testid: "board-filter-all", unfilteredOnly: true },
+      ...props.boards().map((entry): MenuItem => {
+        entry.view.board();
+        const label = redactText(entry.store.board()?.name ?? entry.name);
+        const slug = redactText(entry.ctx.slug());
+        const count = `(${slug})`;
+        return {
+          id: entry.id,
+          label,
+          keywords: slug,
+          kind: "checkbox",
+          checked: chosen.has(entry.id),
+          count,
+          title: `${label} ${count}`,
+          data: { board: redactText(entry.slug) },
+          group: "boards",
+        };
+      }),
+    ];
+  };
   return (
     <div class="filter board-filter" data-testid="board-filter">
       <MenuButton
@@ -1518,11 +1514,10 @@ function BoardFilter(props: {
         items={items()}
         onSelect={(item) => {
           if (item.id === ALL) {
-            props.clear();
-            return "keep";
+            if (!item.checked) props.clear();
+          } else {
+            props.toggle(item.id, item.checked !== true);
           }
-          props.toggle(item.id, item.checked !== true);
-          return "keep";
         }}
       >
         <span>Boards</span> <strong>{props.summary()}</strong>

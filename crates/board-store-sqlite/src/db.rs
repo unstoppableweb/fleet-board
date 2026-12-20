@@ -1247,7 +1247,16 @@ pub(crate) fn save_board(conn: &Connection, p: &Board) -> Result<()> {
             board: board.parse().map_err(invalid)?,
         }));
     }
-    conn.execute("INSERT INTO boards(id,slug,name,description,instructions,instructions_version,version,created_by,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,name=excluded.name,description=excluded.description,instructions=excluded.instructions,instructions_version=excluded.instructions_version,version=excluded.version,updated_at=excluded.updated_at,data=excluded.data", params![p.id.to_string(),p.slug.as_str(),p.name,p.description,p.instructions.as_str(),integer(p.instructions_version)?,integer(p.version)?,p.created_by.id.to_string(),p.created_at.0,p.updated_at.0,encode(p)?]).map_err(|e| if raised_slug_reserved(&e) {slug_reserved(conn, p.slug.as_str(), p.id, e)} else if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation) {StoreError::Conflict(ConflictReason::SlugTaken)} else {error(e)})?;
+    // `viewer_role` is per-viewer read metadata and must never be persisted
+    // inside `boards.data`.
+    let encoded = if p.viewer_role.is_some() {
+        let mut stored = p.clone();
+        stored.viewer_role = None;
+        encode(&stored)?
+    } else {
+        encode(p)?
+    };
+    conn.execute("INSERT INTO boards(id,slug,name,description,instructions,instructions_version,version,created_by,created_at,updated_at,data) VALUES(?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET slug=excluded.slug,name=excluded.name,description=excluded.description,instructions=excluded.instructions,instructions_version=excluded.instructions_version,version=excluded.version,updated_at=excluded.updated_at,data=excluded.data", params![p.id.to_string(),p.slug.as_str(),p.name,p.description,p.instructions.as_str(),integer(p.instructions_version)?,integer(p.version)?,p.created_by.id.to_string(),p.created_at.0,p.updated_at.0,encoded]).map_err(|e| if raised_slug_reserved(&e) {slug_reserved(conn, p.slug.as_str(), p.id, e)} else if e.sqlite_error_code()==Some(rusqlite::ErrorCode::ConstraintViolation) {StoreError::Conflict(ConflictReason::SlugTaken)} else {error(e)})?;
     Ok(())
 }
 /// Records `slug` as a former slug of `board`. Another board holding it, as

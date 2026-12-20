@@ -16,7 +16,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status",
         "favorites.v1",
-        "wiki.write", "wiki.read", "wait.target_expired",
+        "wait.target_expired",
     ],
 };
 
@@ -72,14 +72,6 @@ mod tests {
             store_fns: &["backup"],
             methods: &["backup"],
             features: &[],
-        },
-        Group { // wiki
-            store_fns: &[
-                "create_wiki_page", "update_wiki_page", "append_wiki_page", "read_wiki_page",
-                "list_wiki_pages", "list_wiki_revisions",
-            ],
-            methods: &[],
-            features: &["wiki.write", "wiki.read"],
         },
     ];
 

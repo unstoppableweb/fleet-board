@@ -253,6 +253,7 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
     board_core::field::validate_fields(&k.fields).map_err(invalid)?;
     let (card, data) = stored(t)?;
     let id = k.id.to_string();
+    let title_fold = k.title.as_str().to_lowercase();
     let opt = |v: Option<u64>| v.map(integer).transpose();
     #[rustfmt::skip]
     let params: crate::store::db::Params<'_> = &[
@@ -266,15 +267,16 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
         &integer(k.open_deps.unwrap_or(0))?, &integer(k.dep_count.unwrap_or(0))?, &opt(k.task_count)?,
         &opt(k.open_task_count)?, &k.created_by.id.to_string(), &k.created_by.name.as_str(), &k.created_at.0,
         &k.updated_at.0, &k.status_changed_at.0, &k.claimed_at.map(|v| v.0), &k.owner_active_at.map(|v| v.0),
-        &k.completed_at.map(|v| v.0), &card, &data,
+        &k.completed_at.map(|v| v.0), &card, &data, &title_fold,
     ];
     c.exec(
         "INSERT INTO @.items(id,board_id,kind,status_id,number,key,key_fingerprint,title,description,owner,\
          waiting_on,waiting_by,waiting_question,waiting_since,priority,estimate,due,rank,project_id,parent_id,\
          version,comment_count,attachment_count,child_count,open_child_count,open_deps,dep_count,task_count,\
          open_task_count,created_by,created_by_name,created_at,updated_at,status_changed_at,claimed_at,\
-         owner_active_at,completed_at,card,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,\
-         $16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,$37,$38,$39) \
+         owner_active_at,completed_at,card,data,title_fold) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,\
+         $13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27,$28,$29,$30,$31,$32,$33,$34,$35,$36,\
+         $37,$38,$39,$40) \
          ON CONFLICT(id) DO UPDATE SET status_id=excluded.status_id,title=excluded.title,\
          description=excluded.description,owner=excluded.owner,waiting_on=excluded.waiting_on,\
          waiting_by=excluded.waiting_by,waiting_question=excluded.waiting_question,\
@@ -286,7 +288,7 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
          task_count=excluded.task_count,open_task_count=excluded.open_task_count,updated_at=excluded.updated_at,\
          status_changed_at=excluded.status_changed_at,claimed_at=excluded.claimed_at,\
          owner_active_at=excluded.owner_active_at,completed_at=excluded.completed_at,card=excluded.card,\
-         data=excluded.data",
+         data=excluded.data,title_fold=excluded.title_fold",
         params,
     )?;
     let texts = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>();

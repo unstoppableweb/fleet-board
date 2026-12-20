@@ -167,6 +167,14 @@ that shares the database. The migration is safe to retry: schema
 changes run inside a transaction, and the version check skips steps
 that completed in a prior run.
 
+**Version 12 (`title_fold`).** Migration `0012` adds a `title_fold`
+column to `items`, backfills existing rows in Rust, and moves the GIN
+trigram index onto it. The column stores the Unicode-lowercased title
+written by the Rust runtime, giving title search parity with SQLite on
+every server locale (including `LC_CTYPE=C`). No new grant is required;
+the runtime role's existing `SELECT`, `INSERT`, and `UPDATE` on `items`
+cover it.
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -182,7 +190,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 11 (created)       # or "10 -> 11 (upgraded)", or "11 -> 11 (already current)"
+version: 0 -> 12 (created)       # or "11 -> 12 (upgraded)", or "12 -> 12 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
@@ -206,6 +214,20 @@ GRANT SELECT, INSERT ON SCHEMA.event_scope_boards TO RUNTIME;
 For an upgrade to version 11, install `pg_trgm` first (see the
 prerequisite above). Migration `0011` adds a GIN index only; no
 new table is created and no existing grant changes.
+
+For an upgrade to version 12, no additional grant is needed.
+Migration `0012` adds `title_fold` to `items`, backfills existing
+rows, and then builds the replacement GIN index. The existing runtime
+role grant on `items` covers the new column.
+
+Plan an offline upgrade window for version 12 on large workspaces:
+adding the column acquires an `ACCESS EXCLUSIVE` lock on `items` for
+the duration of the migration transaction, including the batch
+backfill and the GIN index build. Version 12 is forward-only with no
+down migration: a version 11 binary does not populate `title_fold`
+and fails on inserts into `items` against a version 12 schema. Stop
+version 11 binaries before running `boardd migrate` and start only
+version 12 binaries afterward.
 
 Use the runtime role for the open check. On the `board_store_postgres`
 runtime `Endpoint`, call `open_runtime(schema, Some(store_id))` with the
@@ -379,7 +401,7 @@ wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
 pruning are served on PostgreSQL, while push delivery (the store
 writes no outbox row) remains a gap. The store has other gaps: delivery,
-favorites, queries and search, wiki pages,
+favorites, queries and search,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
 them, and a call answers `unsupported` and writes nothing. Hosted mode
 is off in `boardd`, while the store serves hosted scoped reads

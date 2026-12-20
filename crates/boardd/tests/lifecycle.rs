@@ -2137,6 +2137,11 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         )
         .await?;
         assert_eq!(fav_facets["ok"], true, "facet_counts(favorite:me): {fav_facets}");
+        assert_eq!(
+            fav_facets["result"]["total"],
+            json!(0),
+            "facet_counts(favorite:me) total: {fav_facets}"
+        );
         // Direct inbox sends succeed over PostgreSQL.
         let sent = send(
             "send_message",
