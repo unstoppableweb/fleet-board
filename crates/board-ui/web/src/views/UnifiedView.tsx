@@ -30,7 +30,7 @@ import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
-import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type ItemKind, type StatusCategory } from "../api/types";
+import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type ItemKind, type Rpc, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
@@ -86,6 +86,24 @@ export const resetOnEverySnapshot = (selfJoinAllowed: boolean, reset: () => void
 
 export function favoritesLoading<Board>(pending: ReadonlySet<Board>, selected?: readonly Board[]): boolean {
   return selected ? selected.some((entry) => pending.has(entry)) : pending.size > 0;
+}
+
+export function favoritePanel(request: Rpc, ref: string, close: () => void, unavailable: () => void) {
+  let missing = false;
+  let read = 0;
+  const rpc: Rpc = (method, params, signal, meta) => {
+    const result = request(method, params, signal, meta);
+    if (method === "get_item" && "item" in params && params.item === ref) {
+      const current = ++read;
+      void result.then((data) => {
+        if (current !== read) return;
+        if ("item" in data && typeof data.item === "object") ref = data.item.id;
+        missing = false;
+      }, (error) => { if (current === read) missing = errorCode(error) === "not_found"; });
+    }
+    return result;
+  };
+  return { rpc, close: () => missing ? unavailable() : close() };
 }
 
 export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit: boolean, selfJoinAllowed = false): string[] | undefined {
@@ -778,10 +796,11 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     if (props.item() !== null) drawer[1](null);
   });
   const itemExit = (): string | undefined => props.item() === null ? undefined : withQuery(base, egressText(query()));
-  const closeItem = (): void => {
-    const to = itemExit();
-    if (to !== undefined) setHash(to);
+  const closeItem = (navigate = setHash): void => {
+    const to = untrack(itemExit);
+    if (to !== undefined) navigate(to);
   };
+  const unavailable = (): void => closeItem(props.replaceItem);
   const pageOpen = (): boolean => opener.pageOpen();
   const pageRequested = (): boolean => pageOpen() || ((open() !== null || aliasPending()) && opener.layout() === "page");
   const layoutAvailable = (): boolean => canList && !pageRequested() && pendingDrop() === null && !modalOpen() && dragging() === null;
@@ -924,8 +943,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   }, null);
   if (favorites) createEffect(() => {
     const current = open();
-    if (current && !visible(current.entry)) untrack(closeItem);
-    else if (!current && props.item() && !aliasPending() && !loading()) untrack(closeItem);
+    if (current ? !visible(current.entry) : props.item() && !aliasPending() && !loading()) unavailable();
   });
   let pruneQueued = false;
   const queuePrune = (): void => {
@@ -1322,8 +1340,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           const current = open();
           if (current === null) return null;
           const { entry, number } = current;
+          const panel = favorites ? favoritePanel(props.client.rpc, `${entry.id}#${number}`, closeItem, unavailable) : undefined;
           return (
             <MultiBoardItemPanel
+              rpc={panel?.rpc}
               client={props.client}
               identity={props.identity}
               entry={entry}
@@ -1347,14 +1367,15 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                   relocate(withQuery(withAttachment(path, shown?.attachment ?? null), hashQuery(location.hash)));
                 } else relocate(known !== undefined ? unifiedItemHash(known, number, base) : itemHash(toSlug ?? to, kind, number));
               }}
-              close={closeItem}
+              close={panel?.close ?? closeItem}
               layout={opener.layout()}
               walk={opener.walk}
               shown={opener.shown}
               expand={() => openItem(entry, number)}
               deleted={(ref) => {
                 notify(`${ref} was deleted.`);
-                closeItem();
+                if (favorites) unavailable();
+                else closeItem();
               }}
               remount={() => setPanelMount((n) => n + 1)}
               onUnauthorized={props.onUnauthorized}

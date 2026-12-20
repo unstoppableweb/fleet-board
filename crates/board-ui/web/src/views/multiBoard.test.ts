@@ -6,7 +6,7 @@ import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { favoritesLoading, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
+import { favoritePanel, favoritesLoading, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -260,6 +260,23 @@ it.each(["grant", "denial", "dispose", "inventory"] as const)("settles a transie
   } finally {
     stream.dispose();
   }
+});
+
+it("replaces an unavailable favorite address but pushes an explicit close", async () => {
+  const close = vi.fn();
+  const replaceItem = vi.fn();
+  const missing = { code: "not_found" };
+  const request = vi.fn().mockRejectedValue(missing);
+  const ref = "brd_a#1";
+  const panel = favoritePanel(request, ref, close, replaceItem);
+  await expect(panel.rpc("get_item", { item: "tsk_related" })).rejects.toBe(missing);
+  panel.close();
+  expect(close).toHaveBeenCalledOnce();
+  expect(replaceItem).not.toHaveBeenCalled();
+  await expect(panel.rpc("get_item", { item: ref })).rejects.toBe(missing);
+  panel.close();
+  expect(replaceItem).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledOnce();
 });
 
 it("registers a readable move destination before resolving the open favorite", async () => {
