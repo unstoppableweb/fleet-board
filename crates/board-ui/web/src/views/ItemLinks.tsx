@@ -10,31 +10,6 @@ export { PullRequestsSection } from "./PullRequestsSection";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
-function LinkTarget(props: { link: Link }): JSX.Element {
-  // An access link to this daemon, or any target holding a board-format
-  // token: its title or redacted target, marked, never a link, so the token
-  // isn't in an href either (PR #90 review run 4).
-  const unlinked = (): boolean => accessLink(props.link.target) || shownTarget(props.link.target) !== props.link.target.trim();
-  const href = (): string | null => (unlinked() ? null : safeHref(props.link.target));
-  const text = (): string => (props.link.title ? redactText(props.link.title) : shownTarget(props.link.target));
-  return (
-    <Show
-      when={href()}
-      fallback={
-        <span class="link-text" classList={{ unlinked: unlinked() }} title={unlinked() ? UNLINKED_TITLE : undefined} data-testid="link-text">
-          {text()}
-        </span>
-      }
-    >
-      {(url) => (
-        <a href={url()} rel="noopener noreferrer nofollow" target="_blank" data-testid="link-anchor">
-          {text()}
-        </a>
-      )}
-    </Show>
-  );
-}
-
 export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; startAdding?: boolean }): JSX.Element {
   const store = p.controller.store;
   /** A reload's read is in flight: nothing may start a page or a write. */
@@ -57,7 +32,8 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
     e.preventDefault();
     const value = target().trim();
     if (value === "" || busy()) return;
-    const link: Link = { kind: kind() as Link["kind"], target: value, ...(title().trim() ? { title: title().trim() } : {}) };
+    const name = title().trim();
+    const link: Link = { kind: kind() as Link["kind"], target: value, ...(name ? { title: name } : {}) };
     void p.write("add the link", setBusy, () => p.controller.addLink(link)).then((ok) => {
       if (!ok) return;
       setTarget("");
@@ -79,23 +55,36 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
       <Show when={links().length > 0}>
         <ul class="item-links" data-testid="item-links">
           <For each={links()}>
-            {(link) => (
-              <li data-testid="item-link" data-kind={link.kind}>
-                <span class="link-kind">{link.kind}</span>
-                <LinkTarget link={link} />
-                <span class="spacer" />
-                <button
-                  type="button"
-                  class="chip-x"
-                  aria-label={`Remove link ${link.title ? redactText(link.title) : shownTarget(link.target)}`}
-                  data-testid="link-remove"
-                  disabled={busy() || frozen()}
-                  onClick={() => void p.write("remove the link", setBusy, () => p.controller.removeLink(link))}
-                >
-                  <CloseIcon />
-                </button>
-              </li>
-            )}
+            {(link) => {
+              // An access link to this daemon, or any target holding a board-format
+              // token: its title or redacted target, marked, never a link, so the token
+              // isn't in an href either (PR #90 review run 4).
+              const unlinked = () => accessLink(link.target) || shownTarget(link.target) !== link.target.trim();
+              const text = () => link.title ? redactText(link.title) : shownTarget(link.target);
+              return (
+                <li data-testid="item-link" data-kind={link.kind}>
+                  <span class="link-kind">{link.kind}</span>
+                  <Show when={unlinked() ? null : safeHref(link.target)} fallback={
+                    <span class="link-text" classList={{ unlinked: unlinked() }} title={unlinked() ? UNLINKED_TITLE : undefined} data-testid="link-text">
+                      {text()}
+                    </span>
+                  }>
+                    {(url) => <a href={url()} rel="noopener noreferrer nofollow" target="_blank" data-testid="link-anchor">{text()}</a>}
+                  </Show>
+                  <span class="spacer" />
+                  <button
+                    type="button"
+                    class="chip-x"
+                    aria-label={`Remove link ${text()}`}
+                    data-testid="link-remove"
+                    disabled={busy() || frozen()}
+                    onClick={() => void p.write("remove the link", setBusy, () => p.controller.removeLink(link))}
+                  >
+                    <CloseIcon />
+                  </button>
+                </li>
+              );
+            }}
           </For>
         </ul>
       </Show>
