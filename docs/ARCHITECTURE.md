@@ -1932,7 +1932,7 @@ before replying (§9). The method is a read and writes no event.
 feature, methods and event kind. Direct calls and filters using the field
 return `unsupported` on that store. PostgreSQL implements favorites at the
 store layer only. The daemon omits the feature, methods and event kind
-because PostgreSQL lacks inbox event pruning and filter queries.
+while PostgreSQL lacks filter queries.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not

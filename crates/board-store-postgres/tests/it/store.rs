@@ -4196,3 +4196,118 @@ mod statements {
         }))
     }
 }
+
+/// Checks that inbox event pruning deletes only the contiguous
+/// expired prefix below the first retained seq, and that the
+/// hourly prune gate fires when the clock steps backward.
+mod prune {
+    use std::error::Error;
+
+    use board_core::{ActorRef, Cursor, MessageBody, MessageSubject, PageRequest, Timestamp};
+    use board_store::{InboxFilter, SendMessage, StoreError, WriteCtx};
+    use board_store_postgres::conformance_store;
+
+    use super::{
+        fixtures::agent,
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    fn msg(to: board_core::AgentId) -> Result<SendMessage, StoreError> {
+        Ok(SendMessage {
+            recipients: vec![to],
+            subject: Some(
+                MessageSubject::parse("hi").map_err(|e| StoreError::Invalid(e.to_string()))?,
+            ),
+            body: MessageBody::parse("body").map_err(|e| StoreError::Invalid(e.to_string()))?,
+            reference: None,
+            urgent: false,
+        })
+    }
+
+    /// seq=1 is an expired prefix; seq=2 is retained (at >= cutoff);
+    /// seq=3 is out-of-order older but follows the retained seq.
+    /// Prune must delete seq=1 and keep seq=2 and seq=3.
+    #[test]
+    fn prune_keeps_inbox_events_after_retained_seq() -> TestResult {
+        let workspace = workspace()?;
+        let cfg = workspace.runtime_config();
+        let store = conformance_store(&cfg, &workspace.schema, None)?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            const ER: i64 = 30 * 86_400_000;
+            let mut a = agent(&store, "pr-h1-s", 220).await?;
+            let b = agent(&store, "pr-h1-r", 221).await?;
+            let b_id = b.actor.id().ok_or("id")?;
+            let store_id = store.store_id();
+            a.now = Timestamp(100);
+            store.send_message(&a, msg(b_id)?).await?;
+            a.now = Timestamp(ER + 1);
+            store.send_message(&a, msg(b_id)?).await?;
+            a.now = Timestamp(200);
+            store.send_message(&a, msg(b_id)?).await?;
+            let mut b2 = b.clone();
+            b2.now = Timestamp(2 * ER);
+            store.mark_read(&b2, Some(vec![])).await?;
+            let start = Cursor::start(store_id);
+            let events = store.inbox_after(b_id, &start, 100).await?;
+            assert_eq!(events.len(), 2, "expected seq=2 and seq=3; got {events:?}");
+            let seqs: Vec<u64> = events.iter().map(|e| e.seq.0).collect();
+            assert!(
+                seqs.contains(&2) && seqs.contains(&3),
+                "seq=2 and seq=3 must remain; got {seqs:?}"
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
+
+    /// Prune runs when `ts < last_pruned` (backward clock step).
+    #[test]
+    fn prune_runs_on_backward_clock_step() -> TestResult {
+        let workspace = workspace()?;
+        let cfg = workspace.runtime_config();
+        let store = conformance_store(&cfg, &workspace.schema, None)?;
+        let rt = runtime()?;
+        rt.block_on(async {
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                now: Timestamp(0),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            };
+            let mut settings = store.get_settings().await?.value;
+            settings.inbox.read_retention = 3600;
+            store.set_settings(&admin, (&settings).into()).await?;
+            let mut a = agent(&store, "pr-m1-s", 222).await?;
+            let mut b = agent(&store, "pr-m1-r", 223).await?;
+            let b_id = b.actor.id().ok_or("id")?;
+            a.now = Timestamp(100);
+            store.send_message(&a, msg(b_id)?).await?;
+            b.now = Timestamp(100);
+            store.mark_read(&b, None).await?;
+            b.now = Timestamp(7_200_001);
+            store.mark_read(&b, Some(vec![])).await?;
+            a.now = Timestamp(100);
+            store.send_message(&a, msg(b_id)?).await?;
+            let list = store
+                .list_inbox(b_id, InboxFilter::default(), PageRequest::first())
+                .await?;
+            let msg2_id = list.items[0].id;
+            b.now = Timestamp(100);
+            store.read_messages(&b, vec![msg2_id]).await?;
+            let head = store.inbox_head(b_id).await?;
+            a.now = Timestamp(7_200_000);
+            store.send_message(&a, msg(b_id)?).await?;
+            let events = store.inbox_after(b_id, &head, 100).await?;
+            assert_eq!(
+                events.len(),
+                2,
+                "prune must run on backward clock; got {events:?}"
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
+}

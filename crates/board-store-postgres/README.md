@@ -103,8 +103,9 @@ by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
 locking on the write-lock row), `messages`, `hook_cursors`,
 `inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on
-`messages` (the unread overflow digest that a new digest replaces),
-`inbox_events`, `inbox_overflow_topics`, `inbox_overflow_items` and
+`messages` (the overflow digest that a new one replaces, and read
+messages past the retention horizon), `inbox_events`,
+`inbox_overflow_topics`, `inbox_overflow_items` and
 `instruction_revisions`; `INSERT` and
 `DELETE` on `board_aliases`, `idempotency` and `favorites`; and
 `INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,

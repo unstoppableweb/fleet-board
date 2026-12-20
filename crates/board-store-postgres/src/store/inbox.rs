@@ -599,30 +599,40 @@ pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
     let ts = m.ctx.now.0;
     let horizon = ts.saturating_sub(retention_ms);
     loop {
-        let rows = m.c.rows(
-            "SELECT recipient, id FROM @.messages \
+        let select_rows = m.c.rows(
+            "SELECT id FROM @.messages \
              WHERE read_at IS NOT NULL AND read_at < $1 \
-             ORDER BY read_at LIMIT 1000",
+             ORDER BY read_at, id LIMIT 1000",
             &[&horizon],
         )?;
-        if rows.is_empty() {
+        if select_rows.is_empty() {
+            break;
+        }
+        let ids: Vec<String> = select_rows
+            .iter()
+            .map(|row| col::<String>(row, 0))
+            .collect::<Result<_>>()?;
+        let deleted = m.c.rows(
+            "DELETE FROM @.messages \
+             WHERE id = ANY($1::pg_catalog.text[]) \
+             RETURNING recipient, id",
+            &[&ids],
+        )?;
+        if deleted.is_empty() {
             break;
         }
         let mut removed: BTreeMap<AgentId, Vec<MessageId>> = BTreeMap::new();
-        let mut ids_to_delete: Vec<String> = Vec::new();
-        for row in &rows {
+        for row in &deleted {
             let agent: String = col(row, 0)?;
             let id: String = col(row, 1)?;
-            removed
-                .entry(agent.parse().map_err(super::db::invalid)?)
-                .or_default()
-                .push(id.parse().map_err(super::db::invalid)?);
-            ids_to_delete.push(id);
+            let agent = agent
+                .parse::<AgentId>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let id = id
+                .parse::<MessageId>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            removed.entry(agent).or_default().push(id);
         }
-        m.c.exec(
-            "DELETE FROM @.messages WHERE id = ANY($1::pg_catalog.text[])",
-            &[&ids_to_delete],
-        )?;
         for (agent, ids) in removed {
             emit(
                 m,
@@ -635,10 +645,22 @@ pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
         }
     }
     let event_horizon = ts.saturating_sub(EVENT_RETENTION);
-    m.c.exec(
-        "DELETE FROM @.inbox_events WHERE at < $1",
+    let first_row = m.c.row(
+        "SELECT min(seq) FROM @.inbox_events \
+         WHERE at >= $1",
         &[&event_horizon],
     )?;
+    match col::<Option<i64>>(&first_row, 0)? {
+        Some(first_kept) => {
+            m.c.exec("DELETE FROM @.inbox_events WHERE seq < $1", &[&first_kept])?;
+        }
+        None => {
+            m.c.exec(
+                "DELETE FROM @.inbox_events WHERE at < $1",
+                &[&event_horizon],
+            )?;
+        }
+    }
     m.c.exec(
         "DELETE FROM @.instruction_revisions AS ir \
          WHERE NOT EXISTS( \

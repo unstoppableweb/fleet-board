@@ -545,7 +545,7 @@ pub(super) fn write_once<T: Serialize>(
         board_core::strip_agent_presence(&mut value);
         let ts = ctx.now.0;
         let lp = last_pruned.load(Ordering::Relaxed);
-        if ts.saturating_sub(lp) >= 3_600_000 {
+        if ts < lp || ts.saturating_sub(lp) >= 3_600_000 {
             super::inbox::prune(&mut m)?;
             pruned_at = Some(ts);
         }

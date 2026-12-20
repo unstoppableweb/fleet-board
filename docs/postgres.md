@@ -124,10 +124,13 @@ upgrading an existing workspace to notice fan-out, re-apply the runtime
 `UPDATE` on `messages`, `hook_cursors`, `inbox_overflow_topics` and
 `inbox_overflow_items`, and `DELETE` on `messages`,
 `inbox_overflow_topics`, `inbox_overflow_items`, `inbox_events` and
-`instruction_revisions`. The store deletes one kind of message: the
-unread overflow digest that a new digest replaces. Re-apply the full
-grant block on a workspace that is adding read-message and 30-day
-inbox-event retention pruning.
+`instruction_revisions`. The store deletes three kinds of records each
+prune cycle: the unread overflow digest when a new one replaces it,
+read messages past the `inbox.read_retention` horizon, and
+`inbox_events` and `instruction_revisions` past the 30-day event
+window. On a workspace that predates these grants, re-apply the full
+grant block above, which adds `DELETE` on `SCHEMA.inbox_events` and
+`SCHEMA.instruction_revisions`.
 
 ## Run `boardd migrate`
 
