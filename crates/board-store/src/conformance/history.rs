@@ -2192,6 +2192,134 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
         "member1 must not see the cross-board dependency event"
     );
 
+    // Multi-page pagination with kinds filter.
+    // Create 6 task items in proj_a on board A, then update each for
+    // item_updated events (Edits group). With limit=3 each scope
+    // must yield two non-overlapping pages.
+    let mut pag_ids = Vec::new();
+    for i in 0..6i64 {
+        let mut inp = item_input(
+            board_a.board.id,
+            None,
+            &format!("pag-seed-{i}"),
+            Position::default(),
+            None,
+            None,
+        )?;
+        inp.project = Some(proj_a_id);
+        let created = store
+            .create_item(&context(store.as_ref(), 400 + i).await?, inp, None)
+            .await?
+            .value;
+        pag_ids.push(created.item.id);
+    }
+    for (i, &id) in pag_ids.iter().enumerate() {
+        store
+            .update_item(
+                &context(store.as_ref(), 410 + i64::try_from(i).unwrap_or(0)).await?,
+                id,
+                ItemPatch {
+                    title: Some(board_core::ItemTitle::parse(&format!("pag-ed-{i}"))?),
+                    ..Default::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let pag_req = |scope| crate::HostedActivityRequest {
+        member: member1_id,
+        scope,
+        kinds: vec![ActivityKind::Edits],
+        since: None,
+        source: None,
+        filter_boards: None,
+        filter_projects: None,
+        viewer: None,
+    };
+    for scope in [
+        ActivityScope::AllBoards,
+        ActivityScope::Board(board_a.board.id),
+        ActivityScope::Project(proj_a_id),
+    ] {
+        let p1 = store
+            .activity_hosted(pag_req(scope), PageRequest::new(Some(3), None)?)
+            .await?;
+        assert_eq!(
+            p1.items.len(),
+            3,
+            "scope {scope:?}: first page must be full"
+        );
+        assert!(
+            p1.next.is_some(),
+            "scope {scope:?}: first page must have a next token"
+        );
+        let p2 = store
+            .activity_hosted(pag_req(scope), PageRequest::new(Some(3), p1.next.clone())?)
+            .await?;
+        assert!(
+            !p2.items.is_empty(),
+            "scope {scope:?}: second page must not be empty"
+        );
+        for ev in p1.items.iter().chain(p2.items.iter()) {
+            assert!(
+                matches!(
+                    &ev.body,
+                    EventBody::ItemUpdated { .. }
+                        | EventBody::BoardUpdated { .. }
+                        | EventBody::ItemBoardChanged { .. }
+                ),
+                "scope {scope:?}: non-Edits event in filtered page"
+            );
+        }
+        let mut seqs: HashSet<_> = p1.items.iter().map(|e| e.seq).collect();
+        for ev in &p2.items {
+            assert!(
+                seqs.insert(ev.seq),
+                "scope {scope:?}: duplicate seq {} across pages",
+                ev.seq
+            );
+        }
+    }
+    // Item scope: update item_a 6 times for a multi-page result.
+    for i in 0..6i64 {
+        store
+            .update_item(
+                &context(store.as_ref(), 420 + i).await?,
+                item_a.item.id,
+                ItemPatch {
+                    title: Some(board_core::ItemTitle::parse(&format!("item-a-pag-{i}"))?),
+                    ..Default::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let ip1 = store
+        .activity_hosted(
+            pag_req(ActivityScope::Item(item_a.item.id)),
+            PageRequest::new(Some(3), None)?,
+        )
+        .await?;
+    assert_eq!(ip1.items.len(), 3, "Item scope: first page must be full");
+    assert!(
+        ip1.next.is_some(),
+        "Item scope: first page must have a next token"
+    );
+    let ip2 = store
+        .activity_hosted(
+            pag_req(ActivityScope::Item(item_a.item.id)),
+            PageRequest::new(Some(3), ip1.next.clone())?,
+        )
+        .await?;
+    assert!(
+        !ip2.items.is_empty(),
+        "Item scope: second page must not be empty"
+    );
+    let mut item_seqs: HashSet<_> = ip1.items.iter().map(|e| e.seq).collect();
+    for ev in &ip2.items {
+        assert!(item_seqs.insert(ev.seq), "Item scope: duplicate seq");
+    }
+
     // Out-of-range number ref in filter_projects returns NotFound.
     assert_eq!(
         store
@@ -2212,7 +2340,88 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
                 PageRequest::first(),
             )
             .await,
-        Err(StoreError::NotFound { what: "project" })
+        Err(StoreError::NotFound { what: "item" })
+    );
+
+    // Numbered project filter via current board slug and via a board
+    // slug alias after rename (verifies PG i64 binding and alias lookup).
+    let old_slug = board_a.board.slug.clone();
+    let by_slug = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: Some(vec![ItemRef::Number(
+                    BoardRef::Slug(old_slug.clone()),
+                    proj_a.item.number,
+                )]),
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !by_slug.items.is_empty(),
+        "filter_projects by slug#N must return matching events"
+    );
+    let renamed_slug = board_core::BoardSlug::parse("hosted-act-a-renamed")?;
+    store
+        .update_board(
+            &context(store.as_ref(), 430).await?,
+            board_a.board.id,
+            board_core::BoardPatch {
+                slug: Some(renamed_slug),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let by_old_slug = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: Some(vec![ItemRef::Number(
+                    BoardRef::Slug(old_slug),
+                    proj_a.item.number,
+                )]),
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !by_old_slug.items.is_empty(),
+        "filter_projects by aliased slug#N must return matching events"
+    );
+
+    // Empty-matching kind (Fields) still reports the readable head cursor.
+    let fields_only = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: vec![ActivityKind::Fields],
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(fields_only.items.len(), 0);
+    assert!(
+        fields_only.cursor.seq >= page_tail.cursor.seq,
+        "empty-kinds poll must preserve the readable head cursor"
     );
 
     Ok(())

@@ -3944,9 +3944,11 @@ feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
 Local reads require a registered identity but not board membership.
 Hosted reads apply board grants and redaction rules per scope.
-`activity_hosted` uses ESB grant-first filtering and a bounded
-readable head for the feed cursor. The head is the first readable
-event in the page, or the store start when the page is empty.
+`activity_hosted` uses ESB grant-first filtering and a two-phase
+candidate-window scan: phase 1 fetches candidate seqs from an
+indexed scope predicate; phase 2 loads and checks visibility per
+row. The readable head for the feed cursor is the highest visible
+event in the scope, or the store start when the scope is empty.
 Neither local administrator form can read activity.
 A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.

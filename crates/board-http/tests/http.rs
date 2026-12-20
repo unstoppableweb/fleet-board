@@ -2715,26 +2715,6 @@ async fn hosted_activity_filters_validate_limits_before_resolution_and_work() ->
         "over-limit activity request registered a move watch before validation"
     );
     set_query_probe(&harness.sqlite, None);
-    // At-limit board and project counts pass size validation.
-    let at_boards: Vec<&str> = vec!["missing-board"; 200];
-    let at_projects: Vec<&str> = vec!["missing-project#1"; 50];
-    for params in [
-        json!({"board":"missing-board","boards":at_boards}),
-        json!({"item":"missing-item#1","projects":at_projects}),
-    ] {
-        let (status, _) = harness
-            .rpc_as(
-                true,
-                Some(&reader),
-                json!({"method":"activity","params":params}),
-            )
-            .await?;
-        assert_ne!(
-            status,
-            StatusCode::BAD_REQUEST,
-            "at-limit params={params} must not be rejected by size validation"
-        );
-    }
     for params in [
         json!({"board":"granted","kind":"project","title":"Project"}),
         json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
@@ -2743,6 +2723,25 @@ async fn hosted_activity_filters_validate_limits_before_resolution_and_work() ->
         harness
             .fixture_ok(None, json!({"method":"create_item","params":params}))
             .await?;
+    }
+    // At-limit board and project counts pass size validation and return 200.
+    let at_boards: Vec<&str> = vec!["granted"; 200];
+    let at_projects: Vec<&str> = vec!["granted#1"; 50];
+    for (scope, params) in [
+        ("boards", json!({"all_boards":true,"boards":at_boards})),
+        (
+            "projects",
+            json!({"all_boards":true,"projects":at_projects}),
+        ),
+    ] {
+        let (status, _) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "at-limit {scope} must succeed");
     }
     // Ungranted board in filter_boards returns 404 (not_found).
     let (status, reply) = harness
@@ -3546,6 +3545,14 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
          SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
         [recount],
     )?;
+    db.execute(
+        "INSERT INTO event_scope_boards(seq, board_id)
+         SELECT e.seq, esb.board_id
+         FROM events e
+         JOIN event_scope_boards esb ON esb.seq = ?
+         WHERE e.seq > ?",
+        [recount, recount],
+    )?;
     drop(db);
     let (status, last) = write(json!({"method":"update_item","params":{
         "item":"granted#1","title":"Visible after the withheld range"
@@ -3689,6 +3696,48 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
             found.as_ref(),
             Some(&expected["result"]["cursor"]),
             "{method}"
+        );
+    }
+    // AllBoards scope: a deadline inside the withheld range yields a continuation.
+    {
+        let mut ab_params = json!({"all_boards": true, "since": json!(start), "limit": 1});
+        let (status, newest_ab) = page("activity", &ab_params, usize::MAX).await?;
+        assert_eq!(status, StatusCode::OK, "activity all_boards newest");
+        assert_eq!(
+            newest_ab["result"]["items"][0]["cursor"], last["result"]["cursor"],
+            "activity all_boards newest must be last visible event"
+        );
+        ab_params["after"] = newest_ab["result"]["next"].clone();
+        let (status, stopped_ab) = page("activity", &ab_params, 3).await?;
+        assert_eq!(status, StatusCode::OK, "activity all_boards stopped");
+        assert_eq!(
+            stopped_ab["result"]["items"],
+            json!([]),
+            "activity all_boards: stopped scan yields no items"
+        );
+        let mut ab_next = stopped_ab["result"]["next"].clone();
+        assert!(
+            ab_next.is_string(),
+            "activity all_boards: stopped scan must return a continuation"
+        );
+        let mut found_ab = None::<Value>;
+        for _ in 0..16 {
+            ab_params["after"] = ab_next.clone();
+            let (status, more) = page("activity", &ab_params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK, "activity all_boards continuation");
+            if let Some(ev) = more["result"]["items"].get(0) {
+                found_ab = Some(ev["cursor"].clone());
+                break;
+            }
+            ab_next = more["result"]["next"].clone();
+            if !ab_next.is_string() {
+                break;
+            }
+        }
+        assert_eq!(
+            found_ab.as_ref(),
+            Some(&first["result"]["cursor"]),
+            "activity all_boards resume must find first visible event"
         );
     }
     set_query_probe(&h.sqlite, None);

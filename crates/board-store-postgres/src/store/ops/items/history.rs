@@ -698,6 +698,259 @@ fn activity_query(
     Ok(sql)
 }
 
+/// Candidate window size for the two-phase hosted activity scan.
+const CANDIDATE_WINDOW: i64 = 1024;
+
+/// Phase-1 query: returns up to `CANDIDATE_WINDOW` seqs for the given
+/// scope, bounded by `after` and `since_seq`. No activity filter;
+/// the caller applies those in phase 2.
+fn pg_candidate_query(
+    scope: &ActivityScope,
+    member: AgentId,
+    since_seq: u64,
+    after: Option<u64>,
+) -> Result<Query> {
+    let mut q = Query::new("");
+    match scope {
+        ActivityScope::AllBoards => {
+            q.push(
+                "SELECT DISTINCT esb.seq FROM @.board_members bm \
+                 JOIN @.event_scope_boards esb ON esb.board_id=bm.board_id \
+                 JOIN @.events ev ON ev.seq=esb.seq WHERE bm.agent_id=",
+            );
+            q.bind("?", member.to_string());
+            q.push(
+                " AND ev.kind<>'owner_activity' \
+                 AND (ev.item_id IS NOT NULL OR ev.kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+            if let Some(pos) = after {
+                q.bind(" AND esb.seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND esb.seq>?", integer(since_seq)?);
+            }
+            q.bind(" ORDER BY esb.seq DESC LIMIT ?", CANDIDATE_WINDOW);
+            return Ok(q);
+        }
+        ActivityScope::Board(board) => {
+            q.push("SELECT seq FROM @.events WHERE board_id=");
+            q.bind("?", board.to_string());
+            q.push(
+                " AND (item_id IS NOT NULL OR kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+        }
+        ActivityScope::Item(item) => {
+            q.push("SELECT seq FROM @.events WHERE item_id=");
+            q.bind("?", item.to_string());
+            q.push(NO_DEPARTURE);
+            q.bind(
+                " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+                 JOIN @.board_members bm ON bm.board_id=esb.board_id \
+                 AND bm.agent_id=? WHERE esb.seq=events.seq)",
+                member.to_string(),
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+        }
+        ActivityScope::Project(project) => {
+            q.push("(SELECT seq FROM @.events WHERE project_id=");
+            q.bind("?", project.to_string());
+            q.push(" AND item_id IS NOT NULL");
+            q.bind(
+                " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+                 JOIN @.board_members bm ON bm.board_id=esb.board_id \
+                 AND bm.agent_id=? WHERE esb.seq=events.seq)",
+                member.to_string(),
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+            q.bind(
+                " ORDER BY seq DESC LIMIT ?) UNION (SELECT seq FROM @.events \
+                   WHERE from_project_id=",
+                CANDIDATE_WINDOW,
+            );
+            q.bind("?", project.to_string());
+            q.push(" AND item_id IS NOT NULL");
+            q.bind(
+                " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+                 JOIN @.board_members bm ON bm.board_id=esb.board_id \
+                 AND bm.agent_id=? WHERE esb.seq=events.seq)",
+                member.to_string(),
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+            q.bind(" ORDER BY seq DESC LIMIT ?", CANDIDATE_WINDOW);
+            q.push(&format!(") ORDER BY seq DESC LIMIT {CANDIDATE_WINDOW}"));
+            return Ok(q);
+        }
+    }
+    q.bind(" ORDER BY seq DESC LIMIT ?", CANDIDATE_WINDOW);
+    Ok(q)
+}
+
+/// Phase-2 query: loads event rows for the given `seqs` with
+/// activity filters applied but no seq bounds (those were in phase 1).
+fn pg_events_for_seqs(scope: &ActivityScope, filters: &Filters, seqs: Vec<i64>) -> Result<Query> {
+    let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
+    let mut q = Query::new(&select);
+    match scope {
+        ActivityScope::AllBoards => {
+            q.push(
+                "(item_id IS NOT NULL OR kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+        }
+        ActivityScope::Board(board) => {
+            q.bind("board_id=?", board.to_string());
+            q.push(
+                " AND (item_id IS NOT NULL OR kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+        }
+        ActivityScope::Item(item) => {
+            q.bind("item_id=?", item.to_string());
+            q.push(NO_DEPARTURE);
+        }
+        ActivityScope::Project(project) => {
+            q.bind("(project_id=?", project.to_string());
+            q.bind(" OR from_project_id=?)", project.to_string());
+            q.push(" AND item_id IS NOT NULL");
+        }
+    }
+    let f = Filters {
+        after: None,
+        since_seq: 0,
+        since_at: filters.since_at,
+        kinds: filters.kinds.clone(),
+        extra: filters.extra.clone(),
+        activity: filters.activity.clone(),
+    };
+    f.apply(&mut q)?;
+    q.bind(" AND seq=ANY(?::int8[])", seqs);
+    q.push(" ORDER BY seq DESC");
+    Ok(q)
+}
+
+/// Two-phase candidate-window scan for all hosted activity scopes.
+/// Phase 1 reads `CANDIDATE_WINDOW` seqs from the event index (no
+/// grant filter). Phase 2 loads event rows for those exact seqs with
+/// activity filters. Per-row grant checks run in Rust. The window
+/// advances on every iteration so a dense withheld range does not
+/// stall the scan. Returns the kept events and a stop position (the
+/// seq to resume from, when a deadline ended the scan early).
+fn pg_hosted_scan(
+    c: &mut Conn<'_, '_>,
+    limit: u32,
+    member: AgentId,
+    scope: &ActivityScope,
+    filters: &Filters,
+    scan: &Scan,
+) -> Result<(Vec<Event>, Option<u64>)> {
+    let want = usize::try_from(limit).map_err(invalid)? + 1;
+    let mut grants = super::relations::Grants::new(member);
+    let mut kept: Vec<Event> = Vec::new();
+    let mut position: Option<u64> = filters.after;
+    let mut examined: Option<u64> = None;
+    let result: Result<Option<u64>> = (|| {
+        loop {
+            let left = scan
+                .stop
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if examined.is_some() {
+                if left == 0 {
+                    return Ok(examined);
+                }
+                scan.done.lock().map_err(invalid)?.found = Some((kept.clone(), examined));
+            }
+            let timeout_ms = left.max(1);
+            let limit_sql = format!("SET LOCAL statement_timeout = {timeout_ms}");
+            let _ = match c.exec(&limit_sql, &[]) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            };
+            // Phase 1: candidate seqs.
+            let cand_q = pg_candidate_query(scope, member, filters.since_seq, position)?;
+            let cand_rows = match cand_q.rows(c) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            };
+            let cand_seqs: Vec<i64> = cand_rows
+                .iter()
+                .map(|r| col::<i64>(r, 0))
+                .collect::<Result<_>>()?;
+            let candidates_len = cand_seqs.len();
+            if candidates_len == 0 {
+                return Ok(None);
+            }
+            let min_cand =
+                u64::try_from(cand_seqs.iter().copied().min().unwrap_or(0)).map_err(invalid)?;
+            // Phase 2: load events for those seqs + activity filters.
+            let evt_q = pg_events_for_seqs(scope, filters, cand_seqs)?;
+            let batch = match events(c, &evt_q, Some(member)) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            };
+            // Load grants for the boards named in the batch.
+            let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
+            match grants.load(c, &boards) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            }
+            // Per-row grant check.
+            for event in batch {
+                if examined.is_some() && Instant::now() >= scan.stop {
+                    return Ok(examined);
+                }
+                let seq = event.seq.0;
+                if grants.all(c, &event.board_scope())? {
+                    kept.push(event);
+                    if kept.len() >= want {
+                        return Ok(None);
+                    }
+                }
+                examined = Some(seq);
+            }
+            examined = Some(min_cand);
+            position = Some(min_cand);
+            if candidates_len < usize::try_from(CANDIDATE_WINDOW).map_err(invalid)? {
+                return Ok(None);
+            }
+        }
+    })();
+    let stopped = match result {
+        Err(e) if examined.is_some() && ended(&e) => examined,
+        Err(e) => return Err(e),
+        Ok(stopped) => stopped,
+    };
+    scan.done.lock().map_err(invalid)?.found = Some((kept.clone(), stopped));
+    Ok((kept, stopped))
+}
+
 /// Grant-first event predicate: ESB rows exist for a granted board,
 /// and no ESB row maps to an ungranted board.
 fn grant_first(query: &mut Query, member: AgentId) {
@@ -715,97 +968,26 @@ fn grant_first(query: &mut Query, member: AgentId) {
     );
 }
 
-/// The statement of one hosted activity batch. When `filter_grants` is
-/// false, the scan returns bounded candidates for per-row grant filtering
-/// so dense withheld ranges advance forward. When `filter_grants` is true
-/// (used to read the newest visible head cursor), ungranted events are
-/// excluded in SQL before `LIMIT`.
-fn activity_hosted_query(
+/// The statement that reads the newest visible head event for a hosted
+/// activity scope (`Board`, `Item`, or `Project`).
+fn activity_hosted_head_query(
     scope: &ActivityScope,
     filters: &Filters,
     member: AgentId,
-    limit: u32,
-    filter_grants: bool,
 ) -> Result<Query> {
-    let limit = i64::from(limit) + 1;
+    let limit = 1_i64;
     let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
     let mut sql = Query::new("");
     let arm = |sql: &mut Query, filter: &str, value: String| -> Result<()> {
         sql.push(&select);
         sql.bind(filter, value);
         filters.apply(sql)?;
-        if filter_grants {
-            grant_first(sql, member);
-        }
+        grant_first(sql, member);
         sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
         Ok(())
     };
     match *scope {
-        ActivityScope::AllBoards => {
-            if filter_grants {
-                sql.push(&select);
-                sql.push(
-                    "kind<>'owner_activity' AND (item_id IS NOT NULL OR kind IN \
-                     ('board_updated','member_joined',\
-                     'member_left','member_role_changed'))",
-                );
-                sql.bind(
-                    " AND events.seq IN (\
-                     SELECT esb.seq FROM @.board_members bm \
-                     JOIN @.event_scope_boards esb \
-                     ON esb.board_id=bm.board_id \
-                     WHERE bm.agent_id=?)",
-                    member.to_string(),
-                );
-                sql.bind(
-                    " AND NOT EXISTS(\
-                     SELECT 1 FROM @.event_scope_boards esb \
-                     WHERE esb.seq=events.seq \
-                     AND esb.board_id NOT IN (\
-                     SELECT board_id FROM @.board_members \
-                     WHERE agent_id=?))",
-                    member.to_string(),
-                );
-                filters.apply(&mut sql)?;
-                sql.bind(" ORDER BY events.seq DESC LIMIT ?", limit);
-            } else {
-                // CTE: bounded candidate scan via the ESB index with no
-                // NOT EXISTS filter so a dense withheld range does not
-                // stall the scan. Per-row grant checks in the caller.
-                sql.push(
-                    "WITH cand(cseq) AS (\
-                     SELECT DISTINCT esb.seq \
-                     FROM @.board_members bm \
-                     JOIN @.event_scope_boards esb \
-                     ON esb.board_id=bm.board_id \
-                     JOIN @.events ev ON ev.seq=esb.seq \
-                     WHERE bm.agent_id=",
-                );
-                sql.bind("?", member.to_string());
-                sql.push(
-                    " AND ev.kind<>'owner_activity' \
-                     AND (ev.item_id IS NOT NULL OR ev.kind IN \
-                     ('board_updated','member_joined',\
-                     'member_left','member_role_changed'))",
-                );
-                if let Some(after) = filters.after {
-                    sql.bind(" AND esb.seq<?", integer(after)?);
-                }
-                if filters.since_seq > 0 {
-                    sql.bind(" AND esb.seq>?", integer(filters.since_seq)?);
-                }
-                sql.bind(" ORDER BY esb.seq DESC LIMIT ?)", limit);
-                sql.push(&format!(
-                    " SELECT {EVENT_COLUMNS} FROM @.events \
-                     JOIN cand ON cand.cseq=events.seq \
-                     WHERE (item_id IS NOT NULL OR kind IN \
-                     ('board_updated','member_joined',\
-                     'member_left','member_role_changed'))"
-                ));
-                filters.apply(&mut sql)?;
-                sql.push(" ORDER BY events.seq DESC");
-            }
-        }
+        ActivityScope::AllBoards => unreachable!("AllBoards head uses lateral ESB query"),
         ActivityScope::Board(board) => {
             let filter = "board_id=? AND (item_id IS NOT NULL OR kind IN \
                 ('board_updated','member_joined',\
@@ -880,7 +1062,10 @@ pub(in crate::store) fn activity_hosted(
                          AND bm2.agent_id=a.id))",
                         &[&name.as_str(), &m_s],
                     )?;
-                    row.and_then(|r| col::<&str>(&r, 0).ok()?.parse().ok())
+                    match row {
+                        Some(r) => Some(col::<&str>(&r, 0)?.parse().map_err(invalid)?),
+                        None => None,
+                    }
                 }
             };
             Some(match resolved {
@@ -961,10 +1146,9 @@ pub(in crate::store) fn activity_hosted(
             for row in &rows {
                 let raw_id: &str = col(row, 0)?;
                 let slug: &str = col(row, 1)?;
-                if let Ok(bid) = raw_id.parse::<BoardId>() {
-                    id_map.insert(raw_id.to_owned(), bid);
-                    slug_map.entry(slug.to_ascii_lowercase()).or_insert(bid);
-                }
+                let bid = raw_id.parse::<BoardId>().map_err(invalid)?;
+                id_map.insert(raw_id.to_owned(), bid);
+                slug_map.entry(slug.to_ascii_lowercase()).or_insert(bid);
             }
             refs.iter()
                 .map(|r| match r {
@@ -1043,12 +1227,71 @@ pub(in crate::store) fn activity_hosted(
                     ItemRef::Id(_) => {}
                 }
             }
+            // Resolve board slugs (including board_aliases) in one query
+            // joined with board_members so ungranted slugs return NotFound.
+            let mut slug_to_bid: HashMap<String, String> = HashMap::new();
+            let proj_slugs: Vec<String> = num_refs
+                .iter()
+                .map(|(_, b, _)| *b)
+                .chain(key_refs.iter().map(|(_, b, _)| *b))
+                .filter_map(|b| match b {
+                    BoardRef::Slug(s) => Some(s.to_string()),
+                    BoardRef::Id(_) => None,
+                })
+                .collect();
+            if !proj_slugs.is_empty() {
+                let mut qs = Query::new(
+                    "SELECT b.id,b.slug FROM @.boards b \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=b.id AND bm.agent_id=",
+                );
+                qs.bind("?", member.to_string());
+                qs.push(" WHERE (");
+                for (idx, s) in proj_slugs.iter().enumerate() {
+                    if idx > 0 {
+                        qs.push(" OR ");
+                    }
+                    qs.bind("lower(b.slug)=lower(?)", s.clone());
+                }
+                qs.push(
+                    ") UNION ALL SELECT b.id,ba.slug \
+                     FROM @.board_aliases ba \
+                     JOIN @.boards b ON b.id=ba.board_id \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=b.id AND bm.agent_id=",
+                );
+                qs.bind("?", member.to_string());
+                qs.push(" WHERE (");
+                for (idx, s) in proj_slugs.iter().enumerate() {
+                    if idx > 0 {
+                        qs.push(" OR ");
+                    }
+                    qs.bind("lower(ba.slug)=lower(?)", s.clone());
+                }
+                qs.push(")");
+                for row in &qs.rows(c)? {
+                    let bid: &str = col(row, 0)?;
+                    let slug: &str = col(row, 1)?;
+                    let _ = bid.parse::<BoardId>().map_err(invalid)?;
+                    slug_to_bid
+                        .entry(slug.to_ascii_lowercase())
+                        .or_insert_with(|| bid.to_owned());
+                }
+            }
+            let resolve_bid = |board: &BoardRef| -> Result<String> {
+                match board {
+                    BoardRef::Id(id) => Ok(id.to_string()),
+                    BoardRef::Slug(s) => slug_to_bid
+                        .get(&s.as_str().to_ascii_lowercase())
+                        .cloned()
+                        .ok_or(StoreError::NotFound { what: "item" }),
+                }
+            };
             let mut num_bid: HashMap<(String, i64), ItemId> = HashMap::new();
-            let mut num_slug: HashMap<(String, i64), ItemId> = HashMap::new();
             if !num_refs.is_empty() {
                 // Direct items query.
                 let mut qd = Query::new(
-                    "SELECT i.id,b.id,b.slug,i.number \
+                    "SELECT i.id,b.id,i.number \
                      FROM @.items i \
                      JOIN @.boards b ON b.id=i.board_id \
                      JOIN @.board_members bm \
@@ -1058,7 +1301,7 @@ pub(in crate::store) fn activity_hosted(
                 qd.push(" WHERE (");
                 // Alias items query.
                 let mut qa = Query::new(
-                    "SELECT i2.id,b.id,b.slug,a.number \
+                    "SELECT i2.id,b.id,a.number \
                      FROM @.item_aliases a \
                      JOIN @.boards b ON b.id=a.board_id \
                      JOIN @.items i2 ON i2.id=a.item_id \
@@ -1078,22 +1321,13 @@ pub(in crate::store) fn activity_hosted(
                         qd.push(" OR ");
                         qa.push(" OR ");
                     }
-                    let n = i64::try_from(*num)
-                        .map_err(|_| StoreError::NotFound { what: "project" })?;
-                    match board {
-                        BoardRef::Id(id) => {
-                            qd.bind("b.id=?", id.to_string());
-                            qd.bind(" AND i.number=?", n);
-                            qa.bind("b.id=?", id.to_string());
-                            qa.bind(" AND a.number=?", n);
-                        }
-                        BoardRef::Slug(s) => {
-                            qd.bind("lower(b.slug)=lower(?)", s.to_string());
-                            qd.bind(" AND i.number=?", n);
-                            qa.bind("lower(b.slug)=lower(?)", s.to_string());
-                            qa.bind(" AND a.number=?", n);
-                        }
-                    }
+                    let n =
+                        i64::try_from(*num).map_err(|_| StoreError::NotFound { what: "item" })?;
+                    let bid = resolve_bid(board)?;
+                    qd.bind("b.id=?", bid.clone());
+                    qd.bind(" AND i.number=?", n);
+                    qa.bind("b.id=?", bid);
+                    qa.bind(" AND a.number=?", n);
                     first = false;
                 }
                 qd.push(")");
@@ -1101,18 +1335,15 @@ pub(in crate::store) fn activity_hosted(
                 for row in qd.rows(c)?.iter().chain(qa.rows(c)?.iter()) {
                     let raw: &str = col(row, 0)?;
                     let bid: &str = col(row, 1)?;
-                    let bslug: &str = col(row, 2)?;
-                    let n: i64 = col(row, 3)?;
+                    let n: i64 = col(row, 2)?;
                     let iid = raw.parse::<ItemId>().map_err(invalid)?;
                     num_bid.insert((bid.to_owned(), n), iid);
-                    num_slug.insert((bslug.to_ascii_lowercase(), n), iid);
                 }
             }
             let mut key_bid: HashMap<(String, String), ItemId> = HashMap::new();
-            let mut key_slug: HashMap<(String, String), ItemId> = HashMap::new();
             if !key_refs.is_empty() {
                 let mut qd = Query::new(
-                    "SELECT i.id,b.id,b.slug,i.key \
+                    "SELECT i.id,b.id,i.key \
                      FROM @.items i \
                      JOIN @.boards b ON b.id=i.board_id \
                      JOIN @.board_members bm \
@@ -1121,7 +1352,7 @@ pub(in crate::store) fn activity_hosted(
                 qd.bind("?", member.to_string());
                 qd.push(" WHERE (");
                 let mut qa = Query::new(
-                    "SELECT i2.id,b.id,b.slug,a.key \
+                    "SELECT i2.id,b.id,a.key \
                      FROM @.item_key_aliases a \
                      JOIN @.boards b ON b.id=a.board_id \
                      JOIN @.items i2 ON i2.id=a.item_id \
@@ -1142,20 +1373,11 @@ pub(in crate::store) fn activity_hosted(
                         qa.push(" OR ");
                     }
                     let ks = key.as_str().to_owned();
-                    match board {
-                        BoardRef::Id(id) => {
-                            qd.bind("b.id=?", id.to_string());
-                            qd.bind(" AND i.key=?", ks.clone());
-                            qa.bind("b.id=?", id.to_string());
-                            qa.bind(" AND a.key=?", ks);
-                        }
-                        BoardRef::Slug(s) => {
-                            qd.bind("lower(b.slug)=lower(?)", s.to_string());
-                            qd.bind(" AND i.key=?", ks.clone());
-                            qa.bind("lower(b.slug)=lower(?)", s.to_string());
-                            qa.bind(" AND a.key=?", ks);
-                        }
-                    }
+                    let bid = resolve_bid(board)?;
+                    qd.bind("b.id=?", bid.clone());
+                    qd.bind(" AND i.key=?", ks.clone());
+                    qa.bind("b.id=?", bid);
+                    qa.bind(" AND a.key=?", ks);
                     first = false;
                 }
                 qd.push(")");
@@ -1163,11 +1385,9 @@ pub(in crate::store) fn activity_hosted(
                 for row in qd.rows(c)?.iter().chain(qa.rows(c)?.iter()) {
                     let raw: &str = col(row, 0)?;
                     let bid: &str = col(row, 1)?;
-                    let bslug: &str = col(row, 2)?;
-                    let k: &str = col(row, 3)?;
+                    let k: &str = col(row, 2)?;
                     let iid = raw.parse::<ItemId>().map_err(invalid)?;
                     key_bid.insert((bid.to_owned(), k.to_owned()), iid);
-                    key_slug.insert((bslug.to_ascii_lowercase(), k.to_owned()), iid);
                 }
             }
             // Build result in original ref order.
@@ -1183,15 +1403,12 @@ pub(in crate::store) fn activity_hosted(
                     ItemRef::Id(ItemId::Task(_)) => unreachable!(),
                     ItemRef::Number(board, num) => {
                         let n = i64::try_from(*num)
-                            .map_err(|_| StoreError::NotFound { what: "project" })?;
-                        let iid = match board {
-                            BoardRef::Id(id) => num_bid.get(&(id.to_string(), n)),
-                            BoardRef::Slug(s) => {
-                                num_slug.get(&(s.as_str().to_ascii_lowercase(), n))
-                            }
-                        }
-                        .copied()
-                        .ok_or(StoreError::NotFound { what: "item" })?;
+                            .map_err(|_| StoreError::NotFound { what: "item" })?;
+                        let bid = resolve_bid(board)?;
+                        let iid = num_bid
+                            .get(&(bid, n))
+                            .copied()
+                            .ok_or(StoreError::NotFound { what: "item" })?;
                         match iid {
                             ItemId::Project(pid) => result.push(pid),
                             ItemId::Task(_) => {
@@ -1205,14 +1422,11 @@ pub(in crate::store) fn activity_hosted(
                     }
                     ItemRef::Key(board, key) => {
                         let k = key.as_str().to_owned();
-                        let iid = match board {
-                            BoardRef::Id(id) => key_bid.get(&(id.to_string(), k.clone())),
-                            BoardRef::Slug(s) => {
-                                key_slug.get(&(s.as_str().to_ascii_lowercase(), k.clone()))
-                            }
-                        }
-                        .copied()
-                        .ok_or(StoreError::NotFound { what: "item" })?;
+                        let bid = resolve_bid(board)?;
+                        let iid = key_bid
+                            .get(&(bid, k))
+                            .copied()
+                            .ok_or(StoreError::NotFound { what: "item" })?;
                         match iid {
                             ItemId::Project(pid) => result.push(pid),
                             ItemId::Task(_) => {
@@ -1314,55 +1528,85 @@ pub(in crate::store) fn activity_hosted(
             extra.push(filter);
         }
     }
-    if !query.kinds.is_empty() && kinds.is_empty() && extra.is_empty() {
-        return Ok(Page {
-            items: Vec::new(),
-            next: None,
-            cursor: Cursor::start(store),
-        });
-    }
     let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
     let activity_filters = query.filters.clone();
     let scope = query.scope;
     let limit = page_req.limit;
+    // Bound the readable-head query under the scan deadline too.
+    let head_ms = scan
+        .stop
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1);
+    c.exec(&format!("SET LOCAL statement_timeout = {head_ms}"), &[])?;
     // Compute the readable head before the scan so the cursor stays
     // monotonic across pages and on empty polls.
-    let head_f = Filters {
-        after: None,
-        since_seq: 0,
-        since_at: None,
-        kinds: Vec::new(),
-        extra: Vec::new(),
-        activity: board_core::ActivityFilters::default(),
-    };
-    let head_rows = events(
-        c,
-        &activity_hosted_query(&scope, &head_f, member, 1, true)?,
-        Some(member),
-    )?;
-    let head = head_rows.first().map_or_else(
-        || Cursor::start(store),
-        |e| Cursor {
-            store_id: store,
-            seq: e.seq,
-            tag: e.tag,
-        },
-    );
-    let read = move |c: &mut Conn<'_, '_>, bound: Option<u64>| {
-        let f = Filters {
-            after: bound.or(after),
-            since_seq,
-            since_at,
-            kinds: kinds.clone(),
-            extra: extra.clone(),
-            activity: activity_filters.clone(),
+    let head = if scope == ActivityScope::AllBoards {
+        // Per-board bounded head: for each of the member's boards,
+        // find the highest fully-visible seq via the ESB index.
+        let select = format!(
+            "SELECT {EVENT_COLUMNS} FROM @.events WHERE seq=(\
+             SELECT MAX(top.seq) FROM @.board_members bm \
+             CROSS JOIN LATERAL (\
+             SELECT esb.seq FROM @.event_scope_boards esb \
+             JOIN @.events ev ON ev.seq=esb.seq \
+             WHERE esb.board_id=bm.board_id \
+             AND ev.kind<>'owner_activity' \
+             AND (ev.item_id IS NOT NULL OR ev.kind IN \
+             ('board_updated','member_joined',\
+             'member_left','member_role_changed')) \
+             AND NOT EXISTS(\
+             SELECT 1 FROM @.event_scope_boards u \
+             WHERE u.seq=esb.seq AND u.board_id NOT IN (\
+             SELECT board_id FROM @.board_members WHERE agent_id="
+        );
+        let mut q = Query::new(&select);
+        q.bind(
+            "?)) ORDER BY esb.seq DESC LIMIT 1) top \
+             WHERE bm.agent_id=",
+            member.to_string(),
+        );
+        q.bind("?)", member.to_string());
+        events(c, &q, Some(member))?.into_iter().next().map_or_else(
+            || Cursor::start(store),
+            |e| Cursor {
+                store_id: store,
+                seq: e.seq,
+                tag: e.tag,
+            },
+        )
+    } else {
+        let head_f = Filters {
+            after: None,
+            since_seq: 0,
+            since_at: None,
+            kinds: Vec::new(),
+            extra: Vec::new(),
+            activity: board_core::ActivityFilters::default(),
         };
         events(
             c,
-            &activity_hosted_query(&scope, &f, member, limit, false)?,
+            &activity_hosted_head_query(&scope, &head_f, member)?,
             Some(member),
+        )?
+        .into_iter()
+        .next()
+        .map_or_else(
+            || Cursor::start(store),
+            |e| Cursor {
+                store_id: store,
+                seq: e.seq,
+                tag: e.tag,
+            },
         )
     };
+    if !query.kinds.is_empty() && kinds.is_empty() && extra.is_empty() {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+            cursor: head,
+        });
+    }
     let (owned, issuer) = (request_resolved.clone(), issuer(Some(&scan)));
     let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
         for event in &mut found {
@@ -1373,7 +1617,20 @@ pub(in crate::store) fn activity_hosted(
         resume(&mut found, &issuer, (&key, position))?;
         Ok(found)
     });
-    scanned(c, (Some(&scan), page_req.limit), read, &finish)
+    let f_scan = Filters {
+        after,
+        since_seq,
+        since_at,
+        kinds: kinds.clone(),
+        extra: extra.clone(),
+        activity: activity_filters.clone(),
+    };
+    scan.done.lock().map_err(invalid)?.finish = Some(Arc::clone(&finish));
+    let (found, stopped) = pg_hosted_scan(c, limit, member, &scope, &f_scan, &scan)?;
+    scan.done
+        .lock()
+        .map_err(invalid)?
+        .end(&finish, found, stopped)
 }
 
 /// The mentions of `agent` by save time, one row per source (its first
