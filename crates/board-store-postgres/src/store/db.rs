@@ -517,6 +517,8 @@ pub(super) fn write_once<T: Serialize>(
                 cursor: stored.cursor,
                 inbox_cursor: stored.inbox_cursor,
                 replayed: true,
+                checkpoint: false,
+                generation: 0,
             })
         }
         None => replay(&mut c, ctx)?,
@@ -524,7 +526,7 @@ pub(super) fn write_once<T: Serialize>(
     let mut pruned_at: Option<i64> = None;
     let mut redacting = false;
     let mut revocations = Vec::new();
-    let outcome = if let Some(outcome) = replayed {
+    let mut outcome = if let Some(outcome) = replayed {
         outcome
     } else {
         let proof = hosted
@@ -609,6 +611,8 @@ pub(super) fn write_once<T: Serialize>(
             cursor,
             inbox_cursor,
             replayed: false,
+            checkpoint: m.checkpoint,
+            generation: 0,
         }
     };
     if redacting {
@@ -671,6 +675,8 @@ pub(super) fn write_once<T: Serialize>(
     }
     drop(watch_fence);
     committed?;
+    // Exact for this write: only the single writer thread raises `started`.
+    outcome.generation = redaction.started.load(Ordering::SeqCst);
     if let Some(ts) = pruned_at {
         last_pruned.store(ts, Ordering::Relaxed);
     }
@@ -781,6 +787,8 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
             .map(|cursor| cursor.parse().map_err(invalid))
             .transpose()?,
         replayed: true,
+        checkpoint: false,
+        generation: 0,
     }))
 }
 

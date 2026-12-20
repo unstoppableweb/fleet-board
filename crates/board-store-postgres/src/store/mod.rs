@@ -83,6 +83,14 @@ struct Outcome {
     cursor: Cursor,
     inbox_cursor: Option<Cursor>,
     replayed: bool,
+    checkpoint: bool,
+    generation: u64,
+}
+
+impl Outcome {
+    fn seq(&self) -> Option<board_core::Seq> {
+        self.events.last().map(|event| event.seq)
+    }
 }
 
 type Work = Box<dyn FnOnce(&mut PgClient) -> Result<Outcome> + Send>;
@@ -552,6 +560,8 @@ impl PgStore {
         let outcome = receive
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+        let seq = outcome.seq();
+        board_store::commit_note::record_at(outcome.generation, outcome.checkpoint, seq);
         // Blob erasure is not in this backend; writes have no stored erasure.
         Ok(Written {
             erasure: None,

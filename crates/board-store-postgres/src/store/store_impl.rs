@@ -1080,6 +1080,8 @@ fn touch_once(
         cursor,
         inbox_cursor: None,
         replayed: false,
+        checkpoint: false,
+        generation: 0,
     })
 }
 
