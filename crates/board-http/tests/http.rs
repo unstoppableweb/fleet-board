@@ -24514,3 +24514,239 @@ async fn unread_cache_invalidates_on_direct_store_write() -> TestResult {
     );
     h.finish().await
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+
+    let created = h.create_fixture_board("role-http").await?;
+    let board_id = created["result"]["board"]["id"]
+        .as_str()
+        .ok_or("missing board id")?
+        .to_owned();
+
+    let (st, reg_admin) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"vr-admin","kind":"agent"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let admin_token = reg_admin["result"]["token"]
+        .as_str()
+        .ok_or("missing admin token")?
+        .to_owned();
+    let admin_id = reg_admin["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("missing admin id")?
+        .to_owned();
+
+    let (st, reg_member) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"vr-member","kind":"agent"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let member_token = reg_member["result"]["token"]
+        .as_str()
+        .ok_or("missing member token")?
+        .to_owned();
+    let member_id = reg_member["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("missing member id")?
+        .to_owned();
+
+    for (agent_id, role) in [(&admin_id, "admin"), (&member_id, "member")] {
+        let (st, added) = h
+            .rpc_as(
+                false,
+                None,
+                json!({
+                    "method":"add_member",
+                    "params":{"board":board_id,"agent":agent_id,"role":role}
+                }),
+            )
+            .await?;
+        assert_eq!(st, StatusCode::OK, "add_member: {added}");
+    }
+
+    // Hosted agent admin and member see their own viewer_role on both get_board_view and list_boards.
+    for (token, expected_role) in [(&admin_token, "admin"), (&member_token, "member")] {
+        let (st, view) = h
+            .rpc_as(
+                true,
+                Some(token),
+                json!({"method":"get_board_view","params":{"board":board_id,"kind":"task","per_status":5}}),
+            )
+            .await?;
+        assert_eq!(st, StatusCode::OK, "hosted get_board_view: {view}");
+        assert_eq!(view["result"]["viewer_role"], json!(expected_role));
+
+        let (st, list) = h
+            .rpc_as(
+                true,
+                Some(token),
+                json!({"method":"list_boards","params":{}}),
+            )
+            .await?;
+        assert_eq!(st, StatusCode::OK, "hosted list_boards: {list}");
+        let items = list["result"]["items"]
+            .as_array()
+            .ok_or("missing items array")?;
+        let found = items
+            .iter()
+            .find(|b| b["id"] == json!(board_id))
+            .ok_or("board missing from hosted list_boards")?;
+        assert_eq!(found["viewer_role"], json!(expected_role));
+    }
+
+    // Hosted LocalAdmin over UDS can list boards and omits viewer_role.
+    let (st, admin_list) = h
+        .rpc_as(false, None, json!({"method":"list_boards","params":{}}))
+        .await?;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "hosted LocalAdmin list_boards: {admin_list}"
+    );
+    let admin_row = admin_list["result"]["items"]
+        .as_array()
+        .ok_or("missing hosted LocalAdmin list items")?
+        .iter()
+        .find(|b| b["id"] == json!(board_id))
+        .ok_or("board missing from hosted LocalAdmin list_boards")?;
+    assert!(
+        admin_row.get("viewer_role").is_none(),
+        "LocalAdmin list_boards must omit viewer_role: {admin_row}"
+    );
+
+    h.finish().await?;
+
+    // Non-hosted daemon dispatch: authenticated member gets viewer_role on
+    // get_board_view and list_boards(member:true), while a non-member omits
+    // viewer_role on get_board_view and unfiltered list_boards omits it.
+    let local = Harness::start().await?;
+    let local_created = local.create_fixture_board("role-local").await?;
+    let local_board_id = local_created["result"]["board"]["id"]
+        .as_str()
+        .ok_or("missing local board id")?
+        .to_owned();
+    let (st, local_reg) = local
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"vr-local-admin","kind":"agent"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let local_admin_token = local_reg["result"]["token"]
+        .as_str()
+        .ok_or("missing local admin token")?
+        .to_owned();
+    let local_admin_id = local_reg["result"]["agent"]["id"]
+        .as_str()
+        .ok_or("missing local admin id")?
+        .to_owned();
+    let (st, non_member_reg) = local
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"vr-non-member","kind":"agent"}}),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK);
+    let non_member_token = non_member_reg["result"]["token"]
+        .as_str()
+        .ok_or("missing non-member token")?
+        .to_owned();
+    let (st, added) = local
+        .rpc_as(
+            false,
+            None,
+            json!({
+                "method":"add_member",
+                "params":{"board":local_board_id,"agent":local_admin_id,"role":"admin"}
+            }),
+        )
+        .await?;
+    assert_eq!(st, StatusCode::OK, "local add_member: {added}");
+
+    let (st, admin_view) = local
+        .rpc_as(
+            true,
+            Some(&local_admin_token),
+            json!({"method":"get_board_view","params":{"board":local_board_id,"kind":"task","per_status":5}}),
+        )
+        .await?;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "local admin get_board_view: {admin_view}"
+    );
+    assert_eq!(admin_view["result"]["viewer_role"], json!("admin"));
+
+    let (st, non_member_view) = local
+        .rpc_as(
+            true,
+            Some(&non_member_token),
+            json!({"method":"get_board_view","params":{"board":local_board_id,"kind":"task","per_status":5}}),
+        )
+        .await?;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "local non-member get_board_view: {non_member_view}"
+    );
+    assert!(
+        non_member_view["result"].get("viewer_role").is_none(),
+        "non-member get_board_view must omit viewer_role: {non_member_view}"
+    );
+
+    let (st, member_list) = local
+        .rpc_as(
+            true,
+            Some(&local_admin_token),
+            json!({"method":"list_boards","params":{"member":true}}),
+        )
+        .await?;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "local member list_boards: {member_list}"
+    );
+    let member_row = member_list["result"]["items"]
+        .as_array()
+        .ok_or("missing local member list items")?
+        .iter()
+        .find(|b| b["id"] == json!(local_board_id))
+        .ok_or("local board missing from member list_boards")?;
+    assert_eq!(member_row["viewer_role"], json!("admin"));
+
+    let (st, all_list) = local
+        .rpc_as(
+            true,
+            Some(&local_admin_token),
+            json!({"method":"list_boards","params":{}}),
+        )
+        .await?;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "local unfiltered list_boards: {all_list}"
+    );
+    let all_row = all_list["result"]["items"]
+        .as_array()
+        .ok_or("missing local unfiltered list items")?
+        .iter()
+        .find(|b| b["id"] == json!(local_board_id))
+        .ok_or("local board missing from unfiltered list_boards")?;
+    assert!(
+        all_row.get("viewer_role").is_none(),
+        "unfiltered list_boards must omit viewer_role: {all_row}"
+    );
+
+    local.finish().await
+}

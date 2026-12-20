@@ -272,6 +272,10 @@ pub struct Board {
     /// board delete removed. Its text is gone.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deleted: bool,
+    /// The signed-in viewer's role on this board; `None` when not a member or
+    /// when the daemon did not populate the field (fall back to `list_members`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_role: Option<BoardRole>,
 }
 
 impl Board {
@@ -612,6 +616,7 @@ mod tests {
             created_at: Timestamp(1),
             updated_at: Timestamp(2),
             deleted: false,
+            viewer_role: None,
         };
         let summary = serde_json::to_value(board.summary()).unwrap();
         assert!(summary.get("instructions").is_none());
