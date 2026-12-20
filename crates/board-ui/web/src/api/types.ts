@@ -169,6 +169,11 @@ export interface BoardSummary {
   created_by: AgentRef;
   created_at: Timestamp;
   updated_at: Timestamp;
+  /**
+   * The signed-in viewer's role on this board; absent when not a member or
+   * when the daemon did not populate the field (fall back to `list_members`).
+   */
+  viewer_role?: BoardRole;
 }
 
 /** A board with its orchestration instructions (markdown, may be empty). */
@@ -978,6 +983,11 @@ export interface BoardView {
   /** The board's label catalog; absent when empty. */
   labels?: Label[];
   cursor: Cursor;
+  /**
+   * The signed-in viewer's role on this board; absent when not a member or
+   * when the daemon did not populate the field (fall back to `list_members`).
+   */
+  viewer_role?: BoardRole;
 }
 
 export interface BoardInfo {

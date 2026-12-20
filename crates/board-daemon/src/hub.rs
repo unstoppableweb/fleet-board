@@ -1324,6 +1324,7 @@ mod tests {
             _board: BoardId,
             _kind: ItemKind,
             _per_status: u32,
+            _viewer: Option<AgentId>,
         ) -> StoreResult<BoardView> {
             unimplemented!("not used by EventHub tests")
         }

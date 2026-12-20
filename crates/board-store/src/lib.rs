@@ -18,7 +18,7 @@ use tokio::sync::broadcast;
 use board_core::{
     ActivityQuery, ActivitySince, ActorRef, Agent, AgentId, AgentLookup, AgentPatch, AgentRef,
     AgentState, AnswerWait, Attachment, AttachmentId, AttachmentName, BlobDigest, Board, BoardId,
-    BoardRef, BoardSlug, ClearedRelation, Comment, CommentBody, CommentId, CommentKind,
+    BoardRef, BoardRole, BoardSlug, ClearedRelation, Comment, CommentBody, CommentId, CommentKind,
     CommentRevision, ConflictReason, ContentType, CoreError, Cursor, DescriptionRevision, Event,
     Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef,
     ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
@@ -976,6 +976,9 @@ pub struct BoardView {
     pub labels: Vec<Label>,
     /// Cursor consistent with the board, columns, cards, and totals.
     pub cursor: Cursor,
+    /// The signed-in viewer's role; `None` when not a member or when the
+    /// store did not look up the viewer.
+    pub viewer_role: Option<BoardRole>,
 }
 
 /// One column in a board snapshot.
@@ -2300,11 +2303,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Returns a bounded first page for each status column.
+    /// Pass `viewer` to populate `BoardView::viewer_role` in the same read.
     async fn get_board_view(
         &self,
         board: BoardId,
         kind: ItemKind,
         per_status: u32,
+        viewer: Option<AgentId>,
     ) -> Result<BoardView, StoreError>;
     /// Reads a board view and checks board membership in the same snapshot.
     async fn get_board_view_for_member(

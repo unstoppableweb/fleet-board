@@ -13,10 +13,10 @@ use std::{
 };
 
 use board_core::{
-    AgentId, BoardId, BoardRef, BoardSlug, ClaimNextOwner, Color, CommentBody, CommentKind,
-    ConflictReason, Cursor, Event, EventBody, EventKind, EventTag, Fingerprint, IdempotencyKey,
-    ItemId, ItemKey, ItemRef, MoveReason, OwnerFilter, PageRequest, Priority, Seq, StatusCategory,
-    StatusId, StatusName, StatusRef, StoreId, TaskId, Timestamp,
+    AgentId, BoardId, BoardRef, BoardRole, BoardSlug, ClaimNextOwner, Color, CommentBody,
+    CommentKind, ConflictReason, Cursor, Event, EventBody, EventKind, EventTag, Fingerprint,
+    IdempotencyKey, ItemId, ItemKey, ItemRef, MoveReason, OwnerFilter, PageRequest, Priority, Seq,
+    StatusCategory, StatusId, StatusName, StatusRef, StoreId, TaskId, Timestamp,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, NewBoard, NewItem,
         NewStatus, Position, Precondition, ReleaseItem, SetOwner,
@@ -1480,7 +1480,7 @@ pub async fn pagination_board_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(assigned_page.items.len(), 1);
 
     let board = store
-        .get_board_view(board.board.id, board_core::ItemKind::Task, 2)
+        .get_board_view(board.board.id, board_core::ItemKind::Task, 2, None)
         .await?;
     store.check_cursor(&board.cursor).await?;
     let backlog_column = board
@@ -1507,7 +1507,7 @@ pub async fn pagination_board_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(after_board.cursor, board.cursor);
     assert!(matches!(
         store
-            .get_board_view(board.board.id, board_core::ItemKind::Task, 0)
+            .get_board_view(board.board.id, board_core::ItemKind::Task, 0, None)
             .await,
         Err(StoreError::Invalid(_))
     ));
@@ -1534,6 +1534,123 @@ pub async fn pagination_board_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(boards_second.items[0].slug.as_str(), "page-board");
     assert_eq!(boards_second.next, None);
     assert_eq!(boards_first.cursor, boards_second.cursor);
+    Ok(())
+}
+
+/// Checks that `get_board_view` and `list_boards` populate `viewer_role` for
+/// members and leave it `None` for non-members and unidentified callers.
+#[doc(hidden)]
+pub async fn viewer_role_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "role-board", 620).await?.board.id;
+    let admin_id = owner(store.as_ref(), "role-admin").await?;
+    let member_id = owner(store.as_ref(), "role-member").await?;
+    let outsider_id = owner(store.as_ref(), "role-outsider").await?;
+
+    // The board creator (context actor) is already an admin; use them to add
+    // admin_id with admin role and member_id with the default member role.
+    let creator = context(store.as_ref(), 621).await?;
+    store
+        .add_member(
+            &creator,
+            board,
+            board_core::AgentLookup::Id(admin_id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    store
+        .add_member(
+            &creator,
+            board,
+            board_core::AgentLookup::Id(member_id),
+            None,
+        )
+        .await?;
+
+    // --- get_board_view ---
+    let view_admin = store
+        .get_board_view(board, board_core::ItemKind::Task, 1, Some(admin_id))
+        .await?;
+    assert_eq!(
+        view_admin.viewer_role,
+        Some(BoardRole::Admin),
+        "admin viewer should see Admin role"
+    );
+
+    let view_member = store
+        .get_board_view(board, board_core::ItemKind::Task, 1, Some(member_id))
+        .await?;
+    assert_eq!(
+        view_member.viewer_role,
+        Some(BoardRole::Member),
+        "member viewer should see Member role"
+    );
+
+    let view_outsider = store
+        .get_board_view(board, board_core::ItemKind::Task, 1, Some(outsider_id))
+        .await?;
+    assert_eq!(
+        view_outsider.viewer_role, None,
+        "non-member viewer should get no role"
+    );
+
+    let view_none = store
+        .get_board_view(board, board_core::ItemKind::Task, 1, None)
+        .await?;
+    assert_eq!(
+        view_none.viewer_role, None,
+        "unauthenticated caller should get no role"
+    );
+
+    // --- list_boards (viewer is the filter member) ---
+    let boards_admin = store
+        .list_boards(PageRequest::first(), Some(admin_id))
+        .await?;
+    let found = boards_admin
+        .items
+        .iter()
+        .find(|b| b.id == board)
+        .ok_or_else(|| StoreError::Internal("admin missing board in list".into()))?;
+    assert_eq!(
+        found.viewer_role,
+        Some(BoardRole::Admin),
+        "list_boards should carry admin's role"
+    );
+
+    let boards_member = store
+        .list_boards(PageRequest::first(), Some(member_id))
+        .await?;
+    let found = boards_member
+        .items
+        .iter()
+        .find(|b| b.id == board)
+        .ok_or_else(|| StoreError::Internal("member missing board in list".into()))?;
+    assert_eq!(
+        found.viewer_role,
+        Some(BoardRole::Member),
+        "list_boards should carry member's role"
+    );
+
+    let boards_unfiltered = store.list_boards(PageRequest::first(), None).await?;
+    let found = boards_unfiltered
+        .items
+        .iter()
+        .find(|b| b.id == board)
+        .ok_or_else(|| StoreError::Internal("unfiltered list_boards missing board".into()))?;
+    assert_eq!(
+        found.viewer_role, None,
+        "unfiltered list_boards should leave viewer_role unset"
+    );
+
+    // --- get_board_view_for_member ---
+    let hosted_admin = store
+        .get_board_view_for_member(board, board_core::ItemKind::Task, 1, admin_id)
+        .await?;
+    assert_eq!(hosted_admin.viewer_role, Some(BoardRole::Admin));
+    let hosted_member = store
+        .get_board_view_for_member(board, board_core::ItemKind::Task, 1, member_id)
+        .await?;
+    assert_eq!(hosted_member.viewer_role, Some(BoardRole::Member));
+
     Ok(())
 }
 
@@ -3342,6 +3459,7 @@ where
     hosted_dependent_capacity_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
+    viewer_role_contract(factory().await).await?;
     client_session_contract(factory().await).await?;
     comments_counters_contract(factory().await).await?;
     commit_generation_contract(factory().await).await?;
@@ -4968,6 +5086,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_wait_context_attachment_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn viewer_role_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::viewer_role_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

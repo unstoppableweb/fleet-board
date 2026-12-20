@@ -4743,6 +4743,7 @@ impl Store for SqliteStore {
                 created_at: m.ctx.now,
                 updated_at: m.ctx.now,
                 deleted: false,
+                viewer_role: None,
             };
             db::save_board(m.conn, &board)?;
             m.emit(
@@ -6489,8 +6490,9 @@ impl Store for SqliteStore {
         board: BoardId,
         kind: ItemKind,
         per_status: u32,
+        viewer: Option<AgentId>,
     ) -> Result<BoardView> {
-        self.read(move |c, b| queries::board_view(c, b, board, kind, per_status))
+        self.read(move |c, b| queries::board_view(c, b, board, kind, per_status, viewer))
             .await
     }
     async fn get_board_view_for_member(
@@ -6502,7 +6504,7 @@ impl Store for SqliteStore {
     ) -> Result<BoardView> {
         self.read(move |conn, store| {
             queries::require_hosted_board(conn, board, member)?;
-            let mut view = queries::board_view(conn, store, board, kind, per_status)?;
+            let mut view = queries::board_view(conn, store, board, kind, per_status, Some(member))?;
             let cards = view.columns.iter_mut().flat_map(|column| &mut column.items);
             queries::redact_card_links(conn, cards, member)?;
             Ok(view)

@@ -376,6 +376,7 @@ fn board() -> Board {
         created_at: Timestamp(1_799_999_999_000),
         updated_at: timestamp(),
         deleted: false,
+        viewer_role: None,
     }
 }
 
@@ -2678,6 +2679,7 @@ fn results() -> Vec<(String, Value)> {
                 }],
                 labels: vec![label()],
                 cursor: cursor(),
+                viewer_role: None,
             })
             .unwrap(),
         ),

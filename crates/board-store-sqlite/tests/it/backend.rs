@@ -7803,7 +7803,7 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     }
     let view = tokio::time::timeout(
         Duration::from_secs(2),
-        store.get_board_view(board, ItemKind::Task, 50),
+        store.get_board_view(board, ItemKind::Task, 50, None),
     )
     .await
     .map_err(|_| "a read without a budget waited for the budgeted pages")??;
@@ -8039,7 +8039,7 @@ async fn budgeted_pages_leave_read_connections_for_other_reads() -> TestResult {
     // A read without a budget does not wait for the pages.
     let view = tokio::time::timeout(
         Duration::from_secs(2),
-        store.get_board_view(board, ItemKind::Task, 50),
+        store.get_board_view(board, ItemKind::Task, 50, None),
     )
     .await
     .map_err(|_| "a read without a budget waited for the budgeted pages")??;
@@ -12603,7 +12603,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
         .await?
         .items;
     let view = upgraded
-        .get_board_view(board.id, ItemKind::Task, 50)
+        .get_board_view(board.id, ItemKind::Task, 50, None)
         .await?;
     let in_view: Vec<_> = view
         .columns

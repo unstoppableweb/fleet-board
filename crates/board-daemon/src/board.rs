@@ -4189,7 +4189,7 @@ impl Board {
                         .await
                 } else {
                     self.store
-                        .get_board_view(board, params.kind, per_status)
+                        .get_board_view(board, params.kind, per_status, ctx.actor.id())
                         .await
                 }
                 .map_err(|error| map_read_error(member, error, "board"))?;
@@ -4207,6 +4207,7 @@ impl Board {
                         })
                         .collect(),
                     cursor: snapshot.cursor,
+                    viewer_role: snapshot.viewer_role,
                 })
             }
             RequestBody::UpdateItem(params) => {

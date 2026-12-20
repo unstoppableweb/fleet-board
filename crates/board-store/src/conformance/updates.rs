@@ -274,7 +274,7 @@ pub async fn item_patch_and_timestamps_contract(store: Arc<dyn Store>) -> Result
         Some(board_core::StatusCategory::Backlog)
     );
     let board_view = store
-        .get_board_view(board.board.id, board_core::ItemKind::Task, 20)
+        .get_board_view(board.board.id, board_core::ItemKind::Task, 20, None)
         .await?;
     assert!(board_view.columns.iter().all(|column| {
         column
@@ -363,7 +363,7 @@ pub async fn item_patch_and_timestamps_contract(store: Arc<dyn Store>) -> Result
     assert_eq!(completed.value.completed_at, Some(Timestamp(50)));
     assert_eq!(completed.value.status_changed_at, Timestamp(50));
     let board = store
-        .get_board_view(board.board.id, board_core::ItemKind::Task, 10)
+        .get_board_view(board.board.id, board_core::ItemKind::Task, 10, None)
         .await?;
     assert_eq!(
         board
