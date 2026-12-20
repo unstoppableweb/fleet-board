@@ -704,9 +704,8 @@ pub(in crate::store) fn remove_comment_attachments(
     let removed = by_comments(&mut m.c, &[comment], None)?
         .remove(&comment)
         .unwrap_or_default();
-    let keys: Vec<String> = m
-        .c
-        .rows(
+    let keys: Vec<String> =
+        m.c.rows(
             "SELECT DISTINCT blob_key FROM @.attachments WHERE comment_id=$1",
             &[&comment.to_string()],
         )?
