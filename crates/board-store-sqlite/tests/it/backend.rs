@@ -23598,3 +23598,85 @@ async fn a_move_between_two_lookups_keeps_one_snapshot() -> TestResult {
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.db");
+    let store = SqliteStore::open(&path)?;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let digest = TokenDigest::new([0x55; 32]);
+    let agent = store
+        .register_agent(
+            &admin,
+            serde_json::from_value(serde_json::json!({ "name": "future-role", "kind": "agent" }))?,
+            digest,
+        )
+        .await?
+        .value;
+    let member = agent.id;
+    let creator = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: board_core::AgentRef::from(&agent),
+            token_digest: digest,
+        },
+        ..admin
+    };
+    let board = store
+        .create_board(
+            &creator,
+            serde_json::from_value(serde_json::json!({ "slug": "role-unk", "name": "Role Unk" }))?,
+        )
+        .await?
+        .value
+        .board
+        .id;
+
+    // Simulate a newer daemon storing a role unknown to this build.
+    let raw = rusqlite::Connection::open(&path)?;
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+    raw.execute(
+        "UPDATE board_members SET role = 'observer' WHERE board_id = ?1 AND agent_id = ?2",
+        rusqlite::params![board.to_string(), member.to_string()],
+    )?;
+
+    let view = store
+        .get_board_view(board, ItemKind::Task, 5, Some(member))
+        .await?;
+    assert_eq!(view.viewer_role, Some(board_core::BoardRole::Unknown));
+
+    let hosted = store
+        .get_board_view_for_member(board, ItemKind::Task, 5, member)
+        .await?;
+    assert_eq!(hosted.viewer_role, Some(board_core::BoardRole::Unknown));
+
+    let listed = store
+        .list_boards(PageRequest::first(), Some(member))
+        .await?;
+    let found = listed
+        .items
+        .iter()
+        .find(|b| b.id == board)
+        .ok_or("board missing from list_boards")?;
+    assert_eq!(found.viewer_role, Some(board_core::BoardRole::Unknown));
+
+    // Stored boards.data never contains a per-viewer viewer_role field.
+    let stored_json: String = raw.query_row(
+        "SELECT data FROM boards WHERE id = ?1",
+        [board.to_string()],
+        |row| row.get(0),
+    )?;
+    assert!(
+        !stored_json.contains("viewer_role"),
+        "boards.data must never persist viewer_role: {stored_json}"
+    );
+    store.close().await?;
+    Ok(())
+}

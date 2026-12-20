@@ -487,7 +487,7 @@ pub(in crate::store) fn board_view(
             "SELECT role FROM @.board_members WHERE board_id=$1 AND agent_id=$2",
             &[&board.to_string(), &viewer.to_string()],
         )? {
-            Some(row) => Some(crate::store::ops::parse_board_role(col::<&str>(&row, 0)?)?),
+            Some(row) => Some(crate::store::ops::parse_board_role(col::<&str>(&row, 0)?)),
             None => None,
         }
     } else {

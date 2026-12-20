@@ -478,7 +478,7 @@ pub(crate) fn boards(
         for row in rows {
             let (data, role_str) = row.map_err(db::error)?;
             let mut b: Board = db::decode(&data)?;
-            b.viewer_role = Some(parse_board_role(&role_str)?);
+            b.viewer_role = Some(crate::operations::role_from_db(&role_str));
             boards.push(b);
         }
         boards
@@ -492,13 +492,6 @@ pub(crate) fn boards(
     })
 }
 
-fn parse_board_role(s: &str) -> Result<BoardRole> {
-    match s {
-        "admin" => Ok(BoardRole::Admin),
-        "member" => Ok(BoardRole::Member),
-        other => Err(db::invalid(format!("invalid board role: {other}"))),
-    }
-}
 pub(crate) fn items(
     conn: &Connection,
     board: StoreId,
@@ -1180,8 +1173,7 @@ pub(crate) fn board_view(
         )
         .optional()
         .map_err(db::error)?
-        .map(|s| parse_board_role(&s))
-        .transpose()?
+        .map(|s| crate::operations::role_from_db(&s))
     } else {
         None
     };

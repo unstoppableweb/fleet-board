@@ -312,7 +312,7 @@ pub(crate) fn board_page(
             .map(|row| {
                 let mut b: Board = decode(col::<&str>(row, 0)?)?;
                 let role_str: &str = col(row, 1)?;
-                b.viewer_role = Some(parse_board_role(role_str)?);
+                b.viewer_role = Some(parse_board_role(role_str));
                 Ok(b)
             })
             .collect::<Result<Vec<_>>>()?
@@ -327,11 +327,11 @@ pub(crate) fn board_page(
     })
 }
 
-pub(super) fn parse_board_role(role: &str) -> Result<BoardRole> {
+pub(super) fn parse_board_role(role: &str) -> BoardRole {
     match role {
-        "admin" => Ok(BoardRole::Admin),
-        "member" => Ok(BoardRole::Member),
-        other => Err(invalid(format!("invalid board role: {other}"))),
+        "admin" => BoardRole::Admin,
+        "member" => BoardRole::Member,
+        _ => BoardRole::Unknown,
     }
 }
 /// The board other than `board` that holds `slug` as its slug or an alias.
@@ -389,7 +389,16 @@ fn save_board(c: &mut Conn<'_, '_>, p: &Board, old_slug: Option<&BoardSlug>) -> 
     if new_slug && let Some(conflict) = slug_conflict(c, p.slug.as_str(), p.id, false)? {
         return Err(conflict);
     }
-    let (id, data) = (p.id.to_string(), encode(p)?);
+    // `viewer_role` is per-viewer read metadata and must never be persisted
+    // inside `boards.data`.
+    let encoded = if p.viewer_role.is_some() {
+        let mut stored = p.clone();
+        stored.viewer_role = None;
+        encode(&stored)?
+    } else {
+        encode(p)?
+    };
+    let (id, data) = (p.id.to_string(), encoded);
     let (instructions_version, version) = (integer(p.instructions_version)?, integer(p.version)?);
     let (creator, instructions) = (p.created_by.id.to_string(), p.instructions.as_str());
     let written = if old_slug.is_none() {
@@ -1364,4 +1373,18 @@ pub(crate) fn filter_catalog(c: &mut Conn<'_, '_>, query: &CatalogQuery) -> Resu
         }
     }
     Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_board_role;
+    use board_core::BoardRole;
+
+    #[test]
+    fn parse_board_role_maps_unrecognized_strings_to_unknown() {
+        assert_eq!(parse_board_role("admin"), BoardRole::Admin);
+        assert_eq!(parse_board_role("member"), BoardRole::Member);
+        assert_eq!(parse_board_role("observer"), BoardRole::Unknown);
+        assert_eq!(parse_board_role(""), BoardRole::Unknown);
+    }
 }

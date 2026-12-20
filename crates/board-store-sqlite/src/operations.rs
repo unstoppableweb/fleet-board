@@ -2598,7 +2598,7 @@ fn member_role(
     })
 }
 
-fn role_from_db(role: &str) -> BoardRole {
+pub(crate) fn role_from_db(role: &str) -> BoardRole {
     match role {
         "admin" => BoardRole::Admin,
         "member" => BoardRole::Member,
