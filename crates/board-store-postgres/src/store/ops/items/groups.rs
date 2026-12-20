@@ -730,7 +730,7 @@ pub(in crate::store) fn query_groups(
 ) -> Result<GroupedPage> {
     request.validate(page)?;
     let query = &request.query;
-    let boards = board_scope(c, query)?;
+    let boards = board_scope(c, query, member)?;
     let by = &request.group_by;
 
     let status_infos = if by.on_status()
@@ -945,7 +945,7 @@ pub(in crate::store) fn facet_counts(
         limit: 1,
         after: None,
     })?;
-    let boards = board_scope(c, query)?;
+    let boards = board_scope(c, query, member)?;
     let others = FilterQuery {
         filter: other_filters(&query.filter, property),
         ..query.clone()
