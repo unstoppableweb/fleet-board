@@ -88,6 +88,23 @@ export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit
   return shown.size <= MAX_NAMED_BOARDS && (selfJoinAllowed ? explicit && subset : explicit || subset) ? [...shown] : undefined;
 }
 
+/**
+ * Scope for server-side unified filtering: returns `{ boards }` for a named
+ * subset up to `MAX_NAMED_BOARDS`, `{ all_boards: true }` when every readable
+ * board is included, or `null` to fall back to client filtering when an
+ * explicit subset exceeds `MAX_NAMED_BOARDS` (so totals match the selection).
+ */
+export function filterBoardScope(
+  shown: ReadonlySet<string>,
+  total: number,
+  explicit: boolean,
+  selfJoinAllowed = false,
+): UnifiedScope | null {
+  const boardIds = pageBoardIds(shown, total, explicit, selfJoinAllowed);
+  if (boardIds !== undefined) return { boards: boardIds };
+  return shown.size !== total ? null : { all_boards: true };
+}
+
 type Category = Exclude<StatusCategory, "unknown">;
 
 /** Automatic retries of a former slug's `get_board` after a retryable failure, the first after this many ms (doubling). */
@@ -507,8 +524,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         scope = { boards: [statusBoardId] };
       } else {
         const shownIds = new Set(selectedBoards.map((e) => e.id));
-        const boardIds = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
-        scope = boardIds !== undefined ? { boards: boardIds } : { all_boards: true };
+        const resolvedScope = filterBoardScope(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
+        if (resolvedScope === null) {
+          void sf.setFilter("", { all_boards: true });
+          return;
+        }
+        scope = resolvedScope;
       }
       void sf.setFilter(text, scope);
     });
@@ -1270,6 +1291,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           Loading {loading()} of {entries().length} boards…
         </p>
       </Show>
+      <Show when={categories.some((cat) => cat.filterActive() && cat.filterError() !== null)}>
+        <div class="notice error" role="alert" data-testid="filter-error">
+          Could not filter tasks.{" "}
+          <button type="button" class="retry" onClick={() => serverFilter?.refresh()}>Retry</button>
+        </div>
+      </Show>
       <main ref={root} class="board unified" data-testid="unified" data-kind="task" data-boards={included().length} inert={pageOpen()}>
         <Show
           when={serverOrder && listView()}
@@ -1288,12 +1315,6 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             </For>
           }
         >
-          <Show when={categories.some((cat) => cat.filterActive() && cat.filterError() !== null)}>
-            <span class="column-error" role="alert" data-testid="filter-error">
-              Could not filter tasks.{" "}
-              <button type="button" class="retry" onClick={() => serverFilter?.refresh()}>Retry</button>
-            </span>
-          </Show>
           <GroupedList
             viewKey={viewKey}
             ariaLabel={props.mine ? "My tasks list" : "Unified task list"}
@@ -1511,7 +1532,7 @@ function UnifiedColumn(props: {
   const pendingRetry = (entry: Entry, id: string): boolean =>
     entry.store.failures(id) > 0 && !entry.store.pageError(id) && !entry.store.isStale(id);
   const pageLoading = createMemo(() => {
-    if (model.filterActive()) return model.filterLoading();
+    if (model.filterActive()) return model.filterPaging();
     return model.server()?.loading ?? stats().more.some(({ entry, id }) =>
       entry.store.isLoading(id) || (props.mine && pendingRetry(entry, id)));
   });
@@ -1652,13 +1673,8 @@ function UnifiedColumn(props: {
               </Show>
             </div>
           </Show>
-          <Show when={model.ids().length === 0 && !hasMore() && !model.filterLoading()}>
-            <Show
-              when={model.filterError() !== null}
-              fallback={<p class="column-empty muted">{props.filtering() ? "No matches" : "No tasks"}</p>}
-            >
-              <span class="column-error" role="alert" data-testid="filter-error">Could not filter tasks.</span>
-            </Show>
+          <Show when={model.ids().length === 0 && !hasMore() && !model.filterLoading() && model.filterError() === null}>
+            <p class="column-empty muted">{props.filtering() ? "No matches" : "No tasks"}</p>
           </Show>
         </div>
       </div>

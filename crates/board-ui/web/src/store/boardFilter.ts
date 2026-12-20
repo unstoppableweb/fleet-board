@@ -11,6 +11,25 @@ import { CARD_CHANGES, requeryOn, tickMs } from "../query/live";
 
 export const GROUP_FILTER_LIMIT = 50;
 const MAX_REFRESH_PAGES = 4;
+const FILTER_ERROR_FALLBACK = "Could not filter tasks.";
+
+/**
+ * Formats an error for controller storage and toast notices: keeps only the
+ * first line (dropping stack frames), strips tokens via `redactText`, scrubs
+ * URLs and header/credential values, and falls back to a safe generic string.
+ */
+export function safeFilterError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (!firstLine) return FILTER_ERROR_FALLBACK;
+  const cleaned = redactText(firstLine)
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[url redacted]")
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]")
+    .replace(/\b(authorization|cookie|x-api-key|token|secret|password)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .slice(0, 200)
+    .trim();
+  return cleaned || FILTER_ERROR_FALLBACK;
+}
 
 /**
  * Converts the board view's structured filters and the `q` text field into
@@ -64,7 +83,8 @@ export abstract class GroupedFilterController {
   protected pagingAbort: AbortController | null = null;
   protected groupErrors = new Map<string, string>();
   protected currentError: string | null = null;
-  protected readonly paging = new Set<string>();
+  protected readonly paging = new Map<string, number>();
+  private pagingSeq = 0;
 
   constructor(
     protected readonly rpc: Rpc,
@@ -173,7 +193,8 @@ export abstract class GroupedFilterController {
     if (group?.next === undefined || this.paging.has(groupKey)) return;
     if (!force && this.groupErrors.has(groupKey)) return;
     this.groupErrors.delete(groupKey);
-    this.paging.add(groupKey);
+    const reqId = ++this.pagingSeq;
+    this.paging.set(groupKey, reqId);
     this.onChange();
     const myEpoch = this.epoch;
     const myRefreshGen = this.refreshGen;
@@ -201,11 +222,12 @@ export abstract class GroupedFilterController {
     } catch (err) {
       if (myEpoch !== this.epoch || myRefreshGen !== this.refreshGen) return;
       if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-      const raw = err instanceof Error ? err.message : String(err);
-      this.groupErrors.set(groupKey, redactText(raw));
+      this.groupErrors.set(groupKey, safeFilterError(err));
     } finally {
-      this.paging.delete(groupKey);
-      this.onChange();
+      if (this.paging.get(groupKey) === reqId) {
+        this.paging.delete(groupKey);
+        this.onChange();
+      }
     }
   }
 
@@ -362,11 +384,7 @@ export abstract class GroupedFilterController {
       if (signal.aborted || (result.reason instanceof DOMException && result.reason.name === "AbortError")) {
         return;
       }
-      const message = redactText(
-        result.reason instanceof Error
-          ? result.reason.message
-          : String(result.reason),
-      );
+      const message = safeFilterError(result.reason);
       this.currentError = message;
       if (isFirst) this.groups = new Map();
       this.scheduleClock(text);
@@ -423,7 +441,7 @@ export abstract class GroupedFilterController {
             if (liveExtra.length > 0) batches.push([liveExtra, extra.cursor]);
           } catch (err) {
             if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-            this.groupErrors.set(k, err instanceof Error ? err.message : String(err));
+            this.groupErrors.set(k, safeFilterError(err));
             break;
           }
         }

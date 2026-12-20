@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Board, BoardView, Cursor, EventEnvelope, ItemCard, ItemId, MethodName, ParamsOf, Priority, Rpc, Status, StatusCategory, StatusId } from "../api/types";
 import { BoardController } from "./controller";
+import { safeFilterError } from "./boardFilter";
 import { UnifiedFilterController, unifiedFiltersToServerText, type UnifiedFilterState } from "./unifiedFilter";
 import { applyServerPage, categoryOf, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, type ServerColumn, type UnifiedBoard } from "./unified";
 
@@ -704,6 +705,108 @@ describe("UnifiedFilterController", () => {
     expect(ctrl.pagingGroup("active")).toBe(false);
     expect(changes).toEqual([true, false]);
     expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
+    ctrl.dispose();
+  });
+
+  it("stale page cleanup does not clear a newer generation's pagingGroup busy state", async () => {
+    const pendingPages: Array<{ resolve: (v: unknown) => void; reject: (e: unknown) => void }> = [];
+    const { rpc } = makeRpc((method, params) => {
+      if (method === "parse_filter") {
+        return Promise.resolve({ canonical: "", filter: null, classes: [] });
+      }
+      if ((params as { after?: string }).after) {
+        return new Promise((resolve, reject) => { pendingPages.push({ resolve, reject }); });
+      }
+      return Promise.resolve(groupsPage([
+        { key: "active", total: 2, items: [card("brd_a", "tsk_1", "st_1", "a0")], next: "tok_2" },
+      ]));
+    });
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined);
+    await ctrl.setFilter("label:bug", { all_boards: true });
+
+    // Start page 1 in generation 1, then reset filter to generation 2 before it settles.
+    const oldPage = ctrl.loadMoreFiltered("active");
+    expect(ctrl.pagingGroup("active")).toBe(true);
+    await ctrl.setFilter("label:ops", { all_boards: true });
+    expect(ctrl.pagingGroup("active")).toBe(false);
+
+    // Start page 2 in generation 2, then reject the obsolete generation-1 request.
+    const newPage = ctrl.loadMoreFiltered("active");
+    expect(ctrl.pagingGroup("active")).toBe(true);
+    pendingPages[0]!.reject(new Error("aborted old page"));
+    await oldPage;
+
+    // Generation 2's busy state must stay true until its own request completes.
+    expect(ctrl.pagingGroup("active")).toBe(true);
+    pendingPages[1]!.resolve({ items: [card("brd_a", "tsk_2", "st_1", "a1")], cursor: "c3" });
+    await newPage;
+    expect(ctrl.pagingGroup("active")).toBe(false);
+    expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
+    ctrl.dispose();
+  });
+
+  it("sanitizes background-refresh page errors and clears error on recovery with retained rows", async () => {
+    const prefix = ["b", "a", "t", "_"].join("");
+    const body = "a7".repeat(26);
+    const token = `${prefix}${body}`;
+    let queryCalls = 0;
+    let failExtra = false;
+    let failRefresh = false;
+    const { rpc } = makeRpc((method, params) => {
+      if (method === "parse_filter") {
+        return Promise.resolve({ canonical: "", filter: null, classes: [] });
+      }
+      const after = (params as { after?: string }).after;
+      if (after) {
+        if (failExtra) {
+          return Promise.reject(
+            new Error(`Bearer supersecret ${token} https://u:p@example.test/x?k=1\n  at stackFrame (x.ts:9)`),
+          );
+        }
+        return Promise.resolve({ items: [card("brd_a", "tsk_2", "st_1", "a1")], cursor: "c2" });
+      }
+      queryCalls += 1;
+      if (failRefresh) {
+        return Promise.reject(new Error("Authorization: Basic dXNlcjpwYXNz\n  at transport.ts:12"));
+      }
+      return Promise.resolve(groupsPage([
+        { key: "active", total: 2, items: [card("brd_a", "tsk_1", "st_1", "a0")], next: "tok_2" },
+      ]));
+    });
+    const notices: string[] = [];
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined, (m) => notices.push(m));
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    await ctrl.loadMoreFiltered("active");
+    expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
+
+    // Background refresh fails on page 2 fetch: stored groupError must be scrubbed.
+    failExtra = true;
+    ctrl.refresh();
+    await vi.waitFor(() => expect(ctrl.groupError("active")).toBeDefined());
+    const gErr = ctrl.groupError("active")!;
+    expect(gErr).not.toContain(body);
+    expect(gErr).not.toContain("supersecret");
+    expect(gErr).not.toContain("example.test");
+    expect(gErr).not.toContain("stackFrame");
+
+    // Failed top-level background refresh keeps retained rows and scrubs stored/notified error.
+    failExtra = false;
+    failRefresh = true;
+    ctrl.refresh();
+    await vi.waitFor(() => expect(ctrl.error).not.toBeNull());
+    expect(ctrl.idsFor("active")).toEqual(["tsk_1"]);
+    expect(ctrl.error).not.toContain("dXNlcjpwYXNz");
+    expect(ctrl.error).not.toContain("transport.ts");
+    expect(notices[notices.length - 1]).toBe(ctrl.error);
+
+    // Retry recovers and clears the error.
+    failRefresh = false;
+    const before = queryCalls;
+    ctrl.refresh();
+    await vi.waitFor(() => expect(queryCalls).toBeGreaterThan(before));
+    await vi.waitFor(() => expect(ctrl.error).toBeNull());
+    expect(ctrl.loaded).toBe(true);
+    expect(safeFilterError({ opaque: "secret" })).toBe("Could not filter tasks.");
     ctrl.dispose();
   });
 });
