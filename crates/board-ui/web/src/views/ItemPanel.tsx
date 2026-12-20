@@ -1038,6 +1038,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               }}
               onMoved={() => setMoving(false)}
               onCancel={() => setMoving(false)}
+              restoreFocus={() => {
+                if (!panel?.isConnected || blocked()) return;
+                (panel.querySelector<HTMLElement>('[data-testid="item-move-board"]') ?? panel).focus();
+              }}
               onUnauthorized={props.onUnauthorized}
             />
           </Portal>
@@ -1217,7 +1221,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   const answerSteal = (yes: boolean): void => {
     const open = steal();
     setSteal(null);
-    open?.resolve(yes);
+    open?.resolve(yes && !writeBlocked());
   };
   let disposed = false;
   let releaseWait!: () => void;
@@ -1235,15 +1239,15 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   const confirmSteal =
     (to: string | null) =>
     async (ask: StealAsk): Promise<boolean> => {
-      if (disposed || p.blocked()) return false;
+      if (disposed || writeBlocked()) return false;
       if (picker) picker.value = card().owner?.id ?? "";
       try {
         await Promise.race([withStyles(loadConfirmDialog), gone]);
       } catch (error) {
-        if (!disposed) p.report(PANEL_WHAT.owner, error);
+        if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
         return false;
       }
-      if (disposed || p.blocked()) return false;
+      if (disposed || writeBlocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   // The selects, `I` and the menus all pick through the pickers' write queue (`queuePick`, below).
@@ -1430,7 +1434,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   });
   /** A queued write, with the busy flag (the selects wait while it is in flight). */
   const busyWhile = async <T,>(run: () => Promise<T>): Promise<T> => {
-    if (p.blocked()) throw new Error("This item is unavailable.");
+    if (writeBlocked()) throw new Error("This item is unavailable.");
     setBusy(true);
     try {
       return await run();
@@ -1480,7 +1484,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
-    unavailable: p.blocked,
+    unavailable: writeBlocked,
     // Through the item's notice (`itemNotice`): a "moved to another board" one shows in the panel that follows the task.
     notify: (text) => itemNotice(card().id, redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
@@ -1505,15 +1509,16 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       setMenu(null);
       setDueOpen(false);
       answerSteal(false);
-      return;
     }
-    onCleanup(setPanelSurface({
-      open: openMenu,
-      assignMe: () => {
-        if (props.self !== null && !frozen()) setOwner(props.self);
-      },
-      contains: (node) => fields?.closest("aside")?.contains(node) === true,
-    }));
+  }));
+  // A focused read-only panel still owns its shortcuts.
+  onCleanup(setPanelSurface({
+    open: openMenu,
+    assignMe: () => {
+      if (props.self !== null && !frozen()) setOwner(props.self);
+    },
+    contains: (node) => fields?.closest("aside")?.contains(node) === true,
+    blocked: writeBlocked,
   }));
   const statusInfo = (): { category: StatusCategory } | undefined => {
     p.track();

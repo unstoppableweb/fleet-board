@@ -62,6 +62,7 @@ export interface MoveBoardDialogProps {
   /** The move succeeded: the panel follows the task to `slug#number`. */
   onMoved: (result: MoveItemBoardResult, slug: string) => void;
   onCancel: () => void;
+  restoreFocus: () => void;
   onUnauthorized: () => void;
 }
 
@@ -100,14 +101,16 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   // One key per choice: a retry of the same move replays it; another choice is another move.
   let key = newIdempotencyKey();
   let dialog: HTMLFormElement | undefined;
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let joinButton: HTMLButtonElement | undefined;
   // Focus starts on the board picker (the kit Select's trigger).
   createEffect(() => { if (!props.hidden) dialog?.querySelector<HTMLButtonElement>('[data-testid="move-board-target"]')?.focus(); });
   createEffect(on(() => props.readOnly, (readOnly) => {
-    // Joining removes the focused action. Keep the focus in the open dialog.
-    if (!readOnly && !props.hidden && document.activeElement === document.body) dialog?.focus();
+    const active = document.activeElement;
+    if (props.hidden || !dialog || (dialog.contains(active) && !active?.matches(":disabled"))) return;
+    const target = readOnly && joinButton?.isConnected ? joinButton : dialog;
+    target.focus();
   }, { defer: true }));
-  onCleanup(() => opener?.focus());
+  onCleanup(() => queueMicrotask(props.restoreFocus));
 
   /**
    * The boards the signed-in agent is a member of: one member-filtered read
@@ -345,7 +348,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
         <div class="move-board-body">
           <Show when={props.readOnly}>
             <Notice actions={props.join ? (
-              <Button variant="primary" size="sm" busy={props.joining} onClick={() => props.join?.()}>
+              <Button ref={(el) => (joinButton = el)} variant="primary" size="sm" busy={props.joining} onClick={() => props.join?.()}>
                 {props.joining ? "Joining…" : "Join board"}
               </Button>
             ) : undefined}>

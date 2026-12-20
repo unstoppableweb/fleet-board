@@ -229,11 +229,12 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
             <p class="notice error" role="alert" data-testid="create-error">
               {message()}{" "}
               <Show when={joinRequired() && canJoin()}>
-                <button
-                  type="button"
-                  class="tool"
-                  data-testid="create-join"
-                  disabled={busy() || joining()}
+                <Button
+                  variant="primary"
+                  size="sm"
+                  testid="create-join"
+                  disabled={busy()}
+                  busy={joining()}
                   onClick={() => {
                     setJoining(true);
                     void props.join().then((joined) => {
@@ -248,7 +249,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
                   }}
                 >
                   {joining() ? "Joining…" : "Join board"}
-                </button>
+                </Button>
               </Show>
             </p>
           )}
@@ -284,7 +285,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
           <Button variant="secondary" size="sm" testid="create-cancel" shortcut="Escape" disabled={busy()} onClick={() => props.onCancel()}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" type="submit" testid="create-submit" shortcut="Mod+Enter" disabled={!canSubmit()}>
+          <Button variant={props.readOnly ? "secondary" : "primary"} size="sm" type="submit" testid="create-submit" shortcut="Mod+Enter" disabled={!canSubmit()}>
             {busy() ? "Creating…" : `Create ${noun}`}
           </Button>
         </div>
