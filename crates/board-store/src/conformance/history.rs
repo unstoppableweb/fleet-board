@@ -4,9 +4,9 @@ use super::{
 };
 use crate::{ActivityQuery, Store, StoreError, WriteCtx};
 use board_core::{
-    ActivityKind, ActivityScope, ActivitySince, AgentRef, Color, Cursor, Event, EventBody,
-    HandOffReason, ItemChange, ItemId, LabelAppliesTo, LabelName, Link, PageRequest, Priority,
-    StatusSnapshot, StoreId, Timestamp,
+    ActivityKind, ActivityScope, ActivitySince, AgentLookup, AgentRef, BoardRef, Color, Cursor,
+    Event, EventBody, HandOffReason, ItemChange, ItemId, ItemRef, LabelAppliesTo, LabelName, Link,
+    PageRequest, Priority, StatusSnapshot, StoreId, Timestamp,
     input::{ItemPatch, NewItem, Position, Precondition, SetOwner},
 };
 use std::{collections::HashSet, sync::Arc};
@@ -1761,5 +1761,738 @@ pub async fn optional_history_fields_compatibility_contract(store: Arc<dyn Store
         decoded.body,
         EventBody::OwnerChanged { reason: None, .. }
     ));
+    Ok(())
+}
+
+/// Grant-first read contract: a hosted member sees events from boards
+/// it has and no events from boards it lacks.
+pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board_a = make_board(&store, "hosted-grant-a", 1).await?;
+    let board_b = make_board(&store, "hosted-grant-b", 2).await?;
+    // member1: board A only
+    let member1 = context_as(store.as_ref(), "hosted-grant-m1", 3).await?;
+    store.join_board(&member1, board_a.board.id).await?;
+    let member1_id = member1.actor.id().ok_or(StoreError::Unauthorized)?;
+    // member2: boards A and B
+    let member2 = context_as(store.as_ref(), "hosted-grant-m2", 4).await?;
+    store.join_board(&member2, board_a.board.id).await?;
+    store.join_board(&member2, board_b.board.id).await?;
+    let member2_id = member2.actor.id().ok_or(StoreError::Unauthorized)?;
+    // Add events to each board.
+    let item_a = make_item(&store, board_a.board.id, None, "A task", 5).await?;
+    let item_b = make_item(&store, board_b.board.id, None, "B task", 6).await?;
+
+    let req = |member, scope| crate::HostedActivityRequest {
+        member,
+        scope,
+        kinds: Vec::new(),
+        since: None,
+        source: None,
+        filter_boards: None,
+        filter_projects: None,
+        viewer: None,
+    };
+
+    // member1 (A only) sees only board A events.
+    let page = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !page.items.is_empty(),
+        "member1 must see at least one event"
+    );
+    assert!(
+        page.items.iter().all(|e| e.board == Some(board_a.board.id)),
+        "member1 must not see board B events"
+    );
+
+    // member2 (A and B) sees events from both boards.
+    let page2 = store
+        .activity_hosted(
+            req(member2_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    let board_ids: std::collections::HashSet<_> =
+        page2.items.iter().filter_map(|e| e.board).collect();
+    assert!(
+        board_ids.contains(&board_a.board.id),
+        "member2 must see board A"
+    );
+    assert!(
+        board_ids.contains(&board_b.board.id),
+        "member2 must see board B"
+    );
+
+    // member1 can read Board(A) it has.
+    store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Board(board_a.board.id)),
+            PageRequest::first(),
+        )
+        .await?;
+
+    // member1 may not read Board(B) — not a member.
+    assert_eq!(
+        store
+            .activity_hosted(
+                req(member1_id, ActivityScope::Board(board_b.board.id)),
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    );
+
+    // Item scope: member1 may read an item on board A.
+    store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Item(item_a.item.id)),
+            PageRequest::first(),
+        )
+        .await?;
+
+    // Item scope: member1 may not read an item on board B.
+    assert_eq!(
+        store
+            .activity_hosted(
+                req(member1_id, ActivityScope::Item(item_b.item.id)),
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+
+    // Project scope setup.
+    let proj_a = store
+        .create_item(
+            &context(store.as_ref(), 7).await?,
+            project_input(board_a.board.id, "hosted-grant-proj-a")?,
+            None,
+        )
+        .await?
+        .value;
+    let proj_a_id = project_id(proj_a.item.id)?;
+    let proj_b = store
+        .create_item(
+            &context(store.as_ref(), 8).await?,
+            project_input(board_b.board.id, "hosted-grant-proj-b")?,
+            None,
+        )
+        .await?
+        .value;
+    let proj_b_id = project_id(proj_b.item.id)?;
+
+    // Project scope: member1 may read a project on board A.
+    store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Project(proj_a_id)),
+            PageRequest::first(),
+        )
+        .await?;
+
+    // Project scope: member1 may not read a project on board B.
+    assert_eq!(
+        store
+            .activity_hosted(
+                req(member1_id, ActivityScope::Project(proj_b_id)),
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+
+    // Cursor invariant: board B events with higher seqs do not
+    // appear in member1's AllBoards page.
+    make_item(&store, board_b.board.id, None, "extra-b1", 9).await?;
+    make_item(&store, board_b.board.id, None, "extra-b2", 10).await?;
+    make_item(&store, board_b.board.id, None, "extra-b3", 11).await?;
+    let page_tail = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_tail
+            .items
+            .iter()
+            .all(|e| e.board == Some(board_a.board.id)),
+        "cursor invariant: only board A events visible to member1"
+    );
+
+    // Source parity: an unknown agent name maps to the nil
+    // sentinel and returns an empty feed with no error.
+    let page_nil_src = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: Some(AgentLookup::Name(board_core::AgentName::parse(
+                    "unknown-agent-xyz",
+                )?)),
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_nil_src.items.is_empty(),
+        "unknown source name must return empty"
+    );
+
+    // filter_boards: granted board passes; ungranted board
+    // returns NotFound.
+    store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: Some(vec![BoardRef::Id(board_a.board.id)]),
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: Some(vec![BoardRef::Id(board_b.board.id),]),
+                    filter_projects: None,
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    );
+
+    // filter_projects: a task ref returns Invalid; an ungranted
+    // project ref returns NotFound; a granted ref passes.
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: None,
+                    filter_projects: Some(vec![ItemRef::Id(item_a.item.id),]),
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::Invalid(
+            "expected a project item reference".to_owned(),
+        ))
+    );
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: None,
+                    filter_projects: Some(vec![ItemRef::Id(ItemId::Project(proj_b_id)),]),
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+    store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: Some(vec![ItemRef::Id(ItemId::Project(proj_a_id))]),
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+
+    // Source parity: an agent that shares no board with member1
+    // maps to the nil sentinel, same as an unknown agent name.
+    let member3 = context_as(store.as_ref(), "hosted-grant-m3", 50).await?;
+    store.join_board(&member3, board_b.board.id).await?;
+    let member3_id = member3.actor.id().ok_or(StoreError::Unauthorized)?;
+    let page_hidden = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: Some(AgentLookup::Id(member3_id)),
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let page_unknown2 = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: Some(AgentLookup::Name(board_core::AgentName::parse(
+                    "unknown-xyz-99",
+                )?)),
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    // No events by member3 (board B only) appear on board A.
+    assert!(
+        page_hidden.items.is_empty(),
+        "no-shared-board agent returns empty items"
+    );
+    assert!(
+        page_unknown2.items.is_empty(),
+        "unknown agent name returns empty items"
+    );
+
+    // Seed extra board B events to prove grant-first selection.
+    for i in 0..20i64 {
+        make_item(
+            &store,
+            board_b.board.id,
+            None,
+            &format!("tail-b-{i}"),
+            100 + i,
+        )
+        .await?;
+    }
+    let page_tail = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_tail
+            .items
+            .iter()
+            .all(|e| e.board == Some(board_a.board.id)),
+        "grant-first: board B events never appear for member1"
+    );
+    // member1 cursor seq is bounded to board A events.
+    let page_m2_tail = store
+        .activity_hosted(
+            req(member2_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    // member2 (all boards) must see a newer head than member1
+    // (board A only) when board B has the most recent events.
+    assert!(
+        page_tail.cursor.seq < page_m2_tail.cursor.seq,
+        "readable head (member1) must be below member2 head"
+    );
+
+    // Cursor is monotonic on an empty poll: re-reading with
+    // since=cursor returns a cursor no older than the previous one.
+    let page_since = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: Some(ActivitySince::Cursor(page_tail.cursor)),
+                source: None,
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_since.items.is_empty(),
+        "empty poll after cursor must return no items"
+    );
+    assert!(
+        page_since.cursor.seq >= page_tail.cursor.seq,
+        "cursor must not regress on an empty poll"
+    );
+
+    // Cross-board dependency events are withheld unless all boards are granted.
+    let item_b_tid = task_id(item_b.item.id)?;
+    store
+        .update_item(
+            &member2,
+            item_a.item.id,
+            ItemPatch {
+                add_dependencies: vec![item_b_tid],
+                ..Default::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    // member2 (A + B) sees the dependency item_updated event.
+    let page_m2_dep = store
+        .activity_hosted(
+            req(member2_id, ActivityScope::Item(item_a.item.id)),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_m2_dep
+            .items
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::ItemUpdated { .. })),
+        "member2 must see the cross-board dependency event"
+    );
+    // member1 (A only) must not see the cross-board dependency event.
+    let page_m1_dep = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Item(item_a.item.id)),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_m1_dep
+            .items
+            .iter()
+            .all(|e| !matches!(&e.body, EventBody::ItemUpdated { .. })),
+        "member1 must not see the cross-board dependency event"
+    );
+
+    // Multi-page pagination with kinds filter.
+    // Create 6 task items in proj_a on board A, then update each for
+    // item_updated events (Edits group). With limit=3 each scope
+    // must yield two non-overlapping pages.
+    let mut pag_ids = Vec::new();
+    for i in 0..6i64 {
+        let mut inp = item_input(
+            board_a.board.id,
+            None,
+            &format!("pag-seed-{i}"),
+            Position::default(),
+            None,
+            None,
+        )?;
+        inp.project = Some(proj_a_id);
+        let created = store
+            .create_item(&context(store.as_ref(), 400 + i).await?, inp, None)
+            .await?
+            .value;
+        pag_ids.push(created.item.id);
+    }
+    for (i, &id) in pag_ids.iter().enumerate() {
+        store
+            .update_item(
+                &context(store.as_ref(), 410 + i64::try_from(i).unwrap_or(0)).await?,
+                id,
+                ItemPatch {
+                    title: Some(board_core::ItemTitle::parse(&format!("pag-ed-{i}"))?),
+                    ..Default::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let pag_req = |scope| crate::HostedActivityRequest {
+        member: member1_id,
+        scope,
+        kinds: vec![ActivityKind::Edits],
+        since: None,
+        source: None,
+        filter_boards: None,
+        filter_projects: None,
+        viewer: None,
+    };
+    for scope in [
+        ActivityScope::AllBoards,
+        ActivityScope::Board(board_a.board.id),
+        ActivityScope::Project(proj_a_id),
+    ] {
+        let mut all_events = Vec::new();
+        let mut next = None;
+        let mut pages = 0usize;
+        loop {
+            let page = store
+                .activity_hosted(pag_req(scope), PageRequest::new(Some(3), next)?)
+                .await?;
+            pages += 1;
+            if pages == 1 {
+                assert_eq!(
+                    page.items.len(),
+                    3,
+                    "scope {scope:?}: first page must be full"
+                );
+                assert!(
+                    page.next.is_some(),
+                    "scope {scope:?}: first page must have a next token"
+                );
+            }
+            all_events.extend(page.items);
+            match page.next {
+                Some(tok) => next = Some(tok),
+                None => break,
+            }
+            assert!(pages <= 16, "scope {scope:?}: pagination did not terminate");
+        }
+        assert!(
+            pages >= 2 && all_events.len() >= 6,
+            "scope {scope:?}: expected multi-page traversal of all 6+ edits"
+        );
+        for ev in &all_events {
+            assert!(
+                matches!(
+                    &ev.body,
+                    EventBody::ItemUpdated { .. }
+                        | EventBody::BoardUpdated { .. }
+                        | EventBody::ItemBoardChanged { .. }
+                ),
+                "scope {scope:?}: non-Edits event in filtered page"
+            );
+        }
+        for pair in all_events.windows(2) {
+            assert!(
+                pair[0].seq > pair[1].seq,
+                "scope {scope:?}: seqs must be strictly descending without duplicates"
+            );
+        }
+    }
+    // Item scope: update item_a 6 times for a multi-page result.
+    for i in 0..6i64 {
+        store
+            .update_item(
+                &context(store.as_ref(), 420 + i).await?,
+                item_a.item.id,
+                ItemPatch {
+                    title: Some(board_core::ItemTitle::parse(&format!("item-a-pag-{i}"))?),
+                    ..Default::default()
+                },
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let mut item_all = Vec::new();
+    let mut item_next = None;
+    let mut item_pages = 0usize;
+    loop {
+        let page = store
+            .activity_hosted(
+                pag_req(ActivityScope::Item(item_a.item.id)),
+                PageRequest::new(Some(3), item_next)?,
+            )
+            .await?;
+        item_pages += 1;
+        if item_pages == 1 {
+            assert_eq!(page.items.len(), 3, "Item scope: first page must be full");
+            assert!(
+                page.next.is_some(),
+                "Item scope: first page must have a next token"
+            );
+        }
+        item_all.extend(page.items);
+        match page.next {
+            Some(tok) => item_next = Some(tok),
+            None => break,
+        }
+        assert!(item_pages <= 16, "Item scope: pagination did not terminate");
+    }
+    assert!(item_pages >= 2 && item_all.len() >= 6);
+    for pair in item_all.windows(2) {
+        assert!(
+            pair[0].seq > pair[1].seq,
+            "Item scope: seqs must be strictly descending without duplicates"
+        );
+    }
+
+    // Out-of-range number ref in filter_projects returns NotFound.
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: None,
+                    filter_projects: Some(vec![ItemRef::Number(
+                        BoardRef::Id(board_a.board.id),
+                        u64::MAX,
+                    )]),
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    );
+
+    // Numbered project filter via current board slug and via a board
+    // slug alias after rename (verifies PG i64 binding and alias lookup).
+    let old_slug = board_a.board.slug.clone();
+    let by_slug = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: Some(vec![ItemRef::Number(
+                    BoardRef::Slug(old_slug.clone()),
+                    proj_a.item.number,
+                )]),
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !by_slug.items.is_empty(),
+        "filter_projects by slug#N must return matching events"
+    );
+    let renamed_slug = board_core::BoardSlug::parse("hosted-act-a-renamed")?;
+    store
+        .update_board(
+            &context(store.as_ref(), 430).await?,
+            board_a.board.id,
+            board_core::BoardPatch {
+                slug: Some(renamed_slug),
+                ..Default::default()
+            },
+        )
+        .await?;
+    let by_old_slug = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: Some(vec![ItemRef::Number(
+                    BoardRef::Slug(old_slug),
+                    proj_a.item.number,
+                )]),
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !by_old_slug.items.is_empty(),
+        "filter_projects by aliased slug#N must return matching events"
+    );
+
+    // Empty-matching kind (Fields) still reports the readable head cursor.
+    let fields_only = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: vec![ActivityKind::Fields],
+                since: None,
+                source: None,
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert_eq!(fields_only.items.len(), 0);
+    assert!(
+        fields_only.cursor.seq >= page_tail.cursor.seq,
+        "empty-kinds poll must preserve the readable head cursor"
+    );
+
+    // Readable head stays accurate past >16 consecutive newest withheld
+    // cross-board events on board A (never falls back to Cursor::start or
+    // lags behind the newest returned visible item).
+    for i in 0..10i64 {
+        let patch = if i % 2 == 0 {
+            ItemPatch {
+                remove_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        } else {
+            ItemPatch {
+                add_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        };
+        store
+            .update_item(&member2, item_a.item.id, patch, Precondition::default())
+            .await?;
+    }
+    // 10 dependency toggles plus 10 more to exceed 16 consecutive withheld
+    // cross-board events on board A.
+    for i in 0..10i64 {
+        let patch = if i % 2 == 0 {
+            ItemPatch {
+                remove_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        } else {
+            ItemPatch {
+                add_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        };
+        store
+            .update_item(&member2, item_a.item.id, patch, Precondition::default())
+            .await?;
+    }
+    let deep_head = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !deep_head.items.is_empty(),
+        "AllBoards must still return older visible events past >16 withheld rows"
+    );
+    assert!(
+        deep_head.cursor.seq >= deep_head.items[0].seq,
+        "AllBoards readable head {} must not lag behind newest visible item {}",
+        deep_head.cursor.seq,
+        deep_head.items[0].seq
+    );
+
     Ok(())
 }

@@ -6,14 +6,14 @@ import { lazyPanel } from "./lazy";
 import type { FindState } from "./FindPrMenu";
 
 export interface FindMemory {
-  query: string;
-  state: FindState;
+  query?: string;
+  state?: FindState;
 }
 
 const FindPrMenu = lazyPanel(() => import("./FindPrMenu").then((m) => m.FindPrMenu), "Find PR");
 
 export function FindPr(props: { rpc: Rpc; remember: boolean; onUnauthorized: () => void }): JSX.Element {
-  const memory: FindMemory | undefined = props.remember ? { query: "", state: { phase: "idle" } } : undefined;
+  const memory: FindMemory | undefined = props.remember ? {} : undefined;
   const menu = navigationMenu();
   return (
     <div ref={menu.ref} onKeyDown={menu.keydown}>

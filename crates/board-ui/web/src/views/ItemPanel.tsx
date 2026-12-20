@@ -981,7 +981,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 <Show when={projectPage()} fallback={grid(undefined, activity, <div class="page-top">{top}</div>)}>
                   <ProjectPage
                     panel={props}
+                    hidden={blocked}
                     project={c}
+                    agent={(id) => agentsById().get(id)}
                     statuses={() => {
                       track();
                       return controller.statuses();

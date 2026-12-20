@@ -12,19 +12,21 @@
 // by the panel (`grid`, with this chunk's sections at the end of its
 // gutter), and the panel's comment section is shown before the activity list.
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
-import type { EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
+import type { Agent, EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
 import { hashQuery, panelItemHash, parseRoute, parseUnifiedRoute, taskScope, withQuery } from "../route";
 import { redactText } from "../safeLinks";
-import { ActivityFeed, actorLabel, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
+import { ActivityFeed, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
+import { ActivityActors } from "../store/activityActors";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
 import { inProjectScope, projectTasksDirty } from "../store/projectTasks";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
 import { Tabs, tabIds, type Tab } from "../ui/Tabs";
 import { minuteNow } from "./clock";
+import { ActivityActor } from "./ActivityActor";
 import { GroupedRows, type RowGroup } from "./GroupedRows";
 import type { ItemPanelProps } from "./ItemPanel";
 import "../styles/project-page.css";
@@ -32,7 +34,9 @@ import "../styles/project-page.css";
 export interface ProjectPageProps {
   /** The item panel's props (the board, the stream, the labels). */
   panel: ItemPanelProps;
+  hidden: () => boolean;
   project: () => ItemCard;
+  agent: (id: string) => Agent | undefined;
   /** The board's statuses (both kinds, in board order); empty until read. */
   statuses: () => readonly Status[];
   /** Builds the page grid with the shared header, gutter sections and tab panels. */
@@ -143,6 +147,9 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const taskIds = createMemo(() => new Set(tasks().map((task) => task.id)));
 
   const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() }, PROJECT_ACTIVITY_PAGE);
+  const actors = new ActivityActors(props.rpc, p.agent);
+  createEffect(() => actors.setActive(tab() === "activity" && !p.hidden()));
+  onCleanup(() => actors.dispose());
   const [tick, setTick] = createSignal(0, { equals: false });
   const track = (): void => void tick();
   onCleanup(tasksFeed.subscribe(() => setTick(0)));
@@ -483,7 +490,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
             setActListEl(el);
           }}
         >
-          <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} addressBoard={props.addressBoard} />}</For>
+          <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} actors={actors} track={track} boardId={props.boardId} slug={props.slug} addressBoard={props.addressBoard} />}</For>
         </ol>
       </Show>
     </section>
@@ -592,7 +599,7 @@ function activityVerb(kind: string): string {
   }
 }
 
-function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: () => void; boardId: string; slug: () => string; addressBoard?: string }): JSX.Element {
+function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; actors: ActivityActors; track: () => void; boardId: string; slug: () => string; addressBoard?: string }): JSX.Element {
   const id = eventItemId(p.event);
   const item = createMemo(() => {
     p.track();
@@ -604,7 +611,7 @@ function TaskActivityRow(p: { event: EventEnvelope; feed: ActivityFeed; track: (
   const at = p.event.at;
   return (
     <li class="history-entry activity-entry activity-item" data-testid="activity-entry" data-kind={p.event.kind}>
-      <span class="history-actor">{actorLabel(p.event)}</span>
+      <ActivityActor event={p.event} actors={p.actors} />
       <span>{activityVerb(p.event.kind)}</span>
       <Show when={item()?.gone ? undefined : item()} fallback={<span class="muted">{item()?.gone ? "a deleted task" : "a task"}</span>}>
         {(task) => {

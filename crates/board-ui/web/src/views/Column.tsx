@@ -21,13 +21,19 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
     ctx.view.column(id());
     return ctx.store.total(id());
   };
+  const serverTotal = (): number | undefined => ctx.filterTotal?.(id());
+  const shown = (): number => serverTotal() ?? length();
   const more = (): boolean => {
     ctx.view.column(id());
+    if (ctx.filterHasMore !== undefined) {
+      const serverMore = ctx.filterHasMore(id());
+      if (serverMore !== undefined) return serverMore;
+    }
     return ctx.store.hasMore(id());
   };
   const failed = (): boolean => {
     ctx.view.column(id());
-    return ctx.store.pageError(id());
+    return ctx.store.pageError(id()) || ctx.filterGroupError?.(id()) !== undefined;
   };
   const stale = (): boolean => {
     ctx.view.column(id());
@@ -67,7 +73,11 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
   createEffect(() => {
     const { end } = range();
     ctx.view.column(id());
-    if (more() && !ctx.store.isLoading(id()) && end + PREFETCH >= length()) {
+    if (!more() || end + PREFETCH < length()) return;
+    if (ctx.filterHasMore?.(id()) !== undefined) {
+      // Server-filter paging: load the next slice of the filtered group.
+      ctx.loadMoreFiltered?.(id());
+    } else if (!ctx.store.isLoading(id())) {
       void ctx.controller.loadMore(id());
     }
   });
@@ -110,10 +120,12 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
         <span
           class="column-total"
           data-total={total()}
-          data-shown={ctx.filtering() ? length() : undefined}
-          title={ctx.filtering() ? `${length()} loaded ${noun()} match the filters, of ${total()}` : undefined}
+          data-shown={ctx.filtering() ? shown() : undefined}
+          title={ctx.filtering()
+            ? `${serverTotal() !== undefined && length() < serverTotal()! ? `${length()} of ${serverTotal()}` : shown()} ${noun()} match the filters, of ${total()}`
+            : undefined}
         >
-          {ctx.filtering() ? `${length()}/${total()}` : total()}
+          {ctx.filtering() ? `${shown()}/${total()}` : total()}
         </span>
         {/* No "+" on the Duplicate column: nothing is created as a duplicate. */}
         <Show when={props.canCreate && props.status.role !== "duplicate"}>
@@ -142,15 +154,24 @@ export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolea
               <Show when={failed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more {noun()}.{" "}
-                  <button type="button" class="retry" onClick={() => void ctx.controller.loadMore(id(), true)}>
+                  <button type="button" class="retry" onClick={() => {
+                    if (ctx.filterGroupError?.(id()) !== undefined) ctx.loadMoreFiltered?.(id(), true);
+                    else void ctx.controller.loadMore(id(), true);
+                  }}>
                     Retry
                   </button>
                 </span>
               </Show>
             </div>
           </Show>
-          <Show when={length() === 0 && !more() && !(ctx.filtering() && ctx.allEmpty?.())}>
-            <div class="column-empty">{ctx.filtering() ? "No matches" : `No ${noun()}`}</div>
+          <Show when={length() === 0 && !more() && !ctx.filterLoading?.() && !(ctx.filtering() && ctx.allEmpty?.())}>
+            <div class="column-empty">
+              {ctx.filtering() && ctx.filterError?.()
+                ? "Could not load."
+                : ctx.filtering()
+                ? "No matches"
+                : `No ${noun()}`}
+            </div>
           </Show>
         </div>
       </div>
