@@ -318,6 +318,23 @@ impl<'a, 'c> Conn<'a, 'c> {
             Err(refused) => savepoint.rollback().map(|()| Err(refused)).map_err(error),
         }
     }
+    /// One query in a savepoint: a refused statement rolls back to the
+    /// savepoint and leaves the enclosing transaction usable; savepoint
+    /// setup, commit, or rollback failures propagate as store errors.
+    pub(crate) fn guarded_rows(
+        &mut self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<std::result::Result<Vec<Row>, postgres::Error>> {
+        let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
+        let result = Conn::new(&mut savepoint, self.schema)
+            .with_capture(self.capture)
+            .call(sql, params, |tx, sql, p| tx.query(sql, p));
+        match result {
+            Ok(rows) => savepoint.commit().map(|()| Ok(rows)).map_err(error),
+            Err(refused) => savepoint.rollback().map(|()| Err(refused)).map_err(error),
+        }
+    }
     pub(crate) fn flag(&mut self, sql: &str, params: Params<'_>) -> Result<bool> {
         col(&self.row(sql, params)?, 0)
     }
@@ -636,7 +653,7 @@ pub(super) fn write_once<T: Serialize>(
             drop(watches);
             peers = super::watches::ReadRevocation::peer_boards(&revocations);
             let mut c = Conn::new(&mut tx, schema).with_capture(capture);
-            super::watches::ReadRevocation::read_readers(&mut peers, &mut c, redaction);
+            super::watches::ReadRevocation::read_readers(&mut peers, &mut c, redaction)?;
             peer_changes = false;
             continue;
         }
@@ -645,7 +662,7 @@ pub(super) fn write_once<T: Serialize>(
         }
         drop(watches);
         let mut c = Conn::new(&mut tx, schema).with_capture(capture);
-        super::watches::ReadRevocation::read_readers(&mut revocations, &mut c, redaction);
+        super::watches::ReadRevocation::read_readers(&mut revocations, &mut c, redaction)?;
         readers_read = true;
     };
     if redacting {
@@ -741,9 +758,38 @@ fn commit_with_outcome(
     }
     match tx.commit() {
         Ok(()) => CommitOutcome::Committed,
-        Err(pg_err) if pg_err.code().is_some() => CommitOutcome::RolledBack(error(pg_err)),
-        Err(pg_err) => CommitOutcome::Uncertain(error(pg_err)),
+        Err(pg_err) => {
+            let confirmed = is_confirmed_rollback_sqlstate(
+                pg_err.code(),
+                pg_err.as_db_error().map(postgres::error::DbError::severity),
+            );
+            if confirmed {
+                CommitOutcome::RolledBack(error(pg_err))
+            } else {
+                CommitOutcome::Uncertain(error(pg_err))
+            }
+        }
     }
+}
+
+/// Returns `true` only when a PostgreSQL `COMMIT` error carries a non-FATAL
+/// server SQLSTATE that guarantees transaction rollback (serialization
+/// failure, deadlock, integrity constraint violation, aborted-tx state,
+/// lock timeout, or query cancel). Connection-class (`08xxx`), shutdown
+/// (`57P0x`), `FATAL`/`PANIC`, internal, unknown, and codeless I/O errors
+/// return `false` so callers treat the outcome as uncertain (fail-closed).
+pub(super) fn is_confirmed_rollback_sqlstate(
+    code: Option<&postgres::error::SqlState>,
+    severity: Option<&str>,
+) -> bool {
+    let Some(code) = code else {
+        return false;
+    };
+    if matches!(severity, Some("FATAL" | "PANIC")) {
+        return false;
+    }
+    let s = code.code();
+    matches!(s, "40001" | "40P01" | "25P02" | "25P03" | "55P03" | "57014") || s.starts_with("23")
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
@@ -1219,5 +1265,55 @@ mod tests {
             }
         }
         assert!(seen >= 21, "found {seen} labels");
+    }
+
+    #[test]
+    fn commit_error_classifier_treats_only_definite_rollbacks_as_rolled_back() {
+        use super::is_confirmed_rollback_sqlstate;
+        use postgres::error::SqlState;
+
+        // Definite server-side rollbacks (non-FATAL).
+        for code in [
+            SqlState::T_R_SERIALIZATION_FAILURE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+            SqlState::UNIQUE_VIOLATION,
+            SqlState::FOREIGN_KEY_VIOLATION,
+            SqlState::CHECK_VIOLATION,
+            SqlState::IN_FAILED_SQL_TRANSACTION,
+            SqlState::LOCK_NOT_AVAILABLE,
+            SqlState::QUERY_CANCELED,
+        ] {
+            assert!(
+                is_confirmed_rollback_sqlstate(Some(&code), Some("ERROR")),
+                "{code:?} must classify as confirmed rollback"
+            );
+        }
+
+        // Uncertain / connection / shutdown / FATAL / codeless failures.
+        assert!(!is_confirmed_rollback_sqlstate(None, None));
+        for code in [
+            SqlState::CONNECTION_FAILURE,
+            SqlState::CONNECTION_DOES_NOT_EXIST,
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+            SqlState::INTERNAL_ERROR,
+        ] {
+            assert!(
+                !is_confirmed_rollback_sqlstate(Some(&code), Some("ERROR")),
+                "{code:?} must classify as uncertain"
+            );
+        }
+        assert!(
+            !is_confirmed_rollback_sqlstate(
+                Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+                Some("FATAL")
+            ),
+            "FATAL severity must classify as uncertain"
+        );
+        assert!(
+            !is_confirmed_rollback_sqlstate(Some(&SqlState::UNIQUE_VIOLATION), Some("PANIC")),
+            "PANIC severity must classify as uncertain"
+        );
     }
 }

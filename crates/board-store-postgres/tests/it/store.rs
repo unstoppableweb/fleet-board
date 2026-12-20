@@ -4980,6 +4980,7 @@ mod query_groups_sub_pair_cap {
             };
         let alice = register("wf-alice", 21)?;
         let bob = register("wf-bob", 22)?;
+        let carol = register("wf-carol", 23)?;
         let alice_ctx = WriteCtx {
             actor: board_core::ActorRef::Agent {
                 agent: alice.clone(),
@@ -5044,10 +5045,12 @@ mod query_groups_sub_pair_cap {
             .id;
 
         // 1. Savepoint recovery in read_readers: SQL error (1/0) inside
-        //    SAVEPOINT watch_readers recovers the tx so remove_member commits
-        //    cleanly and conservatively ends the PeerLeftSharedBoard watch.
-        let peer_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
-            alice.id,
+        //    Conn::guarded_rows rolls back only the reader read so
+        //    remove_member actually commits to PostgreSQL AND falls back
+        //    conservatively to None — ending even outsider `carol`'s
+        //    PeerLeftSharedBoard watch (which stays open with real readers).
+        let carol_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            carol.id,
             vec![],
             ItemVisibility::PeerLeftSharedBoard,
         )))?;
@@ -5058,13 +5061,22 @@ mod query_groups_sub_pair_cap {
             board_core::AgentLookup::Id(bob.id),
             false,
         ))?;
-        assert!(!peer_watch.is_open(), "savepoint fallback must end watch");
         assert!(
-            rt.block_on(peer_watch.revoked()),
+            !carol_watch.is_open(),
+            "savepoint fallback to None must conservatively end outsider peer watch"
+        );
+        assert!(
+            rt.block_on(carol_watch.revoked()),
             "savepoint fallback watch must resolve revoked"
         );
+        // Verify the write actually persisted (did not silently roll back).
+        let bob_memberships = rt.block_on(store.board_memberships(bob.id, &[board]))?;
+        assert!(
+            bob_memberships.is_empty(),
+            "remove_member must persist after savepoint recovery: {bob_memberships:?}"
+        );
 
-        // Re-add bob for rollback and uncertain-commit checks.
+        // Re-add bob for rollback, uncertain-commit, and watch-kind checks.
         rt.block_on(store.add_member(
             &alice_ctx,
             board,
@@ -5140,6 +5152,120 @@ mod query_groups_sub_pair_cap {
         assert!(
             after_unc.settled() && after_unc.committed > before_unc.committed,
             "uncertain commit must advance redaction.committed: {before_unc:?} -> {after_unc:?}"
+        );
+
+        // 4. WriteReply dependency, Item watch, and Attachment watch coverage.
+        //    Re-add bob to `board` (Part 3's uncertain commit persisted remove_member).
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+        let board2 = rt
+            .block_on(store.create_board(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "slug": "wf-board-2",
+                    "name": "Watch Fence 2"
+                }))?,
+            ))?
+            .value
+            .board
+            .id;
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board2,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+        let digest_hex = board_core::Sha256Hex::parse(
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        )?;
+        let att_id = rt
+            .block_on(store.add_attachment(
+                &alice_ctx,
+                board_store::NewAttachment {
+                    item,
+                    comment: Some(c1),
+                    blob: board_core::BlobDigest {
+                        key: format!("sha256/{digest_hex}"),
+                        size: 4,
+                        sha256: digest_hex,
+                    },
+                    name: board_core::AttachmentName::sanitize("proof.txt"),
+                    content_type: board_core::ContentType::parse("text/plain")?,
+                    quota_bytes: 1_000_000,
+                    total_quota_bytes: 10_000_000,
+                    if_owner: None,
+                },
+            ))?
+            .value
+            .id;
+
+        let write_reply = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::WriteReply,
+        )))?;
+        let item_dep = write_reply.dependency(board_store::WriteDependency::Item(item));
+        let outsider_write_reply = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            carol.id,
+            vec![],
+            ItemVisibility::WriteReply,
+        )))?;
+        let outsider_item_dep =
+            outsider_write_reply.dependency(board_store::WriteDependency::Item(item));
+        let item_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::Items(vec![item]),
+        )))?;
+        let att_watch = rt.block_on(store.watch_visibility(VisibilityScope::Attachment {
+            agent: bob.id,
+            board,
+            item: Some(item),
+            attachment: att_id,
+        }))?;
+        assert!(
+            item_dep.is_open()
+                && outsider_item_dep.is_open()
+                && item_watch.is_open()
+                && att_watch.is_open()
+        );
+
+        // Deleting c1 deletes its attachment and ends the attachment watch,
+        // without ending the item-move watches.
+        rt.block_on(store.delete_comment(&alice_ctx, c1))?;
+        assert!(
+            !att_watch.is_open() && rt.block_on(att_watch.revoked()),
+            "comment delete must end attachment watch"
+        );
+        assert!(item_watch.is_open() && item_dep.is_open());
+
+        // Moving `item` to `board2` ends member bob's Item watch and WriteReply
+        // item dependency, while outsider carol's WriteReply dependency stays open.
+        rt.block_on(store.move_item_board(
+            &alice_ctx,
+            item,
+            board2,
+            None,
+            None,
+            None,
+            board_core::input::Precondition::default(),
+            1_000_000,
+        ))?;
+        assert!(
+            !item_watch.is_open() && rt.block_on(item_watch.revoked()),
+            "item board move must end Item watch"
+        );
+        assert!(
+            !item_dep.is_open() && rt.block_on(item_dep.revoked()),
+            "item board move must end WriteReply item dependency"
+        );
+        assert!(
+            outsider_item_dep.is_open(),
+            "outsider WriteReply item dependency must stay open"
         );
 
         Ok(())

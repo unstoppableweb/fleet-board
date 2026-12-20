@@ -258,7 +258,7 @@ impl ReadRevocation {
         changes: &mut [Revocation],
         c: &mut Conn<'_, '_>,
         redaction: &RedactionState,
-    ) {
+    ) -> super::Result<()> {
         #[cfg(not(feature = "pg-tests"))]
         let _ = redaction;
         for (_, change) in changes {
@@ -268,9 +268,10 @@ impl ReadRevocation {
             }
             | Self::PeerBoard { board, readers } = change
             {
-                *readers = read_board_readers(c, *board, redaction);
+                *readers = read_board_readers(c, *board, redaction)?;
             }
         }
+        Ok(())
     }
 
     fn matches(&self, scope: &VisibilityScope) -> bool {
@@ -424,40 +425,34 @@ fn warn_member_read(board: BoardId, class: &'static str) {
     }
 }
 
-/// Reads board members inside a savepoint so a SQL error never aborts the
-/// enclosing write transaction; any failure falls back conservatively to
-/// `None` (matching every watch over all read boards).
+/// Reads board members inside a typed savepoint (`Conn::guarded_rows`) so a
+/// query error rolls back to the savepoint and falls back conservatively to
+/// `None` (matching every watch over all read boards). Savepoint setup,
+/// commit, or rollback failures propagate as errors so an unrecovered
+/// aborted transaction never reaches `COMMIT`.
 fn read_board_readers(
     c: &mut Conn<'_, '_>,
     board: BoardId,
     redaction: &RedactionState,
-) -> Option<HashSet<AgentId>> {
+) -> super::Result<Option<HashSet<AgentId>>> {
     #[cfg(not(feature = "pg-tests"))]
     let _ = redaction;
-    if c.exec("SAVEPOINT watch_readers", &[]).is_err() {
-        warn_member_read(board, "savepoint");
-        return None;
-    }
     #[cfg(feature = "pg-tests")]
     let rows = if redaction.take_probe(PROBE_FAIL_READERS) {
         // Real PostgreSQL statement error inside the savepoint.
-        c.rows("SELECT 1 / 0", &[])
+        c.guarded_rows("SELECT 1 / 0", &[])?
     } else {
-        c.rows(
+        c.guarded_rows(
             "SELECT agent_id FROM @.board_members WHERE board_id=$1",
             &[&board.to_string()],
-        )
+        )?
     };
     #[cfg(not(feature = "pg-tests"))]
-    let rows = c.rows(
+    let rows = c.guarded_rows(
         "SELECT agent_id FROM @.board_members WHERE board_id=$1",
         &[&board.to_string()],
-    );
+    )?;
     if let Ok(rows) = rows {
-        if c.exec("RELEASE SAVEPOINT watch_readers", &[]).is_err() {
-            warn_member_read(board, "release");
-            return None;
-        }
         let parsed = rows
             .iter()
             .map(|row| col::<&str>(row, 0).ok()?.parse::<AgentId>().ok())
@@ -465,11 +460,9 @@ fn read_board_readers(
         if parsed.is_none() {
             warn_member_read(board, "decode");
         }
-        parsed
+        Ok(parsed)
     } else {
-        let _ = c.exec("ROLLBACK TO SAVEPOINT watch_readers", &[]);
-        let _ = c.exec("RELEASE SAVEPOINT watch_readers", &[]);
         warn_member_read(board, "query");
-        None
+        Ok(None)
     }
 }
