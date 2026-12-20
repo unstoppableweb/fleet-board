@@ -1043,13 +1043,18 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         <Show when={props.mine}>
           <label class="filter">
             <span>Status</span>
-            <select data-testid="status-filter" value={status()} onChange={(event) => setStatus(event.currentTarget.value)}>
+            <select
+              data-testid="status-filter"
+              ref={(select) => createEffect(() => {
+                const options = statuses();
+                if (status().includes(":") && !options.some((item) => item.id === status())) setStatus("");
+                select.value = status();
+              })}
+              onChange={(event) => setStatus(event.currentTarget.value)}
+            >
               <option value="">All statuses</option>
               <For each={UNIFIED_CATEGORIES}>{(category) => <option value={category}>{CATEGORY_LABEL[category]}</option>}</For>
               <For each={statuses()}>{(item) => <option value={item.id}>{item.label}</option>}</For>
-              <Show when={status().includes(":") && !statuses().some((item) => item.id === status())}>
-                <option value={status()}>Unavailable status</option>
-              </Show>
             </select>
           </label>
           <label class="filter">
@@ -1321,12 +1326,22 @@ function UnifiedColumn(props: {
 }): JSX.Element {
   const { model } = props;
   let scroll: HTMLDivElement | undefined;
+  let heading!: HTMLHeadingElement;
   const [top, setTop] = createSignal(0);
   const [height, setHeight] = createSignal(800);
   const entryById = createMemo(() => new Map(model.entries().map((entry) => [entry.id, entry.board as Entry])));
   const { stats, count, hasMore } = model;
   const pageFailed = () => model.server()?.failed ?? stats().failed.length > 0;
-  const pageLoading = () => model.server()?.loading ?? stats().more.some(({ entry, id }) => entry.store.isLoading(id));
+  const pendingRetry = (entry: Entry, id: string): boolean =>
+    entry.store.failures(id) > 0 && !entry.store.pageError(id) && !entry.store.isStale(id);
+  const pageLoading = createMemo(() => model.server()?.loading ?? stats().more.some(({ entry, id }) =>
+    entry.store.isLoading(id) || (props.mine && pendingRetry(entry, id))));
+  const bindPager = (button: HTMLButtonElement): void => {
+    createEffect(() => button.setAttribute("aria-busy", String(pageLoading())));
+    onCleanup(() => {
+      if (document.activeElement === button && !hasMore()) heading.focus({ preventScroll: true });
+    });
+  };
   const load = (retry: boolean): void => {
     if (model.server()) return props.loadMore(retry);
     for (const { entry, id } of retry ? stats().failed : stats().more) {
@@ -1363,10 +1378,16 @@ function UnifiedColumn(props: {
   // Near the end, the next server page loads; in the fallback, each board
   // status in this category with more pages loads its next one.
   createEffect(() => {
+    const column = model.server();
+    if (props.mine && !column) {
+      for (const { entry, id } of stats().more) {
+        if (pendingRetry(entry, id) && !entry.store.isLoading(id)) void entry.controller.loadMore(id);
+      }
+      return;
+    }
     const { end } = range();
     if (end + PREFETCH < model.ids().length) return;
-    const column = model.server();
-    if (props.mine && column?.next !== null) return;
+    if (props.mine && column && column.next !== null) return;
     if (!column || (serverHasMore(column) && !column.loading && !column.failed)) load(false);
   });
   onMount(() => {
@@ -1399,7 +1420,7 @@ function UnifiedColumn(props: {
     >
       <header class="column-head">
         <StatusGlyph category={model.category} />
-        <h2 class="column-name">{model.title}</h2>
+        <h2 class="column-name" ref={heading} tabindex={props.mine ? -1 : undefined}>{model.title}</h2>
         <span class="column-total" data-total={count()} data-shown={props.filtering() ? model.ids().length : undefined}>
           {model.label()}
         </span>
@@ -1419,23 +1440,26 @@ function UnifiedColumn(props: {
           </For>
           <Show when={hasMore()}>
             <div class="column-more" style={{ transform: `translateY(${model.ids().length * row()}px)` }}>
-              <Show when={pageFailed()} fallback={
-                <Show when={props.mine && !pageLoading()} fallback="Loading…">
-                  <Button variant="ghost" size="sm" onClick={() => load(false)}>Load more</Button>
-                </Show>
-              }>
+              <Show when={pageFailed()} fallback={props.mine ? null : "Loading…"}>
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more tasks.{" "}
-                  <button
-                    type="button"
-                    class="retry"
-                    disabled={pageLoading()}
-                    aria-disabled={pageLoading() ? true : undefined}
-                    onClick={() => { if (!pageLoading()) load(true); }}
-                  >
-                    {pageLoading() ? "Loading…" : "Retry"}
-                  </button>
+                  <Show when={!props.mine}>
+                    <button
+                      type="button"
+                      class="retry"
+                      disabled={pageLoading()}
+                      aria-disabled={pageLoading() ? true : undefined}
+                      onClick={() => { if (!pageLoading()) load(true); }}
+                    >
+                      {pageLoading() ? "Loading…" : "Retry"}
+                    </button>
+                  </Show>
                 </span>
+              </Show>
+              <Show when={props.mine}>
+                <Button ref={bindPager} variant="ghost" size="sm" busy={pageLoading()} onClick={() => load(pageFailed())}>
+                  {pageLoading() ? "Loading…" : pageFailed() ? "Retry" : "Load more"}
+                </Button>
               </Show>
             </div>
           </Show>
