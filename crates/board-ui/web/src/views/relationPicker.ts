@@ -1,9 +1,9 @@
-import { MAX_RELATIONS, type AgentRef, type MarkDuplicateResult } from "../api/types";
+import { MAX_RELATIONS, type AgentRef, type MarkDuplicateResult, type RelatedItem } from "../api/types";
 import { readRelatedItem, relationMembershipRefusal, type TypedTask } from "../relations";
 import { conflictOwner, errorCode, errorReason, isNotMember } from "../store/itemController";
 import type { RelationsProps } from "./Relations";
 
-export { ItemPicker } from "./ItemPicker";
+export { ItemPicker, looksLikeRef } from "./ItemPicker";
 
 export type MarkError = { text: string; retry?: { task: TypedTask; label: string } } | null;
 
@@ -24,21 +24,26 @@ export function duplicateFeedback(panel: RelationsProps, context: {
   setMarkError: (error: MarkError) => void;
 }) {
   const { name, details, otherBoard, markError, setMarkError } = context;
+  const chain = (typed: string, ref?: string, canonical?: RelatedItem): MarkError => {
+    const label = canonical ? name(canonical) : "its canonical task";
+    const target = canonical ? `${label} ${canonical.title}` : "another task";
+    const text = `${typed} is itself a duplicate of ${target}. Mark this task a duplicate of that one instead.`;
+    if (ref === undefined) return { text };
+    const board = !canonical || canonical.board_id === panel.boardId ? null : (panel.boardSlug(canonical.board_id) ?? canonical.board_id);
+    return { text, retry: { task: { ref, board, number: canonical?.number ?? 0 }, label } };
+  };
+
   /** A refused mark in words (with the task to retry with, for a chain); null for errors the panel's notice reports. */
   const markRefusal = (error: unknown, typed: string, task: TypedTask): MarkError => {
     switch (errorReason(error)) {
       case "duplicate_chain": {
         const raw = details(error).canonical;
         const canonical = readRelatedItem(raw);
-        if (canonical !== undefined) {
-          const label = `${name(canonical)} ${canonical.title}`;
-          const board = canonical.board_id === panel.boardId ? null : (panel.boardSlug(canonical.board_id) ?? canonical.board_id);
-          return { text: `${typed} is itself a duplicate of ${label}. Mark this task a duplicate of that one instead.`, retry: { task: { ref: canonical.id, board, number: canonical.number }, label: name(canonical) } };
-        }
+        if (canonical) return chain(typed, canonical.id, canonical);
         // Named by id (the daemon's form): retried by id, and named once read.
         const id = typeof raw === "string" ? raw : typeof (raw as { id?: unknown } | undefined)?.id === "string" ? (raw as { id: string }).id : undefined;
         if (id !== undefined) void nameCanonical(typed, id);
-        return { text: `${typed} is itself a duplicate of another task. Mark this task a duplicate of that one instead.`, ...(id !== undefined ? { retry: { task: { ref: id, board: null, number: 0 }, label: "its canonical task" } } : {}) };
+        return chain(typed, id);
       }
       case "owner_only": {
         const owner = conflictOwner(error);
@@ -60,22 +65,18 @@ export function duplicateFeedback(panel: RelationsProps, context: {
     const canonical = await panel.controller.lookupTask(id);
     const shown = markError();
     if (canonical === null || shown?.retry?.task.ref !== id) return;
-    const board = canonical.board_id === panel.boardId ? null : (panel.boardSlug(canonical.board_id) ?? canonical.board_id);
-    setMarkError({
-      text: `${typed} is itself a duplicate of ${name(canonical)} ${canonical.title}. Mark this task a duplicate of that one instead.`,
-      retry: { task: { ref: id, board, number: canonical.number }, label: name(canonical) },
-    });
+    setMarkError(chain(typed, id, canonical));
   };
 
   /** What a mark did, in a few lines. */
   const summary = (result: MarkDuplicateResult): string[] => {
-    const of = name({ board_id: result.canonical.board_id, number: result.canonical.number });
+    const of = name(result.canonical);
     const lines = [`Marked as a duplicate of ${of}.`];
-    if ((result.subscribed ?? []).length > 0) lines.push(`Subscribed to ${of}: ${agents(result.subscribed ?? [])}.`);
-    if ((result.not_subscribed ?? []).length > 0) lines.push(`Not subscribed to ${of}: ${agents(result.not_subscribed ?? [])}.`);
+    if (result.subscribed?.length) lines.push(`Subscribed to ${of}: ${agents(result.subscribed)}.`);
+    if (result.not_subscribed?.length) lines.push(`Not subscribed to ${of}: ${agents(result.not_subscribed)}.`);
     const moved = result.repointed ?? [];
     const kept = result.not_repointed ?? [];
-    if (moved.length > 0) lines.push(`Moved ${moved.length === 1 ? "the dependent" : "the dependents"} ${moved.map((item) => name(item)).join(", ")} to ${of}.`);
+    if (moved.length > 0) lines.push(`Moved ${moved.length === 1 ? "the dependent" : "the dependents"} ${moved.map(name).join(", ")} to ${of}.`);
     const cycles = kept.filter((entry) => entry.reason !== "not_a_member");
     const outside = kept.filter((entry) => entry.reason === "not_a_member");
     if (cycles.length > 0) lines.push(`Left ${cycles.map((entry) => name(entry.item)).join(", ")} depending on this task (moving would make a cycle).`);

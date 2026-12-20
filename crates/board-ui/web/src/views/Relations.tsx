@@ -25,8 +25,6 @@ import { capped } from "./capped";
 import type { AddForm } from "./addForm";
 import { CloseIcon } from "../ui/icons";
 
-const looksLikeRef = (text: string): boolean => /^(?:#?\d+|[\w-]+#\d+)$/.test(text.trim());
-
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
 export interface RelationsProps {
@@ -192,11 +190,28 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     el.addEventListener("focus", preload);
   };
   /** The loaded picker; only rendered inside a form, which opens after the load. */
-  const Picker = (props: ItemPickerProps): JSX.Element => (
+  const Picker = (props: Pick<ItemPickerProps, "label" | "exclude" | "value" | "onValue" | "onPick" | "invalid" | "testid">): JSX.Element => (
     <Show when={picker()}>
       {(module) => {
         const Loaded = module().ItemPicker;
-        return <Loaded {...props} />;
+        return <Loaded
+          rpc={p.rpc}
+          titleSearch={p.titleSearch === true}
+          label={`${props.label}: ${p.titleSearch ? "search by title, or " : ""}#12 or board#12`}
+          placeholder={`${p.titleSearch ? "Search by title, " : ""}#12 or board#12`}
+          preferBoard={() => p.boardId}
+          kind="task"
+          exclude={props.exclude}
+          slugOf={slugOf}
+          statusName={statusName}
+          value={props.value}
+          onValue={props.onValue}
+          onPick={props.onPick}
+          invalid={props.invalid}
+          disabled={frozen()}
+          maxLength={160}
+          testid={props.testid}
+        />;
       }}
     </Show>
   );
@@ -432,15 +447,8 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       <Show when={marking()}>
         <form class="link-form rel-form" data-testid="mark-form" onSubmit={(e) => mark(e)}>
           <Picker
-            rpc={p.rpc}
-            titleSearch={p.titleSearch === true}
-            label={`The task this one duplicates: ${p.titleSearch ? "search by title, or " : ""}#12 or board#12`}
-            placeholder={`${p.titleSearch ? "Search by title, " : ""}#12 or board#12`}
-            preferBoard={() => p.boardId}
-            kind="task"
+            label="The task this one duplicates"
             exclude={notSelf}
-            slugOf={slugOf}
-            statusName={statusName}
             value={markInput}
             onValue={(text) => {
               markPicked = undefined;
@@ -456,9 +464,6 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
               setMarkInput(shown);
             }}
             invalid={markError() !== null}
-            // Never while saving: a disabled field would drop the focus of a keyboard pick.
-            disabled={frozen()}
-            maxLength={160}
             testid="mark-input"
           />
           <label class="rel-check">
@@ -493,15 +498,8 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
       <Show when={adder.open()}>
         <form class="link-form rel-form" data-testid="relate-form" data-draft ref={adder.form} onSubmit={relate} onKeyDown={(e) => adder.onKeyDown(e)}>
           <Picker
-            rpc={p.rpc}
-            titleSearch={p.titleSearch === true}
-            label={`Relate a task: ${p.titleSearch ? "search by title, or " : ""}#12 or board#12`}
-            placeholder={`${p.titleSearch ? "Search by title, " : ""}#12 or board#12`}
-            preferBoard={() => p.boardId}
-            kind="task"
+            label="Relate a task"
             exclude={(task) => notSelf(task) || relations().related.some((item) => item.id === task.id)}
-            slugOf={slugOf}
-            statusName={statusName}
             value={relateInput}
             onValue={(text) => {
               setRelateInput(text);
@@ -517,13 +515,10 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
               relate(undefined, submitted, submitted === shown ? undefined : shown);
             }}
             invalid={relateError() !== null}
-            // Never while saving: a disabled field would drop the focus of a keyboard pick.
-            disabled={frozen()}
-            maxLength={160}
             testid="relate-input"
           />
           {/* Only for a typed reference: title text is picked from the list (the pick is the action). */}
-          <Button size="sm" type="submit" testid="relate-add" disabled={busy() || frozen() || !looksLikeRef(relateInput())}>
+          <Button size="sm" type="submit" testid="relate-add" disabled={busy() || frozen() || !picker()?.looksLikeRef(relateInput())}>
             {busy() ? "Saving…" : "Relate"}
           </Button>
         </form>
