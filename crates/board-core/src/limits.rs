@@ -216,6 +216,9 @@ pub const MAX_QUERY_GROUPS: usize = 100;
 /// Most sub-groups one grouped `query_items` returns, counted across all its
 /// groups.
 pub const MAX_QUERY_SUB_GROUPS: usize = 400;
+/// Maximum serialized byte size of one `/api/v1/rpc` reply body.
+/// A reply that exceeds this ceiling is refused as `unavailable`.
+pub const MAX_RPC_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 /// The most index entries that the small-set path of a `query_items` page
 /// reads. A filter condition with an index (an owner, a
 /// creator, a parent, a project or a label) selects its rows through that

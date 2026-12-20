@@ -5,7 +5,7 @@ import { RpcError, type Credential } from "../rpc";
 
 // Pull-request references on tasks (ARCHITECTURE §3): chips on cards and in
 // the detail panel, add/remove in the panel, the board's PR filter and the
-// header's cross-board "Find PR". Every test makes its own board and its own
+// cross-board "Find PR" in the navigation. Every test makes its own board and its own
 // repository names, so `find_items` across boards sees only its own tasks.
 
 const itemPanel = (page: Page) => page.locator('[data-testid="item-panel"]');
@@ -168,13 +168,13 @@ test("Find PR searches every board and opens the chosen item's panel on its boar
   const results = find.locator('[data-testid="find-pr-result"]');
   await expect(results).toHaveCount(2);
   const texts = (await results.allTextContents()).map((t) => t.replace(/\s+/g, " ").trim()).sort();
-  expect(texts).toEqual([`${first}#${here.item.number} Here [Queued]`, `${second}#${there.item.number} Over there [In Review]`].sort());
+  expect(texts).toEqual([`Queued ${first}#${here.item.number} Here`, `In Review ${second}#${there.item.number} Over there`].sort());
 
   // By repository: all three.
   await find.locator('[data-testid="find-pr-input"]').fill(api);
   await find.locator('[data-testid="find-pr-input"]').press("Enter");
   await expect(results).toHaveCount(3);
-  await expect(find.locator(`[data-ref="${second}#${other.item.number}"]`)).toContainText("[Done]");
+  await expect(find.locator(`[data-ref="${second}#${other.item.number}"] .find-status`)).toHaveText("Done");
 
   // An invalid query shows the daemon's message.
   await find.locator('[data-testid="find-pr-input"]').fill("not-a-repo");

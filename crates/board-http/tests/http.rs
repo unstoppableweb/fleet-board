@@ -2671,14 +2671,14 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestResult {
+async fn hosted_activity_filters_validate_limits_before_resolution_and_work() -> TestResult {
     use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let harness =
         Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
     let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
-    let watches = move_watch_calls(&harness.sqlite);
+    let watch_before = move_watch_calls(&harness.sqlite);
     let queries = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&queries);
     set_query_probe(
@@ -2687,75 +2687,12 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
             counted.fetch_add(1, Ordering::SeqCst);
         })),
     );
-    for scope in [
-        json!({"board":"missing-board"}),
-        json!({"project":"missing-project#1"}),
-        json!({"item":"missing-item#1"}),
-        json!({}),
-    ] {
-        for field in [
-            json!({"all_boards":true}),
-            json!({"source":"missing-source"}),
-            json!({"boards":["missing-board"]}),
-            json!({"projects":["missing-project#1"]}),
-        ] {
-            let mut params = scope.clone();
-            for (key, value) in field.as_object().ok_or("activity field")? {
-                params[key] = value.clone();
-            }
-            let (status, reply) = harness
-                .rpc_as(
-                    true,
-                    Some(&reader),
-                    json!({"method":"activity","params":params}),
-                )
-                .await?;
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-            assert_eq!(reply["error"]["code"], "unsupported");
-            assert_eq!(
-                move_watch_calls(&harness.sqlite),
-                watches,
-                "HTTP activity refusal registered a watch"
-            );
-            assert_eq!(
-                queries.load(Ordering::SeqCst),
-                0,
-                "HTTP activity refusal ran a query"
-            );
-            assert_eq!(
-                reply["error"]["message"],
-                "activity filters are unavailable"
-            );
-            let tool = harness
-                .mcp_send(McpRequest {
-                    path: "/mcp?toolsets=all",
-                    token: Some(&reader),
-                    message: Some(&mcp_call(1, "board_activity", &params)),
-                    ..McpRequest::default()
-                })
-                .await?;
-            assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
-            assert_eq!(tool.body["error"]["code"], -32602);
-            assert!(
-                tool.body["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("activity.filters"))
-            );
-            assert_eq!(
-                move_watch_calls(&harness.sqlite),
-                watches,
-                "MCP activity refusal registered a watch"
-            );
-            assert_eq!(
-                queries.load(Ordering::SeqCst),
-                0,
-                "MCP activity refusal ran a query"
-            );
-        }
-    }
+    let over_boards: Vec<&str> = vec!["missing-board"; 201];
+    let over_projects: Vec<&str> = vec!["missing-project#1"; 51];
     for params in [
-        json!({"all_boards":true,"boards":["hidden"]}),
-        json!({"all_boards":true}),
+        json!({"board":"missing-board","boards":over_boards}),
+        json!({"item":"missing-item#1","projects":over_projects}),
+        json!({"board":"missing-board","limit":501}),
     ] {
         let (status, reply) = harness
             .rpc_as(
@@ -2764,21 +2701,137 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
                 json!({"method":"activity","params":params}),
             )
             .await?;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(reply["error"]["code"], "unsupported");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "params={params}");
+        assert_eq!(reply["error"]["code"], "invalid_request");
         assert_eq!(
-            reply["error"]["message"],
-            "activity filters are unavailable"
+            queries.load(Ordering::SeqCst),
+            0,
+            "over-limit activity request ran a query before validation"
         );
     }
+    assert_eq!(
+        move_watch_calls(&harness.sqlite),
+        watch_before,
+        "over-limit activity request registered a move watch before validation"
+    );
     set_query_probe(&harness.sqlite, None);
     for params in [
         json!({"board":"granted","kind":"project","title":"Project"}),
         json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
+        json!({"board":"hidden","kind":"task","title":"Hidden task"}),
     ] {
         harness
             .fixture_ok(None, json!({"method":"create_item","params":params}))
             .await?;
+    }
+    // Ungranted board in filter_boards returns 404 (not_found).
+    let (status, reply) = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"activity","params":{"all_boards":true,"boards":["hidden"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(reply["error"]["code"], "not_found");
+
+    // Unknown source returns 200 with empty items and start cursor.
+    let (status, reply) = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"activity","params":{"all_boards":true,"source":"no-such-agent"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["items"], json!([]));
+
+    // All-boards and filtered hosted reads work over HTTP and MCP, and never
+    // return events from the ungranted board.
+    let granted_id = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"get_board","params":{"board":"granted"}}),
+        )
+        .await?
+        .1["result"]["board"]["id"]
+        .as_str()
+        .ok_or("granted board id")?
+        .to_owned();
+    for params in [
+        json!({"all_boards":true}),
+        json!({"all_boards":true,"boards":["granted"]}),
+        json!({"all_boards":true,"projects":["granted#1"]}),
+    ] {
+        let (status, reply) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "params={params}");
+        let items = reply["result"]["items"].as_array().ok_or("items array")?;
+        assert!(!items.is_empty(), "expected granted events for {params}");
+        assert!(
+            items.iter().all(|e| e["board"] == granted_id),
+            "leaked non-granted event for {params}"
+        );
+        let tool = harness
+            .mcp_send(McpRequest {
+                path: "/mcp?toolsets=all",
+                token: Some(&reader),
+                message: Some(&mcp_call(1, "board_activity", &params)),
+                ..McpRequest::default()
+            })
+            .await?;
+        assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
+        assert!(tool.body.get("error").is_none(), "MCP error: {}", tool.body);
+    }
+    // At-limit distinct board (200) and distinct project (50) counts
+    // pass size validation and return 200.
+    let mut at_boards: Vec<String> = vec!["granted".to_owned()];
+    for idx in 1..200 {
+        let slug = format!("cap-brd-{idx:03}");
+        harness.create_fixture_board(&slug).await?;
+        let (status, _) = harness
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"add_member","params":{"board":slug,"agent":"event-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        at_boards.push(slug);
+    }
+    let mut at_projects: Vec<String> = vec!["granted#1".to_owned()];
+    for idx in 1..50 {
+        let (_, created) = harness
+            .rpc(json!({"method":"create_item","params":{
+                "board":"granted","kind":"project","title":format!("CapProj {idx}")
+            }}))
+            .await?;
+        let num = created["result"]["item"]["number"]
+            .as_u64()
+            .ok_or("project number")?;
+        at_projects.push(format!("granted#{num}"));
+    }
+    for (scope, params) in [
+        ("boards", json!({"all_boards":true,"boards":at_boards})),
+        (
+            "projects",
+            json!({"all_boards":true,"projects":at_projects}),
+        ),
+    ] {
+        let (status, _) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "at-limit {scope} must succeed");
     }
     for mut params in [
         json!({"board":"granted","since":0,"limit":1}),
@@ -2810,7 +2863,7 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
             .iter()
             .any(|feature| feature == "activity.filters")
     };
-    assert!(!announces(&harness));
+    assert!(announces(&harness));
     let local = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, false).await?;
     assert!(announces(&local));
     local.finish().await?;
@@ -3517,6 +3570,14 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
          SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
         [recount],
     )?;
+    db.execute(
+        "INSERT INTO event_scope_boards(seq, board_id)
+         SELECT e.seq, esb.board_id
+         FROM events e
+         JOIN event_scope_boards esb ON esb.seq = ?
+         WHERE e.seq > ?",
+        [recount, recount],
+    )?;
     drop(db);
     let (status, last) = write(json!({"method":"update_item","params":{
         "item":"granted#1","title":"Visible after the withheld range"
@@ -3637,8 +3698,13 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         }
         let (status, stopped) = page(method, &params, 3).await?;
         assert_eq!(status, StatusCode::OK, "{method}");
+        let mut found = stopped["result"]["items"]
+            .get(0)
+            .map(|item| item["cursor"].clone());
+        // Both item_history and activity stall when all candidates in
+        // the range are withheld; the page returns no items.
         assert_eq!(stopped["result"]["items"], json!([]), "{method}");
-        let (mut next, mut found) = (stopped["result"]["next"].clone(), None);
+        let mut next = stopped["result"]["next"].clone();
         for _ in 0..16 {
             if found.is_some() || !next.is_string() {
                 break;
@@ -3655,6 +3721,48 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
             found.as_ref(),
             Some(&expected["result"]["cursor"]),
             "{method}"
+        );
+    }
+    // AllBoards scope: a deadline inside the withheld range yields a continuation.
+    {
+        let mut ab_params = json!({"all_boards": true, "since": json!(start), "limit": 1});
+        let (status, newest_ab) = page("activity", &ab_params, usize::MAX).await?;
+        assert_eq!(status, StatusCode::OK, "activity all_boards newest");
+        assert_eq!(
+            newest_ab["result"]["items"][0]["cursor"], last["result"]["cursor"],
+            "activity all_boards newest must be last visible event"
+        );
+        ab_params["after"] = newest_ab["result"]["next"].clone();
+        let (status, stopped_ab) = page("activity", &ab_params, 3).await?;
+        assert_eq!(status, StatusCode::OK, "activity all_boards stopped");
+        assert_eq!(
+            stopped_ab["result"]["items"],
+            json!([]),
+            "activity all_boards: stopped scan yields no items"
+        );
+        let mut ab_next = stopped_ab["result"]["next"].clone();
+        assert!(
+            ab_next.is_string(),
+            "activity all_boards: stopped scan must return a continuation"
+        );
+        let mut found_ab = None::<Value>;
+        for _ in 0..16 {
+            ab_params["after"] = ab_next.clone();
+            let (status, more) = page("activity", &ab_params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK, "activity all_boards continuation");
+            if let Some(ev) = more["result"]["items"].get(0) {
+                found_ab = Some(ev["cursor"].clone());
+                break;
+            }
+            ab_next = more["result"]["next"].clone();
+            if !ab_next.is_string() {
+                break;
+            }
+        }
+        assert_eq!(
+            found_ab.as_ref(),
+            Some(&first["result"]["cursor"]),
+            "activity all_boards resume must find first visible event"
         );
     }
     set_query_probe(&h.sqlite, None);
@@ -13534,6 +13642,7 @@ async fn a_slow_unread_count_never_holds_a_reply() -> TestResult {
         )
         .await?;
     assert_eq!(code, StatusCode::OK, "send_message failed");
+    h.board.clear_unread_cache();
     board_store_sqlite::test_support::set_unread_delay(&h.sqlite, Some(Duration::from_secs(60)));
 
     let hello = tokio::time::timeout(limit, h.tcp("/api/v1/hello", &auth))
@@ -23848,4 +23957,560 @@ async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
         h.finish().await?;
     }
     Ok(())
+}
+
+// --- Per-agent RPC admission token bucket and reply-size ceiling ---
+
+impl Harness {
+    fn start_with_tiny_rpc_limits() -> impl std::future::Future<Output = TestResult<Self>> + Send {
+        Box::pin(async move {
+            let temp = tempfile::Builder::new()
+                .prefix("fb-rl-")
+                .tempdir_in("/tmp")?;
+            let path = temp.path().join("board.db");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            let socket = temp.path().join("boardd.sock");
+            let listeners = Listeners::bind(&socket, "127.0.0.1:0".parse()?).await?;
+            let address = listeners.address();
+            let http_url = listeners.http_url();
+            let meta = DaemonMeta {
+                version: "test".into(),
+                build: "test".into(),
+                pid: std::process::id(),
+                started_at: Timestamp::now(),
+                http_url: Some(http_url.clone()),
+                fleet_bin: None,
+            };
+            let sqlite = Arc::new(store);
+            let store: Arc<dyn board_store::Store> = sqlite.clone();
+            let board = Arc::new(Board::new(store, meta));
+            let registration = board
+                .dispatch(
+                    serde_json::from_value(
+                        json!({"method":"register_agent","params":{"name":"test-agent"}}),
+                    )?,
+                    &ActorRef::LocalAdmin,
+                )
+                .await?;
+            let token = registration["token"]
+                .as_str()
+                .ok_or("missing agent token")?
+                .to_owned();
+            let bearer = format!("Bearer {token}");
+            let rpc_limits = board_http::test_support::tiny_rpc_limits();
+            let server = tokio::spawn(board_http::test_support::serve_with_rpc_limits(
+                Arc::clone(&board),
+                listeners,
+                board.shutdown_receiver(),
+                rpc_limits,
+            ));
+            Ok(Self {
+                temp,
+                socket,
+                address,
+                http_url,
+                token,
+                bearer,
+                board,
+                sqlite,
+                server,
+                upload_admitted: UploadHold::default(),
+            })
+        })
+    }
+
+    fn start_with_small_reply_cap() -> impl std::future::Future<Output = TestResult<Self>> + Send {
+        Box::pin(async move {
+            let temp = tempfile::Builder::new()
+                .prefix("fb-rc-")
+                .tempdir_in("/tmp")?;
+            let path = temp.path().join("board.db");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            let socket = temp.path().join("boardd.sock");
+            let listeners = Listeners::bind(&socket, "127.0.0.1:0".parse()?).await?;
+            let address = listeners.address();
+            let http_url = listeners.http_url();
+            let meta = DaemonMeta {
+                version: "test".into(),
+                build: "test".into(),
+                pid: std::process::id(),
+                started_at: Timestamp::now(),
+                http_url: Some(http_url.clone()),
+                fleet_bin: None,
+            };
+            let sqlite = Arc::new(store);
+            let store: Arc<dyn board_store::Store> = sqlite.clone();
+            let board = Arc::new(Board::new(store, meta));
+            let registration = board
+                .dispatch(
+                    serde_json::from_value(
+                        json!({"method":"register_agent","params":{"name":"test-agent"}}),
+                    )?,
+                    &ActorRef::LocalAdmin,
+                )
+                .await?;
+            let token = registration["token"]
+                .as_str()
+                .ok_or("missing agent token")?
+                .to_owned();
+            let bearer = format!("Bearer {token}");
+            let rpc_limits = board_http::test_support::small_reply_cap_limits();
+            let server = tokio::spawn(board_http::test_support::serve_with_rpc_limits(
+                Arc::clone(&board),
+                listeners,
+                board.shutdown_receiver(),
+                rpc_limits,
+            ));
+            Ok(Self {
+                temp,
+                socket,
+                address,
+                http_url,
+                token,
+                bearer,
+                board,
+                sqlite,
+                server,
+                upload_admitted: UploadHold::default(),
+            })
+        })
+    }
+
+    fn start_with_one_agent_slot() -> impl std::future::Future<Output = TestResult<Self>> + Send {
+        Box::pin(async move {
+            let temp = tempfile::Builder::new()
+                .prefix("fb-oas-")
+                .tempdir_in("/tmp")?;
+            let path = temp.path().join("board.db");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            let socket = temp.path().join("boardd.sock");
+            let listeners = Listeners::bind(&socket, "127.0.0.1:0".parse()?).await?;
+            let address = listeners.address();
+            let http_url = listeners.http_url();
+            let meta = DaemonMeta {
+                version: "test".into(),
+                build: "test".into(),
+                pid: std::process::id(),
+                started_at: Timestamp::now(),
+                http_url: Some(http_url.clone()),
+                fleet_bin: None,
+            };
+            let sqlite = Arc::new(store);
+            let store: Arc<dyn board_store::Store> = sqlite.clone();
+            let board = Arc::new(Board::new(store, meta));
+            let registration = board
+                .dispatch(
+                    serde_json::from_value(
+                        json!({"method":"register_agent","params":{"name":"test-agent"}}),
+                    )?,
+                    &ActorRef::LocalAdmin,
+                )
+                .await?;
+            let token = registration["token"]
+                .as_str()
+                .ok_or("missing agent token")?
+                .to_owned();
+            let bearer = format!("Bearer {token}");
+            let rpc_limits = board_http::test_support::one_agent_slot_limits();
+            let server = tokio::spawn(board_http::test_support::serve_with_rpc_limits(
+                Arc::clone(&board),
+                listeners,
+                board.shutdown_receiver(),
+                rpc_limits,
+            ));
+            Ok(Self {
+                temp,
+                socket,
+                address,
+                http_url,
+                token,
+                bearer,
+                board,
+                sqlite,
+                server,
+                upload_admitted: UploadHold::default(),
+            })
+        })
+    }
+}
+
+/// A TCP RPC call past the per-agent burst ceiling returns HTTP 429 with
+/// `rate_limited`; a concurrent Unix-socket call in the same burst succeeds.
+#[tokio::test]
+async fn rpc_rate_limit_tcp_returns_429_after_burst() -> TestResult {
+    let h = Harness::start_with_tiny_rpc_limits().await?;
+    let req = json!({"method": "list_boards", "params": {}});
+    let (s1, _) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(s1, StatusCode::OK, "first TCP RPC must succeed");
+    let (s2, _) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(s2, StatusCode::OK, "second TCP RPC must succeed");
+    // Third call: bucket empty, rate-limited.
+    let (s3, body3) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(
+        s3,
+        StatusCode::TOO_MANY_REQUESTS,
+        "third TCP RPC must be refused: {body3}"
+    );
+    assert_eq!(
+        body3["error"]["code"].as_str(),
+        Some("rate_limited"),
+        "error code must be rate_limited"
+    );
+    // Unix-socket call with the agent's Bearer token: not rate-limited.
+    // Tokenless LocalAdmin calls also bypass; this call proves
+    // authenticated Unix-socket calls bypass the TCP limiter too.
+    let (su, _) = h.rpc_as(false, Some(h.token.as_str()), req).await?;
+    assert_eq!(
+        su,
+        StatusCode::OK,
+        "Unix-socket RPC must bypass the limiter"
+    );
+    h.finish().await?;
+    Ok(())
+}
+
+/// A rate-limited reply carries `Retry-After`.
+#[tokio::test]
+async fn rpc_rate_limit_reply_has_retry_after() -> TestResult {
+    let h = Harness::start_with_tiny_rpc_limits().await?;
+    let req = json!({"method": "list_boards", "params": {}});
+    // Exhaust the burst (2 tokens).
+    h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    // The refusal must include Retry-After and security headers.
+    let response = h.rpc_response(true, Some(h.token.as_str()), req).await?;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        response.headers().contains_key("retry-after"),
+        "rate-limited reply must carry Retry-After"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::REFERRER_POLICY)
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"no-referrer"[..]),
+        "rate-limited reply must carry Referrer-Policy: no-referrer"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::CACHE_CONTROL)
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"no-store"[..]),
+        "rate-limited reply must carry Cache-Control: no-store"
+    );
+    h.finish().await?;
+    Ok(())
+}
+
+/// When the tracked-agent ceiling is full of depleted buckets a new
+/// authenticated agent is refused with 429 instead of evicting one.
+#[tokio::test]
+async fn rpc_rate_limit_refuses_new_agent_at_full_depleted_ceiling() -> TestResult {
+    let h = Harness::start_with_one_agent_slot().await?;
+    let req = json!({"method": "list_boards", "params": {}});
+    // burst=3: first call creates the bucket and uses one token.
+    let (s1, _) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(s1, StatusCode::OK, "first call must succeed");
+
+    // Register a second agent over Unix (not rate-limited).
+    let (reg_status, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"second-agent"}}),
+        )
+        .await?;
+    assert_eq!(reg_status, StatusCode::OK, "register_agent failed: {reg}");
+    let second_token = reg["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?
+        .to_owned();
+
+    // Exhaust remaining 2 tokens so the slot is fully depleted.
+    for _ in 0..2 {
+        h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    }
+    // The slot is depleted. A second agent must be refused (not
+    // admitted by evicting the depleted bucket).
+    let (s2, body2) = h.rpc_as(true, Some(second_token.as_str()), req).await?;
+    assert_eq!(
+        s2,
+        StatusCode::TOO_MANY_REQUESTS,
+        "second agent must be refused at full depleted ceiling: {body2}"
+    );
+    h.finish().await?;
+    Ok(())
+}
+
+/// `MAX_RPC_RESPONSE_BYTES` is exactly 8 MiB.
+#[test]
+fn rpc_reply_cap_is_eight_mib() {
+    assert_eq!(
+        board_core::limits::MAX_RPC_RESPONSE_BYTES,
+        8 * 1024 * 1024,
+        "MAX_RPC_RESPONSE_BYTES must be 8 MiB"
+    );
+}
+
+/// The unread cache is invalidated by `mark_read`: after the agent marks its
+/// inbox read, the next reply carries the fresh count, not the cached value.
+#[tokio::test]
+async fn rpc_unread_cache_coherent_across_mark_read() -> TestResult {
+    let h = Harness::start().await?;
+    // Send a message to test-agent so it has one unread.
+    let (code, _) = h
+        .rpc(json!({
+            "method": "send_message",
+            "params": {"recipients": ["test-agent"], "body": "ping"}
+        }))
+        .await?;
+    assert_eq!(code, StatusCode::OK, "send_message failed");
+    let bearer = format!("Bearer {}", h.token);
+    let auth = [("Authorization", bearer.as_str())];
+    // A TCP /hello must report unread=1 and populate the cache.
+    let hello = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello.status(), StatusCode::OK);
+    assert_eq!(
+        hello
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"1"[..]),
+        "X-Board-Unread must be 1 before mark_read"
+    );
+    // mark_read invalidates the cache entry for test-agent.
+    let (code, _) = h
+        .rpc_as(
+            true,
+            Some(h.token.as_str()),
+            json!({"method": "mark_read", "params": {"all": true}}),
+        )
+        .await?;
+    assert_eq!(code, StatusCode::OK, "mark_read failed");
+    // The next /hello must read a fresh count from the store, not the cache.
+    let hello2 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello2.status(), StatusCode::OK);
+    assert_eq!(
+        hello2
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"0"[..]),
+        "X-Board-Unread must be 0 after mark_read (cache coherence)"
+    );
+    h.finish().await
+}
+
+/// A read-only reply that exceeds the configured size ceiling is refused
+/// with a retryable `unavailable` error, not a truncated body.
+#[tokio::test]
+async fn rpc_reply_cap_blocks_oversized_response() -> TestResult {
+    let h = Harness::start_with_small_reply_cap().await?;
+    // list_boards returns {"boards":[],"cursor":null} wrapped in {"ok":…},
+    // which is well over 1 byte — the cap used by small_reply_cap_limits.
+    let (status, body) = h
+        .rpc_as(
+            true,
+            Some(h.token.as_str()),
+            json!({"method": "list_boards", "params": {}}),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "oversized reply must be refused: {body}"
+    );
+    assert_eq!(
+        body["error"]["code"].as_str(),
+        Some("unavailable"),
+        "error code must be unavailable"
+    );
+    assert_eq!(
+        body["error"]["retryable"].as_bool(),
+        Some(true),
+        "oversized-reply unavailable must be retryable"
+    );
+    h.finish().await
+}
+
+/// Mutating RPC replies skip the response byte cap so clients receive the
+/// committed result rather than a 503 after the write already landed.
+#[tokio::test]
+async fn rpc_reply_cap_skips_mutating_response() -> TestResult {
+    let h = Harness::start_with_small_reply_cap().await?;
+    let (status, body) = h
+        .rpc_as(
+            true,
+            Some(h.token.as_str()),
+            json!({
+                "method": "create_board",
+                "params": {"slug": "cap-bypass", "name": "Cap Bypass"}
+            }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mutating reply must skip size cap: {body}"
+    );
+    h.finish().await
+}
+
+/// Any mutation clears the unread cache, not only `mark_read`.
+/// After `add_comment` on a subscribed item, the reader's next reply
+/// carries the updated count rather than the value that was cached
+/// before the comment was written.
+#[tokio::test]
+async fn rpc_unread_cache_invalidated_by_add_comment() -> TestResult {
+    let h = Harness::start().await?;
+
+    // Register a second agent (the commenter) as local admin.
+    let (reg_status, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({
+                "method": "register_agent",
+                "params": {"name": "commenter-agent"}
+            }),
+        )
+        .await?;
+    assert_eq!(reg_status, StatusCode::OK, "register_agent failed: {reg}");
+    let writer_token = reg["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?
+        .to_owned();
+
+    // Create a board and add both agents as members.
+    h.create_fixture_board("cache-test").await?;
+    for agent in ["test-agent", "commenter-agent"] {
+        let (st, body) = h
+            .rpc_as(
+                false,
+                None,
+                json!({
+                    "method": "add_member",
+                    "params": {"board": "cache-test", "agent": agent}
+                }),
+            )
+            .await?;
+        assert_eq!(st, StatusCode::OK, "add_member failed: {body}");
+    }
+
+    // Create a task as test-agent (creator is subscribed by default).
+    let (st, body) = h
+        .rpc(json!({
+            "method": "create_item",
+            "params": {"kind": "task", "board": "cache-test", "title": "Watch me"}
+        }))
+        .await?;
+    assert_eq!(st, StatusCode::OK, "create_item failed: {body}");
+
+    // Clear any setup notifications so the baseline is unread=0.
+    h.rpc_as(
+        true,
+        Some(h.token.as_str()),
+        json!({"method": "mark_read", "params": {"all": true}}),
+    )
+    .await?;
+
+    // Populate the cache: reader calls /hello and sees unread=0.
+    let bearer = format!("Bearer {}", h.token);
+    let auth = [("Authorization", bearer.as_str())];
+    let hello1 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello1.status(), StatusCode::OK);
+    assert_eq!(
+        hello1
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"0"[..]),
+        "initial unread must be 0"
+    );
+
+    // Commenter adds a comment mentioning @test-agent on the task.
+    // This generates a notification — reader's unread becomes 1.
+    let (comment_status, comment_body) = h
+        .rpc_as(
+            true,
+            Some(writer_token.as_str()),
+            json!({"method": "add_comment",
+                   "params": {"item": "cache-test#1", "body": "ping @test-agent"}}),
+        )
+        .await?;
+    assert_eq!(
+        comment_status,
+        StatusCode::OK,
+        "add_comment failed: {comment_body}"
+    );
+
+    // The next /hello must reflect the updated count (cache cleared).
+    let hello2 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello2.status(), StatusCode::OK);
+    assert_eq!(
+        hello2
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"1"[..]),
+        "X-Board-Unread must be 1 after add_comment (cache cleared by any mutation)"
+    );
+    h.finish().await
+}
+
+/// A committed inbox write performed directly against the store (such as a
+/// background worker or a queued write finishing after client disconnect)
+/// invalidates the unread cache via `InboxFeed`.
+#[tokio::test]
+async fn unread_cache_invalidates_on_direct_store_write() -> TestResult {
+    use board_store::Store as _;
+    let h = Harness::start().await?;
+    let auth = [("authorization", h.bearer.as_str())];
+    // Warm the unread cache with 0 unread messages.
+    let hello1 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello1.status(), StatusCode::OK);
+    assert_eq!(
+        hello1
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"0"[..]),
+    );
+    // Write a direct message straight through the store as an authenticated
+    // agent, bypassing `Board::dispatch` (same commit path as background
+    // workers and queued writes completing after client disconnect).
+    let authenticated = h.board.authenticate(&h.token).await?;
+    let ctx = board_store::WriteCtx {
+        actor: authenticated.actor(),
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    h.sqlite
+        .send_message(
+            &ctx,
+            board_store::SendMessage {
+                recipients: vec![authenticated.agent.id],
+                subject: None,
+                body: board_core::MessageBody::parse("background delivery notice")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?;
+    // Next /hello drains `InboxFeed` and reads the fresh count (1).
+    let hello2 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello2.status(), StatusCode::OK);
+    assert_eq!(
+        hello2
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"1"[..]),
+        "X-Board-Unread must be 1 after direct store write"
+    );
+    h.finish().await
 }
