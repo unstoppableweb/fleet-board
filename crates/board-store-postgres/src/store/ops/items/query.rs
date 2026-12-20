@@ -245,6 +245,24 @@ fn unsupported(condition: &ResolvedCondition) -> StoreError {
     ))
 }
 
+/// Wraps `text` in `%...%` and escapes `\`, `%`, and `_` so LIKE treats
+/// them as literals. Matches the GIN index on `lower(title COLLATE "default")`.
+fn like_pattern(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 4);
+    out.push('%');
+    for ch in text.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('%');
+    out
+}
+
 fn strings<T: ToString>(values: &[T]) -> Vec<String> {
     values.iter().map(ToString::to_string).collect()
 }
@@ -737,12 +755,13 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
             // Validated here, so a bad criterion is `Invalid`, not a
             // SQL error.
             board_core::TitleQuery::parse(text).map_err(invalid)?;
-            // Both the stored title and the search text fold with the
-            // database's own lowercasing, so a C-locale database stays
-            // symmetric while UTF-8 locales fold Unicode letters.
+            // LIKE with an escaped pattern lets pg_trgm's GIN index on
+            // lower(title COLLATE "default") accelerate the search. Both
+            // sides use the database's LC_CTYPE locale: UTF-8 locales fold
+            // Unicode letters while C locale folds ASCII symmetrically.
             sql.bind(
-                r#"strpos(lower(i.title COLLATE "default"),lower(?::text COLLATE "default"))>0"#,
-                text.clone(),
+                r#"lower(i.title COLLATE "default") LIKE lower(?::text COLLATE "default") ESCAPE E'\\'"#,
+                like_pattern(text),
             );
             Ok(())
         }
@@ -1046,4 +1065,25 @@ pub(super) fn query_cards(
         relations::redact(c, &mut items, member)?;
     }
     Ok((items, next))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::like_pattern;
+
+    #[test]
+    fn like_pattern_escapes_metacharacters() {
+        assert_eq!(like_pattern("\\"), "%\\\\%");
+        assert_eq!(like_pattern("%"), "%\\%%");
+        assert_eq!(like_pattern("_"), "%\\_%");
+        assert_eq!(like_pattern("100%"), "%100\\%%");
+        assert_eq!(like_pattern("a_b"), "%a\\_b%");
+        assert_eq!(like_pattern("foo\\bar"), "%foo\\\\bar%");
+    }
+
+    #[test]
+    fn like_pattern_preserves_non_ascii() {
+        assert_eq!(like_pattern("Équipe"), "%Équipe%");
+        assert_eq!(like_pattern("übersicht"), "%übersicht%");
+    }
 }
