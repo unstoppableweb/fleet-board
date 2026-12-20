@@ -1072,6 +1072,20 @@ impl EventFeed {
             broadcast::error::RecvError::Closed => FeedError::Closed,
         })
     }
+
+    /// Drains all buffered committed events without blocking.
+    /// Returns `true` when at least one event or lag was observed.
+    pub fn drain_ready(&mut self) -> bool {
+        let mut saw = false;
+        loop {
+            match self.receiver.try_recv() {
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => saw = true,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return saw,
+            }
+        }
+    }
 }
 
 /// An event feed receive failure.

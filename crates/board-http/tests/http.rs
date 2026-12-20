@@ -24337,3 +24337,58 @@ async fn rpc_unread_cache_invalidated_by_add_comment() -> TestResult {
     );
     h.finish().await
 }
+
+/// A committed inbox write performed directly against the store (such as a
+/// background worker or a queued write finishing after client disconnect)
+/// invalidates the unread cache via `InboxFeed`.
+#[tokio::test]
+async fn unread_cache_invalidates_on_direct_store_write() -> TestResult {
+    use board_store::Store as _;
+    let h = Harness::start().await?;
+    let auth = [("authorization", h.bearer.as_str())];
+    // Warm the unread cache with 0 unread messages.
+    let hello1 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello1.status(), StatusCode::OK);
+    assert_eq!(
+        hello1
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"0"[..]),
+    );
+    // Write a direct message straight through the store as an authenticated
+    // agent, bypassing `Board::dispatch` (same commit path as background
+    // workers and queued writes completing after client disconnect).
+    let authenticated = h.board.authenticate(&h.token).await?;
+    let ctx = board_store::WriteCtx {
+        actor: authenticated.actor(),
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    h.sqlite
+        .send_message(
+            &ctx,
+            board_store::SendMessage {
+                recipients: vec![authenticated.agent.id],
+                subject: None,
+                body: board_core::MessageBody::parse("background delivery notice")?,
+                reference: None,
+                urgent: false,
+            },
+        )
+        .await?;
+    // Next /hello drains `InboxFeed` and reads the fresh count (1).
+    let hello2 = h.tcp("/api/v1/hello", &auth).await?;
+    assert_eq!(hello2.status(), StatusCode::OK);
+    assert_eq!(
+        hello2
+            .headers()
+            .get("x-board-unread")
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"1"[..]),
+        "X-Board-Unread must be 1 after direct store write"
+    );
+    h.finish().await
+}

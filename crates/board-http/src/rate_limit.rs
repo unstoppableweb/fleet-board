@@ -126,3 +126,47 @@ impl RpcLimits {
         result
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bucket_replenishes_after_refill_interval() {
+        let limits = RpcLimits::new(RpcLimitsConfig {
+            burst: 1,
+            refill_per_sec: 100.0,
+            max_agents: 4,
+            max_response_bytes: 1024,
+        });
+        let a = AgentId::new();
+        assert!(limits.check(a).is_ok());
+        assert!(limits.check(a).is_err(), "depleted bucket must refuse");
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(limits.check(a).is_ok(), "bucket must replenish after wait");
+    }
+
+    #[test]
+    fn full_buckets_are_reclaimed_while_depleted_buckets_fail_closed() {
+        let limits = RpcLimits::new(RpcLimitsConfig {
+            burst: 1,
+            refill_per_sec: 100.0,
+            max_agents: 1,
+            max_response_bytes: 1024,
+        });
+        let first = AgentId::new();
+        let second = AgentId::new();
+        assert!(limits.check(first).is_ok());
+        // Slot holds a depleted bucket: second agent is refused.
+        assert!(
+            limits.check(second).is_err(),
+            "depleted slot must not be evicted"
+        );
+        // Once the first bucket fully replenishes, it is reclaimed for second.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(
+            limits.check(second).is_ok(),
+            "replenished slot must be reclaimed for a new agent"
+        );
+    }
+}

@@ -66,23 +66,41 @@ const UNREAD_CACHE_MAX: usize = 10_000;
 ///
 /// A generation counter (`AtomicU64`) guards against stale writes: the
 /// caller reads the generation before the store read and passes it to
-/// `set_if_gen`; a concurrent mutation bumps the generation first (before
-/// acquiring the entry lock), so `set_if_gen` sees the mismatch and
-/// discards the now-stale value.
-///
-/// Any dispatch that mutates state calls `invalidate_on_mutation`, which
-/// bumps the generation and clears all entries. This covers every method
-/// in `RequestBody::mutates()`: not only `mark_read`/`send_message` but
-/// also `add_comment`, `create_item`, `move_item`, `add_member`, and
-/// every other write that may change inbox counts for any agent.
-#[derive(Debug, Default)]
+/// `set_if_gen`; any committed store event (`InboxFeed` or `EventFeed`)
+/// or mutating dispatch bumps the generation first (before acquiring the
+/// entry lock), so `set_if_gen` sees the mismatch and discards stale data.
+#[derive(Debug)]
 struct UnreadCache {
     generation: AtomicU64,
     entries: Mutex<HashMap<AgentId, (u64, Instant)>>,
+    feeds: Mutex<(board_store::InboxFeed, board_store::EventFeed)>,
 }
 
 impl UnreadCache {
+    fn new(inbox: board_store::InboxFeed, events: board_store::EventFeed) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            entries: Mutex::new(HashMap::new()),
+            feeds: Mutex::new((inbox, events)),
+        }
+    }
+
+    /// Drains committed store inbox and board feeds, invalidating cached
+    /// counts whenever any committed event or lag has occurred.
+    fn sync_feeds(&self) {
+        let mut feeds = self
+            .feeds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let changed = feeds.0.drain_ready() | feeds.1.drain_ready();
+        drop(feeds);
+        if changed {
+            self.invalidate_on_mutation();
+        }
+    }
+
     fn get(&self, agent: AgentId) -> Option<u64> {
+        self.sync_feeds();
         let entries = self
             .entries
             .lock()
@@ -93,13 +111,14 @@ impl UnreadCache {
     }
 
     fn generation(&self) -> u64 {
+        self.sync_feeds();
         self.generation.load(Ordering::Acquire)
     }
 
-    /// Inserts `count` for `agent` only when the generation still matches
-    /// `expected_gen`. If a mutation invalidated the cache between the
-    /// store read and this call, the stale value is silently discarded.
+    /// Inserts `count` for `agent` only when the generation matches
+    /// `expected_gen` after draining committed store feeds.
     fn set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
+        self.sync_feeds();
         let mut entries = self
             .entries
             .lock()
@@ -525,6 +544,7 @@ impl Board {
         presence_window: Duration,
     ) -> Self {
         let hub = Arc::new(EventHub::new(Arc::clone(&store)));
+        let unread_cache = Arc::new(UnreadCache::new(store.inbox_feed(), store.feed()));
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
             gaps: store.gaps(),
@@ -546,7 +566,7 @@ impl Board {
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
             wiki_limits: WikiLimits::default(),
-            unread_cache: Arc::default(),
+            unread_cache,
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -578,14 +598,6 @@ impl Board {
     /// when a mutation invalidated the cache during the store read.
     pub fn unread_cache_set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
         self.unread_cache.set_if_gen(agent, count, expected_gen);
-    }
-
-    /// Returns a callback that invalidates the unread count cache.
-    /// The delivery worker uses this to invalidate without holding a
-    /// direct reference to the board.
-    pub(crate) fn make_unread_invalidator(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
-        let cache = std::sync::Arc::clone(&self.unread_cache);
-        std::sync::Arc::new(move || cache.invalidate_on_mutation())
     }
 
     /// Clears the unread count cache so tests can exercise a cold store read.
@@ -999,7 +1011,7 @@ impl Board {
             EventEnvelope::from_event
         };
         let store = self.store.store_id();
-        value(&EventPage {
+        value_capped(&EventPage {
             items: page
                 .items
                 .iter()
@@ -4108,7 +4120,7 @@ impl Board {
                     StoreError::NotFound { .. } => map_store_error(error),
                     error => map_read_error(member, error, "board"),
                 })?;
-                value(&page)
+                value_capped(&page)
             }
             RequestBody::FindItems(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
@@ -4187,7 +4199,7 @@ impl Board {
                     self.store.find_items(query, page).await
                 }
                 .map_err(|error| map_read_error(member, error, "board"))?;
-                value(&result)
+                value_capped(&result)
             }
             RequestBody::MentionsOf(params) => {
                 let agent = match params.agent.as_ref() {
@@ -4209,7 +4221,7 @@ impl Board {
                     self.store.mentions_of(agent, page).await
                 }
                 .map_err(map_store_error)?;
-                value(&mentions)
+                value_capped(&mentions)
             }
             RequestBody::GetUnifiedColumn(params) => {
                 if params.boards.len() > limits::MAX_UNIFIED_BOARDS {
@@ -4333,7 +4345,7 @@ impl Board {
                         .await
                 }
                 .map_err(|error| map_read_error(member, error, "board"))?;
-                value(&BoardView {
+                value_capped(&BoardView {
                     board: snapshot.board,
                     labels: snapshot.labels,
                     columns: snapshot
@@ -4892,7 +4904,7 @@ impl Board {
                     }
                     .map_err(map_store_error)?
                 };
-                value(&comments)
+                value_capped(&comments)
             }
             RequestBody::GetComment(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
@@ -5305,7 +5317,7 @@ impl Board {
                 .await
                 .map_err(stopped)?;
             page.next = page.next.map(|token| bind_today_token(today, &token));
-            return value(&rpc::QueryItemsResult {
+            return value_capped(&rpc::QueryItemsResult {
                 today: Some(today),
                 ..rpc::QueryItemsResult::from(page)
             });
@@ -5329,7 +5341,7 @@ impl Board {
                 .await
                 .map_err(stopped)?;
             bind_group_tokens(&mut grouped.groups, today);
-            return value(&rpc::QueryItemsResult {
+            return value_capped(&rpc::QueryItemsResult {
                 today: Some(today),
                 ..rpc::QueryItemsResult::from(grouped)
             });
@@ -5384,7 +5396,7 @@ impl Board {
         page.next = page.next.map(|token| {
             bind_today_token(today, &bind_group_token(&key, sub_key.as_deref(), &token))
         });
-        value(&rpc::QueryItemsResult {
+        value_capped(&rpc::QueryItemsResult {
             today: Some(today),
             ..rpc::QueryItemsResult::from(page)
         })
@@ -6717,9 +6729,66 @@ fn filter_resolve_error(error: board_core::filter::ResolveError) -> ApiError {
     )
 }
 
+/// Counts serialized JSON bytes without allocating a buffer and aborts
+/// immediately when `written` crosses `cap`.
+struct ByteCounter {
+    written: usize,
+    cap: usize,
+    exceeded: bool,
+}
+
+impl ByteCounter {
+    fn new(cap: usize) -> Self {
+        Self {
+            written: 0,
+            cap,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "cap exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn value<T: Serialize>(result: &T) -> Result<Value, ApiError> {
     serde_json::to_value(result)
         .map_err(|error| ApiError::internal(format!("response encoding failed: {error}")))
+}
+
+fn value_capped<T: Serialize>(result: &T) -> Result<Value, ApiError> {
+    value_capped_with(result, limits::MAX_RPC_RESPONSE_BYTES)
+}
+
+fn value_capped_with<T: Serialize>(result: &T, cap: usize) -> Result<Value, ApiError> {
+    let mut counter = ByteCounter::new(cap);
+    if let Err(error) = serde_json::to_writer(&mut counter, result) {
+        if counter.exceeded {
+            return Err(ApiError::unavailable(
+                "the reply exceeded the size ceiling; narrow the request scope",
+                true,
+            ));
+        }
+        return Err(ApiError::internal(format!(
+            "response encoding failed: {error}"
+        )));
+    }
+    value(result)
 }
 
 fn board_written(written: Written<board_store::BoardWithStatuses>) -> Result<Value, ApiError> {
@@ -8042,5 +8111,18 @@ mod tests {
             conflict.conflict_reason(),
             Some(board_core::ConflictReason::LastStatus)
         );
+    }
+
+    #[test]
+    fn value_capped_rejects_over_eight_mib_without_building_value() {
+        let big = "a".repeat(limits::MAX_RPC_RESPONSE_BYTES);
+        // JSON quotes add 2 bytes -> strictly over MAX_RPC_RESPONSE_BYTES.
+        let err = value_capped(&big).expect_err("payload over 8 MiB must be refused");
+        assert_eq!(err.code, board_protocol::ErrorCode::Unavailable);
+        assert!(err.retryable, "oversized read reply must be retryable");
+
+        let exact = "a".repeat(limits::MAX_RPC_RESPONSE_BYTES - 2);
+        let ok = value_capped(&exact).expect("payload at exact 8 MiB ceiling must succeed");
+        assert!(ok.is_string());
     }
 }

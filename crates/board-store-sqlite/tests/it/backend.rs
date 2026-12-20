@@ -7801,7 +7801,14 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
             "{name}: {stopped:?}"
         );
     }
-    // `get_board_view` also takes a query permit under the page budget.
+    // `get_board_view`, `list_items`, `find_items`, and `list_comments` all
+    // take a query permit under the page budget.
+    let first_item = store
+        .resolve_item(&board_core::ItemRef::Number(
+            board_core::BoardRef::Id(board),
+            1,
+        ))
+        .await?;
     let busy_view = tokio::time::timeout(
         Duration::from_secs(5),
         store.get_board_view(board, ItemKind::Task, 50),
@@ -7811,6 +7818,41 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     assert!(
         matches!(busy_view, Err(StoreError::QueryBusy(_))),
         "get_board_view: {busy_view:?}"
+    );
+    let item_query: board_core::input::ItemQuery =
+        serde_json::from_value(serde_json::json!({ "board": board, "kind": "task" }))?;
+    let busy_list = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.list_items(item_query, PageRequest::first()),
+    )
+    .await
+    .map_err(|_| "list_items wait did not count against the budget")?;
+    assert!(
+        matches!(busy_list, Err(StoreError::QueryBusy(_))),
+        "list_items: {busy_list:?}"
+    );
+    let busy_find = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.find_items(
+            board_store::FindItemsQuery::from_search(board_store::ItemSearch::default()),
+            PageRequest::first(),
+        ),
+    )
+    .await
+    .map_err(|_| "find_items wait did not count against the budget")?;
+    assert!(
+        matches!(busy_find, Err(StoreError::QueryBusy(_))),
+        "find_items: {busy_find:?}"
+    );
+    let busy_comments = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.list_comments(first_item, PageRequest::first()),
+    )
+    .await
+    .map_err(|_| "list_comments wait did not count against the budget")?;
+    assert!(
+        matches!(busy_comments, Err(StoreError::QueryBusy(_))),
+        "list_comments: {busy_comments:?}"
     );
     // An unbudgeted point read still finishes without waiting for query permits.
     let found_board = tokio::time::timeout(Duration::from_secs(2), store.get_board(board))
