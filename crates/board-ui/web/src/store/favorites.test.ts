@@ -228,6 +228,52 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
+  it("restores loaded depth with fresh tokens before swapping a reordered group", async () => {
+    const view = listing();
+    const first = await view.next();
+    first.reply.resolve(page([item], "old"));
+    await first.reply.promise;
+    view.pages.more("active");
+    const second = await view.next();
+    second.reply.resolve({ cursor: "board.9", items: [card("tsk_two")], next: "old-tail" });
+    await second.reply.promise;
+
+    view.pages.applyBoardEvent(update("tsk_unseen"));
+    const refresh = await view.next();
+    refresh.reply.resolve({ ...page(["tsk_unseen"], "new"), cursor: "board.10" });
+    const refill = await view.next();
+    expect(refill.params).toEqual({ ...query, group: "active", after: "new" });
+    expect(view.ids()).toEqual([item, "tsk_two"]);
+    expect(view.pages.locations.has("tsk_unseen")).toBe(false);
+    view.pages.applyBoardEvent({ ...update(item), cursor: "board.11", seq: 11 });
+    refill.reply.resolve({ cursor: "board.11", items: [card("obsolete")] });
+    const retry = await view.next();
+    expect(retry.params).toEqual(query);
+    expect(view.ids()).toEqual([item, "tsk_two"]);
+    retry.reply.resolve({ ...page(["tsk_unseen"], "retry"), cursor: "board.11" });
+    const tail = await view.next();
+    expect(tail.params).toEqual({ ...query, group: "active", after: "retry" });
+    tail.reply.resolve({ cursor: "board.11", items: [card(item)], next: "new-tail" });
+    await tail.reply.promise;
+    expect(view.ids()).toEqual(["tsk_unseen", item]);
+    expect(view.pages.groups.get("active")?.next).toBe("new-tail");
+    expect(view.pages.locations.has("tsk_two")).toBe(false);
+
+    view.pages.invalidate();
+    const pending = await view.next();
+    pending.reply.resolve(page([item], "refill"));
+    const late = await view.next();
+    view.pages.load({ ...query, boards: ["brd_a"], all_boards: undefined });
+    expect(view.ids()).toBeUndefined();
+    late.reply.resolve({ cursor: "board.12", items: [card("stale")] });
+    const scoped = await view.next();
+    scoped.reply.resolve(page([item], "scoped"));
+    await scoped.reply.promise;
+    expect(view.ids()).toEqual([item]);
+    expect(view.merged).not.toContain("stale");
+    view.pages.dispose();
+  });
+
   it("keeps later pages for routine events and until a private refresh commits", async () => {
     const view = listing();
     const client = session();

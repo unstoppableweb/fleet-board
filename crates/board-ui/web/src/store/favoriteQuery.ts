@@ -1,5 +1,5 @@
 import { errorCode, wait } from "../api/client";
-import { cursorSeq, cursorStoreId, kindOfId, type Cursor, type EventEnvelope, type ItemCard, type ItemId, type ItemQuery, type PageToken, type Rpc } from "../api/types";
+import { cursorSeq, cursorStoreId, kindOfId, type Cursor, type EventEnvelope, type ItemCard, type ItemGroup, type ItemId, type ItemQuery, type PageToken, type Rpc } from "../api/types";
 import { autoRetryDelay, PageQueue } from "./unifiedLoad";
 
 export interface FavoriteGroup {
@@ -84,8 +84,8 @@ export class FavoriteQuery {
     this.changed();
   }
 
-  #affected(item: ItemId): boolean {
-    return !item || this.locations.has(item) || this.truncated || [...this.groups.values()].some((group) => group.next !== undefined);
+  #affected(item: ItemId, locations = this.locations, groups = this.groups, truncated = this.truncated): boolean {
+    return !item || locations.has(item) || truncated || [...groups.values()].some((group) => group.next !== undefined);
   }
 
   #touch({ cursor, seq }: EventEnvelope, item = ""): void {
@@ -131,14 +131,15 @@ export class FavoriteQuery {
       category: group?.key ?? "",
       run: async () => {
         if (signal.aborted) return;
+        let continuation = !!group;
         try {
           if (this.#dirty) return;
           const page = await this.rpc("query_items", params, signal);
           if (signal.aborted || this.#dirty) return;
           const locations = group ? this.locations : new Map<ItemId, string>();
-          const append = (target: FavoriteGroup, cards: ItemCard[], next?: PageToken) => {
-            const accepted = this.merge(cards, page.cursor, signal);
-            if (signal.aborted) return;
+          const append = (target: FavoriteGroup, { items: cards = [], next }: Pick<ItemGroup, "items" | "next">, cursor = page.cursor) => {
+            const accepted = this.merge(cards, cursor, signal);
+            if (signal.aborted || this.#dirty) return false;
             for (const card of cards) {
               if (locations.has(card.id) || !accepted.has(card.id)) continue;
               locations.set(card.id, card.board_id);
@@ -146,26 +147,36 @@ export class FavoriteQuery {
             }
             target.next = next;
             target.loading = false;
+            return true;
           };
-          if (group) append(group, page.items, page.next);
+          if (group) append(group, page);
           else {
             if (!page.groups) throw Error();
             const groups = new Map<string, FavoriteGroup>();
-            for (const { key, total, items, next } of page.groups) {
-              const target: FavoriteGroup = { key, total, next, rows: [], loading: false, failed: false };
-              append(target, items ?? [], next);
-              if (signal.aborted || this.#dirty) return;
+            for (const entry of page.groups) {
+              const { key, total } = entry;
+              const target: FavoriteGroup = { key, total, next: undefined, rows: [], loading: false, failed: false };
+              if (!append(target, entry)) return;
+              const previous = this.groups.get(key);
+              const depth = previous ? Math.min(previous.rows.length, previous.total, total, 200) : 0;
+              for (let count = 1; count < 4 && target.next && target.rows.length < depth; count++) {
+                continuation = true;
+                const more = await this.rpc("query_items", { ...params, group: key, after: target.next }, signal);
+                if (signal.aborted || this.#dirty || !append(target, more, more.cursor)) return;
+              }
               groups.set(key, target);
+            }
+            const through = this.#store === cursorStoreId(page.cursor) ? cursorSeq(page.cursor) : -1;
+            for (const [item, seq] of this.#events!) {
+              if (seq <= through) continue;
+              if (continuation) return this.invalidate();
+              if (this.#affected(item, locations, groups, !!page.groups_truncated)) this.#dirty = true;
             }
             this.groups = groups;
             this.locations = locations;
             this.truncated = !!page.groups_truncated;
             this.loading = false;
             this.#cursor = page.cursor;
-            const through = this.#store === cursorStoreId(page.cursor) ? cursorSeq(page.cursor) : -1;
-            for (const [item, seq] of this.#events!) {
-              if (seq > through && this.#affected(item)) this.#dirty = true;
-            }
           }
         } catch (error) {
           if (signal.aborted) return;
@@ -174,7 +185,7 @@ export class FavoriteQuery {
             this.dispose();
             return this.unauthorized();
           }
-          if (group && (code === "invalid_request" || code === "snapshot_required")) return this.invalidate();
+          if (continuation && (code === "invalid_request" || code === "snapshot_required")) return this.invalidate();
           const delay = autoRetryDelay(error, attempt);
           if (delay !== undefined) {
             await wait(delay, signal);
