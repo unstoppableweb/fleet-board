@@ -84,8 +84,8 @@ export const pagingReady = (selfJoinAllowed: boolean, loading: Accessor<number>)
 export const resetOnEverySnapshot = (selfJoinAllowed: boolean, reset: () => void) =>
   selfJoinAllowed ? undefined : reset;
 
-export function favoritesLoading(pending: ReadonlySet<{ id: string }>, chosen: readonly string[]): boolean {
-  return chosen.length ? [...pending].some((entry) => chosen.includes(entry.id)) : pending.size > 0;
+export function favoritesLoading<Board>(pending: ReadonlySet<Board>, selected?: readonly Board[]): boolean {
+  return selected ? selected.some((entry) => pending.has(entry)) : pending.size > 0;
 }
 
 export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit: boolean, selfJoinAllowed = false): string[] | undefined {
@@ -258,7 +258,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       onUnavailable: selfJoinAllowed ? undefined : () => {
         props.client.onBoardsChanged?.();
         stream.queueRestart();
-        queueServerReset();
+        if (!favorites) queueServerReset();
         queuePrune();
       },
     });
@@ -331,14 +331,15 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       (resolved?.slug === slug ? byId.get(resolved.id) : undefined)
     );
   };
-  const listed = createMemo(() => entries().filter(visible), undefined, {
-    equals: (a, b) => a.length === b.length && a.every((entry, i) => entry === b[i]),
-  });
+  const sameBoards = {
+    equals: (before: Entry[], after: Entry[]) => before.length === after.length && before.every((entry, index) => entry === after[index]),
+  };
+  const listed = createMemo(() => entries().filter(visible), undefined, sameBoards);
   /** The boards the Board filter keeps (all of them while it chooses none). */
   const included = createMemo((): Entry[] => {
     const ids = new Set(chosen());
     return listed().filter((entry) => ids.size === 0 || ids.has(entry.id));
-  });
+  }, undefined, favorites ? sameBoards : undefined);
   const deletedBoards = createMemo(() =>
     entries().filter((entry) => {
       entry.view.board();
@@ -404,7 +405,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   let discovery: AbortSignal | undefined;
   const source = props.source?.(props, {
     kind, list: listView, chosen, included, matches, filtering,
-    loading: createMemo(() => loading() > 0 && favoritesLoading(pending, chosen())),
+    loading: createMemo(() => loading() > 0 && favoritesLoading(pending, chosen().length ? included() : undefined)),
     discover: (id, signal) => {
       if (byId.get(id) || discovery === signal) return;
       discovery = signal;

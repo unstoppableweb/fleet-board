@@ -618,10 +618,11 @@ it("names every ready board when the filter explicitly selects them all", () => 
 });
 
 it("loads selected favorites while another board retries its snapshot", () => {
-  const pending = new Set([{ id: "brd_slow" }]);
+  const pending = new Set(["brd_slow"]);
   expect(favoritesLoading(pending, ["brd_ready"])).toBe(false);
   expect(favoritesLoading(pending, ["brd_ready", "brd_slow"])).toBe(true);
-  expect(favoritesLoading(pending, [])).toBe(true);
+  expect(favoritesLoading(pending, [])).toBe(false);
+  expect(favoritesLoading(pending)).toBe(true);
 });
 
 it("waits for all local snapshots before paging without a board filter", () => {
