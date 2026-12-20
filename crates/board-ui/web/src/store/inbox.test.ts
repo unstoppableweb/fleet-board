@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { ApiError } from "../api/client";
 import type { InboxEventEnvelope, MessageSummary, MethodName, ParamsOf, Rpc } from "../api/types";
 import { InboxStore } from "./inbox";
 import { InboxController } from "./inboxController";
@@ -400,5 +401,20 @@ describe("InboxController ref links", () => {
     const c = new InboxController(rpcFor({ tsk_gone: null }));
     expect(await c.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
     expect(await c.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
+  });
+
+  it.each([
+    new ApiError({ code: "unavailable", message: "try later", retryable: true }, 503),
+    new ApiError({ code: "forbidden", message: "access denied", retryable: false }, 403),
+    new Error("network unavailable"),
+  ])("omits the title when the current board cannot be resolved: %s", async (error) => {
+    const rpc = (async (method: MethodName) => {
+      if (method === "get_item") return { item: { board_id: "home", number: 4, title: "Item title" } };
+      if (method === "get_board") throw error;
+      throw new Error(`unexpected ${method}`);
+    }) as Rpc;
+    const link = await new InboxController(rpc).refLink({ item: "tsk_a" });
+    expect(link?.title, "the title requires a resolved board").toBeUndefined();
+    expect(link).toMatchObject({ href: "#/b/home/i/4", label: "home#4" });
   });
 });

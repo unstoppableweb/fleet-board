@@ -322,11 +322,12 @@ export class InboxController {
     const home = found?.board_id ?? ref?.board;
     if (!home || request.aborted || this.disposed) return null;
     let slug = home;
-    let title = found?.title;
+    let title: string | undefined;
     try {
       slug = (await this.call("get_board", { board: home }, request)).board.slug;
-    } catch (error) {
-      if (isMissingOrDenied(error)) title = undefined;
+      title = found?.title;
+    } catch {
+      // Keep the link by board ID when the board lookup fails.
     }
     // The item's detail panel, over its board's view of its kind.
     if (request.aborted || this.disposed) return null;
