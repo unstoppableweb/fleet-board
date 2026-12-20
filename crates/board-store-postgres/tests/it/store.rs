@@ -153,7 +153,7 @@ mod items {
         owner_activity_list_contract,
         // Resolve refs, title search and filter catalog.
         resolve_items_without_delete_contract, title_search_contract,
-        filter_catalog_without_queries_contract,
+        filter_catalog_contract,
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
@@ -190,14 +190,12 @@ mod items {
         comment_edit_without_delete_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
         // Item queries, the unified column and stats. Not here: the
-        // group and facet steps of the filter case, and the deletes of
-        // the paging race case (they need `query_groups`,
-        // `facet_counts` and `delete_item`). The `without` cases hold
-        // the other steps.
-        query_items_filter_without_groups_contract, query_items_order_contract,
+        // deletes of the paging race case (needs `delete_item`).
+        query_items_filter_with_comment_mentions_contract, query_items_order_contract,
         query_items_small_set_contract, query_items_paging_race_without_delete_contract,
         query_items_scope_snapshot_contract, stats_contract, stats_member_scoping_contract,
-        unified_column_contract,
+        unified_column_contract, query_groups_contract, facet_counts_contract,
+        grouped_paging_change_contract, grouped_scope_snapshot_contract,
     }
 }
 

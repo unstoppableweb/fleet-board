@@ -38,14 +38,13 @@ Direct messaging, the notices of board, item, comment, member and wait
 writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
-off). Push delivery (no outbox row is written), read-message and 30-day
-inbox-event retention pruning, item groups, facets and filter parsing
-remain deferred.
+off). Push delivery (no outbox row is written) and read-message and
+30-day inbox-event retention pruning remain deferred.
 
-Wait writes and recipient searches are store operations only. The daemon
-does not serve PostgreSQL. The store serves `find_items` (also by title
-and for one member), `resolve_items`, `filter_catalog`, `query_items`
-(also in a scope), the unified column and `stats` to direct callers.
+Wait writes and recipient searches are store operations. The store
+serves `find_items` (also by title and for one member), `resolve_items`,
+`filter_catalog`, `query_items` (also in a scope and grouped),
+`facet_counts`, the unified column and `stats`.
 A member-scoped catalog read that names an ungranted board gets
 `NotFound`, as for a missing board. A `stats` read takes a query read
 share, with no permit of its own. The title filter lowercases both the
