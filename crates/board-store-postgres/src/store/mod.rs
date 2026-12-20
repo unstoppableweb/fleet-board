@@ -17,7 +17,7 @@ pub mod testing;
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
@@ -26,8 +26,8 @@ use std::{
 
 use crate::lock::WriteFence;
 
-use board_core::{Cursor, Event, StoreId};
-use board_store::{StoreError, WriteCtx, Written};
+use board_core::{AgentState, Cursor, Event, StoreId};
+use board_store::{ItemVisibility, ReadWatch, StoreError, VisibilityScope, WriteCtx, Written};
 use postgres::{
     Config, IsolationLevel, Socket,
     tls::{MakeTlsConnect, TlsConnect},
@@ -120,6 +120,8 @@ pub struct PgStore {
     capture: Option<Arc<db::Capture>>,
     /// The private positions of hosted event scans.
     scans: Arc<ops::items::Scans>,
+    /// Live `watch_visibility` watches, invalidated by the writer.
+    read_watches: Arc<Mutex<Vec<(VisibilityScope, Weak<ReadWatch>)>>>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -287,6 +289,8 @@ impl PgStore {
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, mut receiver) = mpsc::channel::<Job>(capacity);
+        let read_watches: Arc<Mutex<Vec<(VisibilityScope, Weak<ReadWatch>)>>> = Arc::default();
+        let writer_watches = Arc::clone(&read_watches);
         let publisher = feed.clone();
         let private_publisher = inbox_feed.clone();
         let reconnect = Arc::clone(&connect);
@@ -346,6 +350,15 @@ impl PgStore {
                         for event in &outcome.inbox_events {
                             let _ = private_publisher.send(Arc::clone(event));
                         }
+                        if !outcome.events.is_empty() {
+                            let mut watches = writer_watches
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            watches.retain(|(_, w)| w.strong_count() > 0);
+                            for event in &outcome.events {
+                                revoke_watches(&mut watches, &event.body);
+                            }
+                        }
                     }
                     let _ = job.reply.send(result);
                 }
@@ -376,6 +389,7 @@ impl PgStore {
             last_pruned: Arc::new(AtomicI64::new(0)),
             capture: None,
             scans: Arc::default(),
+            read_watches,
         })
     }
 
@@ -956,6 +970,65 @@ impl Drop for PgStore {
                     client.shutdown_background();
                 }
             }
+        }
+    }
+}
+
+/// Ends any watch whose scope was invalidated by `body`. Called by the
+/// writer thread after it publishes events, before it sends the reply.
+fn revoke_watches(
+    watches: &mut Vec<(VisibilityScope, Weak<ReadWatch>)>,
+    body: &board_core::EventBody,
+) {
+    use board_core::EventBody;
+    for (scope, weak) in watches.iter() {
+        let Some(watch) = weak.upgrade() else {
+            continue;
+        };
+        let ended = match (scope, body) {
+            (
+                VisibilityScope::Hosted { agent, .. } | VisibilityScope::Attachment { agent, .. },
+                EventBody::AgentUpdated { agent: updated },
+            ) => updated.id == *agent && updated.state == AgentState::Disabled,
+            (
+                VisibilityScope::Hosted { agent, boards, .. },
+                EventBody::MemberLeft { board_id, agent: left, .. },
+            ) => left.id == *agent && (boards.is_empty() || boards.contains(board_id)),
+            (
+                VisibilityScope::Attachment { agent, board, .. },
+                EventBody::MemberLeft { board_id, agent: left, .. },
+            ) => left.id == *agent && board_id == board,
+            (
+                VisibilityScope::Hosted { boards, .. },
+                EventBody::BoardDeleted { board_id },
+            ) => boards.is_empty() || boards.contains(board_id),
+            (
+                VisibilityScope::Attachment { board, .. },
+                EventBody::BoardDeleted { board_id },
+            ) => board_id == board,
+            (
+                VisibilityScope::Hosted {
+                    items: ItemVisibility::Items(ids),
+                    ..
+                },
+                EventBody::ItemBoardChanged { item, .. },
+            ) => ids.contains(&item.id),
+            (
+                VisibilityScope::Hosted {
+                    items: ItemVisibility::Items(ids),
+                    ..
+                },
+                EventBody::ItemDeleted { item_id, .. },
+            ) => ids.contains(item_id),
+            (
+                VisibilityScope::Attachment { attachment, .. },
+                EventBody::AttachmentRemoved { attachment: removed, .. },
+            ) => removed.id == *attachment,
+            _ => false,
+        };
+        if ended {
+            let marked = watch.begin_end();
+            watch.finish_end(marked, true, &[None]);
         }
     }
 }

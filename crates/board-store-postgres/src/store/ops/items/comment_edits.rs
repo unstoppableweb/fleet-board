@@ -9,10 +9,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use board_core::{
     ActorRef, Agent, AgentId, AgentRef, Comment, CommentBody, CommentId, CommentRevision,
-    ConflictReason, EventBody, EventKind, ItemChange, ItemDetail, ItemId, MentionOccurrence,
-    MentionOutcome, MentionSource, ReactionName, ReactionSummary, StoreId, Timestamp, limits,
+    ConflictReason, DeliverySummary, EventBody, EventKind, ItemChange, ItemDetail, ItemId, Message,
+    MentionOccurrence, MentionOutcome, MentionSource, ReactionName, ReactionSummary, StoreId,
+    Timestamp, Topic, DELETED_COMMENT_TEXT, comment::REMOVED_REVISION_TEXT, limits,
 };
-use board_store::{CommentEdited, ForbiddenReason, ReactionTarget, Snapshot, StoreError};
+use board_store::{
+    CommentDeleted, CommentEdited, DeliveryBatch, ForbiddenReason, ReactionTarget, Snapshot,
+    StoreError,
+};
+use serde_json::Value;
 
 use super::{
     comments::{
@@ -610,4 +615,559 @@ pub(in crate::store) fn comment_revisions(
         value: revisions,
         cursor: head(c, store)?,
     })
+}
+
+/// Replaces a non-empty `answers` list on a waiting-on event change with
+/// an empty list. An empty list or absent key is left unchanged.
+fn clear_event_answers(map: &mut serde_json::Map<String, Value>) -> bool {
+    if map
+        .get("answers")
+        .and_then(Value::as_array)
+        .is_some_and(|answers| !answers.is_empty())
+    {
+        map.insert("answers".into(), Value::Array(Vec::new()));
+        true
+    } else {
+        false
+    }
+}
+
+/// Fields next to a comment object (in a keyed result or an event
+/// payload) that come from the comment's text: `MentionOutcome` fields
+/// flattened into `CommentAdded`/`CommentEdited` results, and `changes`.
+const TEXT_DERIVED_SIBLINGS: &[&str] = &[
+    "mentioned",
+    "unresolved_mentions",
+    "unresolved_omitted",
+    "not_subscribed",
+    "mention_notices",
+    "changes",
+];
+
+/// What a redaction removes: copies of comment `id` whose body is not
+/// `keep_body` lose their body (replaced by `text`), mentions and
+/// structured answers.
+struct Redaction<'a> {
+    id: &'a str,
+    keep_body: Option<&'a str>,
+    text: &'a str,
+}
+
+impl Redaction<'_> {
+    /// Redacts the stored copies of a notice in one JSON value.
+    fn apply_to_notices(&self, value: &mut Value, seqs: &[i64]) -> bool {
+        match value {
+            Value::Object(map) => {
+                if !(map.contains_key("id") && map.contains_key("recipient")) {
+                    return map.values_mut().fold(false, |changed, child| {
+                        self.apply_to_notices(child, seqs) | changed
+                    });
+                }
+                let reference = map.get("ref");
+                let by_comment = reference
+                    .and_then(|reference| reference.get("comment"))
+                    .and_then(Value::as_str)
+                    == Some(self.id);
+                let by_event = self.keep_body.is_none()
+                    && reference
+                        .and_then(|reference| reference.get("seq"))
+                        .and_then(Value::as_i64)
+                        .is_some_and(|seq| seqs.contains(&seq));
+                let mut changed = false;
+                if by_comment {
+                    let replace = match self.keep_body {
+                        None => true,
+                        Some(current) => {
+                            map.get("topic").and_then(Value::as_str) == Some("comment")
+                                && map.get("body").and_then(Value::as_str) != Some(current)
+                        }
+                    };
+                    if replace
+                        && map.contains_key("body")
+                        && map.get("body").and_then(Value::as_str) != Some(self.text)
+                    {
+                        map.insert("body".into(), Value::String(self.text.to_owned()));
+                        changed = true;
+                    }
+                }
+                if (by_comment && self.keep_body.is_none()) || by_event {
+                    changed |= map.remove("answers").is_some();
+                }
+                changed
+            }
+            Value::Array(values) => values.iter_mut().fold(false, |changed, child| {
+                self.apply_to_notices(child, seqs) | changed
+            }),
+            _ => false,
+        }
+    }
+
+    /// Redacts one JSON value in place: every comment object with this
+    /// id, and every waiting-on change that this comment answered.
+    fn apply(&self, value: &mut Value, replacement: Option<&Value>) -> bool {
+        match value {
+            Value::Object(map) => {
+                if map.get("id").and_then(Value::as_str) == Some(self.id)
+                    && let Some(body) = map.get("body").and_then(Value::as_str)
+                {
+                    let current = self.keep_body == Some(body);
+                    let done = map.get("redacted").and_then(Value::as_bool) == Some(true)
+                        && body == self.text;
+                    if current || done {
+                        return false;
+                    }
+                    if let Some(Value::Object(tombstone)) = replacement {
+                        map.clone_from(tombstone);
+                    } else {
+                        map.insert("body".into(), Value::String(self.text.to_owned()));
+                        map.remove("mentions");
+                        map.remove("structured");
+                        if self.keep_body.is_none() {
+                            map.remove("attachments");
+                        }
+                    }
+                    map.insert("redacted".into(), Value::Bool(true));
+                    return true;
+                }
+                let mut changed = false;
+                if self.keep_body.is_none()
+                    && map.get("comment").and_then(Value::as_str) == Some(self.id)
+                    && clear_event_answers(map)
+                {
+                    changed = true;
+                }
+                if self.keep_body.is_none()
+                    && map.get("comment_id").and_then(Value::as_str) == Some(self.id)
+                    && map.contains_key("sha256")
+                {
+                    changed |= map.remove("path").is_some();
+                    for (key, safe) in [
+                        (
+                            "name",
+                            board_core::attachment::DELETED_ATTACHMENT_NAME,
+                        ),
+                        (
+                            "content_type",
+                            board_core::attachment::DELETED_ATTACHMENT_TYPE,
+                        ),
+                        (
+                            "sha256",
+                            board_core::attachment::DELETED_ATTACHMENT_SHA256,
+                        ),
+                    ] {
+                        if map.get(key).and_then(Value::as_str) != Some(safe) {
+                            map.insert(key.into(), Value::String(safe.to_owned()));
+                            changed = true;
+                        }
+                    }
+                }
+                let mut redacted_child = false;
+                for child in map.values_mut() {
+                    let is_comment = child.get("id").and_then(Value::as_str) == Some(self.id)
+                        && child.get("body").is_some_and(Value::is_string);
+                    let child_changed = self.apply(child, replacement);
+                    redacted_child |= is_comment && child_changed;
+                    changed |= child_changed;
+                }
+                if redacted_child {
+                    for key in TEXT_DERIVED_SIBLINGS {
+                        changed |= map.remove(*key).is_some();
+                    }
+                }
+                changed
+            }
+            Value::Array(values) => values.iter_mut().fold(false, |changed, child| {
+                self.apply(child, replacement) | changed
+            }),
+            _ => false,
+        }
+    }
+}
+
+/// Rewrites the payload of every event of `item` that holds the comment.
+fn redact_events(
+    m: &mut Mutation<'_, '_>,
+    item: ItemId,
+    redaction: &Redaction<'_>,
+) -> Result<Vec<i64>> {
+    let rows = m.c.rows(
+        "SELECT seq,data FROM @.events WHERE item_id=$1 \
+         AND data::text LIKE '%' || $2 || '%' ORDER BY seq",
+        &[&item.to_string(), &redaction.id],
+    )?;
+    let mut changed = Vec::new();
+    for row in &rows {
+        let seq: i64 = col(row, 0)?;
+        let mut value: Value = decode(col::<&str>(row, 1)?)?;
+        if redaction.apply(&mut value, None) {
+            m.c.exec(
+                "UPDATE @.events SET data=$2::jsonb,redacted=1 WHERE seq=$1",
+                &[&seq, &encode(&value)?],
+            )?;
+            changed.push(seq);
+        }
+    }
+    Ok(changed)
+}
+
+/// Drops the structured answers from live notices of rewritten events.
+fn drop_notice_answers(c: &mut Conn<'_, '_>, seqs: &[i64]) -> Result<()> {
+    if seqs.is_empty() {
+        return Ok(());
+    }
+    let rows = c.rows(
+        "SELECT id,data FROM @.messages WHERE event_seq=ANY($1::int8[]) \
+         AND (data->>'answers') IS NOT NULL",
+        &[seqs],
+    )?;
+    for row in &rows {
+        let id: &str = col(row, 0)?;
+        let mut message: Message = decode(col::<&str>(row, 1)?)?;
+        message.answers = None;
+        c.exec(
+            "UPDATE @.messages SET data=$2 WHERE id=$1",
+            &[&id, &encode(&message)?],
+        )?;
+    }
+    Ok(())
+}
+
+/// Redacts every stored copy of a notice of the comment.
+fn redact_notice_copies(
+    c: &mut Conn<'_, '_>,
+    item: ItemId,
+    redaction: &Redaction<'_>,
+    seqs: &[i64],
+) -> Result<()> {
+    let item_id = item.to_string();
+    let events = c.rows(
+        "SELECT recipient,seq,data FROM @.inbox_events \
+         WHERE kind='message_received' \
+         AND data->'data'->'message'->'ref'->>'item'=$1",
+        &[&item_id],
+    )?;
+    for row in &events {
+        let recipient: &str = col(row, 0)?;
+        let seq: i64 = col(row, 1)?;
+        let mut value: Value = decode(col::<&str>(row, 2)?)?;
+        if redaction.apply_to_notices(&mut value, seqs) {
+            if let Value::Object(event) = &mut value {
+                event.insert("redacted".into(), Value::Bool(true));
+            }
+            c.exec(
+                "UPDATE @.inbox_events SET data=$3 WHERE recipient=$1 AND seq=$2",
+                &[&recipient, &seq, &encode(&value)?],
+            )?;
+        }
+    }
+    let results = c.rows(
+        "SELECT agent,key,result FROM @.idempotency \
+         WHERE method='read_messages' AND result::text LIKE '%' || $1 || '%'",
+        &[&item_id],
+    )?;
+    for row in &results {
+        let agent: &str = col(row, 0)?;
+        let key: &str = col(row, 1)?;
+        let mut value: Value = decode(col::<&str>(row, 2)?)?;
+        if redaction.apply_to_notices(&mut value, seqs) {
+            c.exec(
+                "UPDATE @.idempotency SET result=$3 WHERE agent=$1 AND key=$2",
+                &[&agent, &key, &encode(&value)?],
+            )?;
+        }
+    }
+    let batches = c.rows(
+        "SELECT seq,batch_data FROM @.deliveries \
+         WHERE batch_data IS NOT NULL AND batch_data LIKE '%' || $1 || '%'",
+        &[&redaction.id],
+    )?;
+    for row in &batches {
+        let seq: i64 = col(row, 0)?;
+        let mut batch: DeliveryBatch = decode(col::<&str>(row, 1)?)?;
+        let Some(newest) = batch.payload.messages.last().filter(|message| {
+            message
+                .reference
+                .as_ref()
+                .and_then(|r| r.comment)
+                .is_some_and(|comment| comment.to_string() == redaction.id)
+        }) else {
+            continue;
+        };
+        let Some(summary) = batch.payload.summary.as_mut() else {
+            continue;
+        };
+        let excerpt = match redaction.keep_body {
+            None => redaction.text.to_owned(),
+            Some(_) if newest.topic == Some(Topic::Comment) => {
+                let msg_id = newest.id;
+                match c.opt(
+                    "SELECT data FROM @.messages WHERE id=$1",
+                    &[&msg_id.to_string()],
+                )? {
+                    Some(row) => {
+                        let message: Message = decode(col::<&str>(&row, 0)?)?;
+                        DeliverySummary::of(&message).body_excerpt
+                    }
+                    None => redaction.text.to_owned(),
+                }
+            }
+            Some(_) => continue,
+        };
+        if summary.body_excerpt != excerpt {
+            summary.body_excerpt = excerpt;
+            c.exec(
+                "UPDATE @.deliveries SET batch_data=$2 WHERE seq=$1",
+                &[&seq, &encode(&batch)?],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites the idempotency results that hold the comment.
+fn redact_keyed_results(
+    c: &mut Conn<'_, '_>,
+    redaction: &Redaction<'_>,
+    replacement: Option<&Value>,
+) -> Result<usize> {
+    let rows = c.rows(
+        "SELECT agent,key,result FROM @.idempotency \
+         WHERE result::text LIKE '%' || $1 || '%'",
+        &[&redaction.id],
+    )?;
+    let mut changed = 0;
+    for row in &rows {
+        let agent: &str = col(row, 0)?;
+        let key: &str = col(row, 1)?;
+        let mut value: Value = decode(col::<&str>(row, 2)?)?;
+        if redaction.apply(&mut value, replacement) {
+            c.exec(
+                "UPDATE @.idempotency SET result=$3 WHERE agent=$1 AND key=$2",
+                &[&agent, &key, &encode(&value)?],
+            )?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+/// Replaces the text of live inbox notices that reference the comment.
+fn redact_notices(c: &mut Conn<'_, '_>, redaction: &Redaction<'_>) -> Result<usize> {
+    let rows = c.rows(
+        "SELECT id,data FROM @.messages WHERE comment=$1",
+        &[&redaction.id],
+    )?;
+    let replacement = board_core::MessageBody::parse(redaction.text)?;
+    let mut changed = 0;
+    for row in &rows {
+        let id: &str = col(row, 0)?;
+        let mut message: Message = decode(col::<&str>(row, 1)?)?;
+        let quotes_removed_text = match redaction.keep_body {
+            None => true,
+            Some(current) => {
+                message.topic == Some(Topic::Comment) && message.body.as_str() != current
+            }
+        };
+        if !quotes_removed_text || (message.body == replacement && message.answers.is_none()) {
+            continue;
+        }
+        message.body = replacement.clone();
+        message.answers = None;
+        c.exec(
+            "UPDATE @.messages SET body=$2,data=$3 WHERE id=$1",
+            &[&id, &message.body.as_str(), &encode(&message)?],
+        )?;
+        changed += 1;
+    }
+    Ok(changed)
+}
+
+/// The comment's author, a board admin or the local administrator.
+fn require_delete_access(
+    m: &mut Mutation<'_, '_>,
+    comment: &Comment,
+    item: &ItemDetail,
+) -> Result<()> {
+    let board = item.card.board_id;
+    if m.ctx.actor.is_local_admin() {
+        return Ok(());
+    }
+    super::member(m, board)?;
+    let actor = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    if actor == comment.author.id {
+        return Ok(());
+    }
+    if super::uses_board_admin(m, board)? {
+        Ok(())
+    } else {
+        Err(StoreError::Forbidden(
+            ForbiddenReason::CommentDeleteRequired { board },
+        ))
+    }
+}
+
+/// Rebuilds a thread's `comment_thread_participants` from the surviving
+/// comments: the author and current mentions of every non-deleted comment
+/// in the thread (the root and its replies).
+fn derive_thread_participants(c: &mut Conn<'_, '_>, comment: &Comment) -> Result<()> {
+    let root = comment.reply_to.unwrap_or(comment.id).to_string();
+    c.exec(
+        "DELETE FROM @.comment_thread_participants WHERE root_id=$1",
+        &[&root],
+    )?;
+    c.exec(
+        "INSERT INTO @.comment_thread_participants(root_id,agent_id) \
+         SELECT $1,author FROM @.comments WHERE id=$1 AND deleted_at IS NULL \
+         UNION SELECT $1,author FROM @.comments WHERE reply_to=$1 AND deleted_at IS NULL \
+         ON CONFLICT DO NOTHING",
+        &[&root],
+    )?;
+    c.exec(
+        "INSERT INTO @.comment_thread_participants(root_id,agent_id) \
+         SELECT $1,mention.agent FROM @.mentions AS mention \
+         JOIN @.comments AS comment ON comment.item_id=mention.item \
+             AND comment.id=mention.source_id \
+         WHERE mention.source_kind='comment' AND comment.deleted_at IS NULL \
+         AND (comment.id=$1 OR comment.reply_to=$1) \
+         ON CONFLICT DO NOTHING",
+        &[&root],
+    )?;
+    Ok(())
+}
+
+/// Deletes a comment and removes its text from every stored copy.
+pub(in crate::store) fn delete_comment(
+    m: &mut Mutation<'_, '_>,
+    id: CommentId,
+) -> Result<CommentDeleted> {
+    let mut comment: Comment = m.c.data("comments", id, "comment")?;
+    let mut item: ItemDetail = super::load(&mut m.c, comment.item_id, "item")?;
+    require_delete_access(m, &comment, &item)?;
+    if comment.is_deleted() {
+        return Ok(CommentDeleted {
+            comment,
+            comment_count: item.card.comment_count,
+            removed_attachments: Vec::new(),
+        });
+    }
+    let deleted_by = m.ctx.actor.as_agent().cloned();
+    let source_id = id.to_string();
+    comment.body = CommentBody::deleted();
+    comment.mentions.clear();
+    comment.structured = None;
+    comment.attachments.clear();
+    comment.deleted_at = Some(m.ctx.now);
+    comment.deleted_by.clone_from(&deleted_by);
+    m.c.exec(
+        "UPDATE @.comments SET deleted_at=$1,deleted_by=$2,data=$3 WHERE id=$4",
+        &[
+            &m.ctx.now.0,
+            &deleted_by.as_ref().map(|a| a.id.to_string()),
+            &encode(&comment)?,
+            &source_id,
+        ],
+    )?;
+    for sql in [
+        "DELETE FROM @.comment_revisions WHERE comment_id=$1",
+        "DELETE FROM @.comment_reactions WHERE comment_id=$1",
+        "DELETE FROM @.comment_reaction_notices WHERE comment_id=$1",
+    ] {
+        m.c.exec(sql, &[&source_id])?;
+    }
+    super::comments::persist_source_mentions(m, item.card.id, "comment", &source_id, &[])?;
+    derive_thread_participants(&mut m.c, &comment)?;
+    let tombstone = serde_json::to_value(&comment).map_err(crate::store::db::json_error)?;
+    let redaction = Redaction {
+        id: &source_id,
+        keep_body: None,
+        text: DELETED_COMMENT_TEXT,
+    };
+    let redacted_seqs = redact_events(m, item.card.id, &redaction)?;
+    redact_keyed_results(&mut m.c, &redaction, Some(&tombstone))?;
+    redact_notices(&mut m.c, &redaction)?;
+    drop_notice_answers(&mut m.c, &redacted_seqs)?;
+    redact_notice_copies(&mut m.c, item.card.id, &redaction, &redacted_seqs)?;
+    item.card.comment_count = item
+        .card
+        .comment_count
+        .checked_sub(1)
+        .ok_or_else(|| StoreError::Internal("item comment count underflow".into()))?;
+    super::write_row(&mut m.c, &item)?;
+    super::emit(m, item.card.board_id, item.card.id, EventBody::CommentDeleted {
+        comment_id: id,
+        item_id: item.card.id,
+        reply_to: comment.reply_to,
+        deleted_by,
+        at: m.ctx.now,
+    })?;
+    let removed_attachments =
+        super::attachments::remove_comment_attachments(m, &mut item, id)?;
+    super::emit(m, item.card.board_id, item.card.id, EventBody::ItemCounters {
+        item_id: item.card.id,
+        comment_count: item.card.comment_count,
+        child_count: item.card.child_count,
+        open_child_count: item.card.open_child_count,
+        task_count: item.card.task_count,
+        open_task_count: item.card.open_task_count,
+    })?;
+    m.checkpoint = true;
+    Ok(CommentDeleted {
+        comment,
+        comment_count: item.card.comment_count,
+        removed_attachments,
+    })
+}
+
+/// Removes a comment's earlier texts from every stored copy, without
+/// deleting the comment.
+pub(in crate::store) fn purge_comment_revisions(
+    m: &mut Mutation<'_, '_>,
+    id: CommentId,
+) -> Result<u64> {
+    let comment: Comment = m.c.data("comments", id, "comment")?;
+    let item: ItemDetail = super::load(&mut m.c, comment.item_id, "item")?;
+    require_delete_access(m, &comment, &item)?;
+    if comment.is_deleted() {
+        return Ok(0);
+    }
+    let source_id = id.to_string();
+    let purged: u64 = {
+        let n = m.c.exec(
+            "DELETE FROM @.comment_revisions WHERE comment_id=$1",
+            &[&source_id],
+        )?;
+        u64::try_from(n).map_err(crate::store::db::invalid)?
+    };
+    let redaction = Redaction {
+        id: &source_id,
+        keep_body: Some(comment.body.as_str()),
+        text: REMOVED_REVISION_TEXT,
+    };
+    let redacted = if comment.revision == 0 {
+        0
+    } else {
+        redact_events(m, item.card.id, &redaction)?.len()
+            + redact_keyed_results(&mut m.c, &redaction, None)?
+            + redact_notices(&mut m.c, &redaction)?
+    };
+    if comment.revision > 0 {
+        redact_notice_copies(&mut m.c, item.card.id, &redaction, &[])?;
+    }
+    derive_thread_participants(&mut m.c, &comment)?;
+    if purged > 0 || redacted > 0 {
+        super::emit(
+            m,
+            item.card.board_id,
+            item.card.id,
+            EventBody::CommentRevisionsPurged {
+                comment_id: id,
+                item_id: item.card.id,
+                purged,
+                purged_by: m.ctx.actor.as_agent().cloned(),
+                at: m.ctx.now,
+            },
+        )?;
+        m.checkpoint = true;
+    }
+    Ok(purged)
 }

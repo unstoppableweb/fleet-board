@@ -692,6 +692,64 @@ pub(in crate::store) fn delete(
     Ok(attachment)
 }
 
+/// Removes every attachment of one comment that a delete removes:
+/// the rows, the board byte counter and the item's attachment count,
+/// with an `attachment_removed` event each. The blob keys are recorded
+/// for erasure. Returns the redacted attachment metadata.
+pub(in crate::store) fn remove_comment_attachments(
+    m: &mut Mutation<'_, '_>,
+    item: &mut board_core::ItemDetail,
+    comment: CommentId,
+) -> Result<Vec<Attachment>> {
+    let removed = by_comments(&mut m.c, &[comment], None)?
+        .remove(&comment)
+        .unwrap_or_default();
+    let keys: Vec<String> = m
+        .c
+        .rows(
+            "SELECT DISTINCT blob_key FROM @.attachments WHERE comment_id=$1",
+            &[&comment.to_string()],
+        )?
+        .iter()
+        .map(|row| col(row, 0))
+        .collect::<Result<_>>()?;
+    let board = item.card.board_id.to_string();
+    for attachment in &removed {
+        m.c.exec(
+            "DELETE FROM @.attachments WHERE id=$1",
+            &[&attachment.id.to_string()],
+        )?;
+        let size = integer(attachment.size)?;
+        let changed = m.c.exec(
+            "UPDATE @.boards SET attachment_bytes=attachment_bytes-$2 WHERE id=$1 \
+             AND attachment_bytes>=$2",
+            &[&board, &size],
+        )?;
+        if changed != 1 {
+            return Err(StoreError::Internal(
+                "board attachment byte counter underflow".into(),
+            ));
+        }
+        item.card.attachment_count = item
+            .card
+            .attachment_count
+            .checked_sub(1)
+            .ok_or_else(|| StoreError::Internal("item attachment count underflow".into()))?;
+        let mut redacted = attachment.clone();
+        redacted.redact_file_metadata();
+        emit_change(m, item, &redacted, false)?;
+    }
+    record_unused(m, &keys, &[comment.to_string()])?;
+    Ok(removed
+        .iter()
+        .map(|a| {
+            let mut r = a.clone();
+            r.redact_file_metadata();
+            r
+        })
+        .collect())
+}
+
 // Comment hydration.
 
 /// The attachments of `ids`, by comment. With a `member`, only those on

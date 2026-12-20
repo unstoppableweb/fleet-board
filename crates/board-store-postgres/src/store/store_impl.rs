@@ -22,13 +22,13 @@ use board_core::{
 };
 use board_store::{
     AgentListQuery, AttachmentAdmission, BlobErasure, BoardView, BoardWithStatuses, CatalogQuery,
-    ChannelExclusion, ChannelProbe, CommentAdded, CommentEdited, CommentOptions, DeliveryBatch,
-    DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery,
-    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest, InboxCounts,
-    InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
-    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ScopeCatalog,
-    ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
-    StoredResult, ThreadChanged, WaitAnswered, WriteCtx, Written,
+    ChannelExclusion, ChannelProbe, CommentAdded, CommentDeleted, CommentEdited, CommentOptions,
+    DeliveryBatch, DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver,
+    FilterQuery, FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest,
+    InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
+    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReadWatch, ReactionTarget,
+    ScopeCatalog, ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store,
+    StoreError, StoredResult, ThreadChanged, VisibilityScope, WaitAnswered, WriteCtx, Written,
 };
 
 use board_store::write_scope;
@@ -290,6 +290,54 @@ impl Store for PgStore {
 
     async fn list_statuses(&self, board: BoardId, kind: ItemKind) -> Result<Snapshot<Vec<Status>>> {
         self.read(move |c, store| {
+            Ok(Snapshot {
+                value: ops::statuses(c, board, kind)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+    async fn watch_visibility(&self, scope: VisibilityScope) -> Result<Arc<ReadWatch>> {
+        let mut watches = self
+            .read_watches
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        watches.retain(|(_, w)| w.strong_count() > 0);
+        let watch = Arc::new(ReadWatch::default());
+        watches.push((scope, Arc::downgrade(&watch)));
+        Ok(watch)
+    }
+    async fn get_board_for_member(
+        &self,
+        board: BoardId,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>> {
+        self.read(move |c, store| {
+            hosted::board(c, &BoardRef::Id(board), member)?;
+            Ok(Snapshot {
+                value: ops::board_with_statuses(c, board)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>> {
+        let boards = boards.to_vec();
+        self.read(move |c, _| members::board_memberships(c, agent, &boards))
+            .await
+    }
+    async fn list_statuses_for_member(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<Status>>> {
+        self.read(move |c, store| {
+            hosted::board(c, &BoardRef::Id(board), member)?;
             Ok(Snapshot {
                 value: ops::statuses(c, board, kind)?,
                 cursor: db::head(c, store)?,
@@ -576,10 +624,9 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
     // Threads, edits, revisions and reactions. A hosted reader checks
     // the comment's item board in the same snapshot; an outsider sees a
-    // missing comment or item. A comment delete and a revision purge
-    // redact stored text in place (events, keyed results, notices),
-    // which the runtime role cannot do, so those two stay with the
-    // other deletes (see `gaps`).
+    // missing comment or item.
+    #[rustfmt::skip]    async fn delete_comment(&self, ctx: &WriteCtx, comment: CommentId) -> Result<Written<CommentDeleted>> { self.write(ctx, comment, items::delete_comment).await }
+    #[rustfmt::skip]    async fn purge_comment_revisions(&self, ctx: &WriteCtx, comment: CommentId) -> Result<Written<u64>> { self.write(ctx, comment, items::purge_comment_revisions).await }
     #[rustfmt::skip]    async fn list_thread(&self, root: CommentId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::thread(c, store, (root, None), &page)).await }
     #[rustfmt::skip]    async fn list_thread_for_member(&self, root: CommentId, page: PageRequest, member: AgentId) -> Result<Page<Comment>> { self.read(move |c, store| items::thread(c, store, (root, Some(member)), &page)).await }
     #[rustfmt::skip]    async fn resolve_thread(&self, ctx: &WriteCtx, root: CommentId, answer: Option<CommentId>) -> Result<Written<ThreadChanged>> { self.write(ctx, (root, answer), items::resolve_thread).await }

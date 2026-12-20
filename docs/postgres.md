@@ -99,6 +99,8 @@ GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
     SCHEMA.messages, SCHEMA.meta, SCHEMA.settings, SCHEMA.statuses TO RUNTIME;
 GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
     SCHEMA.instruction_revisions TO RUNTIME;
+GRANT UPDATE ON SCHEMA.events, SCHEMA.idempotency, SCHEMA.inbox_events,
+    SCHEMA.deliveries TO RUNTIME;
 GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
     SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items TO RUNTIME;
@@ -132,7 +134,13 @@ Orphaned `instruction_revisions` (no live board version and no pending
 message citing the revision) are removed by reference, not by age. On
 a workspace that predates these grants, re-apply the full grant block
 above, which adds `DELETE` on `SCHEMA.inbox_events` and
-`SCHEMA.instruction_revisions`.
+`SCHEMA.instruction_revisions`. When upgrading an existing workspace to
+enable comment deletes and revision purges, connect as the owner and add:
+
+```sql
+GRANT UPDATE ON SCHEMA.events, SCHEMA.idempotency, SCHEMA.inbox_events,
+    SCHEMA.deliveries TO RUNTIME;
+```
 
 ## Run `boardd migrate`
 
@@ -367,10 +375,12 @@ wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
 pruning are served on PostgreSQL, while push delivery (the store
 writes no outbox row) remains a gap. The store has other gaps: delivery,
-favorites, queries and search, comment deletes, wiki pages,
+favorites, queries and search, wiki pages,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
-them, and a call answers `unsupported` and writes nothing. Hosted mode
-is off. Use `pg_dump` for the database, and back up
+them, and a call answers `unsupported` and writes nothing. Hosted scoped
+reads (`get_board_for_member`, `board_memberships`,
+`list_statuses_for_member`, `watch_visibility`) are served; hosted
+delivery remains a gap. Use `pg_dump` for the database, and back up
 `$BOARD_HOME/attachments` from the same recovery point. The first agent
 registers as on SQLite, over the socket with no token, and without
 delivery channels.
@@ -383,10 +393,11 @@ include those bytes. Attachment deletes record the freed digest;
 comment, item and board deletes are gaps and do not record erasures.
 The `backup` method is a gap too.
 
-Comment threads, edits, revision reads and reactions are served and
-write their events; comment deletes and revision purges stay deferred
-with in-place redaction. The runtime role needs no new grant for these
-operations.
+Comment threads, edits, revision reads, reactions, comment deletes and
+revision purges are served; deleted and purged content is redacted in
+place across events, keyed results, inbox notices and deliveries. The
+runtime role needs `UPDATE` on `events`, `idempotency`, `inbox_events`
+and `deliveries` for comment redaction (see the grant block above).
 
 | Exit | Meaning |
 |---|---|

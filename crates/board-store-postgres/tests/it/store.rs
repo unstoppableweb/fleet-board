@@ -187,8 +187,8 @@ mod items {
         creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
         mentions_concurrent_subscriber_limit_contract,
         mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
-        // Comment threads, edits, revisions and reactions: the slices
-        // of these contracts that need no comment delete.
+        // Comment threads, edits, revisions and reactions; full delete contract.
+        comment_delete_contract,
         comment_edit_without_delete_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
         // Item queries, the unified column and stats. Not here: the
