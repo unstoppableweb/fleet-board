@@ -743,8 +743,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const key = `${entry.id} ${number}`;
     if (openedItem?.key === key && entry.store.card(openedItem.id)?.number === number) return openedItem.id;
     if (source) {
-      for (const group of source.pages.groups.values()) {
-        for (const row of group.rows) if (row.board === entry.id && entry.store.card(row.id)?.number === number) return row.id;
+      for (const [id, board] of source.pages.locations) {
+        if (board === entry.id && entry.store.card(id)?.number === number) return id;
       }
       return;
     }

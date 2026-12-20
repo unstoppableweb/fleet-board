@@ -5,7 +5,7 @@ import { autoRetryDelay, PageQueue } from "./unifiedLoad";
 export interface FavoriteGroup {
   key: string;
   total: number;
-  rows: { id: ItemId; board: string }[];
+  rows: ItemId[];
   next: PageToken | undefined;
   loading: boolean;
   failed: boolean;
@@ -18,7 +18,7 @@ export class FavoriteQuery {
   failed = false;
   truncated = false;
   #params?: ItemQuery;
-  readonly #queue = new PageQueue((job) => job.first ? 0 : 1);
+  readonly #queue = new PageQueue(() => 0);
   readonly #reads = new Set<Set<ItemId>>();
   #dirty = false;
   #abort?: AbortController;
@@ -79,7 +79,7 @@ export class FavoriteQuery {
   applyBoardEvent({ board, kind, item, data }: EventEnvelope): void {
     const params = this.#params;
     if (!params || (board && params.boards && !params.boards.includes(board))) return;
-    const body = data as { fields?: string[]; item_id?: string; item?: ItemCard } | null;
+    const body = data as { fields?: string[]; item_id?: string; item?: ItemCard; from_status?: string } | null;
     const fields = Array.isArray(body?.fields) ? body.fields : undefined;
     const priority = params.order === "unified";
     if (kind === "board_updated" && (!fields || fields.includes("slug")) && (priority || params.group_by === "board")) return this.invalidate();
@@ -88,8 +88,10 @@ export class FavoriteQuery {
     if (typeof item !== "string" || (kindOfId(item) ?? params.kind) !== params.kind) return;
     if (kind === "item_board_changed") return this.invalidate();
     if (kind === "item_updated") {
-      if (priority && fields && !fields.some((field) => /^(priority|status|status_category|rank)$/.test(field))) return;
-    } else if (!/^item_(moved|deleted|claimed|released)$/.test(kind) &&
+      if (priority && fields && !fields.some((field) => /^(priority|status|status_category|status_id|rank)$/.test(field))) return;
+    } else if (/^item_(claimed|released)$/.test(kind)) {
+      if (priority && body?.from_status && body.from_status === body.item?.status_id) return;
+    } else if (kind !== "item_moved" && kind !== "item_deleted" &&
       (priority || !/^(owner|subscribers|relations)_changed$/.test(kind))) return;
     if (this.locations.has(item) || this.truncated || [...this.groups.values()].some((group) => group.next !== undefined)) this.invalidate();
     else for (const read of this.#reads) read.add(item);
@@ -122,14 +124,14 @@ export class FavoriteQuery {
             for (const card of cards) {
               if (locations.has(card.id) || !accepted.has(card.id)) continue;
               locations.set(card.id, card.board_id);
-              target.rows.push({ id: card.id, board: card.board_id });
+              target.rows.push(card.id);
             }
             target.next = next;
             target.loading = false;
           };
           if (group) append(group, page.items, page.next);
           else {
-            if (!page.groups) throw Error("Missing favorite groups");
+            if (!page.groups) throw Error();
             const groups = new Map<string, FavoriteGroup>();
             for (const { key, total, items, next } of page.groups) {
               const target: FavoriteGroup = { key, total, next, rows: [], loading: false, failed: false };

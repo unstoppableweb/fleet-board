@@ -78,14 +78,14 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
     const result = new Map<string, UnifiedEntry[]>();
     for (const { key, rows } of pages.groups.values()) {
       const shown: UnifiedEntry[] = [];
-      for (const { board, id } of rows) {
-        const entry = boards().get(board);
+      for (const id of rows) {
+        const entry = entryOf(id);
         if (!entry) continue;
         entry.view.board();
         entry.view.labels();
         entry.view.card(id);
         const card = entry.store.card(id);
-        if (!card || (grouped() ? board : categoryOf(entry.store, card)) !== key || !context.matches(entry, card)) continue;
+        if (!card || (grouped() ? entry.id : categoryOf(entry.store, card)) !== key || !context.matches(entry, card)) continue;
         shown.push({ id, board: entry });
       }
       result.set(key, shown);

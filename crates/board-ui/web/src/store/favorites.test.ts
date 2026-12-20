@@ -188,7 +188,7 @@ function listing(params = query) {
     return new Set(cards.map((entry) => entry.id).filter((id) => id !== "deleted"));
   }, () => {}, () => { throw Error("unexpected sign-out"); });
   pages.load(params);
-  const ids = () => pages.groups.get("active")?.rows.map((row) => row.id);
+  const ids = () => pages.groups.get("active")?.rows;
   const next = () => wire.next("query_items");
   return { pages, ids, next, merged, calls: wire.calls };
 }
@@ -243,6 +243,7 @@ describe("favorite pages", () => {
       view.pages.applyBoardEvent({ kind, item } as EventEnvelope);
     }
     view.pages.applyBoardEvent(update(item, "title"));
+    view.pages.applyBoardEvent({ ...update(item), kind: "item_released", data: { from_status: "active", item: { status_id: "active" } } });
     expect(view.pages.loading).toBe(false);
     expect(view.ids()).toEqual([item, "tsk_more"]);
     client.event();
