@@ -84,6 +84,10 @@ export const pagingReady = (selfJoinAllowed: boolean, loading: Accessor<number>)
 export const resetOnEverySnapshot = (selfJoinAllowed: boolean, reset: () => void) =>
   selfJoinAllowed ? undefined : reset;
 
+export function favoritesLoading(pending: ReadonlySet<{ id: string }>, chosen: readonly string[]): boolean {
+  return chosen.length ? [...pending].some((entry) => chosen.includes(entry.id)) : pending.size > 0;
+}
+
 export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit: boolean, selfJoinAllowed = false): string[] | undefined {
   const subset = shown.size !== total;
   return shown.size <= MAX_NAMED_BOARDS && (selfJoinAllowed ? explicit && subset : explicit || subset) ? [...shown] : undefined;
@@ -102,6 +106,7 @@ export function watchBoardAlias(
   lookup: (slug: string) => Promise<BoardInfo> | undefined,
   found: (slug: string, id: string) => void,
   onPending?: (pending: boolean) => void,
+  addBoards?: (boards: BoardSummary[]) => void,
 ): void {
   createEffect(() => {
     boards();
@@ -119,7 +124,10 @@ export function watchBoardAlias(
         return req;
       },
       (info) => {
-        if (info) found(slug, info.board.id);
+        if (info) {
+          addBoards?.([info.board]);
+          found(slug, info.board.id);
+        }
         onPending?.(false);
       },
       ALIAS_RETRY_MS, ALIAS_RETRIES,
@@ -387,6 +395,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     return f === null || f(card, slugOfBoard(board), labelNameOn(board));
   };
 
+  const pending = new Set<Entry>();
   const [loading, setLoading] = createSignal(0);
   const clearBoards = (): void => {
     setChosen([]);
@@ -394,7 +403,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   };
   let discovery: AbortSignal | undefined;
   const source = props.source?.(props, {
-    kind, list: listView, chosen, included, loading, matches, filtering,
+    kind, list: listView, chosen, included, matches, filtering,
+    loading: createMemo(() => loading() > 0 && favoritesLoading(pending, chosen())),
     discover: (id, signal) => {
       if (byId.get(id) || discovery === signal) return;
       discovery = signal;
@@ -442,22 +452,26 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         onCleanup(stream.attach(entry, {
           onSubsequent: () => {
             void props.waiting?.feed.load();
-            if (selfJoinAllowed) queueServerReset();
+            if (source ? included().includes(entry) : selfJoinAllowed) queueServerReset();
           },
-          onAny: resetOnEverySnapshot(selfJoinAllowed, queueServerReset),
+          onAny: resetOnEverySnapshot(selfJoinAllowed || favorites, queueServerReset),
         }));
         return entry;
       });
+      pending.add(entry);
       added.push(entry);
     }
     if (added.length === 0) return;
-    setLoading((n) => n + added.length);
+    setLoading(pending.size);
     setEntries((held) => [...held, ...added]);
     for (const entry of added) {
       void stream.load(entry).catch((error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
         else if (byId.get(entry.id) === entry) setFailed((names) => [...names, entry.name]);
-      }).finally(() => setLoading((n) => n - 1));
+      }).finally(() => {
+        pending.delete(entry);
+        setLoading(pending.size);
+      });
     }
   };
   onCleanup(() => {
@@ -886,6 +900,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       if (byId.get(id)) setAlias({ slug, id });
     },
     setAliasPending,
+    favorites ? addBoards : undefined,
   );
   // The open item's board, and what its panel needs.
   const open = createMemo<{ entry: Entry; number: number; slug: string } | null>((held) => {

@@ -6,7 +6,7 @@ import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
+import { favoritesLoading, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -259,6 +259,24 @@ it.each(["grant", "denial", "dispose", "inventory"] as const)("settles a transie
     else if (outcome !== "inventory") expect(collect).not.toHaveBeenCalled();
   } finally {
     stream.dispose();
+  }
+});
+
+it("registers a readable move destination before resolving the open favorite", async () => {
+  const board = { id: "brd_new", slug: "destination" };
+  const entries = new Map<string, BoardSummary>();
+  const open = vi.fn();
+  const dispose = createRoot((dispose) => {
+    watchBoardAlias(() => [], () => board.id, async () => ({ board } as BoardInfo),
+      (slug, id) => open(slug, entries.get(id)), undefined,
+      (boards) => boards.forEach((entry) => entries.set(entry.id, entry)));
+    return dispose;
+  });
+  try {
+    await Promise.resolve();
+    expect(open).toHaveBeenCalledExactlyOnceWith(board.id, board);
+  } finally {
+    dispose();
   }
 });
 
@@ -597,6 +615,13 @@ it("names every ready board when the filter explicitly selects them all", () => 
   expect(pageBoardIds(ready, ready.size + 1, false)).toEqual([...ready]);
   const overLimit = new Set(Array.from({ length: 201 }, (_, i) => `brd_${i}`));
   expect(pageBoardIds(overLimit, overLimit.size, true)).toBeUndefined();
+});
+
+it("loads selected favorites while another board retries its snapshot", () => {
+  const pending = new Set([{ id: "brd_slow" }]);
+  expect(favoritesLoading(pending, ["brd_ready"])).toBe(false);
+  expect(favoritesLoading(pending, ["brd_ready", "brd_slow"])).toBe(true);
+  expect(favoritesLoading(pending, [])).toBe(true);
 });
 
 it("waits for all local snapshots before paging without a board filter", () => {

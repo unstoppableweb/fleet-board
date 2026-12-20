@@ -16,7 +16,7 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
   list: () => boolean;
   chosen: () => readonly string[];
   included: () => readonly Entry[];
-  loading: () => number;
+  loading: () => boolean;
   matches: (board: UnifiedBoard, card: ItemCard) => boolean;
   filtering: () => boolean;
   clear: () => void;
