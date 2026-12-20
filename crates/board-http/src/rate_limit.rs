@@ -50,11 +50,12 @@ impl Bucket {
     }
 
     fn try_take_at(&mut self, capacity: f64, rate: f64, now: Instant) -> Result<(), Duration> {
-        let elapsed = now
+        let effective = now.max(self.last_refill);
+        let elapsed = effective
             .saturating_duration_since(self.last_refill)
             .as_secs_f64();
         self.tokens = (self.tokens + elapsed * rate).min(capacity);
-        self.last_refill = now;
+        self.last_refill = effective;
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             Ok(())
@@ -183,6 +184,29 @@ mod tests {
                 .check_at(second, t0 + Duration::from_millis(20))
                 .is_ok(),
             "replenished slot must be reclaimed for a new agent"
+        );
+    }
+
+    #[test]
+    fn out_of_order_timestamps_never_double_credit_refill() {
+        let limits = RpcLimits::new(RpcLimitsConfig {
+            burst: 1,
+            refill_per_sec: 100.0,
+            max_agents: 4,
+            max_response_bytes: 1024,
+        });
+        let a = AgentId::new();
+        let t0 = Instant::now();
+        let t10 = t0 + Duration::from_millis(10);
+        assert!(limits.check_at(a, t0).is_ok(), "initial burst admitted");
+        assert!(limits.check_at(a, t10).is_ok(), "refill at 10ms admitted");
+        assert!(
+            limits.check_at(a, t0).is_err(),
+            "out-of-order earlier timestamp must refuse and not rewind last_refill"
+        );
+        assert!(
+            limits.check_at(a, t10).is_err(),
+            "same 10ms interval must not be credited a second time"
         );
     }
 }
