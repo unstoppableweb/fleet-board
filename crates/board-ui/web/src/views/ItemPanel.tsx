@@ -809,7 +809,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </Show>
           }>
             You haven't joined this board.{" "}
-            {boardMembershipGuidance("Join to edit, comment on or subscribe to this item.", selfJoinAllowed())}
+            {boardMembershipGuidance(card()?.waiting_on?.id === props.self ? "Join this board to answer." : "Join to edit, comment on or subscribe to this item.", selfJoinAllowed())}
           </Notice>
         </Show>
         <Show when={!boardBlocked() && props.membershipFailed}>
@@ -1006,6 +1006,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Portal>
             <LazyMoveBoardDialog
               hidden={blocked()}
+              readOnly={readOnly()}
               rpc={props.rpc}
               features={props.features}
               card={c}

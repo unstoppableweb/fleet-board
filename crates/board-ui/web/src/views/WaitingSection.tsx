@@ -267,9 +267,11 @@ export function WaitingSection(p: {
             <Show
               when={!readOnly()}
               fallback={
-                <p class="muted" data-testid="waiting-sign-in">
-                  {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on().name}, it can answer here.` : `Sign in as @${on().name} to answer.`)}
-                </p>
+                <Show when={p.account !== "signed-in"}>
+                  <p class="muted" data-testid="waiting-sign-in">
+                    {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on().name}, it can answer here.` : `Sign in as @${on().name} to answer.`)}
+                  </p>
+                </Show>
               }
             >
               <div class="editor-actions">

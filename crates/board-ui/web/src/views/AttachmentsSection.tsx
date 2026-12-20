@@ -49,7 +49,7 @@ function attachmentRow(p: SectionProps, a: Attachment, removing: Accessor<string
         <Button variant="ghost" size="sm" busy={fetching()} onClick={() => download(p.env, a, setFetching)} testid="attachment-download">
           {fetching() ? "Downloading…" : "Download"}
         </Button>
-        <Show when={removable()}>
+        <Show when={!p.readOnly && removable()}>
           <button
             type="button"
             class="chip-x"
@@ -124,7 +124,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     void uploadFiles(p.env, files).finally(() => setUploading(false));
   };
   const remove = (a: Attachment): void => {
-    if (p.frozen() || removing() !== null) return;
+    if (p.readOnly || p.frozen() || removing() !== null) return;
     p.env.setNotice(null);
     setRemoving(a.id);
     void controller.deleteAttachment(a.id).catch((error: unknown) => reportFileError(p.env, `remove ${a.name}`, error, a.name))

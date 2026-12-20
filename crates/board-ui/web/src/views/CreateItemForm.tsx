@@ -33,6 +33,7 @@ import "../styles/properties.css";
 
 export interface CreateItemFormProps {
   hidden?: boolean;
+  readOnly: boolean;
   kind: ItemKind;
   /** The kind's columns, in board order (the Duplicate status excluded). */
   statuses: readonly Status[];
@@ -77,9 +78,17 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   onCleanup(registerDraft(`the new ${noun}`, () => title().trim() !== "" || description().trim() !== "" || project() !== "" || labels().size > 0 || owner() !== "" || subscribers().length > 0));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  /** The last refusal was for want of membership: the note offers Join board. */
-  const [needsJoin, setNeedsJoin] = createSignal(false);
+  const [joinRefusal, setJoinRefusal] = createSignal<"join" | "grant" | null>(null);
   const [joining, setJoining] = createSignal(false);
+  const joinRequired = () => props.readOnly || joinRefusal() !== null;
+  const canJoin = () => props.selfJoinAllowed && joinRefusal() !== "grant";
+  const canSubmit = () => !props.hidden && !props.readOnly && !busy() && !joining();
+  const notice = () => {
+    if (!joinRequired()) return error();
+    return canJoin()
+      ? `Join the board to create a ${noun}; your draft is kept.`
+      : "Ask a board administrator for access. Your draft is kept.";
+  };
   // One key per draft: the same draft retried replays the first answer.
   let key = newIdempotencyKey();
   let keyFor: string | null = null;
@@ -154,7 +163,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     };
   };
   const submit = (): void => {
-    if (props.hidden || busy()) return;
+    if (!canSubmit()) return;
     const next = draft();
     if (next.title === "") {
       setError(`A ${noun} needs a title.`);
@@ -166,7 +175,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     keyFor = fingerprint;
     setBusy(true);
     setError(null);
-    setNeedsJoin(false);
+    setJoinRefusal(null);
     void props.create(next, key).then((result) => {
       if (!alive) return;
       setBusy(false);
@@ -177,11 +186,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       const failure = result.error;
       if (isApiError(failure) && failure.code === "unauthorized") props.onUnauthorized();
       else if (result.notMember) {
-        const selfJoinAllowed = allowsBoardSelfJoinAfterRefusal(props.selfJoinAllowed, failure);
-        setNeedsJoin(selfJoinAllowed);
-        setError(selfJoinAllowed
-          ? `Join the board to create a ${noun}; your draft is kept.`
-          : "Ask a board administrator for access. Your draft is kept.");
+        setJoinRefusal(allowsBoardSelfJoinAfterRefusal(props.selfJoinAllowed, failure) ? "join" : "grant");
       }
       // The app shows its own "not allowed" toast for every 403.
       else if (isApiError(failure) && failure.code === "forbidden") setError(`You are not allowed to create a ${noun} here.`);
@@ -219,23 +224,23 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
         onKeyDown={onKeyDown}
       >
         <h2 id="create-item-title">New {noun}</h2>
-        <Show when={error()}>
+        <Show when={notice()}>
           {(message) => (
             <p class="notice error" role="alert" data-testid="create-error">
               {message()}{" "}
-              <Show when={needsJoin() && props.selfJoinAllowed}>
+              <Show when={joinRequired() && canJoin()}>
                 <button
                   type="button"
                   class="tool"
                   data-testid="create-join"
-                  disabled={joining()}
+                  disabled={busy() || joining()}
                   onClick={() => {
                     setJoining(true);
                     void props.join().then((joined) => {
                       if (!alive) return;
                       setJoining(false);
                       if (joined) {
-                        setNeedsJoin(false);
+                        setJoinRefusal(null);
                         setError(null);
                         titleInput?.focus();
                       }
@@ -279,7 +284,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
           <Button variant="secondary" size="sm" testid="create-cancel" shortcut="Escape" disabled={busy()} onClick={() => props.onCancel()}>
             Cancel
           </Button>
-          <Button variant="primary" size="sm" type="submit" testid="create-submit" shortcut="Mod+Enter" disabled={busy()}>
+          <Button variant="primary" size="sm" type="submit" testid="create-submit" shortcut="Mod+Enter" disabled={!canSubmit()}>
             {busy() ? "Creating…" : `Create ${noun}`}
           </Button>
         </div>

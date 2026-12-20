@@ -18,7 +18,7 @@ import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
-import { allowsBoardSelfJoin } from "../features";
+import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import { allMembers, allProjects, hasMemberBoards, isMember, moveBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
 import { formatBytes } from "../store/attachments";
 import { conflictText } from "../store/itemController";
@@ -34,6 +34,7 @@ import "../styles/move-board.css";
 
 export interface MoveBoardDialogProps {
   hidden?: boolean;
+  readOnly: boolean;
   rpc: Rpc;
   /** The daemon's manifest features: with `MEMBER_BOARDS_FEATURE` the boards come from one member-filtered read. */
   features?: readonly string[] | undefined;
@@ -241,7 +242,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   /** Whether the preview shows a refusal (the move cannot be sent as chosen). */
   const refused = (): boolean => children() > 0 || statusRefused() !== undefined || keyTaken() !== undefined || joins()?.overLimit === true || quota()?.over === true;
   const slug = (): string => destination()?.slug ?? "";
-  const canMove = (): boolean => !props.hidden && target() !== null && !refused() && !busy();
+  const canMove = (): boolean => !props.hidden && !props.readOnly && target() !== null && !refused() && !busy();
 
   const submit = (): void => {
     const t = target();
@@ -336,6 +337,9 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
           Move <span class="move-board-ref">{props.itemRef()}</span> to another board
         </h2>
         <div class="move-board-body">
+          <Show when={props.readOnly}>
+            <Notice>{boardMembershipGuidance("Join the source board to move this task.", !hosted)}</Notice>
+          </Show>
           <Show when={error()}>
             {(text) => (
               <Notice intent="danger" testid="move-board-error">

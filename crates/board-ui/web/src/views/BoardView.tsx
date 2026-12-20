@@ -1265,6 +1265,7 @@ export function BoardView(props: {
         {(open) => (
           <CreateItemForm
             hidden={unavailable()}
+            readOnly={member() === false}
             kind={kind}
             statuses={createStatuses()}
             preset={open().preset}
