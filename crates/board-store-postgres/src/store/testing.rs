@@ -357,7 +357,8 @@ pub fn event_scope_index_contract(new: NewFixture<'_>) -> TestResult {
     let role = fixture.runtime.get_user().ok_or("no runtime role")?;
     let mut migrator = fixture.migrator.connect(NoTls)?;
     migrator.batch_execute(&format!(
-        "DROP TABLE {schema}.event_scope_boards; \
+        "DROP INDEX {schema}.items_title_trgm; \
+         DROP TABLE {schema}.event_scope_boards; \
          UPDATE {schema}.meta SET value = '9' WHERE key = 'postgres_schema'; \
          UPDATE {schema}.meta SET value = '48' WHERE key = 'sqlite_schema'"
     ))?;

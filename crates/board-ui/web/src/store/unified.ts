@@ -20,7 +20,7 @@
 import type { Cursor, ItemCard, ItemId, PageToken, Paged, Priority, Status, StatusCategory } from "../api/types";
 import { egressText } from "../egress";
 import { cardCategory } from "../filters";
-import { unifiedItemHash, withQuery } from "../route";
+import { UNIFIED_HASH, withQuery } from "../route";
 import type { BoardStore } from "./board";
 
 /** The unified columns, in workflow order. */
@@ -243,20 +243,13 @@ export function applyServerPage(
   if (first) column.through = null;
 }
 
-/** The included boards' statuses in `category` whose columns have more pages to load. */
-export function statusesWithMore(boards: readonly UnifiedBoard[], category: StatusCategory): Array<{ board: UnifiedBoard; status: Status }> {
-  const out: Array<{ board: UnifiedBoard; status: Status }> = [];
-  for (const board of boards) {
-    for (const status of board.store.statuses()) {
-      if (status.category === category && board.store.hasMore(status.id)) out.push({ board, status });
-    }
-  }
-  return out;
+export function unifiedItemHash(slug: string, item: number, base = UNIFIED_HASH): string {
+  return `${base}/b/${encodeURIComponent(slug)}/i/${item}`;
 }
 
 /** Builds a unified task row link with the search text redacted and the final link filtered through egress. */
-export function unifiedRowHref(slug: string, number: number, query: string): string {
-  return egressText(withQuery(unifiedItemHash(slug, number), egressText(query)));
+export function unifiedRowHref(slug: string, number: number, query: string, base?: string): string {
+  return egressText(withQuery(unifiedItemHash(slug, number, base), egressText(query)));
 }
 
 export interface BoxBounds {

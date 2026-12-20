@@ -57,6 +57,7 @@ ALTER ROLE RUNTIME SET debug_print_plan = off;
 ALTER ROLE RUNTIME SET tcp_keepalives_idle = 30;
 ALTER ROLE RUNTIME SET tcp_keepalives_interval = 10;
 ALTER ROLE RUNTIME SET tcp_keepalives_count = 3;
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
 CREATE SCHEMA SCHEMA AUTHORIZATION OWNER;
 SET ROLE OWNER;
 CREATE TABLE SCHEMA.migration_lock ();
@@ -101,8 +102,10 @@ GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
 GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
     SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items TO RUNTIME;
-GRANT DELETE ON SCHEMA.messages, SCHEMA.inbox_overflow_topics,
-    SCHEMA.inbox_overflow_items TO RUNTIME;
+GRANT DELETE ON SCHEMA.messages, SCHEMA.inbox_events,
+    SCHEMA.inbox_overflow_topics,
+    SCHEMA.inbox_overflow_items,
+    SCHEMA.instruction_revisions TO RUNTIME;
 GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
 GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
     SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
@@ -121,10 +124,15 @@ upgrading an existing workspace to notice fan-out, re-apply the runtime
 `GRANT` statements above so the runtime role receives `INSERT` and
 `UPDATE` on `messages`, `hook_cursors`, `inbox_overflow_topics` and
 `inbox_overflow_items`, and `DELETE` on `messages`,
-`inbox_overflow_topics` and `inbox_overflow_items`. The store deletes
-one kind of message: the unread overflow digest that a new digest
-replaces. Keep `DELETE` off `inbox_events`; read-message and event
-retention pruning is not implemented.
+`inbox_overflow_topics`, `inbox_overflow_items`, `inbox_events` and
+`instruction_revisions`. The store prunes on each cycle: the unread
+overflow digest when a new one replaces it; read messages past the
+`inbox.read_retention` horizon; and `inbox_events` past the 30-day window.
+Orphaned `instruction_revisions` (no live board version and no pending
+message citing the revision) are removed by reference, not by age. On
+a workspace that predates these grants, re-apply the full grant block
+above, which adds `DELETE` on `SCHEMA.inbox_events` and
+`SCHEMA.instruction_revisions`.
 
 ## Run `boardd migrate`
 
@@ -133,6 +141,19 @@ The wait upgrade requires an offline workspace. Apply the owner logging
 settings above to existing roles. If `auto_explain` is loaded, pin
 `auto_explain.log_min_duration = -1` for both roles. Keep clients offline
 through the runtime check below.
+
+**Version 11 prerequisite (`pg_trgm`).** Migration `0011` creates a
+GIN trigram index on `lower(title)`. The `pg_trgm` extension must be
+installed in the database before `boardd migrate` runs. Run
+`CREATE EXTENSION IF NOT EXISTS pg_trgm;` per database with a
+superuser or, in PostgreSQL 17+ where `pg_trgm` is a _trusted_
+extension, a role with `CREATE` on the database. If `pg_trgm` is
+installed outside `public`, the migrator role also needs
+`USAGE` on the extension schema. The extension lives at database scope,
+not per schema, so one installation covers every workspace schema
+that shares the database. The migration is safe to retry: schema
+changes run inside a transaction, and the version check skips steps
+that completed in a prior run.
 
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
@@ -149,7 +170,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 9 (created)        # or "8 -> 9 (upgraded)", or "9 -> 9 (already current)"
+version: 0 -> 11 (created)       # or "10 -> 11 (upgraded)", or "11 -> 11 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
@@ -169,6 +190,10 @@ board index. The runtime role needs `SELECT` to open the workspace and
 ```sql
 GRANT SELECT, INSERT ON SCHEMA.event_scope_boards TO RUNTIME;
 ```
+
+For an upgrade to version 11, install `pg_trgm` first (see the
+prerequisite above). Migration `0011` adds a GIN index only; no
+new table is created and no existing grant changes.
 
 Use the runtime role for the open check. On the `board_store_postgres`
 runtime `Endpoint`, call `open_runtime(schema, Some(store_id))` with the
@@ -339,9 +364,9 @@ names another workspace starts with no error.
 
 Direct inbox messaging, the notices of board, item, comment, member and
 wait writes, overflow digest folding, reads, marks, counts, private
-streams, and hooks are served on PostgreSQL, while push delivery (the
-store writes no outbox row) and read-message or 30-day inbox-event
-retention pruning remain deferred. The store has other gaps: delivery,
+streams, hooks, and read-message and 30-day inbox-event retention
+pruning are served on PostgreSQL, while push delivery (the store
+writes no outbox row) remains a gap. The store has other gaps: delivery,
 favorites, queries and search, comment deletes, wiki pages,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
 them, and a call answers `unsupported` and writes nothing. Hosted mode

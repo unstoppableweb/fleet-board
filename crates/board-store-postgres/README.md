@@ -9,10 +9,12 @@ queued writes (`WriteFence`). A store that is paired with a
 `WorkspaceLock` also checks `pg_catalog.pg_locks` on the write
 connection right before COMMIT. A missing lock row, or a failed
 check, trips the fence and rolls back with no COMMIT sent. A loss
-after the last check can apply: the runbook lists the cases. It requires
-PostgreSQL 17 and a UTF8 database. Version 10 matches the ported tables of
-SQLite schema 49 and adds the hosted blob state. Upgrades preserve the store
-ID and existing rows.
+after the last check can apply: the runbook lists the cases. It
+requires PostgreSQL 17, a UTF8 database, and (from version 11) the
+`pg_trgm` extension. Version 10 matches the ported tables of SQLite
+schema 49 and adds the hosted blob state. Version 11 adds the GIN
+trigram index for title search. Upgrades preserve the store ID and
+existing rows.
 
 | Migration | Schema changes |
 | --- | --- |
@@ -26,6 +28,7 @@ ID and existing rows.
 | `0008_events_actor.sql` | Activity index on `events(actor, seq)` |
 | `0009_item_waits.sql` | Active waits by recipient and item wait history |
 | `0010_event_scope_boards.sql` | Boards of each event (`event_scope_boards`), matching SQLite schema 49. The migrator writes the rows of stored events. |
+| `0011_items_title_trgm.sql` | GIN trigram index on `lower(title)` for fast substring title search. Requires the `pg_trgm` extension (see `docs/postgres.md`). |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -38,18 +41,18 @@ Direct messaging, the notices of board, item, comment, member and wait
 writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
-off). Push delivery (no outbox row is written), read-message and 30-day
-inbox-event retention pruning, and item groups, facets and filter
-parsing remain deferred.
+off). Read-message and 30-day inbox-event retention pruning are served.
+Push delivery (no outbox row is written) remains deferred.
 
-Wait writes and recipient searches are store operations only. The daemon
-does not serve PostgreSQL. The store serves `find_items` (also by title
-and for one member), `resolve_items`, `filter_catalog`, `query_items`
-(also in a scope), the unified column and `stats` to direct callers.
+Wait writes and recipient searches are store operations. The store
+serves `find_items` (also by title and for one member), `resolve_items`,
+`filter_catalog`, `query_items` (also in a scope and grouped),
+`facet_counts`, the unified column and `stats`.
 A member-scoped catalog read that names an ungranted board gets
 `NotFound`, as for a missing board. A `stats` read takes a query read
 share, with no permit of its own. The title filter lowercases both the
-stored title and the search text in the database, so letters beyond
+stored title and the search text in the database (using a `LIKE` pattern
+against the GIN trigram index from migration `0011`), so letters beyond
 ASCII follow its locale. Expiry records a board event. The store sends
 the private wait notices of a write, and the feature list omits
 `wait.target_expired`.
@@ -99,21 +102,22 @@ for internal testing only; this backend is not production-ready.
 Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
-by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
+by name: `INSERT` only on `events`;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
 locking on the write-lock row), `messages`, `hook_cursors`,
 `inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on
-`messages` (the unread overflow digest that a new digest replaces),
-`inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
-`DELETE` on `board_aliases`, `idempotency` and `favorites`; and
+`messages` (the overflow digest that a new one replaces, and read
+messages past the retention horizon), `inbox_overflow_topics` and
+`inbox_overflow_items`; `INSERT` and
+`DELETE` on `board_aliases`, `idempotency`, `favorites`,
+`inbox_events` and `instruction_revisions`; and
 `INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
 `labels` and `statuses`. `mention_events` takes `INSERT` and `UPDATE`
 (the notice record of a mention). When upgrading an existing PostgreSQL
 workspace to a binary with notice fan-out, re-apply the runtime `GRANT`
 statements (adding `INSERT` and `UPDATE` on `inbox_overflow_topics` and
-`inbox_overflow_items`, and `DELETE` on `messages`). `inbox_events`
-keeps no runtime `DELETE` privilege; read-message and event retention
-pruning remain deferred.
+`inbox_overflow_items`, and `DELETE` on `messages`, `inbox_events` and
+`instruction_revisions`).
 
 For the runtime role and the migrator role, pin
 `log_parameter_max_length = 0` and `debug_print_plan = off`
