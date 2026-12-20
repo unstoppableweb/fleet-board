@@ -57,52 +57,57 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
 
   onMount(() => field?.focus());
 
-  const rowsOf = (items: readonly ItemCard[], signal: AbortSignal): Promise<FindRow[]> => {
+  const rowsOf = async (items: readonly ItemCard[], signal: AbortSignal): Promise<FindRow[]> => {
     const fresh = new Map<string, Promise<BoardRead>>();
     const readBoard = (id: string): Promise<BoardRead> => {
-      let found = fresh.get(id);
-      if (!found) {
-        const prior = boards.get(id);
-        found = props.rpc("get_board", { board: id }, signal).then(
-          (info) => ({
-            names: { slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) },
-            ok: true,
-          }),
-          async () => ({ names: (await prior?.catch(() => null))?.names ?? null, ok: false }),
-        );
-        fresh.set(id, found);
-        boards.set(id, found);
-      }
+      const prior = boards.get(id);
+      const found = props.rpc("get_board", { board: id }, signal).then(
+        (info) => ({
+          names: { slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) },
+          ok: true,
+        }),
+        async () => ({ names: (await prior?.catch(() => null))?.names ?? null, ok: false }),
+      );
+      fresh.set(id, found);
+      boards.set(id, found);
       return found;
     };
-    return Promise.all(
-      items.map(async (item) => {
-        const id = item.board_id;
-        const displayStatus = ({ names, ok }: BoardRead, fromPage: boolean): Status | undefined => {
-          const status = names?.statuses.get(item.status_id);
-          // A successful read for this page comes after the card snapshot.
-          if (fromPage && ok) return status;
-          return item.status_category && status?.category !== item.status_category ? undefined : status;
-        };
+    const displayStatus = (item: ItemCard, { names, ok }: BoardRead, fromPage: boolean): Status | undefined => {
+      const status = names?.statuses.get(item.status_id);
+      // A successful read for this page comes after the card snapshot.
+      if (fromPage && ok) return status;
+      return item.status_category && status?.category !== item.status_category ? undefined : status;
+    };
+    const groups = new Map<string, ItemCard[]>();
+    for (const item of items) {
+      const group = groups.get(item.board_id);
+      if (group) group.push(item);
+      else groups.set(item.board_id, [item]);
+    }
+    const byBoard = new Map(await Promise.all(
+      Array.from(groups, async ([id, group]) => {
         const cached = boards.get(id) ?? readBoard(id);
         let read = await cached;
-        const fromPage = cached === fresh.get(id);
-        let display = displayStatus(read, fromPage);
-        // Only an earlier page's metadata can trigger a refresh.
-        if (!display && !signal.aborted && !fromPage) {
+        let fromPage = cached === fresh.get(id);
+        if (!signal.aborted && !fromPage && group.some((item) => !displayStatus(item, read, false))) {
           read = await readBoard(id);
-          display = displayStatus(read, true);
+          fromPage = true;
         }
-        return {
-          slug: read.names?.slug ?? id,
-          number: item.number,
-          title: item.title,
-          status: display?.name ?? "…",
-          category: display?.role === "duplicate" ? "duplicate" : display?.category ?? item.status_category ?? "unknown",
-          color: display?.color,
-        };
+        return [id, { read, fromPage }] as const;
       }),
-    );
+    ));
+    return items.map((item) => {
+      const board = byBoard.get(item.board_id);
+      const display = board && displayStatus(item, board.read, board.fromPage);
+      return {
+        slug: board?.read.names?.slug ?? item.board_id,
+        number: item.number,
+        title: item.title,
+        status: display?.name ?? "…",
+        category: display?.role === "duplicate" ? "duplicate" : display?.category ?? item.status_category ?? "unknown",
+        color: display?.color,
+      };
+    });
   };
   const failed = (error: unknown): void => {
     if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
