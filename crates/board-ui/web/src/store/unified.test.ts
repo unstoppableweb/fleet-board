@@ -546,4 +546,128 @@ describe("UnifiedFilterController", () => {
     expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
     ctrl.dispose();
   });
+
+  it("loading is false at the time onChange fires for an empty query result", async () => {
+    let loadingAtChange: boolean | undefined;
+    const { rpc } = makeRpc((method) =>
+      Promise.resolve(method === "parse_filter"
+        ? { canonical: "", filter: null, classes: [] }
+        : groupsPage([])),
+    );
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => { loadingAtChange = ctrl.loading; });
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    expect(loadingAtChange).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("loading is false at the time onChange fires when the initial query fails", async () => {
+    let loadingAtChange: boolean | undefined;
+    const { rpc } = makeRpc((method) =>
+      method === "parse_filter"
+        ? Promise.resolve({ canonical: "", filter: null, classes: [] })
+        : Promise.reject(new Error("network error")),
+    );
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => { loadingAtChange = ctrl.loading; });
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    expect(loadingAtChange).toBe(false);
+    expect(ctrl.error).toBe("network error");
+    ctrl.dispose();
+  });
+
+  it("sets truncated when groups_truncated is true in the query result", async () => {
+    const { rpc } = makeRpc((method) =>
+      method === "parse_filter"
+        ? Promise.resolve({ canonical: "", filter: null, classes: [] })
+        : Promise.resolve({ groups: [], items: [], cursor: cursor(10), groups_truncated: true }),
+    );
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined);
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    expect(ctrl.truncated).toBe(true);
+    ctrl.dispose();
+  });
+
+  it("ignores a stale response when a newer query has already completed", async () => {
+    let resolveStale!: (v: object) => void;
+    const staleQuery = new Promise<object>((res) => { resolveStale = res; });
+    let queryCount = 0;
+    const a1 = card("brd_a", "tsk_1", "sts_1", "a0");
+    const { rpc } = makeRpc((method) => {
+      if (method === "parse_filter") return Promise.resolve({ canonical: "", filter: null, classes: [] });
+      queryCount++;
+      if (queryCount === 1) return staleQuery;
+      return Promise.resolve(groupsPage([{ key: "active", total: 1, items: [a1] }]));
+    });
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined);
+    const first = ctrl.setFilter("label:bug", { all_boards: true });
+    const second = ctrl.setFilter("priority:high", { all_boards: true });
+    await second;
+    // Now resolve the stale first result with conflicting data.
+    resolveStale(groupsPage([{ key: "active", total: 99 }]));
+    await first;
+    // The second (newer) result wins.
+    expect(ctrl.total("active")).toBe(1);
+    ctrl.dispose();
+  });
+
+  it("SSE item_updated events coalesce into a single re-query after the in-flight query settles", async () => {
+    let queryCount = 0;
+    let resolveFirst!: (v: object) => void;
+    const firstQuery = new Promise<object>((res) => { resolveFirst = res; });
+    const { rpc } = makeRpc((method) => {
+      if (method === "parse_filter") return Promise.resolve({ canonical: "", filter: null, classes: [] });
+      queryCount++;
+      if (queryCount === 1) return firstQuery;
+      return Promise.resolve(groupsPage([{ key: "active", total: 5 }]));
+    });
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined);
+    const setFilterDone = ctrl.setFilter("label:bug", { all_boards: true });
+    // Two item_updated events arrive while the first query is in flight.
+    const ev: EventEnvelope = { cursor: cursor(2), seq: 2, at: 2, actor: "agt_x", actor_name: "x", board: "brd_a", kind: "item_updated", data: {} };
+    ctrl.applyEvent(ev);
+    ctrl.applyEvent(ev);
+    expect(queryCount).toBe(1); // No new query while first is in flight.
+    resolveFirst(groupsPage([]));
+    await setFilterDone;
+    // settle triggers exactly one re-query for both coalesced events.
+    expect(queryCount).toBe(2);
+    ctrl.dispose();
+  });
+
+  it("refresh re-runs the active query", async () => {
+    let queryCount = 0;
+    const { rpc } = makeRpc((method) => {
+      if (method === "parse_filter") return Promise.resolve({ canonical: "", filter: null, classes: [] });
+      queryCount++;
+      return Promise.resolve(groupsPage([]));
+    });
+    const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined);
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    expect(queryCount).toBe(1);
+    ctrl.refresh();
+    expect(queryCount).toBe(2);
+    ctrl.dispose();
+  });
+
+  it("onNotice receives error text with token-shaped content redacted", async () => {
+    const prefix = ["b", "a", "t", "_"].join("");
+    const body = "e6".repeat(26);
+    const synthetic = `${prefix}${body}`;
+    const notices: string[] = [];
+    const { rpc } = makeRpc((method) =>
+      method === "parse_filter"
+        ? Promise.resolve({ canonical: "", filter: null, classes: [] })
+        : Promise.reject(new Error(`filter failed: ${synthetic}`)),
+    );
+    const ctrl = new UnifiedFilterController(
+      rpc,
+      () => undefined,
+      () => undefined,
+      (msg) => notices.push(msg),
+    );
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    expect(notices.length).toBeGreaterThan(0);
+    expect(notices[0]).not.toContain(body);
+    expect(notices[0]).toContain(prefix);
+    ctrl.dispose();
+  });
 });

@@ -3,6 +3,7 @@
 // `query_items` (50 per group) and `parse_filter` supplies the resolved
 // filter for live.ts SSE event gating. Framework-agnostic.
 import { queryStopRetryDelay } from "../api/client";
+import { redactText } from "../safeLinks";
 import type { Cursor, EventEnvelope, ItemCard, ItemKind, ParseFilterResult, QueryGroupsPage, QueryItemsParams, Rpc, StatusId } from "../api/types";
 import type { CardFilters } from "../filters";
 import type { ResolvedFilter } from "../query/filter";
@@ -56,6 +57,7 @@ export abstract class GroupedFilterController {
   protected readonly deletedIds = new Set<string>();
   protected pendingRequery = false;
   protected querying = false;
+  protected groupsTruncated = false;
   protected hasLoaded = false;
   protected tickTimer: ReturnType<typeof setTimeout> | null = null;
   protected queryAbort: AbortController | null = null;
@@ -87,6 +89,11 @@ export abstract class GroupedFilterController {
   /** True after the current filter has completed at least one successful query. */
   get loaded(): boolean {
     return this.hasLoaded && this.currentError === null;
+  }
+
+  /** True when the last result had more groups than the query returned. */
+  get truncated(): boolean {
+    return this.groupsTruncated;
   }
 
   /** The error from the most recent query, cleared on the next successful one. */
@@ -209,6 +216,7 @@ export abstract class GroupedFilterController {
     this.paging.clear();
     this.groupErrors.clear();
     this.deletedIds.clear();
+    this.groupsTruncated = false;
     this.pagingAbort?.abort();
     this.pagingAbort = null;
 
@@ -294,10 +302,13 @@ export abstract class GroupedFilterController {
 
   private settle(mySeq: number): void {
     if (mySeq !== this.querySeq) return;
+    const wasQuerying = this.querying;
     this.querying = false;
     if (this.pendingRequery && this.active && !this.queryAbort?.signal.aborted) {
       this.pendingRequery = false;
       void this.queryItems(this.currentFilter, ++this.querySeq);
+    } else if (wasQuerying) {
+      this.onChange();
     }
   }
 
@@ -351,8 +362,9 @@ export abstract class GroupedFilterController {
       this.currentError = message;
       if (isFirst) this.groups = new Map();
       this.scheduleClock(text);
+      this.querying = false;
       this.onChange();
-      this.onNotice?.(message);
+      this.onNotice?.(redactText(message));
       return;
     }
 
@@ -425,10 +437,12 @@ export abstract class GroupedFilterController {
     this.paging.clear();
     this.groups = newGroups;
     this.hasLoaded = true;
+    this.groupsTruncated = Boolean(page.groups_truncated);
     for (const [bCards, bCur] of batches) {
       const liveBatch = bCards.filter(keep);
       if (liveBatch.length > 0) this.seedCards(liveBatch, bCur);
     }
+    this.querying = false;
     this.onChange();
     this.scheduleClock(text);
   }

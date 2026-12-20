@@ -2923,3 +2923,65 @@ test("unified list row links redact a token-shaped search query", async ({ brows
     await context.close();
   }
 });
+
+test("unified list server-mode filter notices redact token-shaped error messages", async ({ browser }) => {
+  const state = readState();
+  const prefix = ["b", "a", "t", "_"].join("");
+  const errorBody = seededBody(0x4710, 52);
+  const synthetic = `${prefix}${errorBody}`;
+  const piece = errorBody.slice(0, 20);
+  const slug = await createBoard(state, "ul-server-rdt");
+
+  const context = await browser.newContext();
+  const hits = await installBackstop(context);
+  try {
+    const page = await context.newPage();
+    await authorize(page, state);
+
+    // Intercept query_items to reply with a 400 error that includes the token-shaped string.
+    await page.route("**/api/v1/rpc", async (route) => {
+      const req = route.request();
+      const pd = req.postData() ?? "";
+      if (req.method() === "POST" && pd.includes("query_items")) {
+        await route.fulfill({
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "invalid_filter", message: `invalid filter: ${synthetic}` } }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${state.httpUrl}/#/unified`);
+    await expect(page.getByTestId("unified")).toBeVisible();
+    await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+
+    await page.getByTestId("board-filter-toggle").click();
+    const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+    await page.keyboard.press("Escape");
+
+    await page.getByTestId("board-search").fill(synthetic);
+    await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
+
+    // Wait for the filter error state to appear in the list view.
+    await expect(page.getByTestId("filter-error")).toBeVisible({ timeout: 10_000 });
+
+    // No notice or alert may contain the raw token piece.
+    const alertTexts = await page.locator("[role='alert'], [role='status']").allInnerTexts();
+    for (const text of alertTexts) {
+      expect(text.includes(piece), "server-mode alert holds no raw token piece").toBe(false);
+    }
+    // The page body text must not contain the raw token piece (covers toasts from onNotice).
+    const pageText = await page.evaluate(() => document.body.innerText);
+    expect(pageText.includes(piece), "page text holds no raw token piece after server filter error").toBe(false);
+
+    expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
+    await flagsArrived(page, hits);
+    expect(hits.filter((where) => where !== "value of input"), "no backstop hit in server filter error mode").toEqual([]);
+  } finally {
+    await quietRoutes(context);
+    await context.close();
+  }
+});

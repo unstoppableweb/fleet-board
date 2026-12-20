@@ -503,11 +503,14 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         staleMs: staleMs(),
       };
       const text = unifiedFiltersToServerText(state, query());
-      const scope: UnifiedScope = statusBoardId !== undefined
-        ? { boards: [statusBoardId] }
-        : chosen().length === 0
-        ? { all_boards: true }
-        : { boards: selectedBoards.map((e) => e.id) };
+      let scope: UnifiedScope;
+      if (statusBoardId !== undefined) {
+        scope = { boards: [statusBoardId] };
+      } else {
+        const shownIds = new Set(selectedBoards.map((e) => e.id));
+        const boardIds = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
+        scope = boardIds !== undefined ? { boards: boardIds } : { all_boards: true };
+      }
       void sf.setFilter(text, scope);
     });
   }
@@ -722,7 +725,9 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const sfTotal = (): number | undefined => {
       filterVersion();
       if (!sfActive()) return undefined;
-      return serverFilter!.total(category) ?? (serverFilter!.loaded ? 0 : undefined);
+      const t = serverFilter!.total(category);
+      if (t !== undefined) return t;
+      return serverFilter!.loaded && !serverFilter!.truncated ? 0 : undefined;
     };
     const count = (): number | string => {
       const serverMatch = sfTotal();
@@ -1330,17 +1335,31 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             footer={(group) => {
               const cat = categoryByName.get(group.id as Category);
               const col = (): ServerColumn | null => cat?.server() ?? null;
+              const filterFailed = (): boolean => (cat?.filterError() ?? null) !== null || cat?.filterGroupError() !== undefined;
+              const colFailed = (): boolean => col()?.failed ?? false;
               return (
-                <Show when={col() !== null && cat?.hasMore()}>
-                  <Show when={col()!.failed}>
-                    <span class="column-error" role="alert" data-testid="page-error">
-                      Could not load more tasks.
-                    </span>
+                <>
+                  <Show when={cat?.filterActive() && cat?.hasMore()}>
+                    <Show when={filterFailed()}>
+                      <span class="column-error" role="alert" data-testid="page-error">
+                        Could not load more tasks.
+                      </span>
+                    </Show>
+                    <Button size="sm" variant="ghost" class="list-more" busy={cat!.filterLoading()} onClick={() => cat!.loadMoreFilter(filterFailed())}>
+                      {cat!.filterLoading() ? "Loading…" : filterFailed() ? "Retry" : "Load more"}
+                    </Button>
                   </Show>
-                  <Button size="sm" variant="ghost" class="list-more" busy={col()!.loading} onClick={() => loadServerPage(group.id as Category, true)}>
-                    {col()!.loading ? "Loading…" : col()!.failed ? "Retry" : "Load more"}
-                  </Button>
-                </Show>
+                  <Show when={!cat?.filterActive() && col() !== null && cat?.hasMore()}>
+                    <Show when={colFailed()}>
+                      <span class="column-error" role="alert" data-testid="page-error">
+                        Could not load more tasks.
+                      </span>
+                    </Show>
+                    <Button size="sm" variant="ghost" class="list-more" busy={col()!.loading} onClick={() => loadServerPage(group.id as Category, true)}>
+                      {col()!.loading ? "Loading…" : colFailed() ? "Retry" : "Load more"}
+                    </Button>
+                  </Show>
+                </>
               );
             }}
             onOrder={(order) => setListOrder(() => order)}
@@ -1352,22 +1371,31 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             fallbackToLayout
             onApi={(api) => { listApi = api; }}
             empty={
-              <Show
-                when={
-                  filtering() &&
-                  loading() === 0 &&
-                  categories.every((cat) => !cat.hasMore() && cat.ids().length === 0 && !cat.filterLoading())
-                }
-              >
-                <NoMatches
-                  noun="task"
-                  query={queryFilter() ? query().trim() : undefined}
-                  label={labelName()}
-                  pr={prFilter() ? prText().trim() : undefined}
-                  stale={ownerActivity && staleMs() > 0 ? STALE_OPTIONS.find((option) => option.ms === staleMs())?.label : undefined}
-                  onClear={clearFilters}
-                />
-              </Show>
+              <>
+                <Show when={categories.some((cat) => cat.filterActive() && cat.filterError() !== null)}>
+                  <span class="column-error" role="alert" data-testid="filter-error">
+                    Could not filter tasks.{" "}
+                    <button type="button" class="retry" onClick={() => serverFilter?.refresh()}>Retry</button>
+                  </span>
+                </Show>
+                <Show
+                  when={
+                    filtering() &&
+                    loading() === 0 &&
+                    categories.every((cat) => cat.filterError() === null) &&
+                    categories.every((cat) => !cat.hasMore() && cat.ids().length === 0 && !cat.filterLoading())
+                  }
+                >
+                  <NoMatches
+                    noun="task"
+                    query={queryFilter() ? query().trim() : undefined}
+                    label={labelName()}
+                    pr={prFilter() ? prText().trim() : undefined}
+                    stale={ownerActivity && staleMs() > 0 ? STALE_OPTIONS.find((option) => option.ms === staleMs())?.label : undefined}
+                    onClear={clearFilters}
+                  />
+                </Show>
+              </>
             }
           />
         </Show>
