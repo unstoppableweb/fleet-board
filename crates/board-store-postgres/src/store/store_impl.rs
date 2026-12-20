@@ -26,7 +26,7 @@ use board_store::{
     DeliveryBatch, DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver,
     FilterQuery, FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest,
     InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
-    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReadWatch, ReactionTarget,
+    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ReadWatch,
     ScopeCatalog, ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store,
     StoreError, StoredResult, ThreadChanged, VisibilityScope, WaitAnswered, WriteCtx, Written,
 };
@@ -297,15 +297,14 @@ impl Store for PgStore {
         })
         .await
     }
+    fn redaction_generation(&self) -> board_store::RedactionGeneration {
+        self.redaction.generation()
+    }
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.redaction.settled()
+    }
     async fn watch_visibility(&self, scope: VisibilityScope) -> Result<Arc<ReadWatch>> {
-        let mut watches = self
-            .read_watches
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        watches.retain(|(_, w)| w.strong_count() > 0);
-        let watch = Arc::new(ReadWatch::default());
-        watches.push((scope, Arc::downgrade(&watch)));
-        Ok(watch)
+        Ok(self.read_watches.lock().await.register(scope))
     }
     async fn get_board_for_member(
         &self,

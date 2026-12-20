@@ -188,7 +188,7 @@ mod items {
         mentions_concurrent_subscriber_limit_contract,
         mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
         // Comment threads, edits, revisions and reactions; full delete contract.
-        comment_delete_contract,
+        comment_delete_contract, wait_answered_comment_delete_contract,
         comment_edit_without_delete_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
         // Item queries, the unified column and stats. Not here: the
@@ -4340,6 +4340,226 @@ mod prune {
                 *reason,
                 MessageRemovalReason::Expired,
                 "reason must be Expired"
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn watch_visibility_and_redaction_generation_contract() -> TestResult {
+        use std::sync::Arc;
+
+        use board_core::{AgentRef, BoardRole, CommentBody, ItemKind, TokenDigest};
+        use board_store::{ItemVisibility, Store, VisibilityScope};
+        use board_store_postgres::PgStore;
+        use postgres::NoTls;
+
+        let workspace = super::items::workspace()?;
+        let store = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = super::items::runtime()?;
+        rt.block_on(async {
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                idempotency: None,
+                now: Timestamp(100),
+                surface: None,
+                client_session: None,
+            };
+            let register = |name: &str, seed: u8| {
+                let store = Arc::clone(&store);
+                let admin = admin.clone();
+                let name = name.to_owned();
+                async move {
+                    let digest = TokenDigest::new([seed; 32]);
+                    let agent = store
+                        .register_agent(
+                            &admin,
+                            serde_json::from_value(serde_json::json!({
+                                "name": name,
+                                "kind": "agent"
+                            }))?,
+                            digest,
+                        )
+                        .await?
+                        .value;
+                    Ok::<_, Box<dyn Error>>((AgentRef::from(&agent), digest))
+                }
+            };
+            let (alice, alice_tok) = register("wv-alice", 21).await?;
+            let (bob, _bob_tok) = register("wv-bob", 22).await?;
+            let alice_ctx = WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: alice.clone(),
+                    token_digest: alice_tok,
+                },
+                ..admin.clone()
+            };
+            let board_a = store
+                .create_board(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({"slug":"wv-a","name":"WV A"}))?,
+                )
+                .await?
+                .value
+                .board
+                .id;
+            let board_b = store
+                .create_board(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({"slug":"wv-b","name":"WV B"}))?,
+                )
+                .await?
+                .value
+                .board
+                .id;
+            store
+                .add_member(
+                    &admin,
+                    board_a,
+                    board_core::AgentLookup::Id(bob.id),
+                    Some(BoardRole::Member),
+                )
+                .await?;
+            let item = store
+                .create_item(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({
+                        "board": board_a,
+                        "kind": "task",
+                        "title": "Watch target",
+                        "creator_level": "none"
+                    }))?,
+                    None,
+                )
+                .await?
+                .value
+                .item
+                .id;
+
+            // 1. Scoped board/member/status reads.
+            let mems = store.board_memberships(bob.id, &[board_a, board_b]).await?;
+            assert!(mems.contains(&board_a) && !mems.contains(&board_b));
+            assert!(store.get_board_for_member(board_a, bob.id).await.is_ok());
+            assert!(store.get_board_for_member(board_b, bob.id).await.is_err());
+            assert!(
+                store
+                    .list_statuses_for_member(board_a, ItemKind::Task, bob.id)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                store
+                    .list_statuses_for_member(board_b, ItemKind::Task, bob.id)
+                    .await
+                    .is_err()
+            );
+
+            // 2. PeerLeftSharedBoard watch ends when bob leaves shared board_a.
+            let peer_watch = store
+                .watch_visibility(VisibilityScope::hosted(
+                    alice.id,
+                    vec![],
+                    ItemVisibility::PeerLeftSharedBoard,
+                ))
+                .await?;
+            assert!(peer_watch.is_open());
+            store
+                .remove_member(&admin, board_a, board_core::AgentLookup::Id(bob.id), false)
+                .await?;
+            assert!(
+                !peer_watch.is_open(),
+                "PeerLeftSharedBoard watch must end when peer leaves shared board"
+            );
+
+            // 3. AllItemMoves watch ends when item moves off board_a.
+            let move_watch = store
+                .watch_visibility(VisibilityScope::hosted(
+                    alice.id,
+                    vec![],
+                    ItemVisibility::AllItemMoves,
+                ))
+                .await?;
+            let b_statuses = store.list_statuses(board_b, ItemKind::Task).await?.value;
+            store
+                .move_item_board(
+                    &alice_ctx,
+                    item,
+                    board_b,
+                    Some(board_core::StatusRef::Id(b_statuses[0].id)),
+                    None,
+                    None,
+                    board_core::Precondition::default(),
+                    100,
+                )
+                .await?;
+            assert!(
+                !move_watch.is_open(),
+                "AllItemMoves watch must end on item move"
+            );
+
+            // 4. Token rotation revokes agent watch with no own-seq bypass.
+            let cred_watch = store
+                .watch_visibility(VisibilityScope::grants(alice.id, &[board_b]))
+                .await?;
+            let rotated = TokenDigest::new([99; 32]);
+            let rot_out = store.rotate_agent_token(&admin, alice.id, rotated).await?;
+            assert!(
+                !cred_watch.is_open(),
+                "token rotation must revoke agent watch"
+            );
+            assert!(
+                !cred_watch.is_open_for(rot_out.events.last().map(|e| e.seq)),
+                "credential revocation must not be bypassed by own seq"
+            );
+
+            // 5. redaction_generation advances on purge_comment_revisions and delete_comment.
+            let alice_ctx2 = WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: alice.clone(),
+                    token_digest: rotated,
+                },
+                ..admin.clone()
+            };
+            let g0 = store.redaction_generation();
+            let cmt = store
+                .add_comment(
+                    &alice_ctx2,
+                    item,
+                    CommentBody::parse("initial secret body")?,
+                    board_core::CommentKind::Comment,
+                    None,
+                    board_core::Precondition::default(),
+                )
+                .await?
+                .value
+                .comment
+                .id;
+            store
+                .edit_comment(&alice_ctx2, cmt, CommentBody::parse("edited body")?, None)
+                .await?;
+            store.purge_comment_revisions(&alice_ctx2, cmt).await?;
+            let g1 = store.redaction_generation();
+            assert!(
+                g1.started > g0.started
+                    && g1.finished == g1.started
+                    && g1.committed == g1.started
+                    && g1.committed_except_item_deletes == g1.started,
+                "purge_comment_revisions must advance redaction_generation: {g0:?} -> {g1:?}"
+            );
+            store.delete_comment(&alice_ctx2, cmt).await?;
+            let g2 = store.redaction_generation();
+            assert!(
+                g2.started > g1.started
+                    && g2.finished == g2.started
+                    && g2.committed == g2.started
+                    && g2.committed_except_item_deletes == g2.started,
+                "delete_comment must advance redaction_generation: {g1:?} -> {g2:?}"
             );
             Ok::<_, Box<dyn Error>>(())
         })?;

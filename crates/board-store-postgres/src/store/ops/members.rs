@@ -357,7 +357,7 @@ pub(in crate::store) fn board_memberships(
         .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
         .collect()
     } else {
-        let ids: Vec<String> = boards.iter().map(|b| b.to_string()).collect();
+        let ids: Vec<String> = boards.iter().map(ToString::to_string).collect();
         c.rows(
             "SELECT board_id FROM @.board_members WHERE agent_id=$1 AND board_id=ANY($2::text[])",
             &[&agent, &ids],

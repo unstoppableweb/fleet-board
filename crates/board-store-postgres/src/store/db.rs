@@ -474,8 +474,12 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    fence: &WriteFence,
-    last_pruned: &AtomicI64,
+    (fence, last_pruned, read_watches, redaction): (
+        &WriteFence,
+        &AtomicI64,
+        &tokio::sync::Mutex<super::watches::ReadWatches>,
+        &super::watches::RedactionState,
+    ),
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
@@ -518,6 +522,8 @@ pub(super) fn write_once<T: Serialize>(
         None => replay(&mut c, ctx)?,
     };
     let mut pruned_at: Option<i64> = None;
+    let mut redacting = false;
+    let mut revocations = Vec::new();
     let outcome = if let Some(outcome) = replayed {
         outcome
     } else {
@@ -536,6 +542,8 @@ pub(super) fn write_once<T: Serialize>(
             mention_notices: Vec::new(),
             blocker_boards: BTreeMap::new(),
             notices: Vec::new(),
+            checkpoint: false,
+            revoked_agents: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -592,6 +600,8 @@ pub(super) fn write_once<T: Serialize>(
         if let Some((member, _)) = hosted {
             hosted::project(&mut m.c, member, &mut value)?;
         }
+        redacting = m.checkpoint;
+        revocations = super::watches::ReadRevocation::collect(&m.events, &m.revoked_agents);
         Outcome {
             value,
             events: m.events,
@@ -601,7 +611,66 @@ pub(super) fn write_once<T: Serialize>(
             replayed: false,
         }
     };
-    commit(tx, fence)?;
+    if redacting {
+        redaction.started.fetch_add(1, Ordering::SeqCst);
+    }
+    let mut readers_read = false;
+    let mut peer_changes = revocations
+        .iter()
+        .any(|(_, change)| matches!(change, super::watches::ReadRevocation::Grant(..)));
+    let mut peers = Vec::new();
+    let watch_fence = loop {
+        if revocations.is_empty() {
+            break None;
+        }
+        let watches = read_watches.blocking_lock();
+        if peer_changes && watches.reads_peers() {
+            drop(watches);
+            peers = super::watches::ReadRevocation::peer_boards(&revocations);
+            let mut c = Conn::new(&mut tx, schema).with_capture(capture);
+            super::watches::ReadRevocation::read_readers(&mut peers, &mut c);
+            peer_changes = false;
+            continue;
+        }
+        if readers_read || !watches.reads_item_moves() {
+            break Some(watches);
+        }
+        drop(watches);
+        let mut c = Conn::new(&mut tx, schema).with_capture(capture);
+        super::watches::ReadRevocation::read_readers(&mut revocations, &mut c);
+        readers_read = true;
+    };
+    let pending = watch_fence
+        .as_ref()
+        .map(|watches| super::watches::begin_pending(watches, &revocations, &peers))
+        .unwrap_or_default();
+    let committed = commit(tx, fence);
+    if redacting {
+        let started = redaction.started.load(Ordering::SeqCst);
+        if committed.is_ok() {
+            let item_delete = outcome
+                .events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::ItemDeleted { .. }));
+            if !item_delete
+                || revocations
+                    .iter()
+                    .any(|(_, change)| matches!(change, super::watches::ReadRevocation::Board(_)))
+            {
+                redaction
+                    .committed_except_item_deletes
+                    .store(started, Ordering::SeqCst);
+            }
+            redaction.committed.store(started, Ordering::SeqCst);
+        }
+        redaction.finished.store(started, Ordering::SeqCst);
+        redaction.settled.notify_waiters();
+    }
+    for (watch, marked, seqs) in pending {
+        watch.finish_end(marked, committed.is_ok(), &seqs);
+    }
+    drop(watch_fence);
+    committed?;
     if let Some(ts) = pruned_at {
         last_pruned.store(ts, Ordering::Relaxed);
     }
@@ -737,6 +806,10 @@ pub(crate) struct Mutation<'a, 'c> {
     /// What the notices of the next events of an item read besides the
     /// event, by item and kind (see [`super::notify::Notice`]).
     pub(crate) notices: Vec<(ItemId, EventKind, super::notify::Notice)>,
+    /// True when this write redacts stored comment/item/board text.
+    pub(crate) checkpoint: bool,
+    /// Agents whose credentials or active state were revoked by this write.
+    pub(crate) revoked_agents: Vec<AgentId>,
 }
 
 /// The lengths of the staged event vectors of a write at one point.

@@ -162,6 +162,7 @@ pub(crate) fn rotate_agent_token(
         "UPDATE @.agents SET token_sha256=$1 WHERE id=$2",
         &[&digest.as_bytes().as_slice(), &id.to_string()],
     )?;
+    m.revoked_agents.push(id);
     m.emit(
         None,
         EventBody::AgentUpdated {

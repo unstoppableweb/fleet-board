@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use board_core::{
     ActorRef, Agent, AgentId, AgentRef, Comment, CommentBody, CommentId, CommentRevision,
-    ConflictReason, DeliverySummary, EventBody, EventKind, ItemChange, ItemDetail, ItemId, Message,
-    MentionOccurrence, MentionOutcome, MentionSource, ReactionName, ReactionSummary, StoreId,
-    Timestamp, Topic, DELETED_COMMENT_TEXT, comment::REMOVED_REVISION_TEXT, limits,
+    ConflictReason, DELETED_COMMENT_TEXT, DeliverySummary, EventBody, EventKind, ItemChange,
+    ItemDetail, ItemId, MentionOccurrence, MentionOutcome, MentionSource, Message, ReactionName,
+    ReactionSummary, StoreId, Timestamp, Topic, comment::REMOVED_REVISION_TEXT, limits,
 };
 use board_store::{
     CommentDeleted, CommentEdited, DeliveryBatch, ForbiddenReason, ReactionTarget, Snapshot,
@@ -742,18 +742,12 @@ impl Redaction<'_> {
                 {
                     changed |= map.remove("path").is_some();
                     for (key, safe) in [
-                        (
-                            "name",
-                            board_core::attachment::DELETED_ATTACHMENT_NAME,
-                        ),
+                        ("name", board_core::attachment::DELETED_ATTACHMENT_NAME),
                         (
                             "content_type",
                             board_core::attachment::DELETED_ATTACHMENT_TYPE,
                         ),
-                        (
-                            "sha256",
-                            board_core::attachment::DELETED_ATTACHMENT_SHA256,
-                        ),
+                        ("sha256", board_core::attachment::DELETED_ATTACHMENT_SHA256),
                     ] {
                         if map.get(key).and_then(Value::as_str) != Some(safe) {
                             map.insert(key.into(), Value::String(safe.to_owned()));
@@ -792,7 +786,7 @@ fn redact_events(
 ) -> Result<Vec<i64>> {
     let rows = m.c.rows(
         "SELECT seq,data FROM @.events WHERE item_id=$1 \
-         AND data::text LIKE '%' || $2 || '%' ORDER BY seq",
+         AND strpos(data, $2) > 0 ORDER BY seq",
         &[&item.to_string(), &redaction.id],
     )?;
     let mut changed = Vec::new();
@@ -801,7 +795,7 @@ fn redact_events(
         let mut value: Value = decode(col::<&str>(row, 1)?)?;
         if redaction.apply(&mut value, None) {
             m.c.exec(
-                "UPDATE @.events SET data=$2::jsonb,redacted=1 WHERE seq=$1",
+                "UPDATE @.events SET data=$2,redacted=1 WHERE seq=$1",
                 &[&seq, &encode(&value)?],
             )?;
             changed.push(seq);
@@ -817,8 +811,8 @@ fn drop_notice_answers(c: &mut Conn<'_, '_>, seqs: &[i64]) -> Result<()> {
     }
     let rows = c.rows(
         "SELECT id,data FROM @.messages WHERE event_seq=ANY($1::int8[]) \
-         AND (data->>'answers') IS NOT NULL",
-        &[seqs],
+         AND ((data::pg_catalog.jsonb)->>'answers') IS NOT NULL",
+        &[&seqs],
     )?;
     for row in &rows {
         let id: &str = col(row, 0)?;
@@ -843,7 +837,7 @@ fn redact_notice_copies(
     let events = c.rows(
         "SELECT recipient,seq,data FROM @.inbox_events \
          WHERE kind='message_received' \
-         AND data->'data'->'message'->'ref'->>'item'=$1",
+         AND ((data::pg_catalog.jsonb) #>> '{data,message,ref,item}') COLLATE \"C\" = $1",
         &[&item_id],
     )?;
     for row in &events {
@@ -862,7 +856,7 @@ fn redact_notice_copies(
     }
     let results = c.rows(
         "SELECT agent,key,result FROM @.idempotency \
-         WHERE method='read_messages' AND result::text LIKE '%' || $1 || '%'",
+         WHERE method='read_messages' AND strpos(result, $1) > 0",
         &[&item_id],
     )?;
     for row in &results {
@@ -878,7 +872,7 @@ fn redact_notice_copies(
     }
     let batches = c.rows(
         "SELECT seq,batch_data FROM @.deliveries \
-         WHERE batch_data IS NOT NULL AND batch_data LIKE '%' || $1 || '%'",
+         WHERE batch_data IS NOT NULL AND strpos(batch_data, $1) > 0",
         &[&redaction.id],
     )?;
     for row in &batches {
@@ -932,7 +926,7 @@ fn redact_keyed_results(
 ) -> Result<usize> {
     let rows = c.rows(
         "SELECT agent,key,result FROM @.idempotency \
-         WHERE result::text LIKE '%' || $1 || '%'",
+         WHERE strpos(result, $1) > 0",
         &[&redaction.id],
     )?;
     let mut changed = 0;
@@ -992,7 +986,7 @@ fn require_delete_access(
     if m.ctx.actor.is_local_admin() {
         return Ok(());
     }
-    super::member(m, board)?;
+    super::member(m, board, "comment")?;
     let actor = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     if actor == comment.author.id {
         return Ok(());
@@ -1004,35 +998,6 @@ fn require_delete_access(
             ForbiddenReason::CommentDeleteRequired { board },
         ))
     }
-}
-
-/// Rebuilds a thread's `comment_thread_participants` from the surviving
-/// comments: the author and current mentions of every non-deleted comment
-/// in the thread (the root and its replies).
-fn derive_thread_participants(c: &mut Conn<'_, '_>, comment: &Comment) -> Result<()> {
-    let root = comment.reply_to.unwrap_or(comment.id).to_string();
-    c.exec(
-        "DELETE FROM @.comment_thread_participants WHERE root_id=$1",
-        &[&root],
-    )?;
-    c.exec(
-        "INSERT INTO @.comment_thread_participants(root_id,agent_id) \
-         SELECT $1,author FROM @.comments WHERE id=$1 AND deleted_at IS NULL \
-         UNION SELECT $1,author FROM @.comments WHERE reply_to=$1 AND deleted_at IS NULL \
-         ON CONFLICT DO NOTHING",
-        &[&root],
-    )?;
-    c.exec(
-        "INSERT INTO @.comment_thread_participants(root_id,agent_id) \
-         SELECT $1,mention.agent FROM @.mentions AS mention \
-         JOIN @.comments AS comment ON comment.item_id=mention.item \
-             AND comment.id=mention.source_id \
-         WHERE mention.source_kind='comment' AND comment.deleted_at IS NULL \
-         AND (comment.id=$1 OR comment.reply_to=$1) \
-         ON CONFLICT DO NOTHING",
-        &[&root],
-    )?;
-    Ok(())
 }
 
 /// Deletes a comment and removes its text from every stored copy.
@@ -1074,7 +1039,7 @@ pub(in crate::store) fn delete_comment(
     ] {
         m.c.exec(sql, &[&source_id])?;
     }
-    super::comments::persist_source_mentions(m, item.card.id, "comment", &source_id, &[])?;
+    super::comments::persist_source_mentions(m, (item.card.id, "comment", &source_id), &[])?;
     derive_thread_participants(&mut m.c, &comment)?;
     let tombstone = serde_json::to_value(&comment).map_err(crate::store::db::json_error)?;
     let redaction = Redaction {
@@ -1093,23 +1058,32 @@ pub(in crate::store) fn delete_comment(
         .checked_sub(1)
         .ok_or_else(|| StoreError::Internal("item comment count underflow".into()))?;
     super::write_row(&mut m.c, &item)?;
-    super::emit(m, item.card.board_id, item.card.id, EventBody::CommentDeleted {
-        comment_id: id,
-        item_id: item.card.id,
-        reply_to: comment.reply_to,
-        deleted_by,
-        at: m.ctx.now,
-    })?;
-    let removed_attachments =
-        super::attachments::remove_comment_attachments(m, &mut item, id)?;
-    super::emit(m, item.card.board_id, item.card.id, EventBody::ItemCounters {
-        item_id: item.card.id,
-        comment_count: item.card.comment_count,
-        child_count: item.card.child_count,
-        open_child_count: item.card.open_child_count,
-        task_count: item.card.task_count,
-        open_task_count: item.card.open_task_count,
-    })?;
+    super::emit(
+        m,
+        item.card.board_id,
+        item.card.id,
+        EventBody::CommentDeleted {
+            comment_id: id,
+            item_id: item.card.id,
+            reply_to: comment.reply_to,
+            deleted_by,
+            at: m.ctx.now,
+        },
+    )?;
+    let removed_attachments = super::attachments::remove_comment_attachments(m, &mut item, id)?;
+    super::emit(
+        m,
+        item.card.board_id,
+        item.card.id,
+        EventBody::ItemCounters {
+            item_id: item.card.id,
+            comment_count: item.card.comment_count,
+            child_count: item.card.child_count,
+            open_child_count: item.card.open_child_count,
+            task_count: item.card.task_count,
+            open_task_count: item.card.open_task_count,
+        },
+    )?;
     m.checkpoint = true;
     Ok(CommentDeleted {
         comment,
@@ -1131,13 +1105,10 @@ pub(in crate::store) fn purge_comment_revisions(
         return Ok(0);
     }
     let source_id = id.to_string();
-    let purged: u64 = {
-        let n = m.c.exec(
-            "DELETE FROM @.comment_revisions WHERE comment_id=$1",
-            &[&source_id],
-        )?;
-        u64::try_from(n).map_err(crate::store::db::invalid)?
-    };
+    let purged: u64 = m.c.exec(
+        "DELETE FROM @.comment_revisions WHERE comment_id=$1",
+        &[&source_id],
+    )?;
     let redaction = Redaction {
         id: &source_id,
         keep_body: Some(comment.body.as_str()),
