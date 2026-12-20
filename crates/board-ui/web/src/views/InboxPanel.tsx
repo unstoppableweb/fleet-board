@@ -11,6 +11,7 @@ import type { InboxUi } from "./Inbox";
 import "./panelStyles";
 import "./sidePanelStyles";
 import { redactText } from "../safeLinks";
+import { inboxHeading, inboxSubject } from "./inboxSubject";
 
 const TOPIC: Record<Topic, string> = {
   comment: "Comment",
@@ -35,16 +36,11 @@ function topicName(message: MessageSummary): string {
 }
 
 function InboxSubject(props: { message: MessageSummary }): JSX.Element {
-  const message = props.message;
-  // Redact the complete subject before moving text into separate spans.
-  const subject = redactText(message.subject || "(no subject)");
-  const ref = message.kind === "notification" && message.ref?.item
-    ? /^(?:(.+? (?:commented on|mentioned you in (?:a comment on|task|project))) )?([a-z0-9-]+)(#\d+)( .*)?$/.exec(subject)
-    : null;
+  const { subject, ref, text } = inboxSubject(props.message);
   return (
     <span class="inbox-subject" title={subject}>
-      {ref && <span class="inbox-subject-ref"><span>{ref[2]}</span>{ref[3]}</span>}
-      <span class="inbox-subject-text">{ref ? (ref[4] ?? "") + (ref[1] ? ` · ${ref[1]}` : "") : subject}</span>
+      {ref && <span class="inbox-subject-ref"><span>{ref.slug}</span>{ref.number}</span>}
+      <span class="inbox-subject-text">{text}</span>
     </span>
   );
 }
@@ -161,6 +157,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
         </Show>
         <div class="panel-body inbox-body">
           <Show
+            keyed
             when={selected()}
             fallback={
               <>
@@ -213,7 +210,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
               </>
             }
           >
-            {(id) => <MessageView id={id()} inbox={props.inbox} opened={opened} now={now()} sender={sender} senderDot={senderDot} back={() => setSelected(null)} />}
+            {(id) => <MessageView id={id} inbox={props.inbox} opened={() => opened.state === "ready" ? opened() : undefined} now={now()} sender={sender} senderDot={senderDot} back={() => setSelected(null)} />}
           </Show>
         </div>
       </aside>
@@ -231,26 +228,20 @@ function MessageView(props: {
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
-  const summary = (): MessageSummary | undefined => {
-    props.inbox.tick();
-    return controller.message(props.id) ?? controller.store.get(props.id);
-  };
   const full = (): Message | undefined => {
     props.inbox.tick();
-    props.opened();
-    return controller.message(props.id);
+    if (props.opened()?.id === props.id) return controller.message(props.id);
   };
-  const subject = createMemo(() => redactText(summary()?.subject || "(no subject)"));
-  const subjectMayBeCapped = (): boolean => {
+  const summary = () => full() ?? controller.store.get(props.id);
+  const request = new AbortController();
+  onCleanup(() => request.abort());
+  const ref = () => full()?.ref;
+  const [link] = createResource(ref, (value) => controller.refLink(value, request.signal));
+  const target = () => ref() && link();
+  const heading = createMemo(() => {
     const message = summary();
-    const raw = message?.subject ?? "";
-    // The daemon caps generated subjects at 200 characters.
-    return message?.kind === "notification" && [...raw].length === 200 && !subject().endsWith("…");
-  };
-  const [link] = createResource(
-    () => full()?.ref ?? summary()?.ref,
-    (ref) => controller.refLink(ref),
-  );
+    return message ? inboxHeading(message, message.kind === "notification" ? target()?.title : undefined) : "";
+  });
   return (
     <article class="inbox-message" data-testid="inbox-message" data-id={props.id}>
       <Button variant="secondary" size="sm" testid="inbox-back" onClick={() => props.back()}>
@@ -259,18 +250,18 @@ function MessageView(props: {
       <Show when={summary()} fallback={<p class="muted">This message is no longer in the inbox.</p>}>
         {(message) => (
           <>
-            <h3 class="inbox-message-subject" title={subject()}>{subject()}{subjectMayBeCapped() ? "…" : ""}</h3>
+            <h3 class="inbox-message-subject" title={heading()}>{heading()}</h3>
             <p class="inbox-meta muted">
               {props.senderDot(message())}
               <span class="inbox-from">{props.sender(message())}</span> · {topicName(message())} ·{" "}
               <time dateTime={new Date(message().created_at).toISOString()}>{ago(message().created_at, props.now)}</time>
             </p>
-            <Show when={link()}>
+            <Show when={target()}>
               {(target) => (
                 <p class="inbox-ref">
                   <a href={target().href} data-testid="inbox-ref">
                     {/* A mention in a comment opens its item's panel, where the comment is. */}
-                    Open {redactText(message().topic === "mentioned" && (full()?.ref ?? summary()?.ref)?.comment ? `the comment on ${target().label}` : target().label)}
+                    Open {redactText(message().topic === "mentioned" && ref()?.comment ? `the comment on ${target().label}` : target().label)}
                   </a>
                 </p>
               )}

@@ -7,6 +7,7 @@ import {
   kindOfId,
   type Cursor,
   type InboxEventEnvelope,
+  type ItemDetail,
   type Message,
   type MessageId,
   type MessageRef,
@@ -33,6 +34,7 @@ export interface InboxOptions {
 export interface RefLink {
   href: string;
   label: string;
+  title?: string;
 }
 
 type Phase = "unread" | "all" | "done";
@@ -66,7 +68,6 @@ export class InboxController {
   private readonly names = new Map<string, string | null>();
   /** Requests sent by this controller, the request clock when no `sent` is given. */
   private ownSent = 0;
-  private readonly links = new Map<string, Promise<RefLink | null>>();
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
 
   constructor(private readonly rpc: Rpc, options: InboxOptions = {}) {
@@ -294,46 +295,44 @@ export class InboxController {
     );
   }
 
-  /** The board link of a message's `ref` (`slug#n` for an item), or null without a board. */
-  refLink(ref: MessageRef | undefined): Promise<RefLink | null> {
-    if (!ref?.board) return Promise.resolve(null);
-    const key = `${ref.board} ${ref.item ?? ""}`;
-    let link = this.links.get(key);
-    if (!link) {
-      link = this.resolveLink(ref.board, ref.item);
-      this.links.set(key, link);
-    }
-    return link;
-  }
-
-  private async resolveLink(board: string, item: string | undefined): Promise<RefLink | null> {
+  /** Resolve a message link and its current item title for this open. */
+  async refLink(ref: MessageRef | undefined, signal?: AbortSignal): Promise<RefLink | null> {
+    const request = signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal, this.abort.signal])
+      : signal ?? this.abort.signal;
+    if (this.disposed || request.aborted) return null;
+    const item = ref?.item;
     const kind = (item && kindOfId(item)) || "task";
     // The item is read by its stable id and linked on the board it is on now:
     // a task moved since the message (phase 17) is on another board, with
     // that board's number, so the message's board never names it.
-    let found: { board_id?: string; number: number } | undefined;
+    let found: ItemDetail | undefined;
     if (item) {
       try {
-        found = (await this.call("get_item", { item })).item;
+        found = (await this.call("get_item", { item }, request)).item;
       } catch {
         // The item is gone: the message's board is still worth a link.
       }
     }
-    const home = found?.board_id ?? board;
+    const home = found?.board_id ?? ref?.board;
+    if (!home || request.aborted || this.disposed) return null;
     let slug = home;
+    let title: string | undefined;
     try {
-      slug = (await this.call("get_board", { board: home })).board.slug;
+      slug = (await this.call("get_board", { board: home }, request)).board.slug;
+      title = found?.title;
     } catch {
       // A deleted board, or no access: link by id; the board view says what happened.
     }
     // The item's detail panel, over its board's view of its kind.
-    if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}` };
+    if (request.aborted || this.disposed) return null;
+    if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}`, title };
     return { href: boardHash(slug, kind), label: slug };
   }
 
-  private call<M extends MethodName>(method: M, params: ParamsOf<M>): Promise<ResultOf<M>> {
+  private call<M extends MethodName>(method: M, params: ParamsOf<M>, signal = this.abort.signal): Promise<ResultOf<M>> {
     this.ownSent += 1;
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, signal);
   }
 
   private scheduleConfirm(): void {
