@@ -26,8 +26,9 @@ use board_core::{
 };
 use board_store::{
     AgentListQuery, BoardView, BoardWithStatuses, CommentAdded, DeliveryReader, EventFeed,
-    EventFilter, ForbiddenReason, ItemCreated, ItemTransition, ItemUpdated, MarkDuplicateResult,
-    MemberListQuery, Snapshot, Store, StoreError, StoredResult, WaitAnswered, WriteCtx, Written,
+    EventFilter, ForbiddenReason, HostedActivityRequest, ItemCreated, ItemTransition, ItemUpdated,
+    MarkDuplicateResult, MemberListQuery, Snapshot, Store, StoreError, StoredResult, WaitAnswered,
+    WriteCtx, Written,
 };
 use rusqlite::{OptionalExtension, params, types::Value};
 use std::{
@@ -7265,6 +7266,17 @@ impl Store for SqliteStore {
                 Some((member, deadline)),
                 &scans,
             )
+        })
+        .await
+    }
+    async fn activity_hosted(
+        &self,
+        request: HostedActivityRequest,
+        page: PageRequest,
+    ) -> Result<Page<Event>> {
+        let scans = Arc::clone(&self.scan_continuations);
+        self.read_budgeted(move |conn, timeline, deadline| {
+            queries::activity_hosted(conn, timeline, &request, &page, deadline, &scans)
         })
         .await
     }

@@ -2671,14 +2671,14 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestResult {
+async fn hosted_activity_filters_validate_limits_before_resolution_and_work() -> TestResult {
     use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let harness =
         Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
     let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
-    let watches = move_watch_calls(&harness.sqlite);
+    let watch_before = move_watch_calls(&harness.sqlite);
     let queries = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&queries);
     set_query_probe(
@@ -2687,75 +2687,12 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
             counted.fetch_add(1, Ordering::SeqCst);
         })),
     );
-    for scope in [
-        json!({"board":"missing-board"}),
-        json!({"project":"missing-project#1"}),
-        json!({"item":"missing-item#1"}),
-        json!({}),
-    ] {
-        for field in [
-            json!({"all_boards":true}),
-            json!({"source":"missing-source"}),
-            json!({"boards":["missing-board"]}),
-            json!({"projects":["missing-project#1"]}),
-        ] {
-            let mut params = scope.clone();
-            for (key, value) in field.as_object().ok_or("activity field")? {
-                params[key] = value.clone();
-            }
-            let (status, reply) = harness
-                .rpc_as(
-                    true,
-                    Some(&reader),
-                    json!({"method":"activity","params":params}),
-                )
-                .await?;
-            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-            assert_eq!(reply["error"]["code"], "unsupported");
-            assert_eq!(
-                move_watch_calls(&harness.sqlite),
-                watches,
-                "HTTP activity refusal registered a watch"
-            );
-            assert_eq!(
-                queries.load(Ordering::SeqCst),
-                0,
-                "HTTP activity refusal ran a query"
-            );
-            assert_eq!(
-                reply["error"]["message"],
-                "activity filters are unavailable"
-            );
-            let tool = harness
-                .mcp_send(McpRequest {
-                    path: "/mcp?toolsets=all",
-                    token: Some(&reader),
-                    message: Some(&mcp_call(1, "board_activity", &params)),
-                    ..McpRequest::default()
-                })
-                .await?;
-            assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
-            assert_eq!(tool.body["error"]["code"], -32602);
-            assert!(
-                tool.body["error"]["message"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("activity.filters"))
-            );
-            assert_eq!(
-                move_watch_calls(&harness.sqlite),
-                watches,
-                "MCP activity refusal registered a watch"
-            );
-            assert_eq!(
-                queries.load(Ordering::SeqCst),
-                0,
-                "MCP activity refusal ran a query"
-            );
-        }
-    }
+    let over_boards: Vec<&str> = vec!["missing-board"; 201];
+    let over_projects: Vec<&str> = vec!["missing-project#1"; 51];
     for params in [
-        json!({"all_boards":true,"boards":["hidden"]}),
-        json!({"all_boards":true}),
+        json!({"board":"missing-board","boards":over_boards}),
+        json!({"item":"missing-item#1","projects":over_projects}),
+        json!({"board":"missing-board","limit":501}),
     ] {
         let (status, reply) = harness
             .rpc_as(
@@ -2764,21 +2701,137 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
                 json!({"method":"activity","params":params}),
             )
             .await?;
-        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-        assert_eq!(reply["error"]["code"], "unsupported");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "params={params}");
+        assert_eq!(reply["error"]["code"], "invalid_request");
         assert_eq!(
-            reply["error"]["message"],
-            "activity filters are unavailable"
+            queries.load(Ordering::SeqCst),
+            0,
+            "over-limit activity request ran a query before validation"
         );
     }
+    assert_eq!(
+        move_watch_calls(&harness.sqlite),
+        watch_before,
+        "over-limit activity request registered a move watch before validation"
+    );
     set_query_probe(&harness.sqlite, None);
     for params in [
         json!({"board":"granted","kind":"project","title":"Project"}),
         json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
+        json!({"board":"hidden","kind":"task","title":"Hidden task"}),
     ] {
         harness
             .fixture_ok(None, json!({"method":"create_item","params":params}))
             .await?;
+    }
+    // Ungranted board in filter_boards returns 404 (not_found).
+    let (status, reply) = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"activity","params":{"all_boards":true,"boards":["hidden"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(reply["error"]["code"], "not_found");
+
+    // Unknown source returns 200 with empty items and start cursor.
+    let (status, reply) = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"activity","params":{"all_boards":true,"source":"no-such-agent"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["items"], json!([]));
+
+    // All-boards and filtered hosted reads work over HTTP and MCP, and never
+    // return events from the ungranted board.
+    let granted_id = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"get_board","params":{"board":"granted"}}),
+        )
+        .await?
+        .1["result"]["board"]["id"]
+        .as_str()
+        .ok_or("granted board id")?
+        .to_owned();
+    for params in [
+        json!({"all_boards":true}),
+        json!({"all_boards":true,"boards":["granted"]}),
+        json!({"all_boards":true,"projects":["granted#1"]}),
+    ] {
+        let (status, reply) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "params={params}");
+        let items = reply["result"]["items"].as_array().ok_or("items array")?;
+        assert!(!items.is_empty(), "expected granted events for {params}");
+        assert!(
+            items.iter().all(|e| e["board"] == granted_id),
+            "leaked non-granted event for {params}"
+        );
+        let tool = harness
+            .mcp_send(McpRequest {
+                path: "/mcp?toolsets=all",
+                token: Some(&reader),
+                message: Some(&mcp_call(1, "board_activity", &params)),
+                ..McpRequest::default()
+            })
+            .await?;
+        assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
+        assert!(tool.body.get("error").is_none(), "MCP error: {}", tool.body);
+    }
+    // At-limit distinct board (200) and distinct project (50) counts
+    // pass size validation and return 200.
+    let mut at_boards: Vec<String> = vec!["granted".to_owned()];
+    for idx in 1..200 {
+        let slug = format!("cap-brd-{idx:03}");
+        harness.create_fixture_board(&slug).await?;
+        let (status, _) = harness
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"add_member","params":{"board":slug,"agent":"event-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        at_boards.push(slug);
+    }
+    let mut at_projects: Vec<String> = vec!["granted#1".to_owned()];
+    for idx in 1..50 {
+        let (_, created) = harness
+            .rpc(json!({"method":"create_item","params":{
+                "board":"granted","kind":"project","title":format!("CapProj {idx}")
+            }}))
+            .await?;
+        let num = created["result"]["item"]["number"]
+            .as_u64()
+            .ok_or("project number")?;
+        at_projects.push(format!("granted#{num}"));
+    }
+    for (scope, params) in [
+        ("boards", json!({"all_boards":true,"boards":at_boards})),
+        (
+            "projects",
+            json!({"all_boards":true,"projects":at_projects}),
+        ),
+    ] {
+        let (status, _) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "at-limit {scope} must succeed");
     }
     for mut params in [
         json!({"board":"granted","since":0,"limit":1}),
@@ -2810,7 +2863,7 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
             .iter()
             .any(|feature| feature == "activity.filters")
     };
-    assert!(!announces(&harness));
+    assert!(announces(&harness));
     let local = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, false).await?;
     assert!(announces(&local));
     local.finish().await?;
@@ -3517,6 +3570,14 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
          SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
         [recount],
     )?;
+    db.execute(
+        "INSERT INTO event_scope_boards(seq, board_id)
+         SELECT e.seq, esb.board_id
+         FROM events e
+         JOIN event_scope_boards esb ON esb.seq = ?
+         WHERE e.seq > ?",
+        [recount, recount],
+    )?;
     drop(db);
     let (status, last) = write(json!({"method":"update_item","params":{
         "item":"granted#1","title":"Visible after the withheld range"
@@ -3637,8 +3698,13 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         }
         let (status, stopped) = page(method, &params, 3).await?;
         assert_eq!(status, StatusCode::OK, "{method}");
+        let mut found = stopped["result"]["items"]
+            .get(0)
+            .map(|item| item["cursor"].clone());
+        // Both item_history and activity stall when all candidates in
+        // the range are withheld; the page returns no items.
         assert_eq!(stopped["result"]["items"], json!([]), "{method}");
-        let (mut next, mut found) = (stopped["result"]["next"].clone(), None);
+        let mut next = stopped["result"]["next"].clone();
         for _ in 0..16 {
             if found.is_some() || !next.is_string() {
                 break;
@@ -3655,6 +3721,48 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
             found.as_ref(),
             Some(&expected["result"]["cursor"]),
             "{method}"
+        );
+    }
+    // AllBoards scope: a deadline inside the withheld range yields a continuation.
+    {
+        let mut ab_params = json!({"all_boards": true, "since": json!(start), "limit": 1});
+        let (status, newest_ab) = page("activity", &ab_params, usize::MAX).await?;
+        assert_eq!(status, StatusCode::OK, "activity all_boards newest");
+        assert_eq!(
+            newest_ab["result"]["items"][0]["cursor"], last["result"]["cursor"],
+            "activity all_boards newest must be last visible event"
+        );
+        ab_params["after"] = newest_ab["result"]["next"].clone();
+        let (status, stopped_ab) = page("activity", &ab_params, 3).await?;
+        assert_eq!(status, StatusCode::OK, "activity all_boards stopped");
+        assert_eq!(
+            stopped_ab["result"]["items"],
+            json!([]),
+            "activity all_boards: stopped scan yields no items"
+        );
+        let mut ab_next = stopped_ab["result"]["next"].clone();
+        assert!(
+            ab_next.is_string(),
+            "activity all_boards: stopped scan must return a continuation"
+        );
+        let mut found_ab = None::<Value>;
+        for _ in 0..16 {
+            ab_params["after"] = ab_next.clone();
+            let (status, more) = page("activity", &ab_params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK, "activity all_boards continuation");
+            if let Some(ev) = more["result"]["items"].get(0) {
+                found_ab = Some(ev["cursor"].clone());
+                break;
+            }
+            ab_next = more["result"]["next"].clone();
+            if !ab_next.is_string() {
+                break;
+            }
+        }
+        assert_eq!(
+            found_ab.as_ref(),
+            Some(&first["result"]["cursor"]),
+            "activity all_boards resume must find first visible event"
         );
     }
     set_query_probe(&h.sqlite, None);

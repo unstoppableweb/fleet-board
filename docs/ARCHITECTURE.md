@@ -3904,9 +3904,13 @@ against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
 
-**Activity filters.** A local daemon announces `activity.filters` if its
-store supports it. Hosted daemons omit this feature and return
-`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+**Activity filters.** A daemon announces `activity.filters` if its
+store supports it. With hosted read scoping, `activity` applies
+grant-first filtering via `event_scope_boards`: the store uses ESB
+rows to pre-filter candidates before the per-page cap, so members
+read `all_boards`, `source`, `boards` and `projects` with the same
+filters as local callers. A daemon whose store does not support
+activity filters returns `unsupported` for those fields.
 Select one `board`,
 `project`, `item` or `all_boards: true`. The last scope combines the
 feeds of current boards the caller can read. The other optional fields
@@ -3946,8 +3950,13 @@ Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
 Local reads require a registered identity but not board membership.
-Hosted reads apply the same board grants and redaction rules in each
-scope. Neither local administrator form can read activity.
+Hosted reads apply board grants and redaction rules per scope.
+`activity_hosted` uses ESB grant-first filtering and a two-phase
+candidate-window scan: phase 1 fetches candidate seqs from an
+indexed scope predicate; phase 2 loads and checks visibility per
+row. The readable head for the feed cursor is the highest visible
+event in the scope, or the store start when the scope is empty.
+Neither local administrator form can read activity.
 A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
@@ -4682,7 +4691,10 @@ One database file `$BOARD_HOME/board.db`.
     `(seq, board_id)`, a cascading foreign key to `events(seq)` and index
     `event_scope_boards_board_seq(board_id, seq DESC)`. It has one row
     for each distinct board in `Event::board_scope()`, so a read can seek
-    the events of one board. An event with an empty scope has no row.
+    the events of one board. `activity_hosted` uses it for grant-first
+    filtering: a candidate passes when ESB has at least one row for a
+    board the member has and no row for a board the member lacks.
+    An event with an empty scope has no row.
     Every event insert writes its rows in the same transaction. The
     migration decodes the stored events in `seq` order, 1,000 at a time,
     and writes the rows of each; it keeps data, the `store_id` and cursors.
@@ -6381,6 +6393,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   "Omni-search"). An exact board slug pins first if the highlight is still
   on the first row, and Enter opens the highlighted row now (with no row
   it does nothing).
+- **Board filter and `q` semantics**: the board view's filter bar
+  (label, project, PR, category, stale, `q`) is client-side by
+  default. With the `query` feature, an active filter sends
+  `query_items` grouped by status (50 items per group) and calls
+  `parse_filter` to get a resolved filter for SSE event gating;
+  `facet_counts` is available for per-property counts.
+  The `q` field differs between modes: the client fuzzy matcher
+  searches title, refs, labels and owners; the server treats bare
+  words as title substring matches only. In server mode, `q` text
+  applies as a title substring filter on top of the structured
+  filters; clear it to drop the title constraint.
 - **Unified view** (`#/unified`): every readable board's tasks grouped by the
   six status categories, in either the Board layout (six columns) or the List
   layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
@@ -6546,17 +6569,15 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 346,642 B (about 338.5 KB)
+  and the total JS and CSS stays at or below 346,077 B (about 338.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is the measured total (346,542 B) plus 100 B of room.
-  An earlier cap used main's
-  CI-measured total after the description editor font
-  change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
-  plus 100 B of room. The cap before that (311,674 B) was main's CI-
+  The current cap is main's CI-measured total after the description editor
+  font change (311,610 B), plus 1,106 B for the board view changes (312,716
+  B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
   measured total after the Task Activity focus change (311,450 B), plus 124 B
   for the Jump to newest slot, plus 100 B of room. The one before that
   (311,631 B) was main's CI-measured total after Quick open boards (311,370
