@@ -756,6 +756,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         filterVersion();
         return serverFilter?.loading ?? false;
       },
+      filterPaging: (): boolean => {
+        filterVersion();
+        return serverFilter?.pagingGroup(category) ?? false;
+      },
       filterError: (): string | null => {
         filterVersion();
         return serverFilter?.error ?? null;
@@ -1285,6 +1289,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             </For>
           }
         >
+          <Show when={categories.some((cat) => cat.filterActive() && cat.filterError() !== null)}>
+            <span class="column-error" role="alert" data-testid="filter-error">
+              Could not filter tasks.{" "}
+              <button type="button" class="retry" onClick={() => serverFilter?.refresh()}>Retry</button>
+            </span>
+          </Show>
           <GroupedList
             viewKey={viewKey}
             ariaLabel={props.mine ? "My tasks list" : "Unified task list"}
@@ -1345,8 +1355,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                         Could not load more tasks.
                       </span>
                     </Show>
-                    <Button size="sm" variant="ghost" class="list-more" busy={cat!.filterLoading()} onClick={() => cat!.loadMoreFilter(filterFailed())}>
-                      {cat!.filterLoading() ? "Loading…" : filterFailed() ? "Retry" : "Load more"}
+                    <Button size="sm" variant="ghost" class="list-more" busy={cat!.filterPaging()} onClick={() => cat!.loadMoreFilter(filterFailed())}>
+                      {cat!.filterPaging() ? "Loading…" : filterFailed() ? "Retry" : "Load more"}
                     </Button>
                   </Show>
                   <Show when={!cat?.filterActive() && col() !== null && cat?.hasMore()}>
@@ -1371,31 +1381,23 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             fallbackToLayout
             onApi={(api) => { listApi = api; }}
             empty={
-              <>
-                <Show when={categories.some((cat) => cat.filterActive() && cat.filterError() !== null)}>
-                  <span class="column-error" role="alert" data-testid="filter-error">
-                    Could not filter tasks.{" "}
-                    <button type="button" class="retry" onClick={() => serverFilter?.refresh()}>Retry</button>
-                  </span>
-                </Show>
-                <Show
-                  when={
-                    filtering() &&
-                    loading() === 0 &&
-                    categories.every((cat) => cat.filterError() === null) &&
-                    categories.every((cat) => !cat.hasMore() && cat.ids().length === 0 && !cat.filterLoading())
-                  }
-                >
-                  <NoMatches
-                    noun="task"
-                    query={queryFilter() ? query().trim() : undefined}
-                    label={labelName()}
-                    pr={prFilter() ? prText().trim() : undefined}
-                    stale={ownerActivity && staleMs() > 0 ? STALE_OPTIONS.find((option) => option.ms === staleMs())?.label : undefined}
-                    onClear={clearFilters}
-                  />
-                </Show>
-              </>
+              <Show
+                when={
+                  filtering() &&
+                  loading() === 0 &&
+                  categories.every((cat) => cat.filterError() === null) &&
+                  categories.every((cat) => !cat.hasMore() && cat.ids().length === 0 && !cat.filterLoading())
+                }
+              >
+                <NoMatches
+                  noun="task"
+                  query={queryFilter() ? query().trim() : undefined}
+                  label={labelName()}
+                  pr={prFilter() ? prText().trim() : undefined}
+                  stale={ownerActivity && staleMs() > 0 ? STALE_OPTIONS.find((option) => option.ms === staleMs())?.label : undefined}
+                  onClear={clearFilters}
+                />
+              </Show>
             }
           />
         </Show>
@@ -1482,6 +1484,7 @@ interface UnifiedCategoryModel {
   server: () => ServerColumn | null;
   filterActive: () => boolean;
   filterLoading: () => boolean;
+  filterPaging: () => boolean;
   filterError: () => string | null;
   filterGroupError: () => string | undefined;
   loadMoreFilter: (retry: boolean) => void;

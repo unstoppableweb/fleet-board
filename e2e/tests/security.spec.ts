@@ -2965,8 +2965,13 @@ test("unified list server-mode filter notices redact token-shaped error messages
     await page.getByTestId("board-search").fill(synthetic);
     await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
 
-    // Wait for the filter error state to appear in the list view.
+    // Wait for both the inline filter error banner and the redacted notice toast to appear.
     await expect(page.getByTestId("filter-error")).toBeVisible({ timeout: 10_000 });
+    const redactedNotice = page.locator("[role='alert'], [role='status']").filter({ hasText: "invalid filter:" });
+    await expect(redactedNotice.first()).toBeVisible({ timeout: 5_000 });
+    const noticeText = await redactedNotice.first().innerText();
+    expect(noticeText.includes(prefix), "redacted notice keeps token prefix marker").toBe(true);
+    expect(noticeText.includes(piece), "redacted notice strips raw token body").toBe(false);
 
     // No notice or alert may contain the raw token piece.
     const alertTexts = await page.locator("[role='alert'], [role='status']").allInnerTexts();

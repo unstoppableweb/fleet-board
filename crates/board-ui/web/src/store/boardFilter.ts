@@ -96,6 +96,11 @@ export abstract class GroupedFilterController {
     return this.groupsTruncated;
   }
 
+  /** True while a subsequent page is loading for `groupKey`. */
+  pagingGroup(groupKey: string): boolean {
+    return this.paging.has(groupKey);
+  }
+
   /** The error from the most recent query, cleared on the next successful one. */
   get error(): string | null {
     return this.currentError;
@@ -169,6 +174,7 @@ export abstract class GroupedFilterController {
     if (!force && this.groupErrors.has(groupKey)) return;
     this.groupErrors.delete(groupKey);
     this.paging.add(groupKey);
+    this.onChange();
     const myEpoch = this.epoch;
     const myRefreshGen = this.refreshGen;
     if (!this.pagingAbort) this.pagingAbort = new AbortController();
@@ -192,14 +198,14 @@ export abstract class GroupedFilterController {
         next: page.next,
       });
       if (cards.length > 0) this.seedCards(cards, page.cursor);
-      this.onChange();
     } catch (err) {
       if (myEpoch !== this.epoch || myRefreshGen !== this.refreshGen) return;
       if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-      this.groupErrors.set(groupKey, err instanceof Error ? err.message : String(err));
-      this.onChange();
+      const raw = err instanceof Error ? err.message : String(err);
+      this.groupErrors.set(groupKey, redactText(raw));
     } finally {
       this.paging.delete(groupKey);
+      this.onChange();
     }
   }
 
@@ -356,15 +362,17 @@ export abstract class GroupedFilterController {
       if (signal.aborted || (result.reason instanceof DOMException && result.reason.name === "AbortError")) {
         return;
       }
-      const message = result.reason instanceof Error
-        ? result.reason.message
-        : String(result.reason);
+      const message = redactText(
+        result.reason instanceof Error
+          ? result.reason.message
+          : String(result.reason),
+      );
       this.currentError = message;
       if (isFirst) this.groups = new Map();
       this.scheduleClock(text);
       this.querying = false;
       this.onChange();
-      this.onNotice?.(redactText(message));
+      this.onNotice?.(message);
       return;
     }
 

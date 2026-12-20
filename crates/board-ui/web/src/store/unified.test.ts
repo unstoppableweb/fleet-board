@@ -668,6 +668,42 @@ describe("UnifiedFilterController", () => {
     expect(notices.length).toBeGreaterThan(0);
     expect(notices[0]).not.toContain(body);
     expect(notices[0]).toContain(prefix);
+    expect(ctrl.error).not.toContain(body);
+    ctrl.dispose();
+  });
+
+  it("pagingGroup tracks in-flight per-group pagination and notifies onChange", async () => {
+    let resolvePage!: (value: unknown) => void;
+    const changes: boolean[] = [];
+    const { rpc } = makeRpc((method, params) => {
+      if (method === "parse_filter") {
+        return Promise.resolve({ canonical: "", filter: null, classes: [] });
+      }
+      if ((params as { after?: string }).after) {
+        return new Promise((res) => { resolvePage = res; });
+      }
+      return Promise.resolve(groupsPage([
+        { key: "active", total: 2, items: [card("brd_a", "tsk_1", "st_1", "a0")], next: "tok_2" },
+      ]));
+    });
+    const ctrl = new UnifiedFilterController(
+      rpc,
+      () => undefined,
+      () => changes.push(ctrl.pagingGroup("active")),
+    );
+    await ctrl.setFilter("label:bug", { all_boards: true });
+    expect(ctrl.pagingGroup("active")).toBe(false);
+    changes.length = 0;
+
+    const pending = ctrl.loadMoreFiltered("active");
+    expect(ctrl.pagingGroup("active")).toBe(true);
+    expect(changes).toEqual([true]);
+
+    resolvePage({ items: [card("brd_a", "tsk_2", "st_1", "a1")], cursor: "c2" });
+    await pending;
+    expect(ctrl.pagingGroup("active")).toBe(false);
+    expect(changes).toEqual([true, false]);
+    expect(ctrl.idsFor("active")).toEqual(["tsk_1", "tsk_2"]);
     ctrl.dispose();
   });
 });
