@@ -11,7 +11,9 @@ import {
   type ItemId,
   type ItemKind,
   type ItemWritten,
+  type Label,
   type MethodName,
+  type PageToken,
   type ParamsOf,
   type Position,
   type Priority,
@@ -158,6 +160,8 @@ export class BoardController {
   private readonly sleepers = new Set<(awake: boolean) => void>();
   private readonly resources = new Set<{ close(): void }>();
   private snapshotLoading = false;
+  private lightStatusesReq: Promise<void> | null = null;
+  private lightLabelsReq: Promise<void> | null = null;
   /** A reset is pending: the next snapshot may start another timeline. */
   private rewound: boolean | "unavailable" = false;
   private bufferedEvents: EventEnvelope[] = [];
@@ -527,6 +531,53 @@ export class BoardController {
     if (this.disposed || this.snapshotLoading || this.store.storeId !== null) return;
     this.board = summary.id;
     this.store.applyLightBoard(summary, cursor, summary.viewer_role);
+  }
+
+  /**
+   * Loads the board's real task statuses once while in light-init mode (no full
+   * snapshot or cards fetched). Deduplicated per board.
+   */
+  ensureLightStatuses(): Promise<void> {
+    if (this.disposed || !this.store.hasLightInit || this.store.hasRealStatuses) return Promise.resolve();
+    if (this.lightStatusesReq !== null) return this.lightStatusesReq;
+    const epoch = this.epoch;
+    const req = this.call("list_statuses", { board: this.board, kind: this.kind })
+      .then((res) => {
+        if (!this.disposed && epoch === this.epoch && this.store.hasLightInit) {
+          this.store.applyLightStatuses(res.statuses);
+        }
+      })
+      .catch(() => {
+        if (this.lightStatusesReq === req) this.lightStatusesReq = null;
+      });
+    this.lightStatusesReq = req;
+    return req;
+  }
+
+  /**
+   * Loads the board's label catalog once while in light-init mode (no full
+   * snapshot or cards fetched). Deduplicated per board.
+   */
+  ensureLightLabels(): Promise<void> {
+    if (this.disposed || !this.store.hasLightInit) return Promise.resolve();
+    if (this.lightLabelsReq !== null) return this.lightLabelsReq;
+    const epoch = this.epoch;
+    const req = (async () => {
+      let after: PageToken | undefined;
+      const all: Label[] = [];
+      for (let page = 0; page < 10; page += 1) {
+        const res = await this.call("list_labels", { board: this.board, limit: 100, after });
+        if (this.disposed || epoch !== this.epoch || !this.store.hasLightInit) return;
+        all.push(...res.items);
+        if (res.next === undefined) break;
+        after = res.next;
+      }
+      this.store.applyLightLabels(all);
+    })().catch(() => {
+      if (this.lightLabelsReq === req) this.lightLabelsReq = null;
+    });
+    this.lightLabelsReq = req;
+    return req;
   }
 
   onReloaded(fn: (cursor: Cursor) => void): () => void {

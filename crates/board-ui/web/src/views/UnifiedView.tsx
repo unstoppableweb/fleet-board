@@ -182,6 +182,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const prFeature = hasPullRequests(manifest);
   const ownerActivity = manifest?.features.includes(OWNER_ACTIVITY_FEATURE) ?? false;
   const serverOrder = manifest?.features.includes(UNIFIED_COLUMN_FEATURE) ?? false;
+  const hasQuery = manifest?.features.includes("query") ?? false;
   const [dragging, setDragging] = createSignal<string | null>(null);
   const [conn, setConn] = createSignal<ConnectionState>("connecting");
   const { notify, view: toast, dispose: disposeToast } = createToast();
@@ -445,6 +446,74 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   // The daemon's cross-board order for boards with snapshots.
   const server = new Map<Category, ServerColumn>(UNIFIED_CATEGORIES.map((category) => [category, newServerColumn()]));
   const [serverTick, setServerTick] = createSignal(0, { equals: false });
+  const [categoryTotals, setCategoryTotals] = createSignal<ReadonlyMap<Category, number> | null>(null);
+  let totalsGen = 0;
+  let totalsQueued = false;
+  // Cap on-demand light metadata fetches (`list_statuses` / `list_labels`) at 4 concurrent.
+  const metaQueue: Array<() => Promise<void>> = [];
+  let metaActive = 0;
+  const pumpMeta = (): void => {
+    while (!closed && metaActive < 4 && metaQueue.length > 0) {
+      const task = metaQueue.shift()!;
+      metaActive += 1;
+      void task().finally(() => {
+        metaActive -= 1;
+        pumpMeta();
+      });
+    }
+  };
+  const queueBoardMeta = (entry: Entry, withLabels: boolean): void => {
+    if (!serverOrder || !entry.controller.store.hasLightInit) return;
+    if (!entry.controller.store.hasRealStatuses) {
+      metaQueue.push(() => entry.controller.ensureLightStatuses());
+    }
+    if (withLabels) {
+      metaQueue.push(() => entry.controller.ensureLightLabels());
+    }
+    pumpMeta();
+  };
+  /** Seeds every visible board store from its summary + cursor so SSE connects for all boards (including >200). */
+  const initLightEntries = (cursor: string): void => {
+    let anyNewInit = false;
+    for (const entry of entries()) {
+      if (!entry.store.boardDeleted && !entry.store.boardUnavailable && entry.controller.store.storeId === null) {
+        entry.controller.initFromSummary(entry.summary, cursor);
+        anyNewInit = true;
+      }
+    }
+    if (anyNewInit) stream.queueRestart();
+  };
+  const loadCategoryTotals = (): void => {
+    if (closed || !serverOrder || !hasQuery || !boardsReady()) return;
+    const shown = included().filter((entry) => !entry.store.boardDeleted && !entry.store.boardUnavailable);
+    if (shown.length === 0) {
+      setCategoryTotals(new Map(UNIFIED_CATEGORIES.map((c) => [c, 0])));
+      return;
+    }
+    const gen = ++totalsGen;
+    const shownIds = new Set(shown.map((entry) => entry.id));
+    const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
+    const params = boards !== undefined
+      ? { boards, kind: "task" as const, property: "status_category" }
+      : { all_boards: true, kind: "task" as const, property: "status_category" };
+    void props.client.rpc("facet_counts", params).then((res) => {
+      if (closed || gen !== totalsGen) return;
+      const map = new Map<Category, number>(UNIFIED_CATEGORIES.map((c) => [c, 0]));
+      for (const entry of res.values) {
+        if (map.has(entry.key as Category)) map.set(entry.key as Category, entry.count);
+      }
+      setCategoryTotals(map);
+      if (res.cursor !== undefined) initLightEntries(res.cursor);
+    }).catch(() => undefined);
+  };
+  const queueTotalsRefresh = (): void => {
+    if (closed || !serverOrder || !hasQuery || totalsQueued) return;
+    totalsQueued = true;
+    queueMicrotask(() => {
+      totalsQueued = false;
+      loadCategoryTotals();
+    });
+  };
   /** Whether a column or list group is on the screen now. Without a layout (a unit test), every category is. */
   const columnVisible = (category: string): boolean => {
     const column = root?.querySelector(`[data-status="${category}"]`);
@@ -508,7 +577,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             const page = await props.client.rpc("get_unified_column", params);
             const now = current();
             if (now === undefined) return;
-            let anyNewInit = false;
+            const labeledBoards = new Set<string>();
+            const seenBoards = new Set<string>();
+            for (const card of page.items) {
+              seenBoards.add(card.board_id);
+              if ((card.labels?.length ?? 0) > 0) labeledBoards.add(card.board_id);
+            }
+            initLightEntries(page.cursor);
             applyServerPage(
               now,
               page,
@@ -518,20 +593,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               },
               (board, cards, cursor) => {
                 const entry = board as Entry;
-                if (entry.controller.store.storeId === null) {
-                  entry.controller.initFromSummary(entry.summary, cursor);
-                  anyNewInit = true;
-                }
                 return entry.controller.applyForeignCards(cards, cursor);
               },
             );
-            for (const entry of shown) {
-              if (entry.controller.store.storeId === null) {
-                entry.controller.initFromSummary(entry.summary, page.cursor);
-                anyNewInit = true;
-              }
+            for (const id of seenBoards) {
+              const entry = byId.get(id);
+              if (entry !== undefined) queueBoardMeta(entry, labeledBoards.has(id));
             }
-            if (anyNewInit) stream.queueRestart();
             setServerTick(0);
           } catch (error: unknown) {
             const now = current();
@@ -565,6 +633,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     resetQueued = true;
     queueMicrotask(() => {
       resetQueued = false;
+      loadCategoryTotals();
       for (const category of server.keys()) loadServerPage(category, false);
     });
   };
@@ -591,6 +660,19 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       // A renamed board moves in the order.
       const fields = Array.isArray(data.fields) ? data.fields : undefined;
       if (fields === undefined || fields.includes("slug")) queueServerReset();
+    } else if (
+      envelope.kind === "item_created" ||
+      envelope.kind === "item_moved" ||
+      envelope.kind === "item_deleted" ||
+      envelope.kind === "item_board_changed" ||
+      envelope.kind === "board_deleted"
+    ) {
+      queueTotalsRefresh();
+      if (envelope.kind === "item_created" || envelope.kind === "item_moved") {
+        queueBoardMeta(entry, true);
+      }
+    } else if (envelope.kind === "item_updated") {
+      queueBoardMeta(entry, true);
     }
   };
 
@@ -643,7 +725,15 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       const column = serverCol();
       return column ? stats().canMatch && serverHasMore(column) : stats().more.length > 0;
     };
-    const count = () => props.mine ? `${ids().length}${hasMore() ? "+" : ""}` : stats().total;
+    const count = () => {
+      if (props.mine) return `${ids().length}${hasMore() ? "+" : ""}`;
+      const selected = status();
+      if (serverOrder && !selected.includes(":")) {
+        const totals = categoryTotals();
+        if (totals !== null) return totals.get(category) ?? 0;
+      }
+      return stats().total;
+    };
     return {
       category,
       title: CATEGORY_LABEL[category],
@@ -681,10 +771,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       notify(`Cards keep their board's order here: reorder ${label} on its board.`);
       return;
     }
-    // A light-init board has only synthetic statuses; load the full snapshot
-    // before attempting the move so `targetStatus` can resolve a real status.
-    if (serverOrder && entry.controller.store.hasLightInit) {
-      void stream.load(entry).catch(() => undefined);
+    // A light-init board without real statuses yet cannot resolve `targetStatus`;
+    // load real statuses (or full snapshot) before attempting the move.
+    if (serverOrder && entry.controller.store.hasLightInit && !entry.controller.store.hasRealStatuses) {
+      void entry.controller.ensureLightStatuses();
       notify(`Loading board ${entry.ctx.slug()}, please drop again in a moment.`);
       return;
     }

@@ -350,4 +350,42 @@ describe("lazy board init (initFromSummary / applyLightBoard)", () => {
     expect(activeIds).toContain(fresh.id);
     controllerA.dispose();
   });
+
+  it("ensureLightStatuses and ensureLightLabels populate real status names and labels without get_board_view", async () => {
+    let getBoardViewCalls = 0;
+    const sumA = summary("brd_a", "alpha");
+    const todoStatus = status(sumA.id, "sts_todo", "Todo", "queued", 0);
+    const activeStatus = status(sumA.id, "sts_active", "In Progress", "active", 1);
+    const rpc: Rpc = <M extends MethodName>(method: M) => {
+      if (method === "get_board_view") getBoardViewCalls += 1;
+      if (method === "list_statuses") {
+        return Promise.resolve({ statuses: [todoStatus, activeStatus], cursor: cursor(6) }) as ReturnType<Rpc>;
+      }
+      if (method === "list_labels") {
+        return Promise.resolve({
+          items: [{ id: "lbl_1", board_id: sumA.id, name: "bug", color: "#f00", applies_to: "both" }],
+          cursor: cursor(6),
+        }) as ReturnType<Rpc>;
+      }
+      return new Promise(() => undefined) as ReturnType<Rpc>;
+    };
+
+    const controller = new BoardController(rpc, sumA.id);
+    controller.initFromSummary(sumA, cursor(5));
+    const c1 = cardWithCategory(sumA.id, "tsk_1", "sts_todo", "a0", "queued");
+    controller.applyForeignCards([c1], cursor(5));
+    expect(controller.store.hasRealStatuses).toBe(false);
+    expect(statusNote(controller.store, c1)).toBeUndefined();
+
+    await controller.ensureLightStatuses();
+    await controller.ensureLightLabels();
+    expect(getBoardViewCalls).toBe(0);
+    expect(controller.store.hasLightInit).toBe(true);
+    expect(controller.store.hasRealStatuses).toBe(true);
+    expect(statusNote(controller.store, c1)).toBe("Todo");
+    expect(controller.store.card(c1.id)).toBeDefined();
+    expect(controller.store.label("lbl_1")?.name).toBe("bug");
+    expect(targetStatus(controller.store, "active")?.id).toBe("sts_active");
+    controller.dispose();
+  });
 });

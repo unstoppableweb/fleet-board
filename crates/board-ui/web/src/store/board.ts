@@ -286,6 +286,8 @@ export class BoardStore {
    * clears it via `clearBoardData`.
    */
   private lightInit = false;
+  /** True once real statuses (from `applySnapshot` or `list_statuses`) are loaded. */
+  private realStatuses = false;
   private currentBoardDeleted = false;
   private currentBoardUnavailable = false;
   /** The `instructions_version` the held instructions text belongs to. */
@@ -427,6 +429,8 @@ export class BoardStore {
   get reloading(): boolean { return this.currentReloading; }
   /** True while the store was seeded from a `BoardSummary` only (no full snapshot yet). */
   get hasLightInit(): boolean { return this.lightInit; }
+  /** True once real board statuses have been loaded (snapshot or light `list_statuses`). */
+  get hasRealStatuses(): boolean { return this.realStatuses; }
   /** Whether the signed-in agent is a member of the board; null until known. */
   get member(): boolean | null { return this.currentMember; }
   /**
@@ -600,6 +604,7 @@ export class BoardStore {
         this.columns.set(column.status.id, newColumn(this.nextGeneration(), column.total, column.next));
       }
       this.statusOrder = ordered.map((column) => column.status);
+      this.realStatuses = true;
 
       for (const column of ordered) {
         const state = this.columns.get(column.status.id);
@@ -626,6 +631,7 @@ export class BoardStore {
     this.changedLabels = true;
     this.changedProjects = true;
     this.lightInit = false;
+    this.realStatuses = false;
     this.labelGone.clear();
     this.statusById.clear();
     this.statusOrder = [];
@@ -712,6 +718,43 @@ export class BoardStore {
     this.columns.set(statusId, newColumn(this.nextGeneration(), 0, undefined));
     this.changedBoard = true;
     this.markColumn(statusId);
+  }
+
+  /**
+   * @internal Replaces synthetic statuses with the board's real `list_statuses`
+   * catalog while in light-init mode, preserving all held cards and columns.
+   */
+  applyLightStatuses(statuses: readonly Status[]): void {
+    if (!this.lightInit) return;
+    const ordered = [...statuses].sort((a, b) => a.position - b.position);
+    this.batch(() => {
+      this.statusById.clear();
+      for (const status of ordered) {
+        this.statusById.set(status.id, status);
+        if (!this.columns.has(status.id)) {
+          this.columns.set(status.id, newColumn(this.nextGeneration(), 0, undefined));
+        }
+        this.markColumn(status.id);
+      }
+      this.statusOrder = ordered;
+      this.realStatuses = true;
+      this.changedBoard = true;
+    });
+  }
+
+  /**
+   * @internal Populates the board's label catalog from `list_labels` while in
+   * light-init mode so card label chips and hover titles render accurately.
+   */
+  applyLightLabels(labels: readonly Label[]): void {
+    if (!this.lightInit) return;
+    this.batch(() => {
+      for (const label of labels) {
+        if (!this.labelGone.has(label.id)) this.labelById.set(label.id, label);
+      }
+      this.labelOrder = null;
+      this.changedLabels = true;
+    });
   }
 
   /**

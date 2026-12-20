@@ -1563,6 +1563,7 @@ export interface Methods {
   /** Admin-only with `board.roles`; deletes every item, status and label of the board. */
   delete_board: { params: { board: string }; result: { deleted: number; cursor: Cursor; replayed: boolean } };
   /** Admin-only (also the next four). At most 32 ordinary statuses per kind (`invalid_request`). */
+  list_statuses: { params: { board: string; kind: ItemKind }; result: { statuses: Status[]; cursor: Cursor } };
   create_status: { params: { board: string; kind: ItemKind; name: string; category: StatusCategory; color?: string; after?: string }; result: StatusWritten };
   /** `color: null` clears it. The Duplicate status cannot be recategorised (`conflict/duplicate_status`). */
   update_status: { params: { board: string; kind: ItemKind; status: string; name?: string; category?: StatusCategory; color?: string | null }; result: StatusWritten };
