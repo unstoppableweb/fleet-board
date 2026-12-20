@@ -346,14 +346,52 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
-  it("restarts a page only if an event during the read touched a returned item", async () => {
+  it("accepts item and group events already in the board snapshot without another read", async () => {
     const view = listing();
     const first = await view.next();
-    view.pages.applyBoardEvent({ kind: "item_moved", item } as EventEnvelope);
+    view.pages.applyBoardEvent(update(item));
+    view.pages.applyBoardEvent({ ...update(item), kind: "column_reranked" });
+    view.pages.applyBoardEvent({ ...update(item, "slug"), kind: "board_updated" });
+    first.reply.resolve({ ...page([item], "next"), cursor: "board.10" });
+    await first.reply.promise;
+    await Promise.resolve();
+    expect(view.ids()).toEqual([item]);
+    expect(view.pages.loading).toBe(false);
+    expect(view.calls).toHaveLength(1);
+    view.pages.dispose();
+  });
+
+  it("shows the first page during newer activity and coalesces a background refresh", async () => {
+    const view = listing();
+    const first = await view.next();
+    view.pages.applyBoardEvent(update(item));
+    view.pages.applyBoardEvent({ ...update(item), cursor: "board.8", seq: 8 });
+    first.reply.resolve(page([item], "old"));
+    const refresh = await view.next();
+    expect(view.ids()).toEqual([item]);
+    expect(view.pages.loading).toBe(false);
+    view.pages.more("active");
+    view.pages.applyBoardEvent({ ...update(item), kind: "column_reranked" });
+    refresh.reply.resolve({ ...page(["tsk_new"], "fresh"), cursor: "board.11" });
+    await refresh.reply.promise;
+    await Promise.resolve();
+    expect(view.calls).toHaveLength(2);
+    expect(view.ids()).toEqual(["tsk_new"]);
+    view.pages.dispose();
+  });
+
+  it.each([
+    { kind: "item_moved", item } as EventEnvelope,
+    { ...update(item), cursor: "other.1", seq: 1 },
+  ])("publishes and refreshes a page when an event has no comparable sequence: %o", async (event) => {
+    const view = listing();
+    const first = await view.next();
+    view.pages.applyBoardEvent(event);
     first.reply.resolve(page([item], "stale"));
     const current = await view.next();
     expect(current.params).toEqual(query);
-    expect(view.merged).toHaveLength(0);
+    expect(view.merged).toEqual([item]);
+    expect(view.ids()).toEqual([item]);
     view.pages.applyBoardEvent(update("prj_other"));
     current.reply.resolve(page([item], "fresh"));
     await current.reply.promise;
