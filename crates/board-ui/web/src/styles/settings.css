@@ -22,6 +22,48 @@
   margin: 0;
 }
 
+.waiting-menu {
+  width: 440px;
+}
+
+.waiting-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.waiting-entry {
+  display: grid;
+  gap: var(--space-tight);
+  padding: var(--space-tight) var(--space-inline);
+  border-radius: var(--radius-sm);
+  color: var(--fg-primary);
+  text-decoration: none;
+  font-size: var(--text-xs);
+}
+
+.waiting-entry:hover,
+.waiting-entry:focus-visible {
+  background: var(--chip-bg);
+  outline: none;
+}
+
+.waiting-head,
+.waiting-question {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.waiting-meta {
+  font-size: var(--text-xs);
+}
+
+.waiting-question {
+  color: var(--fg-secondary);
+}
 .setting {
   display: flex;
   align-items: flex-start;
