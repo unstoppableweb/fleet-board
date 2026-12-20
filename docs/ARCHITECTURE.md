@@ -6382,9 +6382,9 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `facet_counts` is available for per-property counts.
   The `q` field differs between modes: the client fuzzy matcher
   searches title, refs, labels and owners; the server treats bare
-  words as title substring matches only. In server mode the `q`
-  field narrows by title; removing it enables cross-field matching
-  via the client matcher.
+  words as title substring matches only. In server mode, `q` text
+  applies as a title substring filter on top of the structured
+  filters; clear it to drop the title constraint.
 - **Unified view** (`#/unified`): every readable board's tasks grouped by the
   six status categories, in either the Board layout (six columns) or the List
   layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved

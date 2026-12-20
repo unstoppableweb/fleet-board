@@ -525,18 +525,17 @@ export class BoardStore {
   isPending(id: ItemId): boolean { return this.pendingByTask.has(id); }
 
   /**
-   * Puts cards from an external query into the card map so Column.tsx can
-   * render them. Cards already held at a newer version are kept as-is.
+   * Seeds filtered query cards using the full placement path so a card's
+   * column position is correct when the filter clears. The page cursor seq
+   * is used as the placement rank reference, matching the column-page
+   * contract.
    */
-  seedCards(cards: readonly ItemCard[]): void {
+  seedHeldCards(cards: readonly ItemCard[], cursor: Cursor): void {
     if (cards.length === 0) return;
+    const seq = cursorSeq(cursor);
     this.batch(() => {
       for (const item of cards) {
-        if (this.tombstones.has(item.id)) continue;
-        const held = this.cards.get(item.id);
-        if (held !== undefined && held.version >= item.version) continue;
-        this.cards.set(item.id, item);
-        this.changedCards.add(item.id);
+        this.mergeCard(cardOf(item), seq, this.staleRank.has(item.id));
       }
     });
   }

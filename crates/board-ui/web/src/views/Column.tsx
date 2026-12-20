@@ -21,12 +21,14 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
     ctx.view.column(id());
     return ctx.store.total(id());
   };
-  const shown = (): number => ctx.filterTotal?.(id()) ?? length();
+  const serverTotal = (): number | undefined => ctx.filterTotal?.(id());
+  const shown = (): number => serverTotal() ?? length();
   const more = (): boolean => {
     ctx.view.column(id());
-    // When a server-side filter is active, suppress board-store paging to
-    // prevent an unbounded load loop (the filter result set is bounded).
-    if (ctx.filterHasMore !== undefined && ctx.filterHasMore(id()) !== undefined) return false;
+    if (ctx.filterHasMore !== undefined) {
+      const serverMore = ctx.filterHasMore(id());
+      if (serverMore !== undefined) return serverMore;
+    }
     return ctx.store.hasMore(id());
   };
   const failed = (): boolean => {
@@ -71,7 +73,11 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   createEffect(() => {
     const { end } = range();
     ctx.view.column(id());
-    if (more() && !ctx.store.isLoading(id()) && end + PREFETCH >= length()) {
+    if (!more() || end + PREFETCH < length()) return;
+    if (ctx.filterHasMore?.(id()) !== undefined) {
+      // Server-filter paging: load the next slice of the filtered group.
+      ctx.loadMoreFiltered?.(id());
+    } else if (!ctx.store.isLoading(id())) {
       void ctx.controller.loadMore(id());
     }
   });
@@ -115,7 +121,9 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
           class="column-total"
           data-total={total()}
           data-shown={ctx.filtering() ? shown() : undefined}
-          title={ctx.filtering() ? `${shown()} loaded ${noun()} match the filters, of ${total()}` : undefined}
+          title={ctx.filtering()
+            ? `${serverTotal() !== undefined && length() < serverTotal()! ? `${length()} of ${serverTotal()}` : shown()} ${noun()} match the filters, of ${total()}`
+            : undefined}
         >
           {ctx.filtering() ? `${shown()}/${total()}` : total()}
         </span>

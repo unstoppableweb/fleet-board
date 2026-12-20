@@ -75,9 +75,8 @@ export interface BoardCtx {
    */
   filterTotal?(status: StatusId): number | undefined;
   /**
-   * True while the first query for the current server-side filter is in
-   * flight. Used to suppress the "empty column" state during the initial
-   * load of a newly entered filter.
+   * When a server-side filter query is active: loads the next page for the
+   * given status group.
    */
-  filterLoading?(): boolean;
+  loadMoreFiltered?(status: StatusId): void;
 }

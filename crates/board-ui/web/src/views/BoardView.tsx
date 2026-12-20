@@ -213,9 +213,9 @@ export function BoardView(props: {
         // by slug; store.board()?.id resolves once the first snapshot loads.
         () => store.board()?.id ?? props.boardId ?? props.slug,
         kind,
-        (cards) => store.seedCards(cards),
+        (cards, cursor) => store.seedHeldCards(cards, cursor),
         () => setFilterVersion((v) => v + 1),
-        (err) => fail(err),
+        (msg) => notify(msg),
       )
     : null;
   const drawer = createSignal<Drawer>(null);
@@ -318,9 +318,8 @@ export function BoardView(props: {
       if (!boardFilter.active || boardFilter.loading) return undefined;
       return boardFilter.total(status);
     } : undefined,
-    filterLoading: boardFilter !== null ? (): boolean => {
-      filterVersion();
-      return boardFilter.loading;
+    loadMoreFiltered: boardFilter !== null ? (status: StatusId): void => {
+      void boardFilter.loadMoreFiltered(status);
     } : undefined,
   };
 

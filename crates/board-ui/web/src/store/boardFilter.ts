@@ -3,11 +3,11 @@
 // active filters to `query_items` (grouped by status, 50 per group) and
 // uses `parse_filter` to get a resolved filter for live.ts event gating.
 // Framework-agnostic: notifies via a callback when results change.
-import type { EventEnvelope, ItemCard, ItemKind, Rpc, StatusId } from "../api/types";
+import type { Cursor, EventEnvelope, ItemCard, ItemKind, Rpc, StatusId } from "../api/types";
 import type { QueryGroupsPage } from "../api/types";
 import type { ParseFilterResult } from "../api/types";
-import { filtersActive, type CardFilters } from "../filters";
-import { requeryOn, tickMs } from "../query/live";
+import type { CardFilters } from "../filters";
+import { CARD_CHANGES, requeryOn, tickMs } from "../query/live";
 import type { ResolvedFilter } from "../query/filter";
 
 const LIMIT = 50;
@@ -19,24 +19,21 @@ const LIMIT = 50;
  * Client vs server `q` semantics: the client uses a fuzzy matcher across
  * title, refs, labels and owners. The server treats bare words in the
  * filter text as title substring matches only. When the server filter is
- * active, `q` terms narrow by title; remove them for cross-field matching.
+ * active, `q` text applies as a title substring constraint on the server.
  */
 export function filtersToServerText(filters: CardFilters, q: string): string {
   const parts: string[] = [];
   if (filters.label) parts.push(`label:${filters.label}`);
-  if (filters.project === "none") parts.push("project:none");
-  else if (filters.project) parts.push(`project:${filters.project}`);
+  if (filters.project) parts.push(`project:${filters.project}`);
   if (filters.pr?.kind === "pr") parts.push(`pr:${filters.pr.ref.canonical}`);
   else if (filters.pr?.kind === "repo") parts.push(`repo:${filters.pr.repo.canonical}`);
   if (filters.category) parts.push(`status-category:${filters.category}`);
-  if ((filters.staleMs ?? 0) > 0) {
-    const ms = filters.staleMs!;
-    if (ms >= 86_400_000) parts.push("stale:1d");
-    else if (ms >= 14_400_000) parts.push("stale:4h");
-    else parts.push("stale:1h");
-  }
+  const ms = filters.staleMs ?? 0;
+  if (ms > 0) parts.push(`stale:${ms >= 86_400_000 ? "1d" : ms >= 14_400_000 ? "4h" : "1h"}`);
   const trimmed = q.trim();
-  if (trimmed) parts.push(trimmed);
+  if (trimmed) {
+    parts.push(/^[\w\s-]+$/.test(trimmed) ? trimmed : `title:${JSON.stringify(trimmed)}`);
+  }
   return parts.join(" ");
 }
 
@@ -65,7 +62,12 @@ export class BoardFilterController {
   // True while a query for the current filter is in flight (not yet settled).
   private querying = false;
   private tickTimer: ReturnType<typeof setTimeout> | null = null;
-  private readonly abort = new AbortController();
+  // Replaced on each new main query; aborted on filter change and dispose.
+  private queryAbort: AbortController | null = null;
+  // The error from the most recent query; cleared on success.
+  private currentError: string | null = null;
+  // Status ids whose next-page load is in flight.
+  private readonly paging = new Set<StatusId>();
 
   constructor(
     private readonly rpc: Rpc,
@@ -75,9 +77,9 @@ export class BoardFilterController {
     // board-id comparisons (brd_... vs slug) to miss events.
     private readonly boardId: () => string,
     private readonly kind: ItemKind,
-    private readonly seedCards: (cards: readonly ItemCard[]) => void,
+    private readonly seedCards: (cards: readonly ItemCard[], cursor: Cursor) => void,
     private readonly onChange: () => void,
-    private readonly onError?: (err: unknown) => void,
+    private readonly onNotice?: (message: string) => void,
   ) {}
 
   get active(): boolean {
@@ -87,6 +89,11 @@ export class BoardFilterController {
   /** True while the first query for the current filter text is in flight. */
   get loading(): boolean {
     return this.querying && this.groups.size === 0;
+  }
+
+  /** The error from the most recent query, cleared on the next successful one. */
+  get error(): string | null {
+    return this.currentError;
   }
 
   idsFor(status: StatusId): readonly string[] {
@@ -104,35 +111,58 @@ export class BoardFilterController {
   applyEvent(envelope: EventEnvelope): void {
     if (!this.active) return;
     if (envelope.board !== this.boardId()) return;
-    if (this.resolvedFilter !== null && !requeryOn(this.resolvedFilter, envelope.kind)) return;
-    // If a query is already in flight, coalesce: set a flag and let the
-    // in-flight query's completion trigger one follow-up instead.
-    if (this.querying) {
-      this.pendingRequery = true;
-      return;
-    }
-    if (this.resolvedFilter === null) return;
-    // parse_filter result is already held; skip it and only re-query items.
-    void this.queryItems(this.currentFilter, ++this.querySeq);
-  }
 
-  async setFilter(filters: CardFilters, q: string): Promise<void> {
-    const text = (filtersActive(filters) || q.trim()) ? filtersToServerText(filters, q) : "";
-    if (text === this.currentFilter) return;
-    this.currentFilter = text;
-    this.epoch++;
-    this.stopTick();
-
-    if (!text) {
-      this.querySeq++;
-      this.querying = false;
-      this.pendingRequery = false;
-      this.groups = new Map();
-      this.resolvedFilter = null;
+    // Remove deleted items from groups at once; no re-query needed.
+    if (envelope.kind === "item_deleted" && envelope.item !== undefined) {
+      this.removeFromGroups(envelope.item);
       this.onChange();
       return;
     }
 
+    // Any event that can change a card-evaluable predicate (moves, edits,
+    // claims, attachments, relations) or that live.ts says affects a
+    // server-only/catalog clause triggers a coalesced re-query. When
+    // resolvedFilter is null (parse in flight or rejected), CARD_CHANGES
+    // keeps filtered columns live rather than silently dropping updates.
+    const shouldRequery =
+      this.resolvedFilter === null ||
+      CARD_CHANGES.includes(envelope.kind) ||
+      requeryOn(this.resolvedFilter, envelope.kind);
+
+    if (!shouldRequery) return;
+
+    if (this.querying) {
+      this.pendingRequery = true;
+      return;
+    }
+
+    void this.queryItems(this.currentFilter, ++this.querySeq);
+  }
+
+  async setFilter(filters: CardFilters, q: string): Promise<void> {
+    const text = filtersToServerText(filters, q);
+    if (text === this.currentFilter) return;
+    this.currentFilter = text;
+    this.epoch++;
+    this.stopTick();
+    this.groups = new Map();
+    this.resolvedFilter = null;
+    this.pendingRequery = false;
+    this.currentError = null;
+    this.paging.clear();
+
+    if (!text) {
+      this.querySeq++;
+      this.querying = false;
+      this.queryAbort?.abort();
+      this.queryAbort = null;
+      this.onChange();
+      return;
+    }
+
+    // Notify before the query so columns show the loading state rather than
+    // the previous filter's cards while the new query is in flight.
+    this.onChange();
     await this.queryFull(text, this.epoch);
   }
 
@@ -145,6 +175,50 @@ export class BoardFilterController {
       void this.queryItems(this.currentFilter, ++this.querySeq);
     } else {
       void this.queryFull(this.currentFilter, this.epoch);
+    }
+  }
+
+  private queryParams(filter: string, extra?: { group?: StatusId; after?: string }) {
+    return { boards: [this.boardId()], kind: this.kind, filter, order: "rank" as const, group_by: "status" as const, limit: LIMIT, ...extra };
+  }
+
+  /** Loads the next page for the given status group when a server filter is active. */
+  async loadMoreFiltered(statusId: StatusId): Promise<void> {
+    const group = this.groups.get(statusId);
+    if (group?.next === undefined || this.paging.has(statusId)) return;
+    this.paging.add(statusId);
+    const myEpoch = this.epoch;
+    const signal = this.queryAbort?.signal;
+    try {
+      // query_items with `group` returns a flat page ({ items, next, cursor }).
+      const page = await this.rpc(
+        "query_items",
+        this.queryParams(this.currentFilter, { group: statusId, after: group.next }),
+        signal,
+      ) as unknown as { items?: ItemCard[]; next?: string; cursor: Cursor };
+      if (myEpoch !== this.epoch || signal?.aborted) return;
+      const cur = this.groups.get(statusId);
+      if (cur === undefined) return;
+      const cards = page.items ?? [];
+      const seen = new Set(cur.ids);
+      this.groups.set(statusId, {
+        ids: [...cur.ids, ...cards.map((c) => c.id).filter((id) => !seen.has(id))],
+        total: cur.total,
+        next: page.next,
+      });
+      if (cards.length > 0) this.seedCards(cards, page.cursor);
+      this.onChange();
+    } catch {
+      // paging errors leave existing loaded cards visible
+    } finally {
+      this.paging.delete(statusId);
+    }
+  }
+
+  private removeFromGroups(itemId: string): void {
+    for (const [k, g] of this.groups) {
+      const ids = g.ids.filter((id) => id !== itemId);
+      if (ids.length !== g.ids.length) this.groups.set(k, { ...g, ids });
     }
   }
 
@@ -161,89 +235,82 @@ export class BoardFilterController {
     if (ms === null) return;
     this.tickTimer = setTimeout(() => {
       this.tickTimer = null;
-      if (!this.active || this.abort.signal.aborted) return;
+      if (!this.active || (this.queryAbort?.signal.aborted ?? false)) return;
       void this.queryItems(text, ++this.querySeq);
     }, ms);
+  }
+
+  private newAbortSignal(): AbortSignal {
+    this.queryAbort?.abort();
+    this.queryAbort = new AbortController();
+    return this.queryAbort.signal;
+  }
+
+  private settle(mySeq: number): void {
+    if (mySeq !== this.querySeq) return;
+    this.querying = false;
+    if (this.pendingRequery && this.active && !this.queryAbort?.signal.aborted) {
+      this.pendingRequery = false;
+      void this.queryItems(this.currentFilter, ++this.querySeq);
+    }
   }
 
   // Runs parse_filter and query_items in parallel (new filter text).
   private async queryFull(text: string, myEpoch: number): Promise<void> {
     const mySeq = ++this.querySeq;
     this.querying = true;
+    const signal = this.newAbortSignal();
     try {
       const [parsedResult, queryResult] = await Promise.allSettled([
-        this.rpc(
-          "parse_filter",
-          { text, boards: [this.boardId()] },
-          this.abort.signal,
-        ),
-        this.rpc(
-          "query_items",
-          { boards: [this.boardId()], kind: this.kind, filter: text, order: "rank", group_by: "status", limit: LIMIT },
-          this.abort.signal,
-        ),
+        this.rpc("parse_filter", { text, boards: [this.boardId()] }, signal),
+        this.rpc("query_items", this.queryParams(text), signal),
       ]);
-
       if (myEpoch !== this.epoch || mySeq !== this.querySeq) return;
-
       if (parsedResult.status === "fulfilled") {
-        const res = parsedResult.value as ParseFilterResult;
-        this.resolvedFilter = (res.resolved ?? null) as unknown as ResolvedFilter | null;
+        this.resolvedFilter = ((parsedResult.value as ParseFilterResult).resolved ?? null) as unknown as ResolvedFilter | null;
       }
-
-      this.applyQueryResult(queryResult, text);
+      this.applyQueryResult(queryResult, text, true, signal);
     } finally {
-      if (mySeq === this.querySeq) {
-        this.querying = false;
-        if (this.pendingRequery && this.active && !this.abort.signal.aborted) {
-          this.pendingRequery = false;
-          void this.queryItems(this.currentFilter, ++this.querySeq);
-        }
-      }
+      this.settle(mySeq);
     }
   }
 
   // Runs only query_items (resolved filter already held; SSE re-query or tick).
   private async queryItems(text: string, mySeq: number): Promise<void> {
     this.querying = true;
+    const signal = this.newAbortSignal();
     try {
-      let result: PromiseSettledResult<unknown>;
-      try {
-        const value = await this.rpc(
-          "query_items",
-          { boards: [this.boardId()], kind: this.kind, filter: text, order: "rank", group_by: "status", limit: LIMIT },
-          this.abort.signal,
-        );
-        result = { status: "fulfilled", value };
-      } catch (err) {
-        result = { status: "rejected", reason: err };
-      }
-
+      const [result] = await Promise.allSettled([this.rpc("query_items", this.queryParams(text), signal)]);
       if (mySeq !== this.querySeq) return;
-
-      this.applyQueryResult(result, text);
+      this.applyQueryResult(result, text, false, signal);
     } finally {
-      if (mySeq === this.querySeq) {
-        this.querying = false;
-        if (this.pendingRequery && this.active && !this.abort.signal.aborted) {
-          this.pendingRequery = false;
-          void this.queryItems(this.currentFilter, ++this.querySeq);
-        }
-      }
+      this.settle(mySeq);
     }
   }
 
   private applyQueryResult(
     result: PromiseSettledResult<unknown>,
     text: string,
+    isFirst: boolean,
+    signal: AbortSignal,
   ): void {
     if (result.status === "rejected") {
-      this.groups = new Map();
+      if (signal.aborted || (result.reason instanceof DOMException && result.reason.name === "AbortError")) {
+        return;
+      }
+      const message = result.reason instanceof Error
+        ? result.reason.message
+        : String(result.reason);
+      this.currentError = message;
+      // A background re-query failure keeps the stale results on screen.
+      // An initial query failure has nothing to preserve.
+      if (isFirst) this.groups = new Map();
       this.onChange();
-      this.onError?.(result.reason);
+      this.onNotice?.(message);
       return;
     }
 
+    this.currentError = null;
     const page = result.value as unknown as QueryGroupsPage;
     const newGroups = new Map<string, GroupState>();
     const cards: ItemCard[] = [];
@@ -260,7 +327,7 @@ export class BoardFilterController {
     }
 
     this.groups = newGroups;
-    this.seedCards(cards);
+    if (cards.length > 0) this.seedCards(cards, page.cursor);
     this.onChange();
 
     if (this.resolvedFilter !== null) {
@@ -269,7 +336,8 @@ export class BoardFilterController {
   }
 
   dispose(): void {
-    this.abort.abort();
+    this.querySeq++;
+    this.queryAbort?.abort();
     this.stopTick();
   }
 }
