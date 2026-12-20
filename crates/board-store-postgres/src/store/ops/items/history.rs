@@ -1,7 +1,7 @@
 //! Item history, activity and mention reads, as in the SQLite store: one
 //! keyset-paged statement each, on the `events` and `mentions` indexes. A
 //! hosted read checks the item or board for its member and keeps only
-//! the events whose boards the member holds, before the limit.
+//! the events whose boards the member has access to, before the limit.
 
 use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, BoardId,
@@ -69,7 +69,7 @@ pub(super) fn newest<P>(
 }
 
 /// The newest-first token of a request. A token that another read, item
-/// or `since` made is `Invalid`; the text holds no token content.
+/// or `since` made is `Invalid`; the text carries no token content.
 pub(super) fn newest_token<P: DeserializeOwned>(
     request: &PageRequest,
     read: NewestRead,
@@ -89,7 +89,7 @@ pub(super) fn newest_token<P: DeserializeOwned>(
         .map_err(invalid)
 }
 
-/// Keeps the events of the boards that `member` holds (see [`visible`]).
+/// Keeps the events of the boards that `member` is in (see [`visible`]).
 fn granted(query: &mut Query, member: Option<AgentId>) {
     if let Some(member) = member {
         query.bind(
@@ -132,7 +132,7 @@ fn events(c: &mut Conn<'_, '_>, query: &Query, member: Option<AgentId>) -> Resul
 }
 
 /// A hosted event read: its member, the store's scan positions and the
-/// time at which a scan past hidden events returns what it has.
+/// time at which a scan past withheld events returns what it has.
 pub(in crate::store) struct Scan {
     pub(in crate::store) member: AgentId,
     pub(in crate::store) scans: std::sync::Arc<Scans>,
@@ -183,7 +183,7 @@ impl Progress {
 /// the member last used one.
 type Member = (u64, VecDeque<(PageToken, String, PageToken)>);
 
-/// The private positions of hosted scans that stop past hidden events:
+/// The private positions of hosted scans that stop past withheld events:
 /// opaque tokens, each bound to its member and read. Each member keeps
 /// its 32 newest tokens, and the store the 128 members that used one
 /// last.
@@ -222,7 +222,7 @@ impl Scans {
         })
     }
 
-    /// The token of a member's read at `position`: the one that it holds,
+    /// The token of a member's read at `position`: the existing one,
     /// or a new one.
     pub(in crate::store) fn issue(
         &self,
@@ -303,9 +303,9 @@ fn ended(error: &StoreError) -> bool {
 }
 
 /// The events of `read` (at most `limit` + 1 per batch, past an optional
-/// seq bound) that a hosted member may see: the member holds every board
+/// seq bound) that a hosted member may see: the member is in every board
 /// that an event names, as for a cross-board move, relation or duplicate.
-/// A batch with hidden events reads the next one past it, with the grants
+/// A batch with withheld events reads the next one past it, with the grants
 /// of its boards in one statement. After the first event, the scan ends
 /// each statement by its stop time; at that time, or when a statement
 /// ends at its limit, it returns what it has and the seq of the last
@@ -507,7 +507,7 @@ impl Filters {
 }
 
 /// Item events of one board, project or item, newest first, for the
-/// requested groups (all with none). A hosted reader must hold the board
+/// requested groups (all with none). A hosted reader must be in the board
 /// or see the item.
 pub(in crate::store) fn activity(
     c: &mut Conn<'_, '_>,
@@ -715,12 +715,17 @@ fn grant_first(query: &mut Query, member: AgentId) {
     );
 }
 
-/// The statement of one hosted activity batch with grant-first predicates.
+/// The statement of one hosted activity batch. When `filter_grants` is
+/// false, the scan returns bounded candidates for per-row grant filtering
+/// so dense withheld ranges advance forward. When `filter_grants` is true
+/// (used to read the newest visible head cursor), ungranted events are
+/// excluded in SQL before `LIMIT`.
 fn activity_hosted_query(
     scope: &ActivityScope,
     filters: &Filters,
     member: AgentId,
     limit: u32,
+    filter_grants: bool,
 ) -> Result<Query> {
     let limit = i64::from(limit) + 1;
     let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
@@ -729,39 +734,77 @@ fn activity_hosted_query(
         sql.push(&select);
         sql.bind(filter, value);
         filters.apply(sql)?;
-        grant_first(sql, member);
+        if filter_grants {
+            grant_first(sql, member);
+        }
         sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
         Ok(())
     };
     match *scope {
         ActivityScope::AllBoards => {
-            // Drive via event_scope_boards_board_seq index then
-            // filter out events not fully covered by the grants.
-            sql.push(&select);
-            sql.push(
-                "(item_id IS NOT NULL OR kind IN \
-                 ('board_updated','member_joined',\
-                 'member_left','member_role_changed'))",
-            );
-            sql.bind(
-                " AND events.seq IN (\
-                 SELECT esb.seq FROM @.board_members bm \
-                 JOIN @.event_scope_boards esb \
-                 ON esb.board_id=bm.board_id \
-                 WHERE bm.agent_id=?)",
-                member.to_string(),
-            );
-            sql.bind(
-                " AND NOT EXISTS(\
-                 SELECT 1 FROM @.event_scope_boards esb \
-                 WHERE esb.seq=events.seq \
-                 AND esb.board_id NOT IN (\
-                 SELECT board_id FROM @.board_members \
-                 WHERE agent_id=?))",
-                member.to_string(),
-            );
-            filters.apply(&mut sql)?;
-            sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
+            if filter_grants {
+                sql.push(&select);
+                sql.push(
+                    "kind<>'owner_activity' AND (item_id IS NOT NULL OR kind IN \
+                     ('board_updated','member_joined',\
+                     'member_left','member_role_changed'))",
+                );
+                sql.bind(
+                    " AND events.seq IN (\
+                     SELECT esb.seq FROM @.board_members bm \
+                     JOIN @.event_scope_boards esb \
+                     ON esb.board_id=bm.board_id \
+                     WHERE bm.agent_id=?)",
+                    member.to_string(),
+                );
+                sql.bind(
+                    " AND NOT EXISTS(\
+                     SELECT 1 FROM @.event_scope_boards esb \
+                     WHERE esb.seq=events.seq \
+                     AND esb.board_id NOT IN (\
+                     SELECT board_id FROM @.board_members \
+                     WHERE agent_id=?))",
+                    member.to_string(),
+                );
+                filters.apply(&mut sql)?;
+                sql.bind(" ORDER BY events.seq DESC LIMIT ?", limit);
+            } else {
+                // CTE: bounded candidate scan via the ESB index with no
+                // NOT EXISTS filter so a dense withheld range does not
+                // stall the scan. Per-row grant checks in the caller.
+                sql.push(
+                    "WITH cand(cseq) AS (\
+                     SELECT DISTINCT esb.seq \
+                     FROM @.board_members bm \
+                     JOIN @.event_scope_boards esb \
+                     ON esb.board_id=bm.board_id \
+                     JOIN @.events ev ON ev.seq=esb.seq \
+                     WHERE bm.agent_id=",
+                );
+                sql.bind("?", member.to_string());
+                sql.push(
+                    " AND ev.kind<>'owner_activity' \
+                     AND (ev.item_id IS NOT NULL OR ev.kind IN \
+                     ('board_updated','member_joined',\
+                     'member_left','member_role_changed'))",
+                );
+                if let Some(after) = filters.after {
+                    sql.bind(" AND esb.seq<?", integer(after)?);
+                }
+                if filters.since_seq > 0 {
+                    sql.bind(" AND esb.seq>?", integer(filters.since_seq)?);
+                }
+                sql.bind(" ORDER BY esb.seq DESC LIMIT ?)", limit);
+                sql.push(&format!(
+                    " SELECT {EVENT_COLUMNS} FROM @.events \
+                     JOIN cand ON cand.cseq=events.seq \
+                     WHERE (item_id IS NOT NULL OR kind IN \
+                     ('board_updated','member_joined',\
+                     'member_left','member_role_changed'))"
+                ));
+                filters.apply(&mut sql)?;
+                sql.push(" ORDER BY events.seq DESC");
+            }
         }
         ActivityScope::Board(board) => {
             let filter = "board_id=? AND (item_id IS NOT NULL OR kind IN \
@@ -891,6 +934,27 @@ pub(in crate::store) fn activity_hosted(
                 first = false;
             }
             q.push(")");
+            if !slug_strs.is_empty() {
+                // Return ba.slug so slug_map keys on the alias slug.
+                q.push(
+                    " UNION ALL SELECT b.id,ba.slug \
+                     FROM @.board_aliases ba \
+                     JOIN @.boards b ON b.id=ba.board_id \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=b.id AND bm.agent_id=",
+                );
+                q.bind("?", member.to_string());
+                q.push(" WHERE (");
+                let mut alias_first = true;
+                for s in &slug_strs {
+                    if !alias_first {
+                        q.push(" OR ");
+                    }
+                    q.bind("lower(ba.slug)=lower(?)", s.clone());
+                    alias_first = false;
+                }
+                q.push(")");
+            }
             let rows = q.rows(c)?;
             let mut id_map: HashMap<String, BoardId> = HashMap::new();
             let mut slug_map: HashMap<String, BoardId> = HashMap::new();
@@ -899,7 +963,7 @@ pub(in crate::store) fn activity_hosted(
                 let slug: &str = col(row, 1)?;
                 if let Ok(bid) = raw_id.parse::<BoardId>() {
                     id_map.insert(raw_id.to_owned(), bid);
-                    slug_map.insert(slug.to_ascii_lowercase(), bid);
+                    slug_map.entry(slug.to_ascii_lowercase()).or_insert(bid);
                 }
             }
             refs.iter()
@@ -962,8 +1026,8 @@ pub(in crate::store) fn activity_hosted(
                 q.push(")");
                 q.rows(c)?
                     .iter()
-                    .filter_map(|r| col::<&str>(r, 0).ok()?.parse::<ProjectId>().ok())
-                    .collect()
+                    .map(|r| col::<&str>(r, 0)?.parse::<ProjectId>().map_err(invalid))
+                    .collect::<Result<_>>()?
             };
             // Batch Number refs: items directly + moved aliases.
             let mut num_refs: Vec<(usize, &BoardRef, u64)> = Vec::new();
@@ -998,8 +1062,13 @@ pub(in crate::store) fn activity_hosted(
                      FROM @.item_aliases a \
                      JOIN @.boards b ON b.id=a.board_id \
                      JOIN @.items i2 ON i2.id=a.item_id \
-                     JOIN @.board_members bm \
-                     ON bm.board_id=i2.board_id AND bm.agent_id=",
+                     JOIN @.board_members bm_a \
+                     ON bm_a.board_id=a.board_id AND bm_a.agent_id=",
+                );
+                qa.bind("?", member.to_string());
+                qa.push(
+                    " JOIN @.board_members bm_i \
+                     ON bm_i.board_id=i2.board_id AND bm_i.agent_id=",
                 );
                 qa.bind("?", member.to_string());
                 qa.push(" WHERE (");
@@ -1009,19 +1078,20 @@ pub(in crate::store) fn activity_hosted(
                         qd.push(" OR ");
                         qa.push(" OR ");
                     }
-                    let n = i64::try_from(*num).map_err(invalid)?;
+                    let n = i64::try_from(*num)
+                        .map_err(|_| StoreError::NotFound { what: "project" })?;
                     match board {
                         BoardRef::Id(id) => {
                             qd.bind("b.id=?", id.to_string());
-                            qd.bind(" AND i.number=?::int8", n.to_string());
+                            qd.bind(" AND i.number=?", n);
                             qa.bind("b.id=?", id.to_string());
-                            qa.bind(" AND a.number=?::int8", n.to_string());
+                            qa.bind(" AND a.number=?", n);
                         }
                         BoardRef::Slug(s) => {
                             qd.bind("lower(b.slug)=lower(?)", s.to_string());
-                            qd.bind(" AND i.number=?::int8", n.to_string());
+                            qd.bind(" AND i.number=?", n);
                             qa.bind("lower(b.slug)=lower(?)", s.to_string());
-                            qa.bind(" AND a.number=?::int8", n.to_string());
+                            qa.bind(" AND a.number=?", n);
                         }
                     }
                     first = false;
@@ -1033,10 +1103,9 @@ pub(in crate::store) fn activity_hosted(
                     let bid: &str = col(row, 1)?;
                     let bslug: &str = col(row, 2)?;
                     let n: i64 = col(row, 3)?;
-                    if let Ok(iid) = raw.parse::<ItemId>() {
-                        num_bid.insert((bid.to_owned(), n), iid);
-                        num_slug.insert((bslug.to_ascii_lowercase(), n), iid);
-                    }
+                    let iid = raw.parse::<ItemId>().map_err(invalid)?;
+                    num_bid.insert((bid.to_owned(), n), iid);
+                    num_slug.insert((bslug.to_ascii_lowercase(), n), iid);
                 }
             }
             let mut key_bid: HashMap<(String, String), ItemId> = HashMap::new();
@@ -1056,8 +1125,13 @@ pub(in crate::store) fn activity_hosted(
                      FROM @.item_key_aliases a \
                      JOIN @.boards b ON b.id=a.board_id \
                      JOIN @.items i2 ON i2.id=a.item_id \
-                     JOIN @.board_members bm \
-                     ON bm.board_id=i2.board_id AND bm.agent_id=",
+                     JOIN @.board_members bm_a \
+                     ON bm_a.board_id=a.board_id AND bm_a.agent_id=",
+                );
+                qa.bind("?", member.to_string());
+                qa.push(
+                    " JOIN @.board_members bm_i \
+                     ON bm_i.board_id=i2.board_id AND bm_i.agent_id=",
                 );
                 qa.bind("?", member.to_string());
                 qa.push(" WHERE (");
@@ -1091,10 +1165,9 @@ pub(in crate::store) fn activity_hosted(
                     let bid: &str = col(row, 1)?;
                     let bslug: &str = col(row, 2)?;
                     let k: &str = col(row, 3)?;
-                    if let Ok(iid) = raw.parse::<ItemId>() {
-                        key_bid.insert((bid.to_owned(), k.to_owned()), iid);
-                        key_slug.insert((bslug.to_ascii_lowercase(), k.to_owned()), iid);
-                    }
+                    let iid = raw.parse::<ItemId>().map_err(invalid)?;
+                    key_bid.insert((bid.to_owned(), k.to_owned()), iid);
+                    key_slug.insert((bslug.to_ascii_lowercase(), k.to_owned()), iid);
                 }
             }
             // Build result in original ref order.
@@ -1109,7 +1182,8 @@ pub(in crate::store) fn activity_hosted(
                     }
                     ItemRef::Id(ItemId::Task(_)) => unreachable!(),
                     ItemRef::Number(board, num) => {
-                        let n = i64::try_from(*num).map_err(invalid)?;
+                        let n = i64::try_from(*num)
+                            .map_err(|_| StoreError::NotFound { what: "project" })?;
                         let iid = match board {
                             BoardRef::Id(id) => num_bid.get(&(id.to_string(), n)),
                             BoardRef::Slug(s) => {
@@ -1251,6 +1325,29 @@ pub(in crate::store) fn activity_hosted(
     let activity_filters = query.filters.clone();
     let scope = query.scope;
     let limit = page_req.limit;
+    // Compute the readable head before the scan so the cursor stays
+    // monotonic across pages and on empty polls.
+    let head_f = Filters {
+        after: None,
+        since_seq: 0,
+        since_at: None,
+        kinds: Vec::new(),
+        extra: Vec::new(),
+        activity: board_core::ActivityFilters::default(),
+    };
+    let head_rows = events(
+        c,
+        &activity_hosted_query(&scope, &head_f, member, 1, true)?,
+        Some(member),
+    )?;
+    let head = head_rows.first().map_or_else(
+        || Cursor::start(store),
+        |e| Cursor {
+            store_id: store,
+            seq: e.seq,
+            tag: e.tag,
+        },
+    );
     let read = move |c: &mut Conn<'_, '_>, bound: Option<u64>| {
         let f = Filters {
             after: bound.or(after),
@@ -1262,7 +1359,7 @@ pub(in crate::store) fn activity_hosted(
         };
         events(
             c,
-            &activity_hosted_query(&scope, &f, member, limit)?,
+            &activity_hosted_query(&scope, &f, member, limit, false)?,
             Some(member),
         )
     };
@@ -1271,15 +1368,6 @@ pub(in crate::store) fn activity_hosted(
         for event in &mut found {
             event.body.clear_dependency_counts();
         }
-        // Bounded readable head from member's visible events.
-        let head = found.first().map_or_else(
-            || Cursor::start(store),
-            |e| Cursor {
-                store_id: store,
-                seq: e.seq,
-                tag: e.tag,
-            },
-        );
         let mut found = page(found, &owned, head, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
         resume(&mut found, &issuer, (&key, position))?;
@@ -1291,7 +1379,7 @@ pub(in crate::store) fn activity_hosted(
 /// The mentions of `agent` by save time, one row per source (its first
 /// occurrence), keyset-paged by `(created_at, item, start)`. The page is
 /// cut in the CTE, on the agent's own rows, before any join. A hosted
-/// reader sees the items of the boards that it holds.
+/// reader sees the items of the boards that it has access to.
 pub(in crate::store) fn mentions_of(
     c: &mut Conn<'_, '_>,
     store: StoreId,

@@ -770,7 +770,7 @@ impl Board {
         }
     }
 
-    /// Checks activity feature fields before any hosted read scope is opened.
+    /// Checks activity feature fields and bounds before any hosted read scope is opened.
     pub fn check_activity_filters(&self, params: &rpc::ActivityParams) -> Result<(), ApiError> {
         if (params.all_boards.is_some()
             || params.source.is_some()
@@ -780,6 +780,12 @@ impl Board {
         {
             return Err(ApiError::unsupported("activity filters are unavailable"));
         }
+        board_core::ActivityFilters::validate_counts(
+            params.boards.as_ref().map(Vec::len),
+            params.projects.as_ref().map(Vec::len),
+        )
+        .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+        page_request(params.limit, params.after.clone())?;
         Ok(())
     }
 

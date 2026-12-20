@@ -2672,12 +2672,13 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_activity_filters_validate_limits_before_resolution_and_work() -> TestResult {
-    use board_store_sqlite::test_support::set_query_probe;
+    use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let harness =
         Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
     let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let watch_before = move_watch_calls(&harness.sqlite);
     let queries = Arc::new(AtomicUsize::new(0));
     let counted = Arc::clone(&queries);
     set_query_probe(
@@ -2708,7 +2709,32 @@ async fn hosted_activity_filters_validate_limits_before_resolution_and_work() ->
             "over-limit activity request ran a query before validation"
         );
     }
+    assert_eq!(
+        move_watch_calls(&harness.sqlite),
+        watch_before,
+        "over-limit activity request registered a move watch before validation"
+    );
     set_query_probe(&harness.sqlite, None);
+    // At-limit board and project counts pass size validation.
+    let at_boards: Vec<&str> = vec!["missing-board"; 200];
+    let at_projects: Vec<&str> = vec!["missing-project#1"; 50];
+    for params in [
+        json!({"board":"missing-board","boards":at_boards}),
+        json!({"item":"missing-item#1","projects":at_projects}),
+    ] {
+        let (status, _) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_ne!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "at-limit params={params} must not be rejected by size validation"
+        );
+    }
     for params in [
         json!({"board":"granted","kind":"project","title":"Project"}),
         json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
@@ -3643,17 +3669,9 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         let mut found = stopped["result"]["items"]
             .get(0)
             .map(|item| item["cursor"].clone());
-        if method == "item_history" {
-            assert_eq!(stopped["result"]["items"], json!([]), "{method}");
-        } else {
-            // Grant-first activity skips withheld rows in SQL and finds the
-            // visible event directly without stalling inside the range.
-            assert_eq!(
-                found.as_ref(),
-                Some(&expected["result"]["cursor"]),
-                "{method}"
-            );
-        }
+        // Both item_history and activity stall when all candidates in
+        // the range are withheld; the page returns no items.
+        assert_eq!(stopped["result"]["items"], json!([]), "{method}");
         let mut next = stopped["result"]["next"].clone();
         for _ in 0..16 {
             if found.is_some() || !next.is_string() {

@@ -2117,9 +2117,102 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
             PageRequest::first(),
         )
         .await?;
+    // member2 (all boards) must see a newer head than member1
+    // (board A only) when board B has the most recent events.
     assert!(
-        page_tail.cursor.seq <= page_m2_tail.cursor.seq,
-        "member1 cursor bounded to board A events"
+        page_tail.cursor.seq < page_m2_tail.cursor.seq,
+        "readable head (member1) must be below member2 head"
+    );
+
+    // Cursor is monotonic on an empty poll: re-reading with
+    // since=cursor returns a cursor no older than the previous one.
+    let page_since = store
+        .activity_hosted(
+            crate::HostedActivityRequest {
+                member: member1_id,
+                scope: ActivityScope::AllBoards,
+                kinds: Vec::new(),
+                since: Some(ActivitySince::Cursor(page_tail.cursor)),
+                source: None,
+                filter_boards: None,
+                filter_projects: None,
+                viewer: None,
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_since.items.is_empty(),
+        "empty poll after cursor must return no items"
+    );
+    assert!(
+        page_since.cursor.seq >= page_tail.cursor.seq,
+        "cursor must not regress on an empty poll"
+    );
+
+    // Cross-board dependency events are withheld unless all boards are granted.
+    let item_b_tid = task_id(item_b.item.id)?;
+    store
+        .update_item(
+            &member2,
+            item_a.item.id,
+            ItemPatch {
+                add_dependencies: vec![item_b_tid],
+                ..Default::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    // member2 (A + B) sees the dependency item_updated event.
+    let page_m2_dep = store
+        .activity_hosted(
+            req(member2_id, ActivityScope::Item(item_a.item.id)),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_m2_dep
+            .items
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::ItemUpdated { .. })),
+        "member2 must see the cross-board dependency event"
+    );
+    // member1 (A only) must not see the cross-board dependency event.
+    let page_m1_dep = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::Item(item_a.item.id)),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        page_m1_dep
+            .items
+            .iter()
+            .all(|e| !matches!(&e.body, EventBody::ItemUpdated { .. })),
+        "member1 must not see the cross-board dependency event"
+    );
+
+    // Out-of-range number ref in filter_projects returns NotFound.
+    assert_eq!(
+        store
+            .activity_hosted(
+                crate::HostedActivityRequest {
+                    member: member1_id,
+                    scope: ActivityScope::AllBoards,
+                    kinds: Vec::new(),
+                    since: None,
+                    source: None,
+                    filter_boards: None,
+                    filter_projects: Some(vec![ItemRef::Number(
+                        BoardRef::Id(board_a.board.id),
+                        u64::MAX,
+                    )]),
+                    viewer: None,
+                },
+                PageRequest::first(),
+            )
+            .await,
+        Err(StoreError::NotFound { what: "project" })
     );
 
     Ok(())
