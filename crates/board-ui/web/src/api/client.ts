@@ -43,22 +43,20 @@ export function errorReason(error: unknown): string | undefined {
   return isRecord(error) && isRecord(error.details) && typeof error.details.reason === "string" ? error.details.reason : undefined;
 }
 
-// The automatic retry of a read that the daemon stopped at its query budget.
-// The unified view's pages (`get_unified_column`) and
-// the member and agent reads that share the query read connections
-// (`RETRY_BUSY_METHODS`) use it.
+// Automatic retries for Unified and Favorites pages. Member and agent
+// reads use only the query stops below (`queryStopRetryDelay`).
 // - `query_busy` (the read waited for a read connection and never ran) and
 //   the other retryable `unavailable` errors (for example a lost connection)
 //   retry up to three times.
 // - `query_budget` (the read used all of its time) retries one time at most:
 //   the same read will probably stop again.
-// - The jitter gives 50 % to 150 % of the base wait, so the tabs and views
-//   that met the same busy daemon do not retry together.
+// - These waits use 50 % to 150 % jitter. For `rate_limited`, wait at
+//   least 1, 2 and 4 seconds, with up to 50 % extra to spread retries.
 
 /** The waits before the automatic retries of a busy read, in ms, before the jitter. */
 const BUSY_RETRY_MS: readonly number[] = [250, 1000, 2500];
 /** The wait before the one automatic retry of a read over its budget, in ms, before the jitter. */
-const BUDGET_RETRY_MS = 1000;
+const BUDGET_RETRY_MS: readonly number[] = [1000];
 
 /**
  * The reads that wait for the daemon's query read connections and time
@@ -75,14 +73,16 @@ export const RETRY_BUSY_METHODS: ReadonlySet<MethodName> = new Set<MethodName>([
  * gives 0 to 1).
  */
 export function autoRetryDelay(error: unknown, attempt: number, random: () => number = Math.random): number | undefined {
-  if (errorCode(error) !== "unavailable" || !isRecord(error) || error.retryable !== true) return undefined;
-  const base = errorReason(error) === "query_budget" ? (attempt === 0 ? BUDGET_RETRY_MS : undefined) : BUSY_RETRY_MS[attempt];
+  if (!isRecord(error) || error.retryable !== true) return undefined;
+  if (error.code === "rate_limited" && attempt < 3) return Math.round((1000 + 500 * random()) * 2 ** attempt);
+  if (error.code !== "unavailable") return undefined;
+  const base = (errorReason(error) === "query_budget" ? BUDGET_RETRY_MS : BUSY_RETRY_MS)[attempt];
   return base === undefined ? undefined : Math.round(base * (0.5 + random()));
 }
 
 /** `autoRetryDelay` for a daemon answer stopped at its query budget only (`query_busy`, `query_budget`). */
-export function queryStopRetryDelay(error: unknown, attempt: number, random: () => number = Math.random): number | undefined {
-  const reason = errorReason(error);
+export function queryStopRetryDelay(error: unknown, attempt: number, random?: () => number): number | undefined {
+  const reason = errorCode(error) === "unavailable" && errorReason(error);
   return reason === "query_busy" || reason === "query_budget" ? autoRetryDelay(error, attempt, random) : undefined;
 }
 

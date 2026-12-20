@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type { EventEnvelope, InboxEventEnvelope, ItemCard, ItemQuery, RequestMeta, Rpc } from "../api/types";
 import { Favorites, type Star } from "./favorites";
 import { FavoriteQuery } from "./favoriteQuery";
@@ -194,6 +194,29 @@ function listing() {
 }
 
 describe("favorite pages", () => {
+  it("keeps the page loading through a rate limit until the retry succeeds", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const view = listing();
+    try {
+      const first = await view.next();
+      first.reply.reject({ code: "rate_limited", retryable: true });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(view.calls).toHaveLength(1);
+      expect(view.pages).toMatchObject({ loading: true, failed: false });
+      await vi.advanceTimersByTimeAsync(501);
+      expect(view.calls).toHaveLength(2);
+      const retry = await view.next();
+      expect(retry.params).toEqual(query);
+      retry.reply.resolve(page([item]));
+      await retry.reply.promise;
+      expect(view.ids()).toEqual([item]);
+      expect(view.pages).toMatchObject({ loading: false, failed: false });
+    } finally {
+      view.pages.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("uses only accepted page IDs in server order and ignores unrelated updates", async () => {
     const view = listing();
     const first = await view.next();
