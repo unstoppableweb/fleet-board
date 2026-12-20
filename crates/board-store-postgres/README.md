@@ -13,8 +13,11 @@ after the last check can apply: the runbook lists the cases. It
 requires PostgreSQL 17, a UTF8 database, and (from version 11) the
 `pg_trgm` extension. Version 10 matches the ported tables of SQLite
 schema 49 and adds the hosted blob state. Version 11 adds the GIN
-trigram index for title search. Upgrades preserve the store ID and
-existing rows.
+trigram index for title search. Version 12 adds the `title_fold`
+column, which stores the Unicode-lowercase title written by the Rust
+runtime, and moves the GIN index onto that column so title search
+matches SQLite on every server locale. Upgrades preserve the store ID
+and existing rows.
 
 | Migration | Schema changes |
 | --- | --- |
@@ -29,6 +32,7 @@ existing rows.
 | `0009_item_waits.sql` | Active waits by recipient and item wait history |
 | `0010_event_scope_boards.sql` | Boards of each event (`event_scope_boards`), matching SQLite schema 49. The migrator writes the rows of stored events. |
 | `0011_items_title_trgm.sql` | GIN trigram index on `lower(title)` for fast substring title search. Requires the `pg_trgm` extension (see `docs/postgres.md`). |
+| `0012_items_title_fold.sql` | Adds `title_fold` column (Unicode-lowercase title, written by the Rust runtime; backfilled on upgrade) and moves the GIN trigram index onto it. No new grant is required. |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -50,12 +54,13 @@ serves `find_items` (also by title and for one member), `resolve_items`,
 `facet_counts`, the unified column and `stats`.
 A member-scoped catalog read that names an ungranted board gets
 `NotFound`, as for a missing board. A `stats` read takes a query read
-share, with no permit of its own. The title filter lowercases both the
-stored title and the search text in the database (using a `LIKE` pattern
-against the GIN trigram index from migration `0011`), so letters beyond
-ASCII follow its locale. Expiry records a board event. The store sends
-the private wait notices of a write, and the feature list omits
-`wait.target_expired`.
+share, with no permit of its own. The title filter matches against the
+`title_fold` column using a `LIKE` pattern and the GIN trigram index
+from migration `0012`. Both the column and the search pattern are
+lowercased by the Rust runtime, giving Unicode case-insensitive
+matching on every server locale. Expiry records a board event. The
+store sends the private wait notices of a write, and the feature list
+omits `wait.target_expired`.
 
 Comment threads, edits, revision reads and reactions are store
 operations with their events. An edit sends reply, mention and
@@ -70,6 +75,14 @@ edit trims `comment_revisions` and derives
 `comment_thread_participants` and `mentions` again with `DELETE`
 and `INSERT`, and a reaction inserts or deletes in
 `comment_reactions`.
+
+Wiki page writes, revision reads, and vault quota accounting are store
+operations with their events. `create_wiki_page`, `update_wiki_page`,
+`append_wiki_page`, `read_wiki_page`, `list_wiki_pages`, and
+`list_wiki_revisions` are served. Hosted `read_wiki_page`,
+`list_wiki_pages`, and `list_wiki_revisions` check board membership.
+Revision trimming and vault quota accounting run inside the write
+transaction. Page and board deletes remain deferred.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not

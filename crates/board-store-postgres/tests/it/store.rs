@@ -36,6 +36,8 @@ macro_rules! cases {
 
 cases! {
     board_status_contract, estimate_scale_contract, list_boards_member_filter_contract,
+    wiki_append_contract, wiki_revision_keyed_replay_contract, wiki_revision_byte_limits_contract,
+    wiki_revision_expiry_contract, wiki_revision_rollback_contract,
     hosted_event_scan_continuation_contract, concurrent_event_order_contract, idempotent_board_replay_contract,
     slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,
@@ -122,7 +124,7 @@ mod items {
         heartbeat_steal_race_contract, hosted_keyed_create_retry_contract, idempotency_contract,
         label_membership_counter_races_contract, member_item_statuses_contract,
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
-        stale_credential_writes_contract, unresolved_mentions_contract,
+        stale_credential_writes_contract, unresolved_mentions_contract, viewer_role_contract,
         // Comments, subscribers, history, activity and mentions.
         activity_filters_refused_for_members, activity_hosted_grant_first_contract,
         activity_paging_filters_and_scope_contract,
@@ -323,7 +325,7 @@ mod rerank {
             let subscribers = detail.subscribers.len();
             assert_eq!((card.pull_requests.len(), subscribers), (1, 1));
             let page = store
-                .get_board_view(board, board_core::ItemKind::Task, 200)
+                .get_board_view(board, board_core::ItemKind::Task, 200, None)
                 .await?;
             let cards = &page.columns[0].items;
             let ranks: Vec<String> = cards.iter().map(|c| c.rank.to_string()).collect();
@@ -719,7 +721,9 @@ mod heartbeat {
                 input::<board_core::input::ItemQuery>(json!({ "board": board, "kind": "task" }))?;
             let listed = store.list_items(query, PageRequest::first()).await?;
             assert_eq!(listed.items[0].owner_active_at, Some(at));
-            let view = store.get_board_view(board, ItemKind::Task, 10).await?;
+            let view = store
+                .get_board_view(board, ItemKind::Task, 10, None)
+                .await?;
             let card = view
                 .columns
                 .iter()
@@ -4343,6 +4347,372 @@ mod prune {
             );
             Ok::<_, Box<dyn Error>>(())
         })?;
+        Ok(())
+    }
+}
+
+/// Regression tests for `query_groups` (board, status) sub-group pair cap.
+mod query_groups_sub_pair_cap {
+    use board_core::{
+        PageRequest, TaskId, Timestamp,
+        filter::{Direction, Grouping, QueryOrder, ResolvedFilter},
+        limits::MAX_QUERY_SUB_GROUPS,
+    };
+    use board_store::{FilterQuery, GroupQuery};
+    use board_store_postgres::{conformance_store, migrate};
+    use postgres::NoTls;
+    use serde_json::json;
+
+    use super::items::runtime;
+    use crate::{fixture::Workspace, harness::TestResult};
+
+    fn sub_pair_cap_test(pair_count: usize, expect_truncated: bool) -> TestResult {
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        workspace.grant_store_access()?;
+
+        let mut db = workspace.admin()?;
+        let bid = board_core::BoardId::new().to_string();
+        let agent_id = board_core::AgentId::new().to_string();
+
+        db.execute(
+            &format!(
+                "INSERT INTO {schema}.agents \
+                 (id,name,token_sha256,kind,state,created_at,data) \
+                 VALUES ($1,'subgrp',decode(repeat('01',32),'hex'),'agent','active',1,'{{}}')"
+            ),
+            &[&agent_id],
+        )?;
+        db.execute(
+            &format!(
+                "INSERT INTO {schema}.boards \
+                 (id,slug,name,description,instructions,instructions_version, \
+                  version,created_by,created_at,updated_at,data) \
+                 VALUES ($1,'subgrp-board','SubgrpBoard','','',1,1,$2,1,1,'{{}}')"
+            ),
+            &[&bid, &agent_id],
+        )?;
+
+        let mut sid_list: Vec<String> = Vec::with_capacity(pair_count);
+        for i in 0..pair_count {
+            let sid = board_core::StatusId::new().to_string();
+            let pos = i64::try_from(i + 1)?;
+            db.execute(
+                &format!(
+                    "INSERT INTO {schema}.statuses \
+                     (id,board_id,kind,name,category,position,data) \
+                     VALUES ($1,$2,'task',$3,'active',$4,'{{}}')"
+                ),
+                &[&sid, &bid, &format!("s{i}"), &pos],
+            )?;
+            sid_list.push(sid);
+        }
+
+        let now = Timestamp::now().0;
+        // Populate the first and last kept status sub-groups, plus the first
+        // overflowing status when pair_count exceeds MAX_QUERY_SUB_GROUPS, so
+        // the test exercises all 400/401 planned pairs and boundary card reads
+        // without issuing 400 separate card queries inside the 500 ms budget.
+        let mut seeded_indices = vec![0, MAX_QUERY_SUB_GROUPS - 1];
+        if pair_count > MAX_QUERY_SUB_GROUPS {
+            seeded_indices.push(MAX_QUERY_SUB_GROUPS);
+        }
+        for (item_idx, &status_idx) in seeded_indices.iter().enumerate() {
+            let sid = &sid_list[status_idx];
+            let iid = TaskId::new().to_string();
+            let num = i64::try_from(item_idx + 1)?;
+            let title = format!("item-{status_idx}");
+            let title_fold = title.to_lowercase();
+            let card = json!({
+                "id": iid, "board_id": bid, "kind": "task", "number": num,
+                "title": title, "status_id": sid, "rank": "a0",
+                "priority": "none", "version": 1, "comment_count": 0,
+                "attachment_count": 0, "subscriber_count": 0,
+                "subscriber_ids": [], "labels": [], "pull_requests": [],
+                "fields": {}, "waits": [],
+                "created_by": { "id": agent_id, "name": "subgrp" },
+                "created_at": now, "updated_at": now,
+                "status_changed_at": now
+            })
+            .to_string();
+            db.execute(
+                &format!(
+                    "INSERT INTO {schema}.items \
+                     (id,board_id,kind,status_id,number,title,title_fold, \
+                      description,priority,rank,version,comment_count, \
+                      created_by,created_by_name,created_at,updated_at, \
+                      status_changed_at,card,data) \
+                     VALUES ($1,$2,'task',$3,$4,$5,$6,'',0,'a0',1,0, \
+                             $7,'subgrp',$8,$9,$10,$11,$12)"
+                ),
+                &[
+                    &iid,
+                    &bid,
+                    sid,
+                    &num,
+                    &title,
+                    &title_fold,
+                    &agent_id,
+                    &now,
+                    &now,
+                    &now,
+                    &card,
+                    &card,
+                ],
+            )?;
+        }
+        drop(db);
+
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let rt = runtime()?;
+        let page = rt.block_on(async {
+            let q = GroupQuery {
+                query: FilterQuery {
+                    boards: vec![],
+                    kind: board_core::ItemKind::Task,
+                    filter: ResolvedFilter { all: vec![] },
+                    order: QueryOrder::Created(Direction::Asc),
+                    now: Timestamp(0),
+                },
+                group_by: Grouping::Board,
+                sub_group_by: Some(Grouping::Status),
+            };
+            store.query_groups(q, PageRequest::first()).await
+        })?;
+
+        let total_sub: usize = page.groups.iter().map(|g| g.sub_groups.len()).sum();
+        assert_eq!(
+            page.truncated, expect_truncated,
+            "truncated flag for {pair_count} pairs"
+        );
+        assert_eq!(
+            total_sub,
+            pair_count.min(MAX_QUERY_SUB_GROUPS),
+            "sub-group count for {pair_count} pairs"
+        );
+        let subs = &page.groups[0].sub_groups;
+        assert_eq!(subs[0].key, sid_list[0]);
+        assert_eq!(subs[0].total, 1);
+        assert_eq!(subs[0].items.len(), 1);
+        let last = MAX_QUERY_SUB_GROUPS - 1;
+        assert_eq!(subs[last].key, sid_list[last]);
+        assert_eq!(subs[last].total, 1);
+        assert_eq!(subs[last].items.len(), 1);
+        if pair_count > MAX_QUERY_SUB_GROUPS {
+            assert!(
+                subs.iter().all(|g| g.key != sid_list[MAX_QUERY_SUB_GROUPS]),
+                "overflowing status must not appear in sub_groups"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn query_groups_sub_pair_at_cap_not_truncated() -> TestResult {
+        sub_pair_cap_test(MAX_QUERY_SUB_GROUPS, false)
+    }
+
+    #[test]
+    fn query_groups_sub_pair_over_cap_truncated() -> TestResult {
+        sub_pair_cap_test(MAX_QUERY_SUB_GROUPS + 1, true)
+    }
+
+    #[test]
+    fn favorite_me_counts_and_isolation_across_members() -> TestResult {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, Grouping, PredicateClass, QueryOrder,
+            ResolvedCondition, ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        use board_store::{CatalogQuery, FacetQuery, FilterQuery, ScopedQueryError, StoreError};
+
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        workspace.grant_store_access()?;
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let rt = runtime()?;
+
+        let admin_ctx = board_store::WriteCtx {
+            actor: board_core::ActorRef::LocalAdmin,
+            idempotency: None,
+            now: Timestamp(100),
+            surface: None,
+            client_session: None,
+        };
+        let register = |name: &str,
+                        seed: u8|
+         -> Result<
+            (board_core::AgentRef, board_core::TokenDigest),
+            Box<dyn std::error::Error>,
+        > {
+            let digest = board_core::TokenDigest::new([seed; 32]);
+            let agent = board_core::AgentRef::from(
+                &rt.block_on(store.register_agent(
+                    &admin_ctx,
+                    serde_json::from_value(serde_json::json!({
+                        "name": name,
+                        "kind": "agent"
+                    }))?,
+                    digest,
+                ))?
+                .value,
+            );
+            Ok((agent, digest))
+        };
+        let (alice, alice_tok) = register("fav-alice", 11)?;
+        let (bob, _bob_tok) = register("fav-bob", 12)?;
+        let (charlie, _charlie_tok) = register("fav-charlie", 13)?;
+
+        let alice_ctx = board_store::WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: alice.clone(),
+                token_digest: alice_tok,
+            },
+            ..admin_ctx.clone()
+        };
+        let board = rt
+            .block_on(store.create_board(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "slug": "fav-iso",
+                    "name": "Favorite Isolation"
+                }))?,
+            ))?
+            .value
+            .board
+            .id;
+        for other in [&bob, &charlie] {
+            rt.block_on(store.add_member(
+                &admin_ctx,
+                board,
+                board_core::AgentLookup::Id(other.id),
+                Some(board_core::BoardRole::Member),
+            ))?;
+        }
+        let mut items = Vec::new();
+        for title in ["Alpha fav", "Beta fav", "Gamma plain"] {
+            let item = rt
+                .block_on(store.create_item(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({
+                        "board": board,
+                        "kind": "task",
+                        "title": title,
+                        "creator_level": "none"
+                    }))?,
+                    None,
+                ))?
+                .value
+                .item
+                .id;
+            items.push(item);
+        }
+
+        // Seed distinct private favorites for alice (items[0]) and bob (items[1]);
+        // charlie has no favorites.
+        let mut db = workspace.admin()?;
+        db.execute(
+            &format!("INSERT INTO {schema}.favorites (agent, item) VALUES ($1, $2), ($3, $4)"),
+            &[
+                &alice.id.to_string(),
+                &items[0].to_string(),
+                &bob.id.to_string(),
+                &items[1].to_string(),
+            ],
+        )?;
+        drop(db);
+
+        let fav_filter = move |target: board_core::AgentId| -> FilterQuery {
+            FilterQuery {
+                boards: vec![board],
+                kind: board_core::ItemKind::Task,
+                filter: ResolvedFilter {
+                    all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                        field: FilterField::Favorite,
+                        key: None,
+                        op: FilterOp::Is,
+                        values: ResolvedValues::Agents(vec![target]),
+                        class: PredicateClass::Server,
+                    })],
+                },
+                order: QueryOrder::Created(Direction::Asc),
+                now: Timestamp(200),
+            }
+        };
+        let member_scope = |caller: board_core::AgentId| CatalogQuery {
+            boards: None,
+            member: Some(caller),
+            statuses: false,
+            labels: false,
+            item_names: std::collections::BTreeSet::new(),
+        };
+
+        // Each caller sees only their own favorite count and items.
+        for (caller, expected_count, expected_items) in [
+            (alice.id, 1_u64, vec![items[0]]),
+            (bob.id, 1_u64, vec![items[1]]),
+            (charlie.id, 0_u64, vec![]),
+        ] {
+            let facets = rt.block_on(store.facet_counts_in_scope(
+                member_scope(caller),
+                Box::new(move |_| {
+                    Ok(FacetQuery {
+                        query: fav_filter(caller),
+                        property: Grouping::Board,
+                    })
+                }),
+            ))?;
+            assert_eq!(
+                facets.total, expected_count,
+                "facet total mismatch for caller"
+            );
+            let sum: u64 = facets.values.iter().map(|v| v.count).sum();
+            assert_eq!(sum, expected_count, "facet sum mismatch for caller");
+
+            let page = rt.block_on(store.query_items_in_scope(
+                member_scope(caller),
+                Box::new(move |_| Ok(fav_filter(caller))),
+                PageRequest::first(),
+            ))?;
+            let got_ids: Vec<_> = page.items.iter().map(|c| c.id).collect();
+            assert_eq!(
+                got_ids, expected_items,
+                "favorite items mismatch for caller"
+            );
+        }
+
+        // Cross-member favorite query is rejected by the store guard.
+        let bob_id = bob.id;
+        let cross_facet = rt.block_on(store.facet_counts_in_scope(
+            member_scope(alice.id),
+            Box::new(move |_| {
+                Ok(FacetQuery {
+                    query: fav_filter(bob_id),
+                    property: Grouping::Board,
+                })
+            }),
+        ));
+        assert!(
+            matches!(
+                cross_facet,
+                Err(ScopedQueryError::Store(StoreError::Invalid(_)))
+            ),
+            "cross-member favorite facet_counts must be rejected: {cross_facet:?}"
+        );
+        let cross_query = rt.block_on(store.query_items_in_scope(
+            member_scope(alice.id),
+            Box::new(move |_| Ok(fav_filter(bob_id))),
+            PageRequest::first(),
+        ));
+        assert!(
+            matches!(
+                cross_query,
+                Err(ScopedQueryError::Store(StoreError::Invalid(_)))
+            ),
+            "cross-member favorite query_items must be rejected: {cross_query:?}"
+        );
+
         Ok(())
     }
 }

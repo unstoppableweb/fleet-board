@@ -387,9 +387,11 @@ fn counted_groups(
         Grouping::Owner => (
             format!("{expr},m0a.name,COUNT(*)"),
             "1,2",
+            // AgentName is validated lowercase ASCII; inner COLLATE "C" keeps
+            // lower() locale-independent even on raw rows.
             format!(
                 "({expr} IS NULL) ASC,\
-                 pg_catalog.lower(COALESCE(m0a.name,'')) COLLATE \"C\" ASC,\
+                 pg_catalog.lower(COALESCE(m0a.name,'') COLLATE \"C\") COLLATE \"C\" ASC,\
                  {expr} COLLATE \"C\" ASC"
             ),
             true,
@@ -531,9 +533,11 @@ fn counted_sub_pairs(
         Grouping::Owner => (
             format!("{k1},m1a.name"),
             "2,3".to_owned(),
+            // AgentName is validated lowercase ASCII; inner COLLATE "C" keeps
+            // lower() locale-independent even on raw rows.
             format!(
                 "({k1} IS NULL) ASC,\
-                 pg_catalog.lower(COALESCE(m1a.name,'')) COLLATE \"C\" ASC,\
+                 pg_catalog.lower(COALESCE(m1a.name,'') COLLATE \"C\") COLLATE \"C\" ASC,\
                  {k1} COLLATE \"C\" ASC"
             ),
             true,

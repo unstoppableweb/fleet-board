@@ -6,11 +6,11 @@ use crate::{
 };
 use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, Board, BoardId,
-    BoardRef, BoardSlug, Comment, CommentId, Cursor, DescriptionRevision, Event, EventBody,
-    EventTag, ItemBoard, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef, ItemRelations, Label,
-    LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken, RefItem,
-    RelatedItem, ResolvedRef, Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp,
-    input::ItemQuery,
+    BoardRef, BoardRole, BoardSlug, Comment, CommentId, Cursor, DescriptionRevision, Event,
+    EventBody, EventTag, ItemBoard, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef, ItemRelations,
+    Label, LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken,
+    RefItem, RelatedItem, ResolvedRef, Seq, StatusCategory, StatusId, StatusRef, StoreId,
+    Timestamp, input::ItemQuery,
 };
 use board_core::{ItemSort, OwnerFilter, WaitRead, WaitState, WaitView};
 use board_store::{
@@ -460,21 +460,38 @@ pub(crate) fn boards(
     member: Option<AgentId>,
 ) -> Result<Page<Board>> {
     let after: String = token(request)?.unwrap_or_default();
-    let mut sql = "SELECT b.data FROM boards b WHERE b.slug COLLATE BINARY>?".to_owned();
-    let mut values = vec![after.into()];
-    if let Some(member) = member {
-        sql.push_str(
-            " AND EXISTS(SELECT 1 FROM board_members m WHERE m.board_id=b.id AND m.agent_id=?)",
-        );
-        values.push(member.to_string().into());
-    }
-    sql.push_str(" ORDER BY b.slug COLLATE BINARY LIMIT ?");
-    values.push(i64::from(request.limit + 1).into());
-    let values = db::rows(conn, &sql, values)?;
-    page(values, request, db::head(conn, board)?, |p: &Board| {
+    let limit = i64::from(request.limit + 1);
+    let items: Vec<Board> = if let Some(member) = member {
+        // JOIN to also retrieve the viewer's role in the same read.
+        let sql = "SELECT b.data, m.role \
+                   FROM boards b \
+                   JOIN board_members m ON m.board_id=b.id AND m.agent_id=? \
+                   WHERE b.slug COLLATE BINARY>? \
+                   ORDER BY b.slug COLLATE BINARY LIMIT ?";
+        let mut stmt = conn.prepare(sql).map_err(db::error)?;
+        let rows = stmt
+            .query_map(rusqlite::params![member.to_string(), after, limit], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(db::error)?;
+        let mut boards = Vec::new();
+        for row in rows {
+            let (data, role_str) = row.map_err(db::error)?;
+            let mut b: Board = db::decode(&data)?;
+            b.viewer_role = Some(crate::operations::role_from_db(&role_str));
+            boards.push(b);
+        }
+        boards
+    } else {
+        let sql = "SELECT b.data FROM boards b WHERE b.slug COLLATE BINARY>? \
+                   ORDER BY b.slug COLLATE BINARY LIMIT ?";
+        db::rows(conn, sql, vec![after.into(), limit.into()])?
+    };
+    page(items, request, db::head(conn, board)?, |p: &Board| {
         p.slug.to_string()
     })
 }
+
 pub(crate) fn items(
     conn: &Connection,
     board: StoreId,
@@ -1142,11 +1159,24 @@ pub(crate) fn board_view(
     board: BoardId,
     kind: ItemKind,
     per_status: u32,
+    viewer: Option<AgentId>,
 ) -> Result<BoardView> {
     if per_status == 0 || per_status > board_core::limits::MAX_BOARD_PER_STATUS {
         return Err(StoreError::Invalid("per_status must be 1 to 200".into()));
     }
-    let p = db::one(conn, "boards", board, "board")?;
+    let p: Board = db::one(conn, "boards", board, "board")?;
+    let viewer_role: Option<BoardRole> = if let Some(viewer) = viewer {
+        conn.query_row(
+            "SELECT role FROM board_members WHERE board_id=? AND agent_id=?",
+            rusqlite::params![board.to_string(), viewer.to_string()],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(db::error)?
+        .map(|s| crate::operations::role_from_db(&s))
+    } else {
+        None
+    };
     let mut columns = vec![];
     for status in db::statuses(conn, board, kind)? {
         let result = items(
@@ -1198,6 +1228,7 @@ pub(crate) fn board_view(
             vec![board.to_string().into()],
         )?,
         cursor: db::head(conn, timeline)?,
+        viewer_role,
     })
 }
 fn check_comment_item(conn: &Connection, item: ItemId, member: Option<AgentId>) -> Result<()> {

@@ -4,11 +4,12 @@ pub(super) mod agents;
 pub(super) mod items;
 pub(super) mod labels;
 pub(super) mod members;
+pub(super) mod wiki;
 
 use board_core::{
     Agent, AgentId, AgentLookup, AgentRef, AgentState, Board, BoardChange, BoardId, BoardRef,
-    BoardSlug, ConflictReason, EventBody, ItemKind, MovePolicy, NewAgent, Page, PageRequest,
-    PageToken, Status, StatusCategory, StatusId, StatusRole, Timestamp, TokenDigest,
+    BoardRole, BoardSlug, ConflictReason, EventBody, ItemKind, MovePolicy, NewAgent, Page,
+    PageRequest, PageToken, Status, StatusCategory, StatusId, StatusRole, Timestamp, TokenDigest,
     filter::{CatalogBoard, CatalogLabel, CatalogStatus},
     input::{BoardPatch, NewBoard, NewStatus, StatusPatch},
 };
@@ -19,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     Conn, Mutation, Result,
     db::{
-        Params, col, deferred, encode, enum_text, error, integer, invalid, slug_guard,
+        Params, col, decode, deferred, encode, enum_text, error, integer, invalid, slug_guard,
         unique_violation,
     },
 };
@@ -297,19 +298,42 @@ pub(crate) fn board_page(
     member: Option<AgentId>,
 ) -> Result<Page<Board>> {
     let after: String = token(request)?.unwrap_or_default();
-    let boards = c.datas(
-        "SELECT b.data FROM @.boards b WHERE b.slug>$1 AND ($2::text IS NULL OR EXISTS(\
-         SELECT 1 FROM @.board_members m WHERE m.board_id=b.id AND m.agent_id=$2)) \
-         ORDER BY b.slug LIMIT $3",
-        &[
-            &after,
-            &member.map(|member| member.to_string()),
-            &i64::from(request.limit + 1),
-        ],
-    )?;
+    let limit = i64::from(request.limit + 1);
+    let boards: Vec<Board> = if let Some(member) = member {
+        // JOIN to also retrieve the viewer's role in the same read.
+        let rows = c.rows(
+            "SELECT b.data, m.role \
+             FROM @.boards b \
+             JOIN @.board_members m ON m.board_id=b.id AND m.agent_id=$1 \
+             WHERE b.slug>$2 \
+             ORDER BY b.slug LIMIT $3",
+            &[&member.to_string(), &after, &limit],
+        )?;
+        rows.iter()
+            .map(|row| {
+                let mut b: Board = decode(col::<&str>(row, 0)?)?;
+                let role_str: &str = col(row, 1)?;
+                b.viewer_role = Some(parse_board_role(role_str));
+                Ok(b)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        c.datas(
+            "SELECT b.data FROM @.boards b WHERE b.slug>$1 ORDER BY b.slug LIMIT $2",
+            &[&after, &limit],
+        )?
+    };
     page(boards, request, super::db::head(c, store)?, |b: &Board| {
         b.slug.to_string()
     })
+}
+
+pub(super) fn parse_board_role(role: &str) -> BoardRole {
+    match role {
+        "admin" => BoardRole::Admin,
+        "member" => BoardRole::Member,
+        _ => BoardRole::Unknown,
+    }
 }
 /// The board other than `board` that holds `slug` as its slug or an alias.
 fn slug_holder(c: &mut Conn<'_, '_>, slug: &str, board: BoardId) -> Result<StoreError> {
@@ -366,7 +390,16 @@ fn save_board(c: &mut Conn<'_, '_>, p: &Board, old_slug: Option<&BoardSlug>) -> 
     if new_slug && let Some(conflict) = slug_conflict(c, p.slug.as_str(), p.id, false)? {
         return Err(conflict);
     }
-    let (id, data) = (p.id.to_string(), encode(p)?);
+    // `viewer_role` is per-viewer read metadata and must never be persisted
+    // inside `boards.data`.
+    let encoded = if p.viewer_role.is_some() {
+        let mut stored = p.clone();
+        stored.viewer_role = None;
+        encode(&stored)?
+    } else {
+        encode(p)?
+    };
+    let (id, data) = (p.id.to_string(), encoded);
     let (instructions_version, version) = (integer(p.instructions_version)?, integer(p.version)?);
     let (creator, instructions) = (p.created_by.id.to_string(), p.instructions.as_str());
     let written = if old_slug.is_none() {
@@ -506,6 +539,7 @@ pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<Bo
         created_at: m.ctx.now,
         updated_at: m.ctx.now,
         deleted: false,
+        viewer_role: None,
     };
     save_board(&mut m.c, &board, None)?;
     m.emit(
@@ -1340,4 +1374,18 @@ pub(crate) fn filter_catalog(c: &mut Conn<'_, '_>, query: &CatalogQuery) -> Resu
         }
     }
     Ok(catalog)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_board_role;
+    use board_core::BoardRole;
+
+    #[test]
+    fn parse_board_role_maps_unrecognized_strings_to_unknown() {
+        assert_eq!(parse_board_role("admin"), BoardRole::Admin);
+        assert_eq!(parse_board_role("member"), BoardRole::Member);
+        assert_eq!(parse_board_role("observer"), BoardRole::Unknown);
+        assert_eq!(parse_board_role(""), BoardRole::Unknown);
+    }
 }

@@ -7811,7 +7811,7 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
         .await?;
     let busy_view = tokio::time::timeout(
         Duration::from_secs(5),
-        store.get_board_view(board, ItemKind::Task, 50),
+        store.get_board_view(board, ItemKind::Task, 50, None),
     )
     .await
     .map_err(|_| "get_board_view wait did not count against the budget")?;
@@ -7873,7 +7873,7 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     test_support::set_query_probe(&store, Some(end_probe));
     let item_query2: board_core::input::ItemQuery =
         serde_json::from_value(serde_json::json!({ "board": board, "kind": "task" }))?;
-    let budget_view = store.get_board_view(board, ItemKind::Task, 50).await;
+    let budget_view = store.get_board_view(board, ItemKind::Task, 50, None).await;
     assert!(
         matches!(budget_view, Err(StoreError::QueryBudget(_))),
         "get_board_view execution deadline: {budget_view:?}"
@@ -12695,7 +12695,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
         .await?
         .items;
     let view = upgraded
-        .get_board_view(board.id, ItemKind::Task, 50)
+        .get_board_view(board.id, ItemKind::Task, 50, None)
         .await?;
     let in_view: Vec<_> = view
         .columns
@@ -23595,6 +23595,88 @@ async fn a_move_between_two_lookups_keeps_one_snapshot() -> TestResult {
         assert_eq!(e.item.number, item.number);
     }
     assert!(resolved.cursor.seq < move_cursor.seq);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.db");
+    let store = SqliteStore::open(&path)?;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let digest = TokenDigest::new([0x55; 32]);
+    let agent = store
+        .register_agent(
+            &admin,
+            serde_json::from_value(serde_json::json!({ "name": "future-role", "kind": "agent" }))?,
+            digest,
+        )
+        .await?
+        .value;
+    let member = agent.id;
+    let creator = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: board_core::AgentRef::from(&agent),
+            token_digest: digest,
+        },
+        ..admin
+    };
+    let board = store
+        .create_board(
+            &creator,
+            serde_json::from_value(serde_json::json!({ "slug": "role-unk", "name": "Role Unk" }))?,
+        )
+        .await?
+        .value
+        .board
+        .id;
+
+    // Simulate a newer daemon storing a role unknown to this build.
+    let raw = rusqlite::Connection::open(&path)?;
+    raw.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
+    raw.execute(
+        "UPDATE board_members SET role = 'observer' WHERE board_id = ?1 AND agent_id = ?2",
+        rusqlite::params![board.to_string(), member.to_string()],
+    )?;
+
+    let view = store
+        .get_board_view(board, ItemKind::Task, 5, Some(member))
+        .await?;
+    assert_eq!(view.viewer_role, Some(board_core::BoardRole::Unknown));
+
+    let hosted = store
+        .get_board_view_for_member(board, ItemKind::Task, 5, member)
+        .await?;
+    assert_eq!(hosted.viewer_role, Some(board_core::BoardRole::Unknown));
+
+    let listed = store
+        .list_boards(PageRequest::first(), Some(member))
+        .await?;
+    let found = listed
+        .items
+        .iter()
+        .find(|b| b.id == board)
+        .ok_or("board missing from list_boards")?;
+    assert_eq!(found.viewer_role, Some(board_core::BoardRole::Unknown));
+
+    // Stored boards.data never contains a per-viewer viewer_role field.
+    let stored_json: String = raw.query_row(
+        "SELECT data FROM boards WHERE id = ?1",
+        [board.to_string()],
+        |row| row.get(0),
+    )?;
+    assert!(
+        !stored_json.contains("viewer_role"),
+        "boards.data must never persist viewer_role: {stored_json}"
+    );
     store.close().await?;
     Ok(())
 }

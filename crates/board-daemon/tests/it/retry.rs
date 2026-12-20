@@ -873,8 +873,11 @@ impl Store for GateStore {
         board: BoardId,
         kind: ItemKind,
         per_status: u32,
+        viewer: Option<AgentId>,
     ) -> Result<BoardView, StoreError> {
-        self.inner.get_board_view(board, kind, per_status).await
+        self.inner
+            .get_board_view(board, kind, per_status, viewer)
+            .await
     }
     async fn create_item(
         &self,

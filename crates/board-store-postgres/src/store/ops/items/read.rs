@@ -1,7 +1,7 @@
 use board_core::{
-    AgentId, AgentRef, BoardId, BoardSlug, DescriptionRevision, ItemCard, ItemDetail, ItemId,
-    ItemKind, ItemRef, ItemSort, ItemTitle, OwnerFilter, PageRequest, ResolvedRef, StatusId,
-    StoreId, Timestamp, input::ItemQuery,
+    AgentId, AgentRef, BoardId, BoardRole, BoardSlug, DescriptionRevision, ItemCard, ItemDetail,
+    ItemId, ItemKind, ItemRef, ItemSort, ItemTitle, OwnerFilter, PageRequest, ResolvedRef,
+    StatusId, StoreId, Timestamp, input::ItemQuery,
 };
 use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
 
@@ -208,7 +208,7 @@ pub(in crate::store) fn member_board_view(
     member: AgentId,
 ) -> Result<BoardView> {
     crate::store::hosted::board(c, &board_core::BoardRef::Id(board), member)?;
-    let mut view = board_view(c, store, board, kind, per_status)?;
+    let mut view = board_view(c, store, board, kind, per_status, Some(member))?;
     let cards = view.columns.iter_mut().flat_map(|column| &mut column.items);
     relations::redact(c, cards, member)?;
     Ok(view)
@@ -476,11 +476,23 @@ pub(in crate::store) fn board_view(
     board: BoardId,
     kind: ItemKind,
     per_status: u32,
+    viewer: Option<AgentId>,
 ) -> Result<BoardView> {
     if per_status == 0 || per_status > board_core::limits::MAX_BOARD_PER_STATUS {
         return Err(invalid("per_status must be 1 to 200"));
     }
     let record: board_core::Board = c.data("boards", board, "board")?;
+    let viewer_role: Option<BoardRole> = if let Some(viewer) = viewer {
+        match c.opt(
+            "SELECT role FROM @.board_members WHERE board_id=$1 AND agent_id=$2",
+            &[&board.to_string(), &viewer.to_string()],
+        )? {
+            Some(row) => Some(crate::store::ops::parse_board_role(col::<&str>(&row, 0)?)),
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut columns = Vec::new();
     let request = PageRequest {
         limit: per_status,
@@ -518,6 +530,7 @@ pub(in crate::store) fn board_view(
             &[&board.to_string()],
         )?,
         cursor: head(c, store)?,
+        viewer_role,
     })
 }
 
