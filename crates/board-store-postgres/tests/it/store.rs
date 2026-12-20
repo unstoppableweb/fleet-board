@@ -4203,7 +4203,10 @@ mod statements {
 mod prune {
     use std::error::Error;
 
-    use board_core::{ActorRef, Cursor, MessageBody, MessageSubject, PageRequest, Timestamp};
+    use board_core::{
+        ActorRef, Cursor, InboxEventBody, MessageBody, MessageRemovalReason, MessageSubject,
+        PageRequest, Timestamp,
+    };
     use board_store::{InboxFilter, SendMessage, StoreError, WriteCtx};
     use board_store_postgres::conformance_store;
 
@@ -4225,9 +4228,12 @@ mod prune {
         })
     }
 
-    /// seq=1 is an expired prefix; seq=2 is retained (at >= cutoff);
-    /// seq=3 is out-of-order older but follows the retained seq.
-    /// Prune must delete seq=1 and keep seq=2 and seq=3.
+    /// Per-recipient prefix deletion:
+    /// - `b`: expired seq=1, retained seq=2, out-of-order expired seq=3.
+    ///   After prune: seq=1 deleted, seq=2 and seq=3 kept.
+    /// - `c`: only one retained event (seq=1 at >= cutoff).
+    ///   Its recent seq=1 must NOT block deletion of `b`'s expired seq=1.
+    /// - `d`: only expired events (all at < cutoff). All deleted.
     #[test]
     fn prune_keeps_inbox_events_after_retained_seq() -> TestResult {
         let workspace = workspace()?;
@@ -4238,31 +4244,46 @@ mod prune {
             const ER: i64 = 30 * 86_400_000;
             let mut a = agent(&store, "pr-h1-s", 220).await?;
             let b = agent(&store, "pr-h1-r", 221).await?;
+            let c = agent(&store, "pr-h1-c", 224).await?;
+            let d = agent(&store, "pr-h1-d", 225).await?;
             let b_id = b.actor.id().ok_or("id")?;
+            let c_id = c.actor.id().ok_or("id")?;
+            let d_id = d.actor.id().ok_or("id")?;
             let store_id = store.store_id();
             a.now = Timestamp(100);
-            store.send_message(&a, msg(b_id)?).await?;
+            store.send_message(&a, msg(b_id)?).await?; // b.seq=1 at=100
+            store.send_message(&a, msg(d_id)?).await?; // d.seq=1 at=100
             a.now = Timestamp(ER + 1);
-            store.send_message(&a, msg(b_id)?).await?;
+            store.send_message(&a, msg(b_id)?).await?; // b.seq=2 at=ER+1
+            store.send_message(&a, msg(c_id)?).await?; // c.seq=1 at=ER+1
             a.now = Timestamp(200);
-            store.send_message(&a, msg(b_id)?).await?;
+            store.send_message(&a, msg(b_id)?).await?; // b.seq=3 at=200
             let mut b2 = b.clone();
             b2.now = Timestamp(2 * ER);
             store.mark_read(&b2, Some(vec![])).await?;
             let start = Cursor::start(store_id);
-            let events = store.inbox_after(b_id, &start, 100).await?;
-            assert_eq!(events.len(), 2, "expected seq=2 and seq=3; got {events:?}");
-            let seqs: Vec<u64> = events.iter().map(|e| e.seq.0).collect();
+            let b_events = store.inbox_after(b_id, &start, 100).await?;
+            let b_seqs: Vec<u64> = b_events.iter().map(|e| e.seq.0).collect();
+            assert_eq!(b_events.len(), 2, "b: expected seq=2,3; got {b_seqs:?}");
             assert!(
-                seqs.contains(&2) && seqs.contains(&3),
-                "seq=2 and seq=3 must remain; got {seqs:?}"
+                b_seqs.contains(&2) && b_seqs.contains(&3),
+                "b: seq=2 and seq=3 must remain; got {b_seqs:?}"
+            );
+            let c_events = store.inbox_after(c_id, &start, 100).await?;
+            assert_eq!(c_events.len(), 1, "c: seq=1 must remain; got {c_events:?}");
+            let d_events = store.inbox_after(d_id, &start, 100).await?;
+            assert_eq!(
+                d_events.len(),
+                0,
+                "d: all expired, must be empty; got {d_events:?}"
             );
             Ok::<_, Box<dyn Error>>(())
         })?;
         Ok(())
     }
 
-    /// Prune runs when `ts < last_pruned` (backward clock step).
+    /// Prune runs when `ts < last_pruned` (backward clock step) and
+    /// the `MessagesRemoved` event names the correct message.
     #[test]
     fn prune_runs_on_backward_clock_step() -> TestResult {
         let workspace = workspace()?;
@@ -4305,6 +4326,20 @@ mod prune {
                 events.len(),
                 2,
                 "prune must run on backward clock; got {events:?}"
+            );
+            let removed = events.iter().find_map(|e| {
+                if let InboxEventBody::MessagesRemoved { ids, reason } = &e.body {
+                    Some((ids, reason))
+                } else {
+                    None
+                }
+            });
+            let (ids, reason) = removed.ok_or("no MessagesRemoved event")?;
+            assert!(ids.contains(&msg2_id), "ids must contain msg2; got {ids:?}");
+            assert_eq!(
+                *reason,
+                MessageRemovalReason::Expired,
+                "reason must be Expired"
             );
             Ok::<_, Box<dyn Error>>(())
         })?;

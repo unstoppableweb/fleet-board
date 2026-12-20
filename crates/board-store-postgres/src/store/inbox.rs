@@ -645,22 +645,17 @@ pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
         }
     }
     let event_horizon = ts.saturating_sub(EVENT_RETENTION);
-    let first_row = m.c.row(
-        "SELECT min(seq) FROM @.inbox_events \
-         WHERE at >= $1",
+    m.c.exec(
+        "DELETE FROM @.inbox_events AS ie \
+         WHERE ie.at < $1 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM @.inbox_events AS kept \
+               WHERE kept.recipient = ie.recipient \
+                 AND kept.at >= $1 \
+                 AND kept.seq <= ie.seq \
+           )",
         &[&event_horizon],
     )?;
-    match col::<Option<i64>>(&first_row, 0)? {
-        Some(first_kept) => {
-            m.c.exec("DELETE FROM @.inbox_events WHERE seq < $1", &[&first_kept])?;
-        }
-        None => {
-            m.c.exec(
-                "DELETE FROM @.inbox_events WHERE at < $1",
-                &[&event_horizon],
-            )?;
-        }
-    }
     m.c.exec(
         "DELETE FROM @.instruction_revisions AS ir \
          WHERE NOT EXISTS( \

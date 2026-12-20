@@ -99,15 +99,15 @@ for internal testing only; this backend is not production-ready.
 Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
-by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
+by name: `INSERT` only on `events`;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
 locking on the write-lock row), `messages`, `hook_cursors`,
 `inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on
 `messages` (the overflow digest that a new one replaces, and read
-messages past the retention horizon), `inbox_events`,
-`inbox_overflow_topics`, `inbox_overflow_items` and
-`instruction_revisions`; `INSERT` and
-`DELETE` on `board_aliases`, `idempotency` and `favorites`; and
+messages past the retention horizon), `inbox_overflow_topics` and
+`inbox_overflow_items`; `INSERT` and
+`DELETE` on `board_aliases`, `idempotency`, `favorites`,
+`inbox_events` and `instruction_revisions`; and
 `INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
 `labels` and `statuses`. `mention_events` takes `INSERT` and `UPDATE`
 (the notice record of a mention). When upgrading an existing PostgreSQL
