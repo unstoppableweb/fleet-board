@@ -1026,7 +1026,7 @@ pub async fn stats_member_scoping_contract(store: Arc<dyn Store>) -> CaseResult 
     // item moves to an ungranted board. The cap probe must join `items`
     // and apply the item filter, so the moved-away comment does not
     // consume `max_events` or distort `walked_until`.
-    let cap_day = DueDate::parse("2026-02-17")?;
+    let cap_day = DueDate::parse("2026-02-22")?;
     let cap_start = cap_day.days() * DAY;
     let task_cap = store
         .create_item(
@@ -1061,7 +1061,7 @@ pub async fn stats_member_scoping_contract(store: Arc<dyn Store>) -> CaseResult 
             &at(cap_start + 3 * HOUR).await?,
             task_cap.id,
             hidden.board.id,
-            Some(todo_hidden),
+            Some(board_core::StatusRef::Id(todo_hidden)),
             None,
             None,
             Precondition::default(),
