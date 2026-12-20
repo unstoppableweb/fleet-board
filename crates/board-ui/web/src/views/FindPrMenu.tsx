@@ -52,33 +52,47 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
 
   onMount(() => field?.focus());
 
-  const boardNames = (id: string, signal: AbortSignal): Promise<BoardNames | null> => {
-    let found = boards.get(id);
-    if (!found) {
-      found = props.rpc("get_board", { board: id }, signal).then(
-        (info) => ({ slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) }),
-        () => null,
-      );
-      boards.set(id, found);
-    }
-    return found;
-  };
-  const rowsOf = async (items: readonly ItemCard[], signal: AbortSignal): Promise<FindRow[]> =>
-    Promise.all(
+  const rowsOf = (items: readonly ItemCard[], signal: AbortSignal): Promise<FindRow[]> => {
+    const fresh = new Map<string, Promise<BoardNames | null>>();
+    const readBoard = (id: string): Promise<BoardNames | null> => {
+      let found = fresh.get(id);
+      if (!found) {
+        const prior = boards.get(id);
+        found = props.rpc("get_board", { board: id }, signal).then(
+          (info) => ({ slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) }),
+          () => prior ? prior.catch(() => null) : null,
+        );
+        fresh.set(id, found);
+        boards.set(id, found);
+      }
+      return found;
+    };
+    return Promise.all(
       items.map(async (item) => {
-        const names = await boardNames(item.board_id, signal);
-        const status = names?.statuses.get(item.status_id);
-        const display = item.status_category && status?.category !== item.status_category ? undefined : status;
+        const id = item.board_id;
+        const displayStatus = (names: BoardNames | null): Status | undefined => {
+          const status = names?.statuses.get(item.status_id);
+          return item.status_category && status?.category !== item.status_category ? undefined : status;
+        };
+        const cached = boards.get(id) ?? readBoard(id);
+        let names = await cached;
+        let display = displayStatus(names);
+        // Only an earlier page's metadata can trigger a refresh.
+        if (!display && !signal.aborted && cached !== fresh.get(id)) {
+          names = await readBoard(id);
+          display = displayStatus(names);
+        }
         return {
-          slug: names?.slug ?? item.board_id,
+          slug: names?.slug ?? id,
           number: item.number,
           title: item.title,
           status: display?.name ?? "…",
-          category: display?.role === "duplicate" ? "duplicate" : item.status_category ?? status?.category ?? "unknown",
+          category: display?.role === "duplicate" ? "duplicate" : item.status_category ?? display?.category ?? "unknown",
           color: display?.color,
         };
       }),
     );
+  };
   const failed = (error: unknown): void => {
     if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
     setState({ phase: "error", message: error instanceof Error ? error.message : "the search failed" });
