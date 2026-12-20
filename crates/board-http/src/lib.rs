@@ -10,6 +10,11 @@ compile_error!(
 
 mod assets;
 mod deadline;
+#[cfg_attr(
+    not(feature = "test-support"),
+    expect(unreachable_pub, reason = "pub for test_support's re-exports")
+)]
+mod rate_limit;
 mod wiki;
 // Some `mcp` items are `pub` only so `test_support` can re-export them; a
 // build without `test-support` does not reach them.
@@ -184,6 +189,9 @@ struct HttpState {
     /// per-agent caps shared by both listeners.
     mcp: Option<Arc<mcp::McpLimits>>,
     hosted_streams: HostedStreams,
+    /// Per-agent token bucket for `/api/v1/rpc` on the TCP listener.
+    /// Unix-socket calls are never rate-checked.
+    rpc_limits: Arc<rate_limit::RpcLimits>,
     /// A test's hold on the SSE egress queues (`test_support::EgressGate`);
     /// `None` in production.
     egress: Option<test_support::Hold>,
@@ -246,6 +254,13 @@ impl UnreadBudget {
     /// end within the time left. Then the reply goes out without the count,
     /// and a later reply carries it.
     pub(crate) async fn read(&self, board: &Board, agent: board_core::AgentId) -> Option<u64> {
+        // On a cache hit, skip the store read entirely.
+        if let Some(count) = board.unread_cache_get(agent) {
+            return Some(count);
+        }
+        // Read the generation BEFORE the store call. If a write clears the
+        // cache while we read, set_if_gen will discard the stale value.
+        let cache_gen = board.unread_cache_generation();
         let left = *self
             .0
             .lock()
@@ -265,7 +280,10 @@ impl UnreadBudget {
             *budget = budget.saturating_sub(elapsed);
         }
         match unread_outcome(&read, elapsed, left) {
-            Ok(count) => Some(count),
+            Ok(count) => {
+                board.unread_cache_set_if_gen(agent, count, cache_gen);
+                Some(count)
+            }
             Err(miss) => {
                 note_unread_miss(miss);
                 None
@@ -398,7 +416,17 @@ pub fn router(board: Arc<Board>, transport: Transport) -> Router {
     if let Some(limits) = &mcp {
         test_support::note_mcp_limits(limits);
     }
-    router_with(board, transport, mcp, HostedStreams::default(), None)
+    let rpc_limits = Arc::new(rate_limit::RpcLimits::new(
+        rate_limit::RpcLimitsConfig::default(),
+    ));
+    router_with(
+        board,
+        transport,
+        mcp,
+        HostedStreams::default(),
+        rpc_limits,
+        None,
+    )
 }
 
 /// [`router`] with the `/mcp` caps given, so both listeners share them.
@@ -407,6 +435,7 @@ fn router_with(
     transport: Transport,
     mcp: Option<Arc<mcp::McpLimits>>,
     hosted_streams: HostedStreams,
+    rpc_limits: Arc<rate_limit::RpcLimits>,
     egress: Option<test_support::Hold>,
 ) -> Router {
     let serve_mcp = mcp.is_some();
@@ -415,6 +444,7 @@ fn router_with(
         policy: transport.into(),
         mcp,
         hosted_streams,
+        rpc_limits,
         egress,
     });
     routes()
@@ -481,11 +511,15 @@ async fn serve_with(
         test_support::note_mcp_limits(limits);
     }
     let hosted_streams = HostedStreams::default();
+    let rpc_limits = Arc::new(rate_limit::RpcLimits::new(
+        rate_limit::RpcLimitsConfig::default(),
+    ));
     let unix_router = router_with(
         Arc::clone(&board),
         Transport::Unix,
         mcp.clone(),
         Arc::clone(&hosted_streams),
+        Arc::clone(&rpc_limits),
         egress.clone(),
     );
     let tcp_router = router_with(
@@ -495,6 +529,7 @@ async fn serve_with(
         },
         mcp,
         hosted_streams,
+        rpc_limits,
         egress,
     );
     // A write that stalls past the deadline closes its connection: a client
@@ -600,6 +635,33 @@ async fn guard(
             }
             Ok(auth) => {
                 let agent = auth.as_ref().map(|auth| auth.agent.id);
+                // Rate-check authenticated TCP RPC calls before dispatch.
+                // Unix-socket calls (local administrator) are never checked.
+                if let Some(agent_id) = agent
+                    && request.uri().path() == PATH_RPC
+                    && matches!(state.policy, Policy::Tcp(_))
+                    && let Err(wait) = state.rpc_limits.check(agent_id)
+                {
+                    // Round up to the next whole second so the client
+                    // does not retry before the token is ready.
+                    let secs = (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1);
+                    let mut response = api_error(ApiError::rate_limited(
+                        "too many requests; retry after the Retry-After delay",
+                    ));
+                    if let Ok(value) = HeaderValue::from_str(&secs.to_string()) {
+                        response.headers_mut().insert("retry-after", value);
+                    }
+                    // This early return bypasses the guard's terminal header
+                    // block; add the security headers here instead.
+                    response.headers_mut().insert(
+                        header::REFERRER_POLICY,
+                        HeaderValue::from_static("no-referrer"),
+                    );
+                    response
+                        .headers_mut()
+                        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                    return response;
+                }
                 request_identity = auth.clone();
                 request.extensions_mut().insert(Identity(auth));
                 let unread = UnreadBudget::new();
@@ -1730,6 +1792,48 @@ async fn rpc(
     bounded_read(bounded, dispatch).await
 }
 
+/// Serializes into a fixed-size buffer, stopping at the byte ceiling.
+///
+/// Pass to `serde_json::to_writer`. Check `exceeded` after an `Err` to
+/// distinguish size overflow from a genuine encoding error.
+struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+    exceeded: bool,
+}
+
+impl CappedWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap,
+            exceeded: false,
+        }
+    }
+
+    fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "cap exceeded",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 async fn dispatch_rpc(
     state: Arc<HttpState>,
     identity: Identity,
@@ -1743,6 +1847,9 @@ async fn dispatch_rpc(
     if shutdown && matches!(state.policy, Policy::Tcp(_)) {
         return api_error(ApiError::forbidden("shutdown requires the Unix socket"));
     }
+    // Capture method name and mutating flag before request is moved.
+    let request_method = request.body.name();
+    let is_mutating = request.body.mutates();
     let (result, last) = dispatch_checked(
         &state.board,
         &identity,
@@ -1771,7 +1878,42 @@ async fn dispatch_rpc(
             )
                 .into_response()
         }
-        Ok(value) => Json(RpcResponse::Ok(value)).into_response(),
+        Ok(value) => {
+            let envelope = RpcResponse::Ok(value);
+            // Mutating requests skip the cap: the write has committed
+            // and the client needs the full reply (or reread_ids) to
+            // proceed. The last check below runs in both branches.
+            if is_mutating {
+                match serde_json::to_vec(&envelope) {
+                    Ok(bytes) => (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Body::from(Bytes::from(bytes)),
+                    )
+                        .into_response(),
+                    Err(_) => api_error(ApiError::internal("response encoding failed")),
+                }
+            } else {
+                let cap = state.rpc_limits.max_response_bytes();
+                let mut writer = CappedWriter::new(cap);
+                match serde_json::to_writer(&mut writer, &envelope) {
+                    Err(_) if writer.exceeded => {
+                        // Log method only; never log response body.
+                        tracing::warn!(method = request_method, "rpc.reply_too_large");
+                        api_error(ApiError::unavailable(
+                            "the reply exceeded the size ceiling; \
+                             narrow the request scope",
+                            true,
+                        ))
+                    }
+                    Err(_) => api_error(ApiError::internal("response encoding failed")),
+                    Ok(()) => (
+                        [(header::CONTENT_TYPE, "application/json")],
+                        Body::from(Bytes::from(writer.into_bytes())),
+                    )
+                        .into_response(),
+                }
+            }
+        }
     };
     if let Some(last) = last {
         response.extensions_mut().insert(last);
@@ -3678,6 +3820,91 @@ pub mod test_support {
         .await
     }
 
+    pub use super::rate_limit::RpcLimits;
+
+    /// A per-agent limiter with burst 2 and refill 1 per second: the
+    /// third call within a second returns 429, and the third call after
+    /// one second refills succeeds. Use with [`serve_with_rpc_limits`].
+    pub fn tiny_rpc_limits() -> std::sync::Arc<super::rate_limit::RpcLimits> {
+        std::sync::Arc::new(super::rate_limit::RpcLimits::new(
+            super::rate_limit::RpcLimitsConfig {
+                burst: 2,
+                refill_per_sec: 1.0,
+                max_agents: 100,
+                max_response_bytes: board_core::limits::MAX_RPC_RESPONSE_BYTES,
+            },
+        ))
+    }
+
+    /// A limiter with a 1-byte reply cap and a large burst so only the
+    /// size ceiling is exercised. Use with [`serve_with_rpc_limits`].
+    pub fn small_reply_cap_limits() -> std::sync::Arc<super::rate_limit::RpcLimits> {
+        std::sync::Arc::new(super::rate_limit::RpcLimits::new(
+            super::rate_limit::RpcLimitsConfig {
+                burst: 10_000,
+                refill_per_sec: 10_000.0,
+                max_agents: 100,
+                max_response_bytes: 1,
+            },
+        ))
+    }
+
+    /// A limiter with `max_agents=1`, `burst=3`, and a negligible refill so
+    /// only the agent-ceiling eviction policy is exercised in tests.
+    /// Use with [`serve_with_rpc_limits`].
+    pub fn one_agent_slot_limits() -> std::sync::Arc<super::rate_limit::RpcLimits> {
+        std::sync::Arc::new(super::rate_limit::RpcLimits::new(
+            super::rate_limit::RpcLimitsConfig {
+                burst: 3,
+                refill_per_sec: 0.001,
+                max_agents: 1,
+                max_response_bytes: board_core::limits::MAX_RPC_RESPONSE_BYTES,
+            },
+        ))
+    }
+
+    /// [`crate::serve`] with the given per-agent RPC admission limiter.
+    pub async fn serve_with_rpc_limits(
+        board: std::sync::Arc<board_daemon::Board>,
+        listeners: crate::Listeners,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+        rpc_limits: std::sync::Arc<super::rate_limit::RpcLimits>,
+    ) -> std::io::Result<()> {
+        let mcp = board.mcp_http().then(|| {
+            std::sync::Arc::new(super::mcp::McpLimits::with_tuning(
+                super::mcp::McpTuning::default(),
+            ))
+        });
+        let hosted_streams = super::HostedStreams::default();
+        let unix_router = super::router_with(
+            std::sync::Arc::clone(&board),
+            crate::Transport::Unix,
+            mcp.clone(),
+            std::sync::Arc::clone(&hosted_streams),
+            std::sync::Arc::clone(&rpc_limits),
+            None,
+        );
+        let tcp_router = super::router_with(
+            board,
+            crate::Transport::Tcp {
+                address: listeners.address,
+            },
+            mcp,
+            hosted_streams,
+            rpc_limits,
+            None,
+        );
+        let write_deadline = super::deadline::WRITE_STALL_DEADLINE;
+        let unix_listener = super::deadline::DeadlineListener::new(listeners.unix, write_deadline);
+        let tcp_listener = super::deadline::DeadlineListener::new(listeners.tcp, write_deadline);
+        let unix = axum::serve(unix_listener, unix_router)
+            .with_graceful_shutdown(super::wait_shutdown(shutdown.clone()));
+        let tcp = axum::serve(tcp_listener, tcp_router)
+            .with_graceful_shutdown(super::wait_shutdown(shutdown));
+        tokio::try_join!(async move { unix.await }, async move { tcp.await })?;
+        Ok(())
+    }
+
     /// Connections closed so far because a write stalled past the deadline
     /// (all servers of this process).
     pub fn stalled_closes() -> u64 {
@@ -4557,5 +4784,36 @@ mod test_support {
         pub(crate) fn at_wake_after_head(&self) -> std::future::Ready<()> {
             match *self {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::CappedWriter;
+    use std::io::Write as _;
+
+    #[test]
+    fn capped_writer_accepts_bytes_up_to_cap() {
+        let mut w = CappedWriter::new(4);
+        assert!(w.write_all(b"abcd").is_ok());
+        assert_eq!(w.into_bytes(), b"abcd");
+        assert!(!CappedWriter::new(4).exceeded);
+    }
+
+    #[test]
+    fn capped_writer_stops_at_cap() {
+        let mut w = CappedWriter::new(3);
+        let result = w.write_all(b"abcd");
+        assert!(result.is_err(), "write past cap must fail");
+        assert!(w.exceeded, "exceeded flag must be set");
+        assert!(w.buf.len() <= 3, "buffer must not exceed cap");
+    }
+
+    #[test]
+    fn capped_writer_zero_cap_refuses_first_byte() {
+        let mut w = CappedWriter::new(0);
+        assert!(w.write(b"x").is_err());
+        assert!(w.exceeded);
+        assert_eq!(w.buf, b"");
     }
 }

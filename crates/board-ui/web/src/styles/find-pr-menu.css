@@ -5,6 +5,7 @@
 .find-pr-form {
   display: flex;
   gap: var(--space-tight);
+  min-width: 0;
 }
 
 .find-pr-form input {
@@ -22,6 +23,7 @@
 .find-pr-results {
   /* One shrinking track, like the menu's: a long result truncates instead of scrolling sideways. */
   grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
   list-style: none;
   margin: 0;
   padding: 0;
@@ -32,25 +34,51 @@
 }
 
 .find-pr-results a {
-  display: block;
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
   padding: var(--space-tight) var(--space-tight);
   border-radius: var(--radius-sm);
   color: var(--fg-primary);
   text-decoration: none;
   font-size: var(--text-xs);
+  white-space: nowrap;
+}
+
+.find-status,
+.find-title,
+.find-pr-results .find-ref > :first-child {
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.find-pr-results .find-ref {
+  display: flex;
+  flex: none;
+  /* Leave room for the status and title on narrow screens. */
+  max-width: 50%;
   white-space: nowrap;
+}
+
+.find-pr-results .find-ref > :first-child {
+  min-width: 0;
+}
+
+.find-pr-results .find-ref > :last-child {
+  flex: none;
+}
+
+.find-title {
+  flex: 1 0 6ch;
 }
 
 .find-pr-results a:hover,
 .find-pr-results a:focus-visible {
-  background: var(--chip-bg);
-  outline: none;
+  background: var(--bg-primary);
 }
 
 .find-status {
-  color: var(--fg-secondary);
+  color: var(--fg-tertiary);
 }
 
 .find-pr-form input:focus-visible {
