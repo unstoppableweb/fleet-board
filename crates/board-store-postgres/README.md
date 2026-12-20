@@ -38,8 +38,8 @@ Direct messaging, the notices of board, item, comment, member and wait
 writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
-off). Push delivery (no outbox row is written) and read-message and
-30-day inbox-event retention pruning remain deferred.
+off). Read-message and 30-day inbox-event retention pruning are served.
+Push delivery (no outbox row is written) remains deferred.
 
 Wait writes and recipient searches are store operations. The store
 serves `find_items` (also by title and for one member), `resolve_items`,
@@ -98,21 +98,22 @@ for internal testing only; this backend is not production-ready.
 Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
-by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
+by name: `INSERT` only on `events`;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
 locking on the write-lock row), `messages`, `hook_cursors`,
 `inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on
-`messages` (the unread overflow digest that a new digest replaces),
-`inbox_overflow_topics` and `inbox_overflow_items`; `INSERT` and
-`DELETE` on `board_aliases`, `idempotency` and `favorites`; and
+`messages` (the overflow digest that a new one replaces, and read
+messages past the retention horizon), `inbox_overflow_topics` and
+`inbox_overflow_items`; `INSERT` and
+`DELETE` on `board_aliases`, `idempotency`, `favorites`,
+`inbox_events` and `instruction_revisions`; and
 `INSERT`, `UPDATE` and `DELETE` on `board_members`, `board_watches`,
 `labels` and `statuses`. `mention_events` takes `INSERT` and `UPDATE`
 (the notice record of a mention). When upgrading an existing PostgreSQL
 workspace to a binary with notice fan-out, re-apply the runtime `GRANT`
 statements (adding `INSERT` and `UPDATE` on `inbox_overflow_topics` and
-`inbox_overflow_items`, and `DELETE` on `messages`). `inbox_events`
-keeps no runtime `DELETE` privilege; read-message and event retention
-pruning remain deferred.
+`inbox_overflow_items`, and `DELETE` on `messages`, `inbox_events` and
+`instruction_revisions`).
 
 For the runtime role and the migrator role, pin
 `log_parameter_max_length = 0` and `debug_print_plan = off`

@@ -2,7 +2,8 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use board_core::{
     AgentId, AgentState, BoardId, Cursor, EventBody, EventTag, InboxEvent, InboxEventBody, ItemId,
-    Message, MessageId, MessageKind, PageRequest, PageToken, Seq, StoreId, Timestamp, Topic,
+    Message, MessageId, MessageKind, MessageRemovalReason, PageRequest, PageToken, Seq, StoreId,
+    Timestamp, Topic,
 };
 use board_store::{
     ForbiddenReason, HookMessages, InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage,
@@ -17,6 +18,7 @@ use super::{
 /// The unread notices that an inbox holds before notices fold into a digest
 /// and direct messages are refused.
 pub(super) const UNREAD_LIMIT: u64 = 10_000;
+const EVENT_RETENTION: i64 = 30 * 86_400_000;
 
 pub(super) fn emit(
     mutation: &mut Mutation<'_, '_>,
@@ -586,6 +588,87 @@ fn valid_hook_session(session: &str) -> Result<()> {
     if session.is_empty() || session.len() > 256 || session.chars().any(char::is_control) {
         return Err(StoreError::Invalid("invalid hook session".into()));
     }
+    Ok(())
+}
+
+pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
+    let retention = super::db::settings(&mut m.c)?.inbox.read_retention;
+    let retention_ms = i64::try_from(retention)
+        .map_err(super::db::invalid)?
+        .saturating_mul(1000);
+    let ts = m.ctx.now.0;
+    let horizon = ts.saturating_sub(retention_ms);
+    loop {
+        let select_rows = m.c.rows(
+            "SELECT id FROM @.messages \
+             WHERE read_at IS NOT NULL AND read_at < $1 \
+             ORDER BY read_at, id LIMIT 1000",
+            &[&horizon],
+        )?;
+        if select_rows.is_empty() {
+            break;
+        }
+        let ids: Vec<String> = select_rows
+            .iter()
+            .map(|row| col::<String>(row, 0))
+            .collect::<Result<_>>()?;
+        let deleted = m.c.rows(
+            "DELETE FROM @.messages \
+             WHERE id = ANY($1::pg_catalog.text[]) \
+             RETURNING recipient, id",
+            &[&ids],
+        )?;
+        if deleted.is_empty() {
+            break;
+        }
+        let mut removed: BTreeMap<AgentId, Vec<MessageId>> = BTreeMap::new();
+        for row in &deleted {
+            let agent: String = col(row, 0)?;
+            let id: String = col(row, 1)?;
+            let agent = agent
+                .parse::<AgentId>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            let id = id
+                .parse::<MessageId>()
+                .map_err(|e| StoreError::Internal(e.to_string()))?;
+            removed.entry(agent).or_default().push(id);
+        }
+        for (agent, ids) in removed {
+            emit(
+                m,
+                agent,
+                InboxEventBody::MessagesRemoved {
+                    ids,
+                    reason: MessageRemovalReason::Expired,
+                },
+            )?;
+        }
+    }
+    let event_horizon = ts.saturating_sub(EVENT_RETENTION);
+    m.c.exec(
+        "DELETE FROM @.inbox_events AS ie \
+         WHERE ie.at < $1 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM @.inbox_events AS kept \
+               WHERE kept.recipient = ie.recipient \
+                 AND kept.at >= $1 \
+                 AND kept.seq <= ie.seq \
+           )",
+        &[&event_horizon],
+    )?;
+    m.c.exec(
+        "DELETE FROM @.instruction_revisions AS ir \
+         WHERE NOT EXISTS( \
+             SELECT 1 FROM @.boards b \
+             WHERE b.id = ir.board \
+             AND b.instructions_version = ir.version \
+         ) AND NOT EXISTS( \
+             SELECT 1 FROM @.messages msg \
+             WHERE msg.board = ir.board \
+             AND msg.instruction_version = ir.version \
+         )",
+        &[],
+    )?;
     Ok(())
 }
 
