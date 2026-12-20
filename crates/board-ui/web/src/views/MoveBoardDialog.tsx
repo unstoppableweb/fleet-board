@@ -35,6 +35,8 @@ import "../styles/move-board.css";
 export interface MoveBoardDialogProps {
   hidden?: boolean;
   readOnly: boolean;
+  join?: () => void;
+  joining: boolean;
   rpc: Rpc;
   /** The daemon's manifest features: with `MEMBER_BOARDS_FEATURE` the boards come from one member-filtered read. */
   features?: readonly string[] | undefined;
@@ -101,6 +103,10 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // Focus starts on the board picker (the kit Select's trigger).
   createEffect(() => { if (!props.hidden) dialog?.querySelector<HTMLButtonElement>('[data-testid="move-board-target"]')?.focus(); });
+  createEffect(on(() => props.readOnly, (readOnly) => {
+    // Joining removes the focused action. Keep the focus in the open dialog.
+    if (!readOnly && !props.hidden && document.activeElement === document.body) dialog?.focus();
+  }, { defer: true }));
   onCleanup(() => opener?.focus());
 
   /**
@@ -338,7 +344,13 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
         </h2>
         <div class="move-board-body">
           <Show when={props.readOnly}>
-            <Notice>{boardMembershipGuidance("Join the source board to move this task.", !hosted)}</Notice>
+            <Notice actions={props.join ? (
+              <Button variant="primary" size="sm" busy={props.joining} onClick={() => props.join?.()}>
+                {props.joining ? "Joining…" : "Join board"}
+              </Button>
+            ) : undefined}>
+              {boardMembershipGuidance("Join the source board to move this task.", props.join !== undefined)}
+            </Notice>
           </Show>
           <Show when={error()}>
             {(text) => (

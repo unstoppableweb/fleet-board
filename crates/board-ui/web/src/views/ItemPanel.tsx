@@ -1007,6 +1007,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             <LazyMoveBoardDialog
               hidden={blocked()}
               readOnly={readOnly()}
+              join={selfJoinAllowed() ? props.join : undefined}
+              joining={props.joining()}
               rpc={props.rpc}
               features={props.features}
               card={c}

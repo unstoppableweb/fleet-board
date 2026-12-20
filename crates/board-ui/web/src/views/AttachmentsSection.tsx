@@ -188,7 +188,7 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
           {file => <ul class="attachments" data-testid="attachments"><li>{row(file)}</li></ul>}
         </Show>
       }>
-        <AttachmentTree env={p.env} files={pages().all} row={row} focus={focus} />
+        <AttachmentTree env={p.env} files={pages().all} row={row} focus={focus} readOnly={p.readOnly} />
       </Show>
       <Show
         when={failed()}
