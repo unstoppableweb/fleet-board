@@ -113,15 +113,15 @@ pub fn list_boards_member_filter_contract(new: NewFixture<'_>) -> TestResult {
 }
 
 pub fn wiki_append_contract(new: NewFixture<'_>) -> TestResult {
-    conformance_case(new, conformance::wiki::wiki_append_contract)
+    conformance_case(new, conformance::wiki_append_contract)
 }
 
 pub fn wiki_revision_keyed_replay_contract(new: NewFixture<'_>) -> TestResult {
-    conformance_case(new, conformance::wiki::wiki_revision_keyed_replay_contract)
+    conformance_case(new, conformance::wiki_revision_keyed_replay_contract)
 }
 
 pub fn wiki_revision_byte_limits_contract(new: NewFixture<'_>) -> TestResult {
-    conformance_case(new, conformance::wiki::wiki_revision_byte_limits_contract)
+    conformance_case(new, conformance::wiki_revision_byte_limits_contract)
 }
 
 pub fn wiki_revision_expiry_contract(new: NewFixture<'_>) -> TestResult {
@@ -129,13 +129,12 @@ pub fn wiki_revision_expiry_contract(new: NewFixture<'_>) -> TestResult {
     let store = Arc::new(store);
     let clock = Arc::clone(&store);
     run(async move {
-        Ok(conformance::wiki::wiki_revision_expiry_contract(
-            store,
-            move |time| {
+        Ok(
+            conformance::wiki_revision_expiry_contract(store, move |time| {
                 clock.test_clock.store(time.0, Ordering::Relaxed);
-            },
+            })
+            .await?,
         )
-        .await?)
     })
 }
 
@@ -144,39 +143,56 @@ pub fn wiki_revision_rollback_contract(new: NewFixture<'_>) -> TestResult {
     let schema = workspace.schema.clone();
     let mut setup = workspace.migrator.connect(NoTls)?;
     setup.batch_execute(&format!(
-        "CREATE TABLE {s}.wiki_fault(enabled bool NOT NULL); \
-         INSERT INTO {s}.wiki_fault VALUES(false); \
-         CREATE FUNCTION {s}.wiki_event_fault() RETURNS trigger LANGUAGE plpgsql AS \
-         $$ BEGIN IF (SELECT enabled FROM {s}.wiki_fault LIMIT 1) THEN \
+        "CREATE TABLE {schema}.wiki_fault(enabled bool NOT NULL); \
+         INSERT INTO {schema}.wiki_fault VALUES(false); \
+         CREATE FUNCTION {schema}.wiki_event_fault() RETURNS trigger LANGUAGE plpgsql \
+         SECURITY DEFINER SET search_path = '' AS \
+         $$ BEGIN IF (SELECT enabled FROM {schema}.wiki_fault LIMIT 1) THEN \
          RAISE EXCEPTION 'fb-wiki-event-inject'; END IF; RETURN NEW; END $$; \
-         CREATE TRIGGER wiki_event_fault BEFORE INSERT ON {s}.events \
-         FOR EACH ROW EXECUTE FUNCTION {s}.wiki_event_fault()",
-        s = schema
+         CREATE TRIGGER wiki_event_fault BEFORE INSERT ON {schema}.events \
+         FOR EACH ROW EXECUTE FUNCTION {schema}.wiki_event_fault()"
     ))?;
-    let ctrl = Arc::new(Mutex::new(setup));
+    // Keep the synchronous postgres::Client on a non-Tokio thread so neither
+    // batch_execute nor its Drop runs inside the Tokio runtime.
+    let (tx, rx) =
+        std::sync::mpsc::channel::<(bool, std::sync::mpsc::Sender<Result<(), StoreError>>)>();
+    let schema_bg = schema.clone();
+    let helper = std::thread::spawn(move || {
+        while let Ok((enable, reply)) = rx.recv() {
+            let val = if enable { "true" } else { "false" };
+            let res = setup
+                .batch_execute(&format!(
+                    "UPDATE {schema_bg}.wiki_fault SET enabled = {val}"
+                ))
+                .map_err(|e| StoreError::Internal(format!("fault toggle: {e}")));
+            let _ = reply.send(res);
+        }
+        drop(setup);
+    });
+    let tx = Arc::new(Mutex::new(tx));
+    let tx_in = Arc::clone(&tx);
     let store: Arc<dyn Store> = Arc::new(store);
-    run(async move {
-        Ok(conformance::wiki::wiki_revision_rollback_contract(
+    let outcome = run(async move {
+        Ok(conformance::wiki_revision_rollback_contract(
             store,
-            {
-                let ctrl = Arc::clone(&ctrl);
-                let schema = schema.clone();
-                move |enable| {
-                    let val = if enable { "true" } else { "false" };
-                    let mut client = ctrl
-                        .lock()
-                        .map_err(|e| StoreError::Internal(e.to_string()))?;
-                    client
-                        .batch_execute(&format!(
-                            "UPDATE {schema}.wiki_fault SET enabled = {val}"
-                        ))
-                        .map_err(|e| StoreError::Internal(format!("fault toggle: {e}")))
-                }
+            move |enable| {
+                let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+                tx_in
+                    .lock()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    .send((enable, reply_tx))
+                    .map_err(|e| StoreError::Internal(e.to_string()))?;
+                reply_rx
+                    .recv()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
             },
             |e| matches!(e, StoreError::Internal(msg) if msg.contains("P0001")),
         )
         .await?)
-    })
+    });
+    drop(tx);
+    let _ = helper.join();
+    outcome
 }
 
 fn admin(now: i64) -> WriteCtx {

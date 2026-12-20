@@ -2,14 +2,13 @@ use std::borrow::Cow;
 
 use board_core::{
     ActorRef, Board, BoardId, BoardRef, ConflictReason, EventBody, Fingerprint, Page, PageRequest,
-    StoreId, WikiLimits, WikiPath,
-    id::WikiPageId,
+    StoreId, WikiLimits, WikiPath, id::WikiPageId,
 };
 use board_store::{Snapshot, StoreError, WikiPage, WikiPageHead, WikiRevision, WriteCtx};
 use postgres::error::SqlState;
 use sha2::{Digest, Sha256};
 
-use super::{Conn, Mutation, Result, member, page, token};
+use super::{Conn, Mutation, Result, member, page, require_member, token};
 use crate::store::{
     db::{self, col, error, integer, invalid, unsigned},
     hosted,
@@ -61,8 +60,31 @@ pub(in crate::store) fn bind_key(
 
 fn is_wiki_path_conflict(e: &postgres::Error) -> bool {
     e.as_db_error().is_some_and(|db| {
-        db.code() == &SqlState::UNIQUE_VIOLATION && db.message() == "wiki_path_exists"
+        db.code() == &SqlState::UNIQUE_VIOLATION
+            && (db.message() == "wiki_path_exists"
+                || db.constraint() == Some("wiki_pages_board_id_path_key"))
     })
+}
+
+pub(in crate::store) fn authorize_write_gate(
+    c: &mut Conn<'_, '_>,
+    ctx: &WriteCtx,
+    board: BoardId,
+    method: &str,
+) -> Result<()> {
+    let _: Board = c.data("boards", board, "board")?;
+    if !ctx.actor.is_local_admin() {
+        let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+        require_member(c, board, agent)?;
+    }
+    if ctx
+        .idempotency
+        .as_ref()
+        .is_some_and(|key| key.method != method)
+    {
+        return Err(invalid("idempotency method does not match wiki write"));
+    }
+    Ok(())
 }
 
 fn authorize_write(m: &mut Mutation<'_, '_>, board: BoardId, method: &str) -> Result<()> {
@@ -71,10 +93,12 @@ fn authorize_write(m: &mut Mutation<'_, '_>, board: BoardId, method: &str) -> Re
     } else {
         member(m, board)?;
     }
-    if m.ctx.idempotency.as_ref().is_some_and(|key| key.method != method) {
-        return Err(invalid(
-            "idempotency method does not match wiki write",
-        ));
+    if m.ctx
+        .idempotency
+        .as_ref()
+        .is_some_and(|key| key.method != method)
+    {
+        return Err(invalid("idempotency method does not match wiki write"));
     }
     Ok(())
 }
@@ -144,11 +168,20 @@ pub(in crate::store) fn create_wiki_page(
     let md_bytes = markdown.as_bytes();
     let result = m.c.guarded(
         "INSERT INTO @.wiki_pages(id,board_id,path,revision,markdown) VALUES($1,$2,$3,1,$4)",
-        &[&id.to_string(), &board.to_string(), &path.as_str(), &md_bytes],
+        &[
+            &id.to_string(),
+            &board.to_string(),
+            &path.as_str(),
+            &md_bytes,
+        ],
     )?;
     match result {
         Ok(1) => {}
-        Ok(_) => return Err(StoreError::Internal("wiki page insert count unexpected".into())),
+        Ok(_) => {
+            return Err(StoreError::Internal(
+                "wiki page insert count unexpected".into(),
+            ));
+        }
         Err(e) if is_wiki_path_conflict(&e) => {
             return Err(StoreError::Conflict(ConflictReason::NameTaken));
         }
@@ -157,9 +190,16 @@ pub(in crate::store) fn create_wiki_page(
     save_usage(&mut m.c, board, used)?;
     m.emit(
         Some(board),
-        EventBody::WikiPageCreated { page_id: id, revision: 1 },
+        EventBody::WikiPageCreated {
+            page_id: id,
+            revision: 1,
+        },
     )?;
-    Ok(WikiPageHead { id, path, revision: 1 })
+    Ok(WikiPageHead {
+        id,
+        path,
+        revision: 1,
+    })
 }
 
 pub(in crate::store) fn update_wiki_page(
@@ -167,7 +207,14 @@ pub(in crate::store) fn update_wiki_page(
     (board, page_id, expected, markdown, limits): (BoardId, WikiPageId, u64, String, WikiLimits),
 ) -> Result<WikiPageHead> {
     authorize_write(m, board, "wiki.update")?;
-    edit(m, board, page_id, expected, Edit::Replace(&markdown), limits)
+    edit(
+        m,
+        board,
+        page_id,
+        expected,
+        Edit::Replace(&markdown),
+        limits,
+    )
 }
 
 pub(in crate::store) fn append_wiki_page(
@@ -178,6 +225,7 @@ pub(in crate::store) fn append_wiki_page(
     edit(m, board, page_id, expected, Edit::Append(&suffix), limits)
 }
 
+#[derive(Clone, Copy)]
 enum Edit<'a> {
     Replace(&'a str),
     Append(&'a str),
@@ -193,9 +241,8 @@ fn edit(
 ) -> Result<WikiPageHead> {
     let page_str = id.to_string();
     let board_str = board.to_string();
-    let row = m
-        .c
-        .opt(
+    let row =
+        m.c.opt(
             "SELECT path, revision FROM @.wiki_pages WHERE board_id=$1 AND id=$2",
             &[&board_str, &page_str],
         )?
@@ -210,15 +257,18 @@ fn edit(
     let markdown: Cow<'_, str> = match edit {
         Edit::Replace(text) => Cow::Borrowed(text),
         Edit::Append(suffix) => {
-            let row = m
-                .c
-                .row("SELECT markdown FROM @.wiki_pages WHERE id=$1", &[&page_str])?;
+            let row = m.c.row(
+                "SELECT markdown FROM @.wiki_pages WHERE id=$1",
+                &[&page_str],
+            )?;
             let current_bytes: Vec<u8> = col(&row, 0)?;
             let mut text = String::from_utf8(current_bytes).map_err(invalid)?;
             check_page_bytes(text.len().saturating_add(suffix.len()), limits)?;
             text.push_str(suffix);
             if board_core::holds_token(text.trim()) {
-                return Err(StoreError::TokenInText { field: "wiki.markdown" });
+                return Err(StoreError::TokenInText {
+                    field: "wiki.markdown",
+                });
             }
             Cow::Owned(text)
         }
@@ -254,7 +304,10 @@ fn edit(
     save_usage(&mut m.c, board, used)?;
     m.emit(
         Some(board),
-        EventBody::WikiPageUpdated { page_id: id, revision },
+        EventBody::WikiPageUpdated {
+            page_id: id,
+            revision,
+        },
     )?;
     Ok(WikiPageHead { id, path, revision })
 }
@@ -283,7 +336,8 @@ pub(in crate::store) fn read_wiki_page(
     }
     let row = c
         .opt(
-            "SELECT id, revision, markdown FROM @.wiki_pages WHERE board_id=$1 AND path=$2",
+            "SELECT id, revision, markdown FROM @.wiki_pages \
+             WHERE board_id=$1 AND pg_catalog.left(path, 256)=pg_catalog.left($2, 256) AND path=$2",
             &[&board.to_string(), &path.as_str()],
         )?
         .ok_or(PAGE_NOT_FOUND)?;
@@ -293,7 +347,11 @@ pub(in crate::store) fn read_wiki_page(
     let cursor = db::head(c, store)?;
     Ok(Snapshot {
         value: WikiPage {
-            head: WikiPageHead { id, path: path.clone(), revision },
+            head: WikiPageHead {
+                id,
+                path: path.clone(),
+                revision,
+            },
             markdown,
         },
         cursor,
@@ -332,12 +390,8 @@ pub(in crate::store) fn list_wiki_pages(
     };
     let rows = c.rows(
         "SELECT id, path, revision FROM @.wiki_pages \
-         WHERE board_id=$1 AND path>$2 ORDER BY path COLLATE \"C\" LIMIT $3",
-        &[
-            &board.to_string(),
-            &after,
-            &i64::from(request.limit + 1),
-        ],
+         WHERE board_id=$1 AND path COLLATE \"C\">$2 ORDER BY path COLLATE \"C\" LIMIT $3",
+        &[&board.to_string(), &after, &i64::from(request.limit + 1)],
     )?;
     let pages = rows
         .iter()

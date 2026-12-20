@@ -999,8 +999,13 @@ impl Store for PgStore {
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>> {
         let ctx = wiki::bind_key(ctx, board, wiki::ReplayTarget::Create(&path), &markdown);
-        self.write(&ctx, (board, path, markdown, limits), wiki::create_wiki_page)
-            .await
+        self.write_gated(
+            &ctx,
+            (board, path, markdown, limits),
+            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.create"),
+            wiki::create_wiki_page,
+        )
+        .await
     }
     async fn update_wiki_page(
         &self,
@@ -1011,10 +1016,19 @@ impl Store for PgStore {
         markdown: String,
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>> {
-        let ctx =
-            wiki::bind_key(ctx, board, wiki::ReplayTarget::Update(page, expected_revision), &markdown);
-        self.write(&ctx, (board, page, expected_revision, markdown, limits), wiki::update_wiki_page)
-            .await
+        let ctx = wiki::bind_key(
+            ctx,
+            board,
+            wiki::ReplayTarget::Update(page, expected_revision),
+            &markdown,
+        );
+        self.write_gated(
+            &ctx,
+            (board, page, expected_revision, markdown, limits),
+            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.update"),
+            wiki::update_wiki_page,
+        )
+        .await
     }
     async fn append_wiki_page(
         &self,
@@ -1025,22 +1039,31 @@ impl Store for PgStore {
         suffix: String,
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>> {
-        let ctx =
-            wiki::bind_key(ctx, board, wiki::ReplayTarget::Append(page, expected_revision), &suffix);
-        self.write(&ctx, (board, page, expected_revision, suffix, limits), wiki::append_wiki_page)
-            .await
+        let ctx = wiki::bind_key(
+            ctx,
+            board,
+            wiki::ReplayTarget::Append(page, expected_revision),
+            &suffix,
+        );
+        self.write_gated(
+            &ctx,
+            (board, page, expected_revision, suffix, limits),
+            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.append"),
+            wiki::append_wiki_page,
+        )
+        .await
     }
     async fn read_wiki_page(
         &self,
         actor: &board_core::ActorRef,
         board: BoardId,
         path: &WikiPath,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<Snapshot<WikiPage>> {
         let (actor, path) = (actor.clone(), path.clone());
         let grants_only = self.grants_only();
         self.read(move |c, store| {
-            db::authorize_reader(c, &actor)?;
+            db::authorize_reader_at(c, &actor, now)?;
             wiki::read_wiki_page(c, store, grants_only, &actor, board, &path)
         })
         .await
@@ -1050,12 +1073,12 @@ impl Store for PgStore {
         actor: &board_core::ActorRef,
         board: BoardId,
         page: PageRequest,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<Page<WikiPageHead>> {
         let actor = actor.clone();
         let grants_only = self.grants_only();
         self.read(move |c, store| {
-            db::authorize_reader(c, &actor)?;
+            db::authorize_reader_at(c, &actor, now)?;
             wiki::list_wiki_pages(c, store, grants_only, &actor, board, &page)
         })
         .await
@@ -1065,12 +1088,12 @@ impl Store for PgStore {
         actor: &board_core::ActorRef,
         board: BoardId,
         page: WikiPageId,
-        _now: Timestamp,
+        now: Timestamp,
     ) -> Result<Snapshot<Vec<WikiRevision>>> {
         let actor = actor.clone();
         let grants_only = self.grants_only();
         self.read(move |c, store| {
-            db::authorize_reader(c, &actor)?;
+            db::authorize_reader_at(c, &actor, now)?;
             wiki::list_wiki_revisions(c, store, grants_only, &actor, board, page)
         })
         .await
