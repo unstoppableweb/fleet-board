@@ -858,10 +858,10 @@ again by it (maintainer decision 6).
   index range and a deep page re-reads the rows it skipped.
   Both SQLite and PostgreSQL `find_items` match titles in Rust on
   rows streamed in `(board, number)` order. PostgreSQL `query_items`
-  title search uses a `LIKE` pattern against the GIN index on
-  `lower(title COLLATE "default")` (migration `0011`, `pg_trgm`),
-  bounded by `statement_timeout`; it folds case by the database's
-  LC_CTYPE locale (UTF-8 locales fold Unicode; C locale folds ASCII).
+  title search uses a `LIKE` pattern against the GIN index on the
+  `title_fold` column (migration `0012`, `pg_trgm`). Both the column
+  and the search pattern are lowercased by the Rust runtime, giving
+  Unicode case-insensitive matching on every server locale.
   In `find_items`,
   a title with no indexed
   criterion reads every item from the
