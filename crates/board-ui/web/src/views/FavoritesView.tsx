@@ -1,15 +1,11 @@
-import { createComputed, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack, type JSX } from "solid-js";
+import { createComputed, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import type { ItemCard, ItemKind, ItemQuery } from "../api/types";
 import { FavoriteQuery } from "../store/favoriteQuery";
 import { sessionFavorites } from "./FavoriteButton";
 import { categoryOf, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { Button } from "../ui/Button";
 import type { ListGroup } from "./ListView";
-import UnifiedView, { type Entry, type UnifiedViewProps } from "./UnifiedView";
-
-export default function FavoritesView(props: UnifiedViewProps): JSX.Element {
-  return UnifiedView({ ...props, source: createFavoriteSource });
-}
+import type { Entry, UnifiedViewProps } from "./UnifiedView";
 
 export function createFavoriteSource(props: UnifiedViewProps, context: {
   kind: ItemKind;

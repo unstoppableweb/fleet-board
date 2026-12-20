@@ -17,8 +17,9 @@ import { pushAddress, replaceAddress } from "./egress";
 /** The inbox panel (`views/InboxPanel.tsx`), loaded the first time the inbox opens; the button and its badge stay here. */
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
-const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
-const FavoritesView = lazyPanel(() => import("./views/FavoritesView").then((module) => module.default), "favorites");
+const loadLists = () => import("./views/UnifiedView");
+const UnifiedView = lazyPanel(() => loadLists().then((module) => module.default), "the unified view");
+const FavoritesView = lazyPanel(() => loadLists().then((module) => module.FavoritesView), "favorites");
 const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");

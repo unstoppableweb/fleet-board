@@ -56,7 +56,7 @@ import { Entries } from "./entries";
 import { Card } from "./Card";
 import { minuteNow } from "./clock";
 import { HEX, OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
-import type { createFavoriteSource } from "./FavoritesView";
+import { createFavoriteSource } from "./FavoritesView";
 import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import type { GroupedListHandle, ListGroup } from "./ListView";
@@ -173,6 +173,10 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
 }
 
 export default UnifiedView;
+
+export function FavoritesView(props: UnifiedViewProps): JSX.Element {
+  return UnifiedView({ ...props, source: createFavoriteSource });
+}
 
 /** One board in the view: its controller, store bridge and card context. */
 export interface Entry extends UnifiedBoard {
