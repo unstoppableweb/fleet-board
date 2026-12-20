@@ -278,7 +278,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
             <TokenNote id={descriptionNote} hidden={(description() === null ? descriptionShown() : descriptionFrom).hidden} />
           </div>
         </div>
-        <label class="settings-field">
+        <label class="settings-field settings-field-wide">
           <span>
             Card moves
             <span class="muted">Applies to agents and humans alike: a refused move tells the agent who owns the card.</span>
@@ -289,7 +289,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
           </select>
         </label>
         <Show when={props.estimates}>
-          <label class="settings-field">
+          <label class="settings-field settings-field-wide">
             <span>
               Estimates
               <span class="muted">A scale change keeps every estimate; an estimate off the new scale shows its points.</span>
@@ -1017,6 +1017,28 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   };
 
   const section = (): Section => SECTIONS.find(([key]) => key === props.section())?.[0] ?? "general";
+  const smallScreen = matchMedia("(width < 600px)");
+  const [mobile, setMobile] = createSignal(smallScreen.matches);
+  const resize = (): void => { setMobile(smallScreen.matches); };
+  smallScreen.addEventListener("change", resize);
+  onCleanup(() => smallScreen.removeEventListener("change", resize));
+
+  const onSectionKey = (e: KeyboardEvent & { currentTarget: HTMLDivElement }): void => {
+    if (!mobile() || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
+    const tabs = [...e.currentTarget.querySelectorAll<HTMLAnchorElement>("[role=tab]")];
+    const at = tabs.findIndex((tab) => tab === e.target);
+    if (at < 0) return;
+    const next = e.key === "ArrowRight" ? (at + 1) % tabs.length
+      : e.key === "ArrowLeft" ? (at + tabs.length - 1) % tabs.length
+      : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : e.key === " " ? at : -1;
+    if (next < 0) return;
+    e.preventDefault();
+    const tab = tabs[next];
+    tab?.focus();
+    // Keep link activation on App's existing history and draft-guard path.
+    if (tab?.dataset.section !== section()) tab?.click();
+  };
+
   return (
     <Show when={board()}>
       {(b) => (
@@ -1026,10 +1048,21 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
               ‹ Back to the board
             </a>
             <h2 id="settings-title">Settings</h2>
-            <div class="settings-nav-links">
+            <div class="settings-nav-links" role={mobile() ? "tablist" : undefined} aria-labelledby={mobile() ? "settings-title" : undefined} onKeyDown={onSectionKey}>
               <For each={SECTIONS}>
                 {([key, label]) => (
-                  <a class="settings-nav-item" href={settingsHash(b().slug, key)} data-testid="settings-nav" data-section={key} aria-current={section() === key ? "page" : undefined}>
+                  <a
+                    id={`settings-tab-${key}`}
+                    class="settings-nav-item"
+                    href={settingsHash(b().slug, mobile() && key === "general" && !props.section() ? undefined : key)}
+                    data-testid="settings-nav"
+                    data-section={key}
+                    role={mobile() ? "tab" : undefined}
+                    aria-current={!mobile() && section() === key ? "page" : undefined}
+                    aria-selected={mobile() ? section() === key : undefined}
+                    aria-controls={mobile() ? "settings-panel" : undefined}
+                    tabindex={mobile() ? (section() === key ? 0 : -1) : undefined}
+                  >
                     {label}
                   </a>
                 )}
@@ -1057,7 +1090,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
                 </p>
               </Match>
             </Switch>
-            <div hidden={!selfJoinAllowed && (access() === "checking" || access() === "failed")}>
+            <div id="settings-panel" role={mobile() ? "tabpanel" : undefined} aria-labelledby={mobile() ? `settings-tab-${section()}` : undefined} hidden={!selfJoinAllowed && (access() === "checking" || access() === "failed")}>
               <Switch>
                 <Match when={section() === "general"}>
                   <General ctx={ctx} board={b} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />

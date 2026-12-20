@@ -232,6 +232,7 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
           if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
           e.preventDefault();
           const next = key === "Home" ? "task" : key === "End" ? "project" : kind() === "task" ? "project" : "task";
+          if (next === kind()) return;
           const tab = e.currentTarget.querySelector<HTMLButtonElement>(`[data-kind="${next}"]`);
           tab?.focus();
           tab?.click();
@@ -249,6 +250,7 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
               aria-controls="statuses-panel"
               tabindex={kind() === k ? 0 : -1}
               onClick={() => {
+                if (k === kind()) return;
                 setKind(k);
                 setEditing(null);
                 setError(null);
