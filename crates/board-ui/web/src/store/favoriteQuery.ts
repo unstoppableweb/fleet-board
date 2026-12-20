@@ -28,6 +28,7 @@ export class FavoriteQuery {
   #store?: string;
   #events?: Map<ItemId, number>;
   #dirty = false;
+  #recheck = false;
   #abort?: AbortController;
   #discovery?: AbortSignal;
   #ready = true;
@@ -70,12 +71,12 @@ export class FavoriteQuery {
   invalidate(ready = this.#ready): void {
     if (this.#disposed) return;
     this.#ready = ready;
-    if (ready && this.#reads) this.#dirty = true;
+    if (ready && this.#reads) this.#dirty = this.#recheck = true;
     else this.#start(!ready);
   }
 
   #start(clear: boolean, restarts = 0): void {
-    this.#dirty = false;
+    this.#dirty = this.#recheck = false;
     this.#abort?.abort();
     this.#abort = undefined;
     this.#store = undefined;
@@ -209,7 +210,7 @@ export class FavoriteQuery {
             this.truncated = !!page.groups_truncated;
             this.loading = false;
             this.#cursor = page.cursor;
-            this.#dirty = restart && this.#stale(page.cursor);
+            this.#dirty = this.#recheck || (restart && this.#stale(page.cursor));
           }
         } catch (error) {
           if (signal.aborted) return;
@@ -222,7 +223,7 @@ export class FavoriteQuery {
           const delay = autoRetryDelay(error, attempt);
           if (delay !== undefined) {
             await wait(delay, signal);
-            if (!stopped()) this.#request(params, signal, restarts, group, attempt + 1);
+            if (!stopped() && !this.#recheck) this.#request(params, signal, restarts, group, attempt + 1);
             return;
           }
           const target = group ?? this;

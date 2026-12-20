@@ -328,6 +328,28 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
+  it("publishes the last interrupted refill and rechecks private changes once", async () => {
+    const view = listing();
+    await view.answer(page([item, "tsk_kept"], "old"));
+    view.pages.invalidate();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await view.answer(page([item], "tail"));
+      view.pages.applyBoardEvent(update("tsk_other"));
+      if (attempt === 2) { view.pages.invalidate(true); view.pages.invalidate(); }
+      await view.answer({ cursor: "board.10", items: [card("obsolete")] });
+    }
+    expect(view.ids()).toEqual([item]);
+    const fresh = await view.next();
+    expect(fresh.params).toEqual(query);
+    view.pages.applyBoardEvent(update(item));
+    fresh.reply.resolve(page(["tsk_kept"], "fresh"));
+    await fresh.reply.promise;
+    expect(view.ids()).toEqual(["tsk_kept"]);
+    view.pages.more("active");
+    expect((await view.next()).params).toMatchObject({ after: "fresh" });
+    view.pages.dispose();
+  });
+
   it("keeps later pages for routine events and until a private refresh commits", async () => {
     const view = listing();
     const client = session();
