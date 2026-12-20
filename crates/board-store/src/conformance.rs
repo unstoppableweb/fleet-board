@@ -3279,6 +3279,7 @@ where
     Box::pin(query_groups_contract(factory().await)).await?;
     Box::pin(facet_counts_contract(factory().await)).await?;
     Box::pin(stats_contract(factory().await)).await?;
+    Box::pin(stats_member_scoping_contract(factory().await)).await?;
     Box::pin(newest_first_contract(factory().await)).await?;
     Box::pin(grouped_paging_change_contract(factory().await)).await?;
     Box::pin(title_search_contract(factory().await)).await?;

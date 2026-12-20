@@ -12,6 +12,11 @@
 //!   range gives `truncated`: the same data gives the same result.
 //! - The references of the filter (boards, projects, owners) resolve
 //!   in the same read transaction as the counts.
+//! - A member-scoped read uses `event_scope_boards` to count only
+//!   events whose scope boards are all granted to the member. The
+//!   binary search bounds that probe via the `(board_id, seq)` index.
+//!   An admin read uses the global seq-range walk even with a board
+//!   filter; it matches the item's current board.
 
 use board_core::{
     DueDate, ItemId, Stats, StatsDay, StatsTruncated, StatsTruncation, StoreId, Timestamp, limits,
@@ -230,6 +235,17 @@ fn walk_scoped(
     end: i64,
 ) -> Result<Option<StatsTruncated>> {
     let cap = i64::try_from(query.max_events).unwrap_or(i64::MAX);
+    let Some((lowest, highest)) = event_bounds(c)? else {
+        return Ok(None);
+    };
+    let Some(from) = first_at_or_after(c, start - limits::STATS_SLACK_MS, lowest, highest)? else {
+        return Ok(None);
+    };
+    let seq_hi = first_at_or_after(c, end + limits::STATS_SLACK_MS, from, highest)?
+        .unwrap_or_else(|| highest.saturating_add(1));
+    if from >= seq_hi {
+        return Ok(None);
+    }
     let mut probe = Query::default();
     probe.bind(
         "SELECT DISTINCT e.seq, e.at FROM @.event_scope_boards esb \
@@ -237,6 +253,8 @@ fn walk_scoped(
          WHERE esb.board_id=ANY(?::text[])",
         boards.to_vec(),
     );
+    probe.bind(" AND esb.seq>=?", from);
+    probe.bind(" AND esb.seq<?", seq_hi);
     probe.bind(" AND e.at>=?", start - limits::STATS_SLACK_MS);
     probe.bind(" AND e.at<?", end + limits::STATS_SLACK_MS);
     if let Some(member) = query.member {
@@ -328,7 +346,9 @@ fn walk(
     }
     let start = start_of(query);
     let end = start + query.days * DAY_MS;
-    if let Some(boards) = filter.boards.as_deref() {
+    if query.member.is_some()
+        && let Some(boards) = filter.boards.as_deref()
+    {
         return walk_scoped(c, query, filter, series, boards, start, end);
     }
     let Some((lowest, highest)) = event_bounds(c)? else {

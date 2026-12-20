@@ -2064,8 +2064,8 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     filter_catalog_cases(store, true).await
 }
 
-/// Filter catalog reads without `query_items_in_scope` assertions, for a
-/// store that serves `filter_catalog` and `find_items` before `query_items_in_scope`.
+/// Filter catalog reads without group-query assertions, for a store that
+/// serves `filter_catalog` and `find_items` before group queries are ready.
 #[doc(hidden)]
 pub async fn filter_catalog_without_queries_contract(store: Arc<dyn Store>) -> CaseResult {
     filter_catalog_cases(store, false).await

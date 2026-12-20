@@ -19,6 +19,11 @@
 //!   the read, so the permit and the deadline cover them.
 //! - The two ends of the `seq` range are two seeks on the primary key. One
 //!   statement with both `min` and `max` would scan the whole table.
+//! - A member-scoped read uses `event_scope_boards` to count only events
+//!   whose scope boards are all granted to the member. The binary search
+//!   bounds that probe to the date window via the `(board_id, seq)` index.
+//!   An admin read uses the global seq-range walk even with a board filter;
+//!   it matches the item's current board, not the event's scope boards.
 
 use board_core::{
     AgentLookup, DueDate, ItemId, Stats, StatsDay, StatsTruncated, StatsTruncation, StoreId,
@@ -295,7 +300,9 @@ fn walk(
     }
     let start = start_of(query);
     let end = start + query.days * DAY_MS;
-    if let Some(boards) = filter.boards.as_deref() {
+    if query.member.is_some()
+        && let Some(boards) = filter.boards.as_deref()
+    {
         return walk_scoped(conn, query, filter, series, deadline, boards, (start, end));
     }
     deadline.check(Step::Stats, conn)?;
@@ -384,6 +391,20 @@ fn walk_scoped(
 ) -> Result<Option<StatsTruncated>> {
     let marks = vec!["?"; boards.len()].join(",");
     let cap = i64::try_from(query.max_events).unwrap_or(i64::MAX);
+    let Some((lowest, highest)) = event_bounds(conn)? else {
+        return Ok(None);
+    };
+    let from = first_at_or_after(
+        conn,
+        start - limits::STATS_SLACK_MS,
+        lowest,
+        highest,
+        deadline,
+    )?;
+    let seq_hi = first_at_or_after(conn, end + limits::STATS_SLACK_MS, from, highest, deadline)?;
+    if from >= seq_hi {
+        return Ok(None);
+    }
     let member_guard = if query.member.is_some() {
         " AND NOT EXISTS(SELECT 1 FROM event_scope_boards u \
             WHERE u.seq=e.seq AND NOT EXISTS( \
@@ -398,12 +419,15 @@ fn walk_scoped(
             "SELECT DISTINCT e.seq, e.at FROM event_scope_boards esb \
              JOIN events e ON e.seq=esb.seq \
              WHERE esb.board_id IN ({marks}) \
+               AND esb.seq >= ? AND esb.seq < ? \
                AND e.at>=? AND e.at<? \
                AND e.kind IN ('comment_added','item_moved'){member_guard} \
              ORDER BY e.seq LIMIT ?"
         ))
         .map_err(db::error)?;
     let mut probe_values: Vec<Value> = boards.iter().map(|b| Value::Text(b.clone())).collect();
+    probe_values.push(Value::Integer(from));
+    probe_values.push(Value::Integer(seq_hi));
     probe_values.push(Value::Integer(start - limits::STATS_SLACK_MS));
     probe_values.push(Value::Integer(end + limits::STATS_SLACK_MS));
     if let Some(member) = query.member {
