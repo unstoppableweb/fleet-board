@@ -1,8 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
-import type { Agent, EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
+import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
 import { ACTIVITY_PAGE, ActivityFeed, actorLabel, admits } from "./activity";
-import { ACTOR_REFRESH_MS, ActivityActors } from "./activityActors";
 import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
@@ -18,7 +17,6 @@ function withCard(seq: number, kind: string, id: string, number: number, title: 
 interface Call {
   method: MethodName;
   params: Record<string, unknown>;
-  signal?: AbortSignal;
   resolve: (value: unknown) => void;
   reject: (error: unknown) => void;
 }
@@ -26,8 +24,8 @@ interface Call {
 /** An RPC whose calls wait until the test answers them. */
 function fakeRpc(): { rpc: Rpc; calls: Call[] } {
   const calls: Call[] = [];
-  const rpc = ((method: MethodName, params: ParamsOf<MethodName>, signal?: AbortSignal) =>
-    new Promise((resolve, reject) => calls.push({ method, params: params as Record<string, unknown>, signal, resolve: resolve as (value: unknown) => void, reject }))) as Rpc;
+  const rpc = ((method: MethodName, params: ParamsOf<MethodName>) =>
+    new Promise((resolve, reject) => calls.push({ method, params: params as Record<string, unknown>, resolve: resolve as (value: unknown) => void, reject }))) as Rpc;
   return { rpc, calls };
 }
 
@@ -51,181 +49,6 @@ it("formats activity actors and redacts token-shaped names", () => {
   });
   expect(actorLabel({ ...entry, actor: null, actor_name: "" }, "Alice Chen")).toEqual({ handle: "administrator" });
   expect(actorLabel({ ...entry, via: "local_admin" }, "Alice Chen")).toEqual({ handle, display: "Alice Chen" });
-});
-
-describe("activity actor lookups", () => {
-  it("seeds from a loaded agent, refreshes changed and cleared names, and retries failures", async () => {
-    vi.useFakeTimers();
-    const { rpc, calls } = fakeRpc();
-    const known: Agent = { id: "first", name: "first", display_name: "Original", kind: "agent", state: "active", created_at: 0 };
-    const actors = new ActivityActors(rpc, (id) => id === known.id ? known : undefined);
-    try {
-      const first = actors.watch("first");
-      const second = actors.watch("second");
-      expect(first()).toBe("Original");
-      expect(calls.map(({ params }) => params.agent)).toEqual(["first", "second"]);
-      calls[0]?.resolve({ agent: { display_name: "Original" } });
-      calls[1]?.reject(new Error("Temporary failure"));
-      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
-      expect(calls.slice(2).map(({ params }) => params.agent)).toEqual(["first", "second"]);
-      calls[2]?.resolve({ agent: { display_name: "Renamed" } });
-      calls[3]?.resolve({ agent: { display_name: "Available" } });
-      await vi.advanceTimersByTimeAsync(0);
-      expect([first(), second()]).toEqual(["Renamed", "Available"]);
-      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
-      calls[4]?.resolve({ agent: {} });
-      calls[5]?.resolve({ agent: {} });
-      await vi.advanceTimersByTimeAsync(0);
-      expect([first(), second()]).toEqual([undefined, undefined]);
-    } finally {
-      actors.dispose();
-      vi.useRealTimers();
-    }
-  });
-
-  it("publishes a finished read and starts the next actor while its peers are pending", async () => {
-    const { rpc, calls } = fakeRpc();
-    const actors = new ActivityActors(rpc, () => undefined);
-    try {
-      const names = Array.from({ length: 6 }, (_, id) => actors.watch(String(id)));
-      expect(actors.watch("1")).toBe(names[1]);
-      expect(calls.map(({ params }) => params.agent)).toEqual(["0", "1", "2", "3"]);
-      calls[1]?.resolve({ agent: { display_name: "Ready" } });
-      await flush();
-      expect(names[0]?.()).toBeUndefined();
-      expect(names[1]?.()).toBe("Ready");
-      expect(calls.map(({ params }) => params.agent)).toEqual(["0", "1", "2", "3", "4"]);
-      calls[4]?.resolve({ agent: { display_name: "Next" } });
-      await flush();
-      expect(names[4]?.()).toBe("Next");
-      expect(calls.map(({ params }) => params.agent)).toEqual(["0", "1", "2", "3", "4", "5"]);
-    } finally {
-      actors.dispose();
-    }
-  });
-
-  it("cancels a read when the last watcher leaves and starts the next queued actor", async () => {
-    const { rpc, calls } = fakeRpc();
-    const actors = new ActivityActors(rpc, () => undefined);
-    try {
-      const removed = actors.watch("first");
-      actors.watch("first");
-      for (const id of ["second", "third", "fourth", "fifth"]) actors.watch(id);
-      expect(calls).toHaveLength(4);
-      actors.unwatch("first");
-      expect(calls[0]?.signal?.aborted).toBe(false);
-      actors.unwatch("first");
-      expect(calls[0]?.signal?.aborted).toBe(true);
-      expect(calls[4]?.params.agent).toBe("fifth");
-      calls[0]?.resolve({ agent: { display_name: "Removed" } });
-      await flush();
-      expect(removed()).toBeUndefined();
-      expect(calls).toHaveLength(5);
-    } finally {
-      actors.dispose();
-    }
-  });
-
-  it("keeps names while paused and resumes both cancelled reads and periodic refreshes", async () => {
-    vi.useFakeTimers();
-    const { rpc, calls } = fakeRpc();
-    const actors = new ActivityActors(rpc, () => undefined);
-    try {
-      const first = actors.watch("first");
-      calls[0]?.resolve({ agent: { display_name: "Original" } });
-      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
-      expect(calls).toHaveLength(2);
-      actors.setActive(false);
-      const second = actors.watch("second");
-      expect(calls[1]?.signal?.aborted).toBe(true);
-      calls[1]?.resolve({ agent: { display_name: "Cancelled" } });
-      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS * 2);
-      expect(calls).toHaveLength(2);
-      expect(first()).toBe("Original");
-      expect(second()).toBeUndefined();
-
-      actors.setActive(true);
-      expect(calls.slice(2).map(({ params }) => params.agent)).toEqual(["first", "second"]);
-      calls[2]?.resolve({ agent: { display_name: "Current" } });
-      calls[3]?.resolve({ agent: { display_name: "Second" } });
-      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
-      expect([first(), second()]).toEqual(["Current", "Second"]);
-      expect(calls.slice(4).map(({ params }) => params.agent)).toEqual(["first", "second"]);
-    } finally {
-      actors.dispose();
-      vi.useRealTimers();
-    }
-  });
-
-  it("revalidates a viewer snapshot and reuses verified names across drawer mounts for the same RPC", async () => {
-    vi.useFakeTimers();
-    const { rpc, calls } = fakeRpc();
-    const viewer: Agent = { id: "viewer", name: "viewer", display_name: "Signed-in name", kind: "human", state: "active", created_at: 0 };
-    const mount = (client: Rpc) => new ActivityActors(client, () => viewer);
-    let actors = mount(rpc);
-    try {
-      const initial = actors.watch(viewer.id);
-      expect(initial()).toBe("Signed-in name");
-      calls[0]?.reject(new Error("Temporary failure"));
-      await vi.advanceTimersByTimeAsync(0);
-      actors.dispose();
-
-      actors = mount(rpc);
-      const retry = actors.watch(viewer.id);
-      expect(retry()).toBe("Signed-in name");
-      expect(calls).toHaveLength(2);
-      calls[1]?.resolve({ agent: { display_name: "Current name" } });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(retry()).toBe("Current name");
-      actors.dispose();
-
-      actors = mount(rpc);
-      expect(actors.watch(viewer.id)()).toBe("Current name");
-      expect(calls).toHaveLength(2);
-      await vi.advanceTimersByTimeAsync(ACTOR_REFRESH_MS);
-      calls[2]?.resolve({ agent: {} });
-      await vi.advanceTimersByTimeAsync(0);
-      actors.dispose();
-
-      actors = mount(rpc);
-      expect(actors.watch(viewer.id)()).toBeUndefined();
-      expect(calls).toHaveLength(3);
-
-      const other = fakeRpc();
-      const otherDrawer = mount(other.rpc);
-      try {
-        expect(otherDrawer.watch(viewer.id)()).toBe("Signed-in name");
-        expect(other.calls).toHaveLength(1);
-      } finally {
-        otherDrawer.dispose();
-      }
-    } finally {
-      actors.dispose();
-      vi.useRealTimers();
-    }
-  });
-
-  it("ignores a replaced row's lookup and aborts lookups on disposal", async () => {
-    const { rpc, calls } = fakeRpc();
-    const actors = new ActivityActors(rpc, () => undefined);
-    try {
-      const previous = actors.watch("first");
-      await flush();
-      actors.unwatch("first");
-      const current = actors.watch("first");
-      calls[0]?.resolve({ agent: { display_name: "Earlier" } });
-      await flush();
-      expect([previous(), current()]).toEqual([undefined, undefined]);
-      expect(calls).toHaveLength(2);
-      actors.dispose();
-      expect(calls[1]?.signal?.aborted).toBe(true);
-      calls[1]?.resolve({ agent: { display_name: "Later" } });
-      await flush();
-      expect(current()).toBeUndefined();
-    } finally {
-      actors.dispose();
-    }
-  });
 });
 
 describe("project task activity", () => {

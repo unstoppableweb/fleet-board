@@ -27,6 +27,7 @@ export class ActivityActors {
   private readonly verified: Map<string, VerifiedName>;
   private active = true;
   private disposed = false;
+  private pumpScheduled = false;
   private timer?: ReturnType<typeof setInterval>;
 
   constructor(private readonly rpc: Rpc, private readonly known: (id: string) => Agent | undefined) {
@@ -60,7 +61,7 @@ export class ActivityActors {
     this.inFlight.delete(id);
     request?.abort();
     if (this.names.size === 0) this.stopTimer();
-    this.pump();
+    this.schedulePump();
   }
 
   setActive(active: boolean): void {
@@ -106,6 +107,15 @@ export class ActivityActors {
   private stopTimer(): void {
     clearInterval(this.timer);
     this.timer = undefined;
+  }
+
+  private schedulePump(): void {
+    if (!this.active || this.pumpScheduled) return;
+    this.pumpScheduled = true;
+    queueMicrotask(() => {
+      this.pumpScheduled = false;
+      this.pump();
+    });
   }
 
   private pump(): void {
