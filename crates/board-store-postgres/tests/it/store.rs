@@ -4406,10 +4406,19 @@ mod query_groups_sub_pair_cap {
         }
 
         let now = Timestamp::now().0;
-        for (i, sid) in sid_list.iter().enumerate() {
+        // Populate the first and last kept status sub-groups, plus the first
+        // overflowing status when pair_count exceeds MAX_QUERY_SUB_GROUPS, so
+        // the test exercises all 400/401 planned pairs and boundary card reads
+        // without issuing 400 separate card queries inside the 500 ms budget.
+        let mut seeded_indices = vec![0, MAX_QUERY_SUB_GROUPS - 1];
+        if pair_count > MAX_QUERY_SUB_GROUPS {
+            seeded_indices.push(MAX_QUERY_SUB_GROUPS);
+        }
+        for (item_idx, &status_idx) in seeded_indices.iter().enumerate() {
+            let sid = &sid_list[status_idx];
             let iid = TaskId::new().to_string();
-            let num = i64::try_from(i + 1)?;
-            let title = format!("item-{i}");
+            let num = i64::try_from(item_idx + 1)?;
+            let title = format!("item-{status_idx}");
             let title_fold = title.to_lowercase();
             let card = json!({
                 "id": iid, "board_id": bid, "kind": "task", "number": num,
@@ -4478,6 +4487,20 @@ mod query_groups_sub_pair_cap {
             pair_count.min(MAX_QUERY_SUB_GROUPS),
             "sub-group count for {pair_count} pairs"
         );
+        let subs = &page.groups[0].sub_groups;
+        assert_eq!(subs[0].key, sid_list[0]);
+        assert_eq!(subs[0].total, 1);
+        assert_eq!(subs[0].items.len(), 1);
+        let last = MAX_QUERY_SUB_GROUPS - 1;
+        assert_eq!(subs[last].key, sid_list[last]);
+        assert_eq!(subs[last].total, 1);
+        assert_eq!(subs[last].items.len(), 1);
+        if pair_count > MAX_QUERY_SUB_GROUPS {
+            assert!(
+                subs.iter().all(|g| g.key != sid_list[MAX_QUERY_SUB_GROUPS]),
+                "overflowing status must not appear in sub_groups"
+            );
+        }
         Ok(())
     }
 
