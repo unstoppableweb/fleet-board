@@ -1483,7 +1483,7 @@ function BoardFilterMenu(props: {
   const items = (): MenuItem[] => {
     const chosen = new Set(props.chosen());
     return [
-      { id: ALL, label: "All boards", kind: "checkbox", checked: chosen.size === 0, testid: "board-filter-all" },
+      { id: ALL, label: "All boards", kind: "checkbox", checked: chosen.size === 0, testid: "board-filter-all", unfilteredOnly: true },
       ...props.boards().map((entry): MenuItem => {
         entry.view.board();
         const label = redactText(entry.store.board()?.name ?? entry.name);
