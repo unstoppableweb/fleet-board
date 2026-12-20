@@ -41,10 +41,11 @@ export function inboxHeading(message: SubjectFields, itemTitle?: string) {
   if (parts && !parts.action && SUFFIX_TOPICS.includes(message.topic ?? "")) {
     const first = parts.text.indexOf(": ");
     const last = parts.text.lastIndexOf(": ");
-    const suffix = parts.text.slice(first + 2);
-    capped ||= first < 0 || (message.topic === "status" &&
-      !suffix.includes(" → ") && suffix !== "Moved into a done status");
-    if (last >= 0) {
+    if (last < 0) capped = true;
+    else {
+      const suffix = parts.text.slice(last + 2);
+      capped ||= message.topic === "status" && suffix !== "Moved into a done status" &&
+        !parts.text.includes(" → ", first + 2);
       const before = parts.text.slice(0, last);
       clipped ||= before.endsWith("…");
       if (first === last) subjectTitle = before;

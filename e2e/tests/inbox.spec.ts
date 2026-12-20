@@ -50,7 +50,7 @@ async function subscribedTask(state: E2EState) {
   // those first so each test starts from an empty unread count.
   await rpc(state, "mark_read", { all: true }, reader);
   expect(await unread(state, reader)).toBe(0);
-  return { reader, commenter, board, reference };
+  return { reader, commenter, board, reference, itemId: created.item.id };
 }
 
 test("a comment notification arrives live: badge and open panel, without a reload", async ({ page }) => {
@@ -75,6 +75,13 @@ test("a comment notification arrives live: badge and open panel, without a reloa
   await expect(comment.locator(".inbox-subject-ref")).toHaveText(reference.slice(reference.indexOf("#")));
   await expect(comment.locator(".inbox-subject")).toHaveAttribute("title", new RegExp(reference));
   await stillSameDocument(page);
+
+  await panel(page).getByRole("button", { name: "Close inbox" }).click();
+  const other = await createBoard(state, "inbox-other");
+  await openBoard(page, state, other, reader);
+  await openPanel(page);
+  await expect(comment.locator(".inbox-subject-ref")).toHaveText(reference);
+  await expect(comment.locator(".inbox-subject")).toHaveAttribute("title", new RegExp(reference));
 });
 
 test("opening a message reads it: body as text, ref link, badge decrements", async ({ page }) => {
@@ -148,4 +155,130 @@ test("a board_joined notification shows the instructions it references, as text"
   await expect(shown).toHaveText(instructions);
   await expect(shown.locator("b")).toHaveCount(0);
   await expect(panel(page).locator('[data-testid="inbox-ref"]')).toHaveText(`Open ${board}`);
+});
+
+function pause() {
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  return { pending, release };
+}
+
+async function renamedNotice(page: Page, elsewhere = false) {
+  const state = readState();
+  const { reader, commenter, board, itemId, reference } = await subscribedTask(state);
+  await rpc(state, "add_comment", { item: reference, body: "Comment in the notification." }, commenter);
+  await rpc(state, "update_item", { item: reference, title: "Current title" });
+  await openBoard(page, state, elsewhere ? await createBoard(state, "inbox-other") : board, reader);
+  await inboxReady(page, 1);
+  await openPanel(page);
+  const row = items(page).and(page.locator('[data-topic="comment"]'));
+  const opened = panel(page).getByTestId("inbox-message");
+  const title = opened.locator(".inbox-item-title");
+  const link = opened.getByTestId("inbox-ref");
+  await row.click();
+  await expect(title).toHaveText("Current title");
+  await expect(link).toHaveText(`Open ${reference}`);
+  return { state, reader, board, itemId, row, opened, title, link };
+}
+
+test("membership removal hides fetched item details while the message is re-read", async ({ page }) => {
+  const { state, reader, board, opened, title, link } = await renamedNotice(page, true);
+  const read = pause();
+  let pending = false;
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "read_messages") return route.continue();
+    pending = true;
+    await read.pending;
+    await route.fulfill({ json: { ok: true, result: { messages: [] } } });
+  });
+  try {
+    await rpc(state, "remove_member", { board, agent: reader.agent.id });
+    await expect.poll(() => pending).toBe(true);
+    await expect(title).toHaveCount(0);
+    await expect(link).toHaveCount(0);
+    await expect(opened).toBeVisible();
+  } finally {
+    read.release();
+  }
+  await expect(opened.getByRole("alert")).toHaveText("Could not open this message.");
+  await expect(title).toHaveCount(0);
+  await expect(link).toHaveCount(0);
+});
+
+test("failed and pending Inbox reads keep fetched item details hidden", async ({ page }) => {
+  const { itemId, row, opened, title, link } = await renamedNotice(page);
+  const read = pause();
+  const item = pause();
+  let retrying = false;
+  let pendingRead = false;
+  let pendingItem = false;
+  let itemReads = 0;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const call = route.request().postDataJSON();
+    if (call?.method === "read_messages") {
+      if (!retrying) return route.fulfill({ status: 503, json: {
+        ok: false, error: { code: "unavailable", message: "Try again", retryable: true },
+      } });
+      pendingRead = true;
+      await read.pending;
+    }
+    if (call?.method === "get_item" && call.params.item === itemId) {
+      itemReads++;
+      pendingItem = true;
+      await item.pending;
+    }
+    return route.continue();
+  });
+  try {
+    await opened.getByTestId("inbox-back").click();
+    await row.click();
+    await expect(opened.getByRole("alert")).toHaveText("Could not refresh this message.");
+    await expect(opened.getByTestId("message-body")).toHaveText("Comment in the notification.");
+    await expect(title).toHaveCount(0);
+    await expect(link).toHaveCount(0);
+
+    retrying = true;
+    await opened.getByRole("button", { name: "Retry" }).click();
+    await expect.poll(() => pendingRead).toBe(true);
+    await expect(title).toHaveCount(0);
+    await expect(link).toHaveCount(0);
+    read.release();
+
+    await expect.poll(() => pendingItem).toBe(true);
+    await expect(title).toHaveCount(0);
+    await expect(link).toHaveCount(0);
+    item.release();
+    await expect(title).toHaveText("Current title");
+    await expect(link).toBeVisible();
+    expect(itemReads).toBe(1);
+  } finally {
+    read.release();
+    item.release();
+  }
+});
+
+test("the Inbox row and tooltip update when the named references arrive", async ({ page }) => {
+  const state = readState();
+  const reader = await newAgent(state, "inbox-table-reader", "human");
+  const sender = await newAgent(state, "inbox-table-sender");
+  const board = await createBoard(state, "inbox-table");
+  const subject = `Literal ${"a".repeat(31)}&copy;${"b".repeat(31)}`;
+  await rpc(state, "send_message", { recipients: [reader.agent.name], subject, body: "Plain text" }, sender);
+  const table = pause();
+  await page.route("**/assets/tokenEntities-*.js", async (route) => {
+    await table.pending;
+    await route.continue();
+  });
+  try {
+    await openBoard(page, state, board, reader);
+    await openPanel(page);
+    const row = items(page).locator(".inbox-subject");
+    await expect(row).toHaveText("Literal …");
+    await expect(row).toHaveAttribute("title", "Literal …");
+    table.release();
+    await expect(row).toHaveText(subject);
+    await expect(row).toHaveAttribute("title", subject);
+  } finally {
+    table.release();
+  }
 });

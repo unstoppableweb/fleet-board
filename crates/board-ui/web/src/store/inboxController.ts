@@ -134,12 +134,12 @@ export class InboxController {
       this.clearTimer(this.reloadTimer);
       this.reloadTimer = null;
     }
+    // A gap in the stream can hide a change in board access.
+    this.invalidateAccess();
+    this.store.changed();
     try {
       const page = await this.call("list_inbox", { unread_only: true, limit: this.pageSize });
       if (epoch !== this.epoch) return;
-      // Message bodies never change, so the cache survives a reset: an open
-      // message keeps showing instead of waiting for a re-read. Removed
-      // messages leave it through their `messages_removed` events.
       this.phase = page.next ? "unread" : "all";
       this.next = page.next;
       this.pageError = false;
@@ -164,6 +164,11 @@ export class InboxController {
     }
   }
 
+  private invalidateAccess(): void {
+    this.accessGeneration += 1;
+    this.bodies.clear();
+  }
+
   /** Applies one private stream event; an event from another store re-lists. */
   applyEvent(event: InboxEventEnvelope): void {
     if (this.disposed) return;
@@ -172,8 +177,7 @@ export class InboxController {
     if (currentStore && event.seq > this.store.seq && event.kind === "message_received" &&
         inboxEventMessage(event.data)?.topic === "member_removed") {
       // An item can have moved since its message was recorded.
-      this.accessGeneration += 1;
-      this.bodies.clear();
+      this.invalidateAccess();
       if (this.loading) this.store.changed();
     }
     if (this.loading) return;
@@ -249,23 +253,15 @@ export class InboxController {
   /** Opens a message: `read_messages` returns it whole and marks it read. */
   async open(id: MessageId): Promise<Message | undefined> {
     if (this.disposed) return undefined;
-    const epoch = this.epoch;
     const accessEpoch = this.accessEpoch;
     const result = await this.call("read_messages", { ids: [id] }).catch((error: unknown) => {
       if (accessEpoch === this.accessEpoch && isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
       throw error;
     });
     if (this.disposed || accessEpoch !== this.accessEpoch) return undefined;
-    // A body never changes, so it is kept even when a reset started while the
-    // read was in flight (the open message would otherwise wait forever). Only
-    // the unread accounting belongs to the epoch; the reset re-reads the count.
     const message = result.messages.find((m) => m.id === id);
     if (message && !this.store.isRemoved(id)) this.bodies.set(id, message);
     else this.bodies.delete(id);
-    if (epoch !== this.epoch) {
-      this.store.changed();
-      return message;
-    }
     // `inbox_cursor` is present only when the read changed something: an
     // already read message is not counted down again.
     if (result.inbox_cursor !== undefined) {

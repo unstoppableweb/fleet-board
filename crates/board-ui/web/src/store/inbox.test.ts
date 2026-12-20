@@ -267,30 +267,76 @@ describe("InboxController", () => {
     expect(c.store.unread).toBe(0);
   });
 
-  it("an opened message keeps its body across a reset and loses it when removed", async () => {
+  it.each(["reset", "store change"] as const)("recovery from %s invalidates cached and pending reads", async (reason) => {
+    const ref = { board: "work", item: "tsk_a" };
+    const cached = { ...message("msg_cached", 2, 3000, { ref }), body: "Cached message" };
     const { r, c } = await loaded([message("msg_a", 2)], 1);
-    const opening = c.open("msg_a");
-    await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "kept" }], cursor: "dbs_a.9.x", inbox_cursor: cursor(4), replayed: false });
+    const opening = c.open(cached.id);
+    await r.answer("read_messages", { messages: [cached] });
     await opening;
-    // A stream reset re-lists; the open message still shows its body.
-    c.applyEvent({ cursor: cursor(5), seq: 5, at: 5, kind: "reset", data: {} } as never);
-    await r.answer("list_inbox", { items: [], cursor: cursor(6) });
+    expect(c.message(cached.id)).toEqual(cached);
+
+    const pendingOpen = c.open(cached.id);
+    const pendingLink = c.refLink(ref);
+    await r.answer("get_item", { item: { board_id: "work", number: 4, title: "Current title" } });
+    const epoch = c.accessEpoch;
+    const observed: { epoch: number; body?: string }[] = [];
+    const unsubscribe = c.store.subscribe(() => observed.push({ epoch: c.accessEpoch, body: c.message(cached.id)?.body }));
+    const storeId = reason === "reset" ? store : "dbs_other";
+    c.applyEvent({ cursor: cursor(5, storeId), seq: 5, at: 5, kind: reason === "reset" ? "reset" : "message_received", data: {} });
+    unsubscribe();
+    expect(observed, "recovery publishes the cleared cache before the list answers").toEqual([{ epoch: epoch + 1, body: undefined }]);
+    expect(c.message(cached.id)).toBeUndefined();
+
+    await r.answer("read_messages", { messages: [cached] });
+    expect(await pendingOpen).toBeUndefined();
+    await r.answer("get_board", { board: { slug: "work" } });
+    expect(await pendingLink).toBeNull();
+    await r.answer("list_inbox", { items: [], cursor: cursor(6, storeId) });
     await r.answer("inbox_counts", { unread: 0 });
-    expect(c.message("msg_a")?.body).toBe("kept");
-    // Retention removes it: the body goes too.
+    expect(c.store.storeId).toBe(storeId);
+    expect(c.message(cached.id)).toBeUndefined();
+  });
+
+  it("a rejected read from before recovery cannot clear the newer cached body", async () => {
+    const { r, c } = await loaded();
+    const stale = c.open("msg_a");
+    const denied = new ApiError({ code: "forbidden", message: "access denied", retryable: false }, 403);
+    const rejection = expect(stale).rejects.toBe(denied);
+    const [staleRead] = r.calls.splice(0, 1);
+    expect(staleRead?.method).toBe("read_messages");
+    c.applyEvent({ cursor: cursor(5), seq: 5, at: 5, kind: "reset", data: {} });
+    await r.answer("list_inbox", { items: [], cursor: cursor(6), next: "history" });
+    await r.answer("inbox_counts", { unread: 0 });
+    const fresh = c.open("msg_a");
+    await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "Current body" }] });
+    await fresh;
+
+    staleRead?.reject(denied);
+    await rejection;
+    expect(c.message("msg_a")?.body).toBe("Current body");
     c.applyEvent(removed(7, ["msg_a"]));
     expect(c.message("msg_a")).toBeUndefined();
   });
 
-  it("a read in flight across a reset still delivers the opened body", async () => {
-    const { r, c } = await loaded([message("msg_a", 2)], 1);
+  it("membership removal during reload invalidates a body re-read while the list is pending", async () => {
+    const { r, c } = await loaded();
+    const reload = c.load();
     const opening = c.open("msg_a");
-    const [read] = r.calls.splice(r.calls.findIndex((call) => call.method === "read_messages"), 1);
-    c.applyEvent({ cursor: cursor(5), seq: 5, at: 5, kind: "reset", data: {} } as never);
-    await r.answer("list_inbox", { items: [message("msg_a", 2, 3000)], cursor: cursor(6) });
-    read?.resolve({ messages: [{ ...message("msg_a", 2, 3000), body: "late" }], cursor: "dbs_a.9.x", inbox_cursor: cursor(7), replayed: false });
-    expect((await opening)?.body).toBe("late");
-    expect(c.message("msg_a")?.body).toBe("late");
+    await r.answer("read_messages", { messages: [{ ...message("msg_a", 2, 3000), body: "Re-read body" }] });
+    await opening;
+    expect(c.message("msg_a")?.body).toBe("Re-read body");
+
+    const epoch = c.accessEpoch;
+    const observed: { epoch: number; body?: string }[] = [];
+    const unsubscribe = c.store.subscribe(() => observed.push({ epoch: c.accessEpoch, body: c.message("msg_a")?.body }));
+    c.applyEvent(received(4, message("msg_access", 4, undefined, { topic: "member_removed" })));
+    unsubscribe();
+    expect(observed).toEqual([{ epoch: epoch + 1, body: undefined }]);
+    expect(c.message("msg_a")).toBeUndefined();
+    await r.answer("list_inbox", { items: [], cursor: cursor(4), next: "history" });
+    await reload;
+    await r.answer("inbox_counts", { unread: 0 });
   });
 
   it.each(["get_item", "get_board"] as const)("membership removal invalidates cached and pending reads during %s", async (step) => {
