@@ -1505,7 +1505,7 @@ fn trgm_verify_schema_rejects_wrong_collation_index() -> TestResult {
     let mut migrator = workspace.migrator()?;
     let trgm_ns: String = migrator
         .query_one(
-            "SELECT n.nspname::text \
+            "SELECT pg_catalog.quote_ident(n.nspname)::text \
              FROM pg_catalog.pg_extension e \
              JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
              WHERE e.extname = 'pg_trgm'",
@@ -1540,7 +1540,7 @@ fn trgm_verify_schema_detects_wrong_index_expression() -> TestResult {
     let mut migrator = workspace.migrator()?;
     let trgm_ns: String = migrator
         .query_one(
-            "SELECT n.nspname::text \
+            "SELECT pg_catalog.quote_ident(n.nspname)::text \
              FROM pg_catalog.pg_extension e \
              JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
              WHERE e.extname = 'pg_trgm'",
@@ -1859,6 +1859,7 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
             ["100% done", "100% saved"],
             "paged query_items for % must return only literal % titles"
         );
+        assert!(page2.next.is_none(), "page2 must be terminal");
     }
 
     // Member-scoped query_items_in_scope hides ungranted boards.
@@ -1918,6 +1919,90 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
         assert!(
             !qi_scoped_titles.contains(&"100% saved"),
             "board-scoped query_items must hide x-board 100% saved"
+        );
+    }
+
+    // Unsupported title op returns Invalid.
+    {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, PredicateClass, QueryOrder, ResolvedCondition,
+            ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        let result = rt.block_on(store.query_items(
+            board_store::FilterQuery {
+                boards: vec![],
+                kind: board_core::ItemKind::Task,
+                filter: ResolvedFilter {
+                    all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                        field: FilterField::Title,
+                        key: None,
+                        op: FilterOp::IsNot,
+                        values: ResolvedValues::Text(vec!["%".to_string()]),
+                        class: PredicateClass::Server,
+                    })],
+                },
+                order: QueryOrder::Created(Direction::Asc),
+                now: board_core::Timestamp(0),
+            },
+            board_core::PageRequest::first(),
+        ));
+        assert!(
+            matches!(result, Err(board_store::StoreError::Invalid(_))),
+            "unsupported title op must return Invalid"
+        );
+    }
+
+    // OR group: title:% OR title:\ matches both metacharacter titles.
+    {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, PredicateClass, QueryOrder, ResolvedCondition,
+            ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        let qi_or = rt.block_on(store.query_items(
+            board_store::FilterQuery {
+                boards: vec![],
+                kind: board_core::ItemKind::Task,
+                filter: ResolvedFilter {
+                    all: vec![ResolvedTerm::Any {
+                        any: vec![
+                            ResolvedCondition {
+                                field: FilterField::Title,
+                                key: None,
+                                op: FilterOp::Contains,
+                                values: ResolvedValues::Text(vec!["%".to_string()]),
+                                class: PredicateClass::Server,
+                            },
+                            ResolvedCondition {
+                                field: FilterField::Title,
+                                key: None,
+                                op: FilterOp::Contains,
+                                values: ResolvedValues::Text(vec!["\\".to_string()]),
+                                class: PredicateClass::Server,
+                            },
+                        ],
+                    }],
+                },
+                order: QueryOrder::Created(Direction::Asc),
+                now: board_core::Timestamp(0),
+            },
+            board_core::PageRequest::first(),
+        ))?;
+        let qi_or_titles: Vec<&str> = qi_or.items.iter().map(|c| c.title.as_str()).collect();
+        assert!(
+            qi_or_titles.contains(&"100% done"),
+            "OR-group must include 100% done"
+        );
+        assert!(
+            qi_or_titles.contains(&"foo\\bar"),
+            "OR-group must include foo\\bar"
+        );
+        assert!(
+            !qi_or_titles.contains(&"100x done"),
+            "OR-group must exclude 100x done"
+        );
+        assert!(
+            !qi_or_titles.contains(&"foobar"),
+            "OR-group must exclude foobar"
         );
     }
 

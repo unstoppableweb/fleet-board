@@ -141,7 +141,7 @@ installed in the database before `boardd migrate` runs. Run
 `CREATE EXTENSION IF NOT EXISTS pg_trgm;` per database with a
 superuser or, in PostgreSQL 17+ where `pg_trgm` is a _trusted_
 extension, a role with `CREATE` on the database. If `pg_trgm` is
-installed outside `public`, the migrator and runtime roles also need
+installed outside `public`, the migrator role also needs
 `USAGE` on the extension schema. The extension lives at database scope,
 not per schema, so one installation covers every workspace schema
 that shares the database. The migration is safe to retry: schema

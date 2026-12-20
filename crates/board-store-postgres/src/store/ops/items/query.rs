@@ -747,7 +747,8 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
             board_core::TitleQuery::parse(text).map_err(invalid)?;
             // LIKE with an escaped pattern lets pg_trgm's GIN index on
             // lower(title COLLATE "default") accelerate the search. Both
-            // sides use the database locale, so UTF-8 databases fold Unicode.
+            // sides use the database's LC_CTYPE locale: UTF-8 locales fold
+            // Unicode letters while C locale folds ASCII symmetrically.
             sql.bind(
                 r#"lower(i.title COLLATE "default") LIKE lower(?::text COLLATE "default") ESCAPE E'\\'"#,
                 like_pattern(text),

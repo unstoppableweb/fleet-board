@@ -93,7 +93,6 @@ fn filter(
     if let Some(category) = search.category {
         sql.bind(" AND s.category=?", enum_text(&category)?);
     }
-
     Ok(())
 }
 
