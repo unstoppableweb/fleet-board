@@ -3448,6 +3448,8 @@ describe("filtersToServerText", () => {
     expect(filtersToServerText(f(), "foo OR bar")).toBe('title:"foo OR bar"');
     expect(filtersToServerText(f(), "OR")).toBe('title:"OR"');
     expect(filtersToServerText(f(), 'foo"bar')).toBe('title:"foo\\"bar"');
+    expect(filtersToServerText(f(), "priority>=high")).toBe('title:"priority>=high"');
+    expect(filtersToServerText(f(), "updated<7d")).toBe('title:"updated<7d"');
   });
 
   it("omits staleMs: 0", () => {
@@ -3968,10 +3970,11 @@ describe("BoardFilterController", () => {
     ctrl.dispose();
   });
 
-  it("preserves loaded pages and paging token on SSE refresh without aborting paging", async () => {
+  it("re-pages from the server on SSE refresh when membership changes and discards older pages", async () => {
     const { fake, ctrl } = makeEnv();
     const c1 = card("tsk_p1", todo, "a0");
     const c2 = card("tsk_p2", todo, "b0");
+    const c3 = card("tsk_p3", todo, "c0");
     const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
     fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
     fake.resolve("query_items", {
@@ -3981,31 +3984,72 @@ describe("BoardFilterController", () => {
     });
     await setting;
 
-    // Load page 2.
+    // Load page 2 (now 2 items loaded: c1, c2).
     const paging = ctrl.loadMoreFiltered(todo);
     fake.resolve("query_items", { items: [c2], next: "tok_p3", cursor: cursor(boardA, 2) });
     await paging;
     expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
     expect(ctrl.hasMore(todo)).toBe(true);
 
-    // Start page 3 and fire an SSE refresh while page 3 is in flight.
-    const c3 = card("tsk_p3", todo, "c0");
-    const paging3 = ctrl.loadMoreFiltered(todo);
+    // Start an older page-3 request, then fire an SSE refresh where c2 lost the label
+    // and c3 shifted into page 2 (total now 2: [c1, c3], terminal).
+    const stalePage = ctrl.loadMoreFiltered(todo);
     ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
-    // Resolve page 3 (not aborted by SSE refresh).
-    fake.resolve("query_items", { items: [c3], next: undefined, cursor: cursor(boardA, 3) });
-    await paging3;
-    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id, c3.id]);
-    // Resolve SSE refresh returning page 1 only; tail c2, c3 and terminal next are preserved.
+    // fake.calls has [stalePage (index 0), refreshPage1 (index 1)].
+    // Resolve refreshPage1 first: returns fresh page 1 [c1], total 2, fresh next "tok_fresh_p2".
+    fake.resolve(
+      "query_items",
+      { items: [c1], groups: [{ key: todo, total: 2, items: [c1], next: "tok_fresh_p2" }], cursor: cursor(boardA, 4) },
+      1,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    // Refresh automatically re-pages from "tok_fresh_p2" to preserve loaded depth (2).
+    // Resolve the refresh re-page (index 1) with c3 and terminal next.
+    fake.resolve("query_items", { items: [c3], next: undefined, cursor: cursor(boardA, 4) }, 1);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Membership updated cleanly: c2 is gone, c3 is present, total=2, hasMore=false.
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c3.id]);
+    expect(ctrl.total(todo)).toBe(2);
+    expect(ctrl.hasMore(todo)).toBe(false);
+
+    // Now the older stalePage resolves with obsolete c2 and stale token "tok_old_p4";
+    // refreshGen discards it so it cannot overwrite the newer refresh state.
+    fake.resolve("query_items", { items: [c2], next: "tok_old_p4", cursor: cursor(boardA, 2) }, 0);
+    await stalePage;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c3.id]);
+    expect(ctrl.hasMore(todo)).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("re-queries when item_deleted hits an unloaded card and never resurrects deleted IDs from pending pages", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_d10", todo, "a0");
+    const c2 = card("tsk_d20", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
     fake.resolve("query_items", {
       items: [c1],
-      groups: [{ key: todo, total: 3, items: [c1], next: "tok_p2" }],
-      cursor: cursor(boardA, 4),
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 1),
     });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id, c3.id]);
-    expect(ctrl.hasMore(todo)).toBe(false);
+    await setting;
+
+    // Start loading page 2, then delete c2 before page 2 resolves.
+    const paging = ctrl.loadMoreFiltered(todo);
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c2.id, data: {} });
+    // Deleting while paging / outside loaded IDs starts a corrective refresh (index 1).
+    expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(2);
+    // Even if page 2 resolves first with c2, deletedIds filters c2 out and lowers total.
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 1) }, 0);
+    await paging;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.total(todo)).toBe(1);
+    // Even if the corrective refresh fails, c2 stays gone.
+    fake.reject("query_items", new Error("refresh failed"), 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.total(todo)).toBe(1);
     ctrl.dispose();
   });
 
@@ -4071,6 +4115,8 @@ describe("BoardFilterController", () => {
       fake.reject("parse_filter", new Error("down"));
       fake.reject("query_items", new Error("tick failed"));
       await vi.advanceTimersByTimeAsync(0);
+      // Failed fallback clock tick preserves existing results instead of clearing groups.
+      expect(ctrl.idsFor(todo)).toEqual([c1.id]);
       expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(0);
       await vi.advanceTimersByTimeAsync(60_000);
       expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);

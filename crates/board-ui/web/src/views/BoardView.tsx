@@ -226,7 +226,7 @@ export function BoardView(props: {
       return ctrl;
     }).catch((err: unknown) => {
       boardFilterLoad = null;
-      notify(err instanceof Error ? err.message : "Could not load server filter");
+      if (!viewDisposed) notify(err instanceof Error ? err.message : "Could not load server filter");
       return null;
     });
     return boardFilterLoad;
@@ -341,6 +341,10 @@ export function BoardView(props: {
     filterError: serverFilterEnabled ? (): string | null => {
       filterVersion();
       return boardFilter?.error ?? null;
+    } : undefined,
+    filterLoading: serverFilterEnabled ? (): boolean => {
+      filterVersion();
+      return boardFilter?.loading ?? false;
     } : undefined,
   };
 

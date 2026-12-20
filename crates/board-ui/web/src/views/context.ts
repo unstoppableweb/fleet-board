@@ -83,4 +83,6 @@ export interface BoardCtx {
   filterGroupError?(status: StatusId): string | undefined;
   /** Error from the most recent server-filter query (first load or background refresh). */
   filterError?(): string | null;
+  /** True while an initial server-filter query is in flight. */
+  filterLoading?(): boolean;
 }

@@ -164,7 +164,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
               </Show>
             </div>
           </Show>
-          <Show when={length() === 0 && !more() && !(ctx.filtering() && ctx.allEmpty?.())}>
+          <Show when={length() === 0 && !more() && !ctx.filterLoading?.() && !(ctx.filtering() && ctx.allEmpty?.())}>
             <div class="column-empty">
               {ctx.filtering() && ctx.filterError?.()
                 ? "Could not load."
