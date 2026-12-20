@@ -8,12 +8,10 @@ use board_store::StoreGaps;
 pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &[
         "delete_item", "delete_board",
-        "test_delivery", "delivery_report",
         "favorite", "unfavorite", "list_favorites",
         "backup", "delete_comment", "purge_comment_revisions",
     ],
     features: &[
-        "delivery.summary",
         "favorites.v1",
         "comment.delete", "wait.target_expired",
     ],
@@ -38,11 +36,6 @@ mod tests {
             store_fns: &["delete_item", "delete_board"],
             methods: &["delete_item", "delete_board"],
             features: &[],
-        },
-        Group { // delivery report (hosted scoped delivery reads not yet ported)
-            store_fns: &["delivery_report", "scope_delivery_items"],
-            methods: &["test_delivery", "delivery_report"],
-            features: &["delivery.summary"],
         },
         Group { // wait expiry notifications not wired into PG item writes
             store_fns: &[],

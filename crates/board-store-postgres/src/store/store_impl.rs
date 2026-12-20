@@ -667,9 +667,11 @@ impl Store for PgStore {
     ) -> Result<()> {
         let batch = batch.clone();
         let ctx = bookkeeping_at(now);
-        self.write(&ctx, (batch, outcome, failure), |m, (batch, outcome, failure)| {
-            delivery::finish(m, &batch, outcome, failure)
-        })
+        self.write(
+            &ctx,
+            (batch, outcome, failure),
+            |m, (batch, outcome, failure)| delivery::finish(m, &batch, outcome, failure),
+        )
         .await
         .map(|w| w.value)
     }
@@ -687,12 +689,38 @@ impl Store for PgStore {
     async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
         self.read(|c, _| delivery::delivery_counts(c)).await
     }
-    async fn next_delivery_due(
+    async fn delivery_batch(&self, channel: &str, key: &str) -> Result<Option<DeliveryBatch>> {
+        let channel = channel.to_owned();
+        let key = key.to_owned();
+        self.read(move |c, _| delivery::batch(c, &channel, &key))
+            .await
+    }
+    async fn delivery_report(
         &self,
-        excluded: &ChannelExclusion,
-    ) -> Result<Option<Timestamp>> {
+        board: Option<BoardId>,
+        since: Option<Timestamp>,
+    ) -> Result<board_core::DeliveryReport> {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, _| delivery::report(c, board, since))
+            .await
+    }
+    async fn scope_delivery_items(
+        &self,
+        agent: AgentId,
+        mut payload: board_core::DeliveryPayload,
+        content: board_core::DeliveryContent,
+    ) -> Result<board_core::DeliveryPayload> {
+        let summary_mode = content == board_core::DeliveryContent::Summary;
+        self.read(move |c, _| {
+            delivery::scope_item_names(c, &mut payload, agent, summary_mode)?;
+            Ok(payload)
+        })
+        .await
+    }
+    async fn next_delivery_due(&self, excluded: &ChannelExclusion) -> Result<Option<Timestamp>> {
         let excluded = excluded.clone();
-        self.read(move |c, _| delivery::next_due(c, &excluded)).await
+        self.read(move |c, _| delivery::next_due(c, &excluded))
+            .await
     }
     async fn maintain_deliveries(&self, now: Timestamp) -> Result<()> {
         let ctx = bookkeeping_at(now);
@@ -708,10 +736,24 @@ impl Store for PgStore {
     ) -> Result<Vec<ChannelProbe>> {
         let ctx = bookkeeping_at(now);
         self.write(&ctx, (agent, limit), |m, (agent, limit)| {
-            delivery::claim_probes(m, agent, limit)
+            delivery::claim_probes(m, agent, limit).map(|probes| {
+                probes
+                    .into_iter()
+                    .map(|p| (p.agent, p.channel, p.session))
+                    .collect::<Vec<_>>()
+            })
         })
         .await
-        .map(|w| w.value)
+        .map(|w| {
+            w.value
+                .into_iter()
+                .map(|(agent, channel, session)| ChannelProbe {
+                    agent,
+                    channel,
+                    session,
+                })
+                .collect()
+        })
     }
     async fn test_delivery_succeeded(
         &self,
@@ -736,9 +778,11 @@ impl Store for PgStore {
     ) -> Result<()> {
         let channel = channel.to_owned();
         let ctx = bookkeeping_at(now);
-        self.write(&ctx, (agent, channel, failure), |m, (agent, channel, failure)| {
-            delivery::probe_failed(m, agent, &channel, failure)
-        })
+        self.write(
+            &ctx,
+            (agent, channel, failure),
+            |m, (agent, channel, failure)| delivery::probe_failed(m, agent, &channel, failure),
+        )
         .await
         .map(|w| w.value)
     }
@@ -844,9 +888,11 @@ impl Store for PgStore {
         channel: String,
         session: String,
     ) -> Result<Written<Agent>> {
-        self.write(ctx, (agent, channel, session), |m, (agent, channel, session)| {
-            delivery::request_repoint(m, agent, &channel, &session)
-        })
+        self.write(
+            ctx,
+            (agent, channel, session),
+            |m, (agent, channel, session)| delivery::request_repoint(m, agent, &channel, &session),
+        )
         .await
     }
     async fn accept_fleet_repoint(

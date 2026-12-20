@@ -5,7 +5,7 @@ use board_core::{
 use board_store::StoreError;
 
 use super::{Conn, Mutation, Result, get_agent, items, members};
-use crate::store::db::{col, deferred, encode, enum_text, invalid};
+use crate::store::db::{col, encode, enum_text, invalid};
 
 pub(super) fn is_active(agent: &Agent, at: Timestamp) -> bool {
     agent.state == AgentState::Active && agent.expires_at.is_none_or(|expiry| expiry > at)
@@ -86,8 +86,7 @@ pub(in crate::store) fn update_agent(
             .map(|channel| &channel.registration)
             .ne(&channels)
         {
-            agent.delivery_channels =
-                super::super::delivery::replace(m, id, channels)?;
+            agent.delivery_channels = super::super::delivery::replace(m, id, channels)?;
         }
     }
     if let Some(value) = patch.display_name {
@@ -151,10 +150,9 @@ fn disable(m: &mut Mutation<'_, '_>, id: AgentId, detail: Option<ReleaseDetail>)
     if agent.state == AgentState::Disabled {
         return Ok(agent);
     }
-    let id_text = id.to_string();
-    super::super::delivery::cancel_agent(&mut m.c, id, m.ctx.now)?;
     agent.state = AgentState::Disabled;
     save_agent(&mut m.c, &agent)?;
+    super::super::delivery::cancel_agent(&mut m.c, id, m.ctx.now)?;
     items::release_owned_items(m, (id, None), HandOffReason::AgentDisabled, detail)?;
     members::promote_admins(m, id)?;
     m.emit(

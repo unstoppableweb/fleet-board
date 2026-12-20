@@ -1,10 +1,10 @@
 //! Push delivery outbox for PostgreSQL. No outbound I/O runs here.
 use super::db::{
-    Conn, Mutation, col, decode, encode, enum_text, error, integer, invalid, json_error,
-    settings, unsigned,
+    Conn, Mutation, col, decode, encode, enum_text, integer, invalid, json_error, settings,
+    unsigned,
 };
 use board_core::{
-    Agent, AgentId, AgentName, AgentRef, DeliveryChannel, DeliveryChannelRegistration,
+    Agent, AgentId, AgentName, AgentRef, BoardId, DeliveryChannel, DeliveryChannelRegistration,
     DeliveryChannelState, DeliveryFailure, DeliveryFailureReason, DeliveryLane, DeliveryPayload,
     DeliveryPrefs, DeliveryResult, EventBody, InboxEventBody, ItemChange, LastDelivery, Message,
     MessageBody, MessageId, MessageKind, MessageRef, MessageSubject, Seq, Timestamp, Topic,
@@ -60,11 +60,7 @@ const EXPIRED_LEASE: &str = "\
 // ── Public API ────────────────────────────────────────────────────────────────
 
 /// Enqueues `message` on each active channel of its recipient.
-pub(super) fn enqueue(
-    m: &mut Mutation<'_, '_>,
-    message: &Message,
-    human: bool,
-) -> Result<()> {
+pub(super) fn enqueue(m: &mut Mutation<'_, '_>, message: &Message, human: bool) -> Result<()> {
     let prefs_row = m.c.opt(
         "SELECT data::jsonb->>'delivery_prefs' FROM @.agents WHERE id=$1",
         &[&message.recipient.to_string()],
@@ -77,16 +73,16 @@ pub(super) fn enqueue(
         .transpose()?
         .unwrap_or_default();
     let lane = prefs.lane(message, human);
-    tracing::debug!(
-        topic = message.topic.map_or("direct", Topic::as_str),
-        role = message
+    log::debug!(
+        "delivery.classified topic={} role={} urgency={} lane={}",
+        message.topic.map_or("direct", Topic::as_str),
+        message
             .role
             .map_or("unknown", board_core::RecipientRole::as_str),
-        urgency = message
+        message
             .urgency
             .map_or("unknown", board_core::Urgency::as_str),
-        lane = lane.as_str(),
-        "delivery.classified"
+        lane.as_str(),
     );
     let digest = lane == DeliveryLane::Digest;
     let due = if digest {
@@ -121,8 +117,7 @@ pub(super) fn enqueue(
         if quiet_secs == 0 {
             continue;
         }
-        let quiet_until =
-            Timestamp(m.ctx.now.0.saturating_add(quiet_secs.saturating_mul(1_000)));
+        let quiet_until = Timestamp(m.ctx.now.0.saturating_add(quiet_secs.saturating_mul(1_000)));
         let next_at = if digest {
             prefs.digest_due_at(message.recipient, m.ctx.now, quiet_until)
         } else {
@@ -180,11 +175,7 @@ pub(in crate::store) fn replace(
             };
             m.c.exec(
                 "INSERT INTO @.delivery_channels(id,agent,data) VALUES($1,$2,$3)",
-                &[
-                    &channel.id,
-                    &agent.to_string(),
-                    &encode(&channel)?,
-                ],
+                &[&channel.id, &agent.to_string(), &encode(&channel)?],
             )?;
             Ok(channel)
         })
@@ -266,8 +257,7 @@ pub(in crate::store) fn cancel_agent(
         ),
         &[&now.0, &agent_id],
     )?;
-    let agent_scope =
-        "d.channel_id IN (SELECT id FROM @.delivery_channels WHERE agent=$2)";
+    let agent_scope = "d.channel_id IN (SELECT id FROM @.delivery_channels WHERE agent=$2)";
     let drained = drained_batches(&format!(" AND {agent_scope}"));
     c.exec(
         &format!(
@@ -328,12 +318,10 @@ pub(super) fn claim(
         let Some(row) = row else {
             break None;
         };
-        let channel: String = col(&row, 0).map_err(|_| {
-            StoreError::Internal("unreadable channel_id in due head".into())
-        })?;
-        let seq: i64 = col(&row, 7).map_err(|_| {
-            StoreError::Internal("unreadable seq in due head".into())
-        })?;
+        let channel: String = col(&row, 0)
+            .map_err(|_| StoreError::Internal("unreadable channel_id in due head".into()))?;
+        let seq: i64 =
+            col(&row, 7).map_err(|_| StoreError::Internal("unreadable seq in due head".into()))?;
         let head = (|| -> std::result::Result<Head, HeadFailure> {
             Ok(Head {
                 channel: channel.clone(),
@@ -341,10 +329,8 @@ pub(super) fn claim(
                 key: col::<Option<String>>(&row, 2).map_err(HeadFailure::Store)?,
                 lane: col::<String>(&row, 3).map_err(HeadFailure::Store)?,
                 attempt: col::<i64>(&row, 4).map_err(HeadFailure::Store)?,
-                failing_ms: unsigned(
-                    col::<i64>(&row, 5).map_err(HeadFailure::Store)?,
-                )
-                .map_err(|_| HeadFailure::Record)?,
+                failing_ms: unsigned(col::<i64>(&row, 5).map_err(HeadFailure::Store)?)
+                    .map_err(|_| HeadFailure::Record)?,
                 owner: col::<String>(&row, 6).map_err(HeadFailure::Store)?,
             })
         })();
@@ -374,9 +360,8 @@ pub(super) fn finish(
     if !current(&mut m.c, batch)? {
         return Ok(());
     }
-    let head_row = m
-        .c
-        .opt(
+    let head_row =
+        m.c.opt(
             "SELECT failing_ms,interval_at,waits,next_at \
              FROM @.deliveries \
              WHERE batch_key=$1 AND channel_id=$2 \
@@ -389,9 +374,8 @@ pub(super) fn finish(
     let interval_at: Option<i64> = col(&head_row, 1)?;
     let waits = unsigned(col::<i64>(&head_row, 2)?)?;
     let degraded_at: i64 = col(&head_row, 3)?;
-    let start_row = m
-        .c
-        .opt(
+    let start_row =
+        m.c.opt(
             "SELECT started_at \
              FROM @.deliveries \
              WHERE batch_key=$1 AND channel_id=$2 \
@@ -399,13 +383,9 @@ pub(super) fn finish(
              ORDER BY seq LIMIT 1",
             &[&batch.key, &batch.channel.id, &i64::from(batch.attempt)],
         )?
-        .ok_or_else(|| {
-            StoreError::Internal("current delivery batch has no start time".into())
-        })?;
+        .ok_or_else(|| StoreError::Internal("current delivery batch has no start time".into()))?;
     let started_at: i64 = col::<Option<i64>>(&start_row, 0)?
-        .ok_or_else(|| {
-            StoreError::Internal("current delivery batch has no start time".into())
-        })?;
+        .ok_or_else(|| StoreError::Internal("current delivery batch has no start time".into()))?;
     let channel_row = m.c.row(
         "SELECT consecutive_dead,state='degraded' \
          FROM @.delivery_channels WHERE id=$1",
@@ -429,8 +409,7 @@ pub(super) fn finish(
             if failing_ms >= failing_limit {
                 (DeliveryOutcome::Dead, failing_ms, waits)
             } else {
-                let remaining =
-                    i64::try_from(failing_limit - failing_ms).map_err(invalid)?;
+                let remaining = i64::try_from(failing_limit - failing_ms).map_err(invalid)?;
                 let latest = m.ctx.now.0.saturating_add(remaining);
                 (
                     DeliveryOutcome::Retry {
@@ -460,10 +439,8 @@ pub(super) fn finish(
         }
         DeliveryOutcome::Dead => ("dead", m.ctx.now),
     };
-    let interval_at_val: Option<i64> =
-        (!(degraded && state == "retrying")).then_some(m.ctx.now.0);
-    let finished_at_val: Option<i64> =
-        (state != "retrying").then_some(m.ctx.now.0);
+    let interval_at_val: Option<i64> = (!(degraded && state == "retrying")).then_some(m.ctx.now.0);
+    let finished_at_val: Option<i64> = (state != "retrying").then_some(m.ctx.now.0);
     m.c.exec(
         "UPDATE @.deliveries \
          SET state=$1,next_at=$2,finished_at=$3,started_at=NULL,\
@@ -483,9 +460,9 @@ pub(super) fn finish(
         ],
     )?;
     if !matches!(outcome, DeliveryOutcome::Delivered)
-        && failure.as_ref().is_some_and(|f| {
-            f.reason == board_core::DeliveryFailureReason::MaybeStarted
-        })
+        && failure
+            .as_ref()
+            .is_some_and(|f| f.reason == board_core::DeliveryFailureReason::MaybeStarted)
     {
         super::inbox::emit(
             m,
@@ -501,8 +478,8 @@ pub(super) fn finish(
     let error = failure.map_or(LastError::Keep, LastError::Set);
     match outcome {
         DeliveryOutcome::Delivered | DeliveryOutcome::Retry { .. } if degraded => {
-            let last = matches!(outcome, DeliveryOutcome::Delivered)
-                .then_some(DeliveryResult::Delivered);
+            let last =
+                matches!(outcome, DeliveryOutcome::Delivered).then_some(DeliveryResult::Delivered);
             set_health(
                 m,
                 &batch.channel.id,
@@ -619,11 +596,7 @@ pub(super) fn current(c: &mut Conn<'_, '_>, batch: &DeliveryBatch) -> Result<boo
              AND d.state='in_flight' AND d.started_at IS NOT NULL \
              AND ch.active=1 AND a.state='active' AND m.read_at IS NULL\
          )",
-        &[
-            &batch.key,
-            &batch.channel.id,
-            &i64::from(batch.attempt),
-        ],
+        &[&batch.key, &batch.channel.id, &i64::from(batch.attempt)],
     )
 }
 
@@ -642,10 +615,7 @@ pub(super) fn maintain(m: &mut Mutation<'_, '_>) -> Result<()> {
         ),
         &[&now.0],
     )?;
-    let expired: Vec<Option<Expired>> = expired_rows
-        .iter()
-        .map(expired_row)
-        .collect();
+    let expired: Vec<Option<Expired>> = expired_rows.iter().map(expired_row).collect();
 
     let recordless_row = m.c.row(
         &format!(
@@ -660,8 +630,7 @@ pub(super) fn maintain(m: &mut Mutation<'_, '_>) -> Result<()> {
         ),
         &[&now.0],
     )?;
-    let recordless: u32 =
-        u32::try_from(col::<i64>(&recordless_row, 0)?).unwrap_or(u32::MAX);
+    let recordless: u32 = u32::try_from(col::<i64>(&recordless_row, 0)?).unwrap_or(u32::MAX);
 
     let (mut unreadable, mut unwritable) = (recordless, 0_u32);
     for row in expired {
@@ -676,7 +645,9 @@ pub(super) fn maintain(m: &mut Mutation<'_, '_>) -> Result<()> {
         }
     }
     if unreadable + unwritable > 0 {
-        tracing::warn!(unreadable, unwritable, "delivery.maintain.rows_skipped");
+        log::warn!(
+            "delivery.maintain.rows_skipped unreadable={unreadable} unwritable={unwritable}"
+        );
     }
     m.c.exec(
         "DELETE FROM @.deliveries \
@@ -703,13 +674,12 @@ pub(super) fn claim_probes(
     agent: Option<AgentId>,
     limit: u32,
 ) -> Result<Vec<ChannelProbe>> {
+    const PROBE_SCAN_PAGE: i64 = 32;
     if limit == 0 {
         return Ok(Vec::new());
     }
     let agent_id = agent.map(|id| id.to_string());
-    let stays_due =
-        m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS) <= m.ctx.now.0;
-    const PROBE_SCAN_PAGE: i64 = 32;
+    let stays_due = m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS) <= m.ctx.now.0;
     let page: i64 = if agent_id.is_some() || stays_due {
         i64::MAX
     } else {
@@ -744,32 +714,20 @@ pub(super) fn claim_probes(
                 continue;
             };
             let records = health_records(&mut m.c, &id);
-            let (mut channel, mut owner) = match records {
-                Ok(r) => r,
-                Err(_) => {
-                    skipped += 1;
-                    continue;
-                }
+            let Ok((mut channel, mut owner)) = records else {
+                skipped += 1;
+                continue;
             };
-            channel.next_probe_at = Some(Timestamp(
-                now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS),
-            ));
+            channel.next_probe_at =
+                Some(Timestamp(now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS)));
             let channel_data = encode(&channel)?;
             m.c.exec(
                 "UPDATE @.delivery_channels \
                  SET next_probe_at=$1,data=$2 \
                  WHERE id=$3 AND active=1 AND state='degraded'",
-                &[
-                    &channel.next_probe_at.map(|at| at.0),
-                    &channel_data,
-                    &id,
-                ],
+                &[&channel.next_probe_at.map(|at| at.0), &channel_data, &id],
             )?;
-            if let Some(current) = owner
-                .delivery_channels
-                .iter_mut()
-                .find(|c| c.id == id)
-            {
+            if let Some(current) = owner.delivery_channels.iter_mut().find(|c| c.id == id) {
                 *current = channel.clone();
             }
             super::ops::agents::save_agent(&mut m.c, &owner)?;
@@ -784,20 +742,13 @@ pub(super) fn claim_probes(
         }
     }
     if skipped > 0 {
-        tracing::warn!(
-            unreadable = skipped,
-            "delivery.probe_claim.channels_skipped"
-        );
+        log::warn!("delivery.probe_claim.channels_skipped unreadable={skipped}");
     }
     Ok(probes)
 }
 
 /// Records a successful probe: resets channel to Ok.
-pub(super) fn probe_success(
-    m: &mut Mutation<'_, '_>,
-    agent: AgentId,
-    id: &str,
-) -> Result<()> {
+pub(super) fn probe_success(m: &mut Mutation<'_, '_>, agent: AgentId, id: &str) -> Result<()> {
     let owns = m.c.flag(
         "SELECT EXISTS(\
              SELECT 1 FROM @.delivery_channels c \
@@ -814,7 +765,7 @@ pub(super) fn probe_success(
     set_health(m, id, DeliveryChannelState::Ok, 0, LastError::Clear, None)
 }
 
-/// Records a failed probe: keeps degraded state, updates last_error.
+/// Records a failed probe: keeps degraded state, updates `last_error`.
 pub(super) fn probe_failed(
     m: &mut Mutation<'_, '_>,
     agent: AgentId,
@@ -986,8 +937,7 @@ pub(in crate::store) fn lower_digest_rows(
 ) -> Result<()> {
     // DUE_PG: next digest time for a row, respecting quiet window.
     // $1=channel_id, $2=quiet_ms, $3=first digest time, $4=period_ms
-    const DUE_PG: &str =
-        "CASE WHEN created_at+$2<=$3 THEN $3 \
+    const DUE_PG: &str = "CASE WHEN created_at+$2<=$3 THEN $3 \
          WHEN $4=0 THEN created_at+$2 \
          ELSE $3+((created_at+$2-$3+$4-1)/$4)*$4 END";
     let first = prefs.digest_due_at(agent, now, Timestamp(i64::MIN));
@@ -1022,11 +972,11 @@ pub(in crate::store) fn lower_digest_rows(
 }
 
 /// Delivery row counts by state.
-pub(super) fn delivery_counts(
-    c: &mut Conn<'_, '_>,
-) -> Result<BTreeMap<String, u64>> {
-    let rows =
-        c.rows("SELECT state,COUNT(*) FROM @.deliveries GROUP BY state", &[])?;
+pub(super) fn delivery_counts(c: &mut Conn<'_, '_>) -> Result<BTreeMap<String, u64>> {
+    let rows = c.rows(
+        "SELECT state,COUNT(*) FROM @.deliveries GROUP BY state",
+        &[],
+    )?;
     rows.iter()
         .map(|row| {
             let state: String = col(row, 0)?;
@@ -1045,6 +995,200 @@ pub(super) fn next_due(
     let sql = format!("SELECT MIN(d.next_at) {DUE_HEADS}");
     let row = c.row(&sql, &[&excluded_ids])?;
     Ok(col::<Option<i64>>(&row, 0)?.map(Timestamp))
+}
+
+/// Reads a frozen batch snapshot by channel and batch key.
+pub(super) fn batch(
+    c: &mut Conn<'_, '_>,
+    channel: &str,
+    key: &str,
+) -> Result<Option<DeliveryBatch>> {
+    let row = c.opt(
+        "SELECT batch_data FROM @.deliveries \
+         WHERE batch_key=$1 AND channel_id=$2 AND batch_data IS NOT NULL \
+         ORDER BY seq LIMIT 1",
+        &[&key, &channel],
+    )?;
+    row.map(|row| decode::<DeliveryBatch>(col(&row, 0)?))
+        .transpose()
+}
+
+/// Counts notices by topic and urgency, plus how many named an item and were
+/// acted on by the recipient within the report window.
+pub(super) fn report(
+    c: &mut Conn<'_, '_>,
+    board: Option<BoardId>,
+    since: Option<Timestamp>,
+) -> Result<board_core::DeliveryReport> {
+    let window = board_core::DELIVERY_REPORT_ACTED_WINDOW_MS;
+    let since_ms = since.map_or(i64::MIN, |ts| ts.0);
+    let board_id = board.map(|b| b.to_string());
+    let rows = c.rows(
+        "SELECT m.topic, m.data::jsonb->>'urgency', COUNT(*), COUNT(m.item), \
+         COALESCE(SUM(CASE \
+           WHEN m.item IS NULL THEN 0 \
+           WHEN m.event_seq IS NOT NULL THEN CASE WHEN EXISTS(SELECT 1 FROM @.events e \
+             WHERE e.item_id=m.item AND e.seq>m.event_seq \
+             AND e.actor=m.recipient AND e.at>=m.created_at AND e.at<=m.created_at+$3) \
+             THEN 1 ELSE 0 END \
+           ELSE CASE WHEN EXISTS(SELECT 1 FROM @.events e \
+             WHERE e.item_id=m.item AND e.actor=m.recipient \
+             AND e.at>m.created_at AND e.at<=m.created_at+$3) \
+             THEN 1 ELSE 0 END \
+         END), 0)::bigint \
+         FROM @.messages m WHERE m.created_at>=$1 AND ($2::text IS NULL OR m.board=$2) \
+         GROUP BY 1, 2 ORDER BY 1 NULLS FIRST, 2 NULLS FIRST",
+        &[&since_ms, &board_id, &window],
+    )?;
+    let report_rows = rows
+        .iter()
+        .map(|row| {
+            let topic: Option<String> = col(row, 0)?;
+            let urgency: Option<String> = col(row, 1)?;
+            let notices = unsigned(col::<i64>(row, 2)?)?;
+            let with_item = unsigned(col::<i64>(row, 3)?)?;
+            let acted = unsigned(col::<i64>(row, 4)?)?;
+            Ok(board_core::DeliveryReportRow {
+                topic: topic.map(|t| decode::<Topic>(&encode(&t)?)).transpose()?,
+                urgency: urgency
+                    .map(|u| decode::<board_core::Urgency>(&encode(&u)?))
+                    .transpose()?,
+                notices,
+                with_item,
+                acted,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(board_core::DeliveryReport {
+        acted_window_secs: u64::try_from(window / 1_000).map_err(invalid)?,
+        rows: report_rows,
+    })
+}
+
+const NAMES_TWO_BOARDS: [Topic; 3] = [Topic::Duplicate, Topic::Board, Topic::Overflow];
+
+fn is_board_member(c: &mut Conn<'_, '_>, board: BoardId, member: AgentId) -> Result<bool> {
+    c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2)",
+        &[&board.to_string(), &member.to_string()],
+    )
+}
+
+fn granted_item(
+    c: &mut Conn<'_, '_>,
+    item: board_core::ItemId,
+    member: AgentId,
+) -> std::result::Result<Option<(String, i64, String, BoardId)>, HeadFailure> {
+    let row = c
+        .opt(
+            "SELECT b.slug, i.number, i.title, b.id \
+             FROM @.items i JOIN @.boards b ON b.id=i.board_id \
+             WHERE i.id=$1",
+            &[&item.to_string()],
+        )
+        .map_err(HeadFailure::Store)?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let slug: String = col(&row, 0).map_err(|_| HeadFailure::Record)?;
+    let number: i64 = col(&row, 1).map_err(|_| HeadFailure::Record)?;
+    let title: String = col(&row, 2).map_err(|_| HeadFailure::Record)?;
+    let board: BoardId = col::<&str>(&row, 3)
+        .map_err(|_| HeadFailure::Record)?
+        .parse()
+        .map_err(|_| HeadFailure::Record)?;
+    let granted = is_board_member(c, board, member).map_err(HeadFailure::Store)?;
+    Ok(granted.then_some((slug, number, title, board)))
+}
+
+fn read_message_record(
+    c: &mut Conn<'_, '_>,
+    id: MessageId,
+) -> std::result::Result<Option<Message>, HeadFailure> {
+    let row = c
+        .opt(
+            "SELECT data FROM @.messages WHERE id=$1",
+            &[&id.to_string()],
+        )
+        .map_err(HeadFailure::Store)?;
+    row.map(|row| {
+        decode(col::<&str>(&row, 0).map_err(|_| HeadFailure::Record)?)
+            .map_err(|_| HeadFailure::Record)
+    })
+    .transpose()
+}
+
+/// Sets the names of a hosted payload from current grants for `member`.
+pub(super) fn scope_item_names(
+    c: &mut Conn<'_, '_>,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+    summary_mode: bool,
+) -> Result<()> {
+    scope_item_names_checked(c, payload, member, summary_mode).map_err(head_failure_to_store)
+}
+
+fn scope_item_names_checked(
+    c: &mut Conn<'_, '_>,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+    summary_mode: bool,
+) -> std::result::Result<(), HeadFailure> {
+    for message in &mut payload.messages {
+        let wait_target = message.wait_target.take();
+        let Some(reference) = &message.reference else {
+            continue;
+        };
+        let Some(item) = reference.item else {
+            continue;
+        };
+        message.item_ref = None;
+        message.item_title = None;
+        if let Some((slug, number, title, board)) = granted_item(c, item, member)? {
+            message.item_ref = Some(format!("{slug}#{number}"));
+            if !hides_item_title_checked(c, message.topic, seq_of(message))? {
+                message.item_title = Some(title);
+            }
+            if message.topic == Some(Topic::WaitingOn)
+                && message.item_title.is_some()
+                && let Some(source) = reference.board
+                && (source == board
+                    || is_board_member(c, source, member).map_err(HeadFailure::Store)?)
+            {
+                message.wait_target = wait_target;
+                if message.wait_target.is_none()
+                    && let Some(notice) = read_message_record(c, message.id)?
+                {
+                    message.wait_target =
+                        resolve_wait_target(c, &notice).map_err(HeadFailure::Store)?;
+                }
+            }
+        }
+    }
+    payload.summary = None;
+    let Some(newest) = payload.messages.last().filter(|_| summary_mode) else {
+        return Ok(());
+    };
+    if newest
+        .topic
+        .is_some_and(|topic| NAMES_TWO_BOARDS.contains(&topic))
+    {
+        return Ok(());
+    }
+    let reference = newest.reference.clone().unwrap_or_default();
+    let item_granted = match reference.item {
+        Some(item) => granted_item(c, item, member)?.is_some(),
+        None => true,
+    };
+    let board_granted = match reference.board {
+        Some(board) => is_board_member(c, board, member).map_err(HeadFailure::Store)?,
+        None => true,
+    };
+    if item_granted && board_granted {
+        payload.summary = read_message_record(c, newest.id)?
+            .map(|source| board_core::DeliverySummary::of(&source));
+    }
+    Ok(())
 }
 
 // ── Private helpers ───────────────────────────────────────────────────────────
@@ -1072,26 +1216,18 @@ fn channel(c: &mut Conn<'_, '_>, id: &str) -> Result<DeliveryChannel> {
     let mut ch: DeliveryChannel = decode(col::<&str>(&row, 0)?)?;
     ch.next_probe_at = col::<Option<i64>>(&row, 1)?.map(Timestamp);
     ch.pending_session = col::<Option<String>>(&row, 2)?;
-    ch.repoint_refused = col::<Option<&str>>(&row, 3)?
-        .map(decode)
-        .transpose()?;
+    ch.repoint_refused = col::<Option<&str>>(&row, 3)?.map(decode).transpose()?;
     Ok(ch)
 }
 
-fn health_records(
-    c: &mut Conn<'_, '_>,
-    id: &str,
-) -> Result<(DeliveryChannel, Agent)> {
+fn health_records(c: &mut Conn<'_, '_>, id: &str) -> Result<(DeliveryChannel, Agent)> {
     let ch = channel(c, id)?;
     if ch.id != id {
         return Err(StoreError::Internal(
             "a delivery channel record names another channel".into(),
         ));
     }
-    let row = c.row(
-        "SELECT agent FROM @.delivery_channels WHERE id=$1",
-        &[&id],
-    )?;
+    let row = c.row("SELECT agent FROM @.delivery_channels WHERE id=$1", &[&id])?;
     let owner_str: String = col(&row, 0)?;
     let owner = owner_str.parse::<AgentId>()?;
     let agent: Agent = c.data("agents", owner, "agent")?;
@@ -1144,8 +1280,7 @@ fn set_health(
             !same
         }
     };
-    if !(old == DeliveryChannelState::Degraded && state == DeliveryChannelState::Degraded)
-    {
+    if !(old == DeliveryChannelState::Degraded && state == DeliveryChannelState::Degraded) {
         ch.next_probe_at = (state == DeliveryChannelState::Degraded)
             .then(|| Timestamp(m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS)));
     }
@@ -1183,9 +1318,7 @@ fn set_health(
         )?;
         let rearmed = rearm_unread(m, &agent, &ch)?;
         notify_recovered(m, &agent, &ch, rearmed)?;
-    } else if old != DeliveryChannelState::Degraded
-        && state == DeliveryChannelState::Degraded
-    {
+    } else if old != DeliveryChannelState::Degraded && state == DeliveryChannelState::Degraded {
         m.c.exec(
             "UPDATE @.deliveries SET next_at=$1 \
              WHERE channel_id=$2 AND state='in_flight'",
@@ -1196,11 +1329,7 @@ fn set_health(
     Ok(())
 }
 
-fn rearm_unread(
-    m: &mut Mutation<'_, '_>,
-    owner: &Agent,
-    channel: &DeliveryChannel,
-) -> Result<u64> {
+fn rearm_unread(m: &mut Mutation<'_, '_>, owner: &Agent, channel: &DeliveryChannel) -> Result<u64> {
     let msg_rows = m.c.rows(
         "SELECT m.id FROM @.messages m \
          WHERE m.recipient=$1 AND m.read_at IS NULL \
@@ -1216,8 +1345,7 @@ fn rearm_unread(
         .iter()
         .map(|row| col::<String>(row, 0))
         .collect::<Result<_>>()?;
-    let quiet_ms =
-        i64::from(channel.registration.quiet_secs()).saturating_mul(1_000);
+    let quiet_ms = i64::from(channel.registration.quiet_secs()).saturating_mul(1_000);
     let next_at = m.ctx.now.0.saturating_add(quiet_ms);
     for message_id in &message_ids {
         m.c.exec(
@@ -1248,9 +1376,8 @@ fn escalation_recipient(
         "SELECT id FROM @.agents WHERE name=$1 AND state='active'",
         &[&name.as_str()],
     )?;
-    Ok(row
-        .map(|row| col::<String>(&row, 0)?.parse::<AgentId>().map_err(invalid))
-        .transpose()?)
+    row.map(|row| col::<String>(&row, 0)?.parse::<AgentId>().map_err(invalid))
+        .transpose()
 }
 
 fn admit_escalation(
@@ -1389,9 +1516,7 @@ fn notify_repoint_refused(
         board_core::RepointRefusedReason::SessionUnknown => {
             "fleet could not show one of the sessions"
         }
-        board_core::RepointRefusedReason::Unknown => {
-            "fleet did not verify the requested session"
-        }
+        board_core::RepointRefusedReason::Unknown => "fleet did not verify the requested session",
     };
     admit_escalation(
         m,
@@ -1415,21 +1540,18 @@ fn enrich_payload(
     for (message, notice) in payload.messages.iter_mut().zip(notices) {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
-                Some(sender) => {
-                    c.opt(
+                Some(sender) => c
+                    .opt(
                         "SELECT name FROM @.agents WHERE id=$1",
                         &[&sender.to_string()],
                     )?
                     .map(|row| col::<String>(&row, 0))
                     .transpose()?
-                    .unwrap_or_else(|| sender.to_string())
-                }
+                    .unwrap_or_else(|| sender.to_string()),
                 None => "fleet-board".to_owned(),
             });
         }
-        if let Some(item) =
-            message.reference.as_ref().and_then(|r| r.item)
-        {
+        if let Some(item) = message.reference.as_ref().and_then(|r| r.item) {
             let display = c.opt(
                 "SELECT b.slug,i.number,i.title \
                  FROM @.items i JOIN @.boards b ON b.id=i.board_id \
@@ -1449,35 +1571,28 @@ fn enrich_payload(
         if message.topic == Some(Topic::WaitingOn) && message.item_title.is_some() {
             message.wait_target = resolve_wait_target(c, notice)?;
         }
-        if message.topic == Some(Topic::Status) {
-            if let Some(seq) = message.reference.as_ref().and_then(|r| r.seq) {
-                if let Some((from, to)) = event_transition(c, seq)? {
-                    message.status_from = Some(from);
-                    message.status_to = Some(to);
-                }
-            }
+        if message.topic == Some(Topic::Status)
+            && let Some(seq) = message.reference.as_ref().and_then(|r| r.seq)
+            && let Some((from, to)) = event_transition(c, seq)?
+        {
+            message.status_from = Some(from);
+            message.status_to = Some(to);
         }
     }
     Ok(())
 }
 
-fn event_transition(
-    c: &mut Conn<'_, '_>,
-    seq: Seq,
-) -> Result<Option<(String, String)>> {
+fn event_transition(c: &mut Conn<'_, '_>, seq: Seq) -> Result<Option<(String, String)>> {
     let Ok(seq_i64) = i64::try_from(seq.0) else {
         return Ok(None);
     };
-    let Some(row) = c.opt(
-        "SELECT kind,data FROM @.events WHERE seq=$1",
-        &[&seq_i64],
-    )? else {
+    let Some(row) = c.opt("SELECT kind,data FROM @.events WHERE seq=$1", &[&seq_i64])? else {
         return Ok(None);
     };
     let kind: String = col(&row, 0)?;
     let data_str: String = col(&row, 1)?;
-    let Some(body) = board_core::EventBody::decode(&kind, decode(&data_str)?)
-        .map_err(json_error)?
+    let Some(body) =
+        board_core::EventBody::decode(&kind, decode(&data_str)?).map_err(json_error)?
     else {
         return Ok(None);
     };
@@ -1524,26 +1639,20 @@ fn event_transition(
         &[&to_id.to_string()],
     )?;
     Ok(match (from_row, to_row) {
-        (Some(f), Some(t)) => {
-            Some((col::<String>(&f, 0)?, col::<String>(&t, 0)?))
-        }
+        (Some(f), Some(t)) => Some((col::<String>(&f, 0)?, col::<String>(&t, 0)?)),
         _ => None,
     })
 }
 
-fn resolve_wait_target(
-    c: &mut Conn<'_, '_>,
-    notice: &Message,
-) -> Result<Option<AgentName>> {
+fn resolve_wait_target(c: &mut Conn<'_, '_>, notice: &Message) -> Result<Option<AgentName>> {
+    use board_core::inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT};
     let Some(reference) = &notice.reference else {
         return Ok(None);
     };
-    let (Some(seq), Some(item_id), Some(board)) =
-        (reference.seq, reference.item, reference.board)
+    let (Some(seq), Some(item_id), Some(board)) = (reference.seq, reference.item, reference.board)
     else {
         return Ok(None);
     };
-    use board_core::inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT};
     if notice
         .subject
         .as_ref()
@@ -1561,10 +1670,7 @@ fn resolve_wait_target(
     let Ok(seq_i64) = i64::try_from(seq.0) else {
         return Ok(None);
     };
-    let Some(row) = c.opt(
-        "SELECT kind,data FROM @.events WHERE seq=$1",
-        &[&seq_i64],
-    )? else {
+    let Some(row) = c.opt("SELECT kind,data FROM @.events WHERE seq=$1", &[&seq_i64])? else {
         return Ok(None);
     };
     let kind: String = col(&row, 0)?;
@@ -1591,8 +1697,7 @@ fn resolve_wait_target(
             ..
         } if target.wait_id == reference.wait
             && from.as_ref().is_none_or(|previous| {
-                previous.agent.id != notice.recipient
-                    || previous.agent.id == target.agent.id
+                previous.agent.id != notice.recipient || previous.agent.id == target.agent.id
             }) =>
         {
             Some(target.agent.name)
@@ -1601,10 +1706,7 @@ fn resolve_wait_target(
     });
     Ok(targets
         .next()
-        .filter(|name| {
-            targets.next().is_none()
-                && !board_core::holds_token(name.as_str())
-        }))
+        .filter(|name| targets.next().is_none() && !board_core::holds_token(name.as_str())))
 }
 
 fn seq_of(message: &board_core::DeliveryMessage) -> Option<Seq> {
@@ -1650,11 +1752,7 @@ fn batch_names_the_row(
         && batch.payload.agent.id.to_string() == owner
 }
 
-fn names_the_row(
-    expired: &Expired,
-    batch: &DeliveryBatch,
-    ch: &DeliveryChannel,
-) -> bool {
+fn names_the_row(expired: &Expired, batch: &DeliveryBatch, ch: &DeliveryChannel) -> bool {
     batch_names_the_row(
         batch,
         &expired.channel,
@@ -1675,9 +1773,8 @@ fn exclusion_with(excluded: &[String], skipped: &[String]) -> Vec<String> {
 
 fn log_skipped_head(seq: i64, channel: &str) {
     const MAX_LOGGED_SKIPS: usize = 512;
-    static SEEN: std::sync::LazyLock<
-        std::sync::Mutex<std::collections::HashSet<(String, i64)>>,
-    > = std::sync::LazyLock::new(Default::default);
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> =
+        std::sync::LazyLock::new(Default::default);
     let mut seen = SEEN
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1694,10 +1791,9 @@ fn log_skipped_head(seq: i64, channel: &str) {
         .strip_prefix("chn_")
         .is_some_and(|rest| rest.parse::<MessageId>().is_ok())
         .then_some(channel);
-    tracing::warn!(
-        delivery_seq = seq,
-        channel = safe_channel,
-        "delivery.claim.head_skipped: clear by replacing the channel or disabling the agent"
+    log::warn!(
+        "delivery.claim.head_skipped delivery_seq={seq} channel={safe_channel:?}: \
+         clear by replacing the channel or disabling the agent"
     );
 }
 
@@ -1712,40 +1808,31 @@ fn claim_head(
         if head.state != "retrying" {
             return Err(HeadFailure::Record);
         }
-        let data_row = m
-            .c
-            .opt(
+        let data_row =
+            m.c.opt(
                 "SELECT batch_data FROM @.deliveries \
                  WHERE batch_key=$1 AND channel_id=$2 AND batch_data IS NOT NULL",
                 &[&key, &id],
             )
             .map_err(HeadFailure::Store)?;
-        let data: String = col::<Option<String>>(
-            &data_row.ok_or(HeadFailure::Record)?,
-            0,
-        )
-        .map_err(|_| HeadFailure::Record)?
-        .ok_or(HeadFailure::Record)?;
-        let mut batch: DeliveryBatch =
-            decode(&data).map_err(|_| HeadFailure::Record)?;
-        let attempt =
-            u32::try_from(head.attempt).map_err(|_| HeadFailure::Record)?;
+        let data: String = col::<Option<String>>(&data_row.ok_or(HeadFailure::Record)?, 0)
+            .map_err(|_| HeadFailure::Record)?
+            .ok_or(HeadFailure::Record)?;
+        let mut batch: DeliveryBatch = decode(&data).map_err(|_| HeadFailure::Record)?;
+        let attempt = u32::try_from(head.attempt).map_err(|_| HeadFailure::Record)?;
         if !batch_names_the_row(&batch, id, key, attempt, &head.owner) {
             return Err(HeadFailure::Record);
         }
-        let failing_row = m
-            .c
-            .opt(
+        let failing_row =
+            m.c.opt(
                 "SELECT failing_ms FROM @.deliveries \
                  WHERE batch_key=$1 AND channel_id=$2 ORDER BY seq LIMIT 1",
                 &[&key, &id],
             )
             .map_err(HeadFailure::Store)?
             .ok_or(HeadFailure::Record)?;
-        batch.failing_ms = unsigned(
-            col::<i64>(&failing_row, 0).map_err(|_| HeadFailure::Record)?,
-        )
-        .map_err(|_| HeadFailure::Record)?;
+        batch.failing_ms = unsigned(col::<i64>(&failing_row, 0).map_err(|_| HeadFailure::Record)?)
+            .map_err(|_| HeadFailure::Record)?;
         if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet { .. }
@@ -1753,9 +1840,8 @@ fn claim_head(
             && newest.topic == Some(Topic::Comment)
             && let Some(summary) = &mut batch.payload.summary
         {
-            let msg_row = m
-                .c
-                .opt(
+            let msg_row =
+                m.c.opt(
                     "SELECT data FROM @.messages WHERE id=$1",
                     &[&newest.id.to_string()],
                 )
@@ -1769,15 +1855,19 @@ fn claim_head(
                 None => String::new(),
             };
         }
+        if m.admin_grants_only {
+            let summary_mode =
+                batch.channel.registration.content() == board_core::DeliveryContent::Summary;
+            scope_item_names_checked(&mut m.c, &mut batch.payload, batch.agent.id, summary_mode)?;
+        }
         batch
     } else {
         if head.state != "pending" {
             return Err(HeadFailure::Record);
         }
         let ch = {
-            let row = m
-                .c
-                .opt(
+            let row =
+                m.c.opt(
                     "SELECT data,next_probe_at,pending_session,repoint_refused \
                      FROM @.delivery_channels WHERE id=$1 AND active=1",
                     &[&id],
@@ -1790,8 +1880,7 @@ fn claim_head(
             ch.next_probe_at = col::<Option<i64>>(&row, 1)
                 .map_err(|_| HeadFailure::Record)?
                 .map(Timestamp);
-            ch.pending_session = col::<Option<String>>(&row, 2)
-                .map_err(|_| HeadFailure::Record)?;
+            ch.pending_session = col::<Option<String>>(&row, 2).map_err(|_| HeadFailure::Record)?;
             ch.repoint_refused = col::<Option<&str>>(&row, 3)
                 .map_err(|_| HeadFailure::Record)?
                 .map(|s| decode(s).map_err(|_| HeadFailure::Record))
@@ -1801,26 +1890,20 @@ fn claim_head(
         if ch.id != id {
             return Err(HeadFailure::Record);
         }
-        let agent_row = m
-            .c
-            .opt(
-                "SELECT data FROM @.agents WHERE id=$1",
-                &[&head.owner],
-            )
-            .map_err(HeadFailure::Store)?
-            .ok_or(HeadFailure::Record)?;
-        let agent: Agent =
-            decode(col::<&str>(&agent_row, 0).map_err(|_| HeadFailure::Record)?)
-                .map_err(|_| HeadFailure::Record)?;
+        let agent_row =
+            m.c.opt("SELECT data FROM @.agents WHERE id=$1", &[&head.owner])
+                .map_err(HeadFailure::Store)?
+                .ok_or(HeadFailure::Record)?;
+        let agent: Agent = decode(col::<&str>(&agent_row, 0).map_err(|_| HeadFailure::Record)?)
+            .map_err(|_| HeadFailure::Record)?;
         if agent.id.to_string() != head.owner {
             return Err(HeadFailure::Record);
         }
         let digest = lane == DeliveryLane::Digest.as_str();
         let now_i64 = m.ctx.now.0;
-        let lane_rows = m
-            .c
-            .rows(LANE_PREFIX, &[&id, &lane, &MAX_BATCH])
-            .map_err(HeadFailure::Store)?;
+        let lane_rows =
+            m.c.rows(LANE_PREFIX, &[&id, &lane, &MAX_BATCH])
+                .map_err(HeadFailure::Store)?;
         let mut messages: Vec<Message> = Vec::new();
         let mut last: Option<i64> = None;
         for row in &lane_rows {
@@ -1837,18 +1920,15 @@ fn claim_head(
             if digest && next_at > now_i64 {
                 break;
             }
-            messages
-                .push(decode(&data).map_err(|_| HeadFailure::Record)?);
+            messages.push(decode(&data).map_err(|_| HeadFailure::Record)?);
             last = Some(seq);
         }
         let Some(last) = last else {
             let now = m.ctx.now;
-            cancel_stale(&mut m.c, now, excluded)
-                .map_err(HeadFailure::Store)?;
+            cancel_stale(&mut m.c, now, excluded).map_err(HeadFailure::Store)?;
             return Ok(None);
         };
-        let unread =
-            super::inbox::unread(&mut m.c, agent.id).map_err(HeadFailure::Store)?;
+        let unread = super::inbox::unread(&mut m.c, agent.id).map_err(HeadFailure::Store)?;
         let mut payload = DeliveryPayload::from_messages(
             AgentRef::from(&agent),
             &messages,
@@ -1856,6 +1936,10 @@ fn claim_head(
             ch.registration.content(),
         );
         enrich_payload(&mut m.c, &mut payload, &messages).map_err(HeadFailure::Store)?;
+        if m.admin_grants_only {
+            let summary_mode = ch.registration.content() == board_core::DeliveryContent::Summary;
+            scope_item_names_checked(&mut m.c, &mut payload, agent.id, summary_mode)?;
+        }
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         payload.lane = digest.then_some(DeliveryLane::Digest);
         let key = format!("batch_{}", MessageId::new());
@@ -1871,26 +1955,18 @@ fn claim_head(
             failing_ms: head.failing_ms,
         }
     };
-    batch.attempt = batch
-        .attempt
-        .checked_add(1)
-        .ok_or_else(|| {
-            HeadFailure::Store(StoreError::Internal(
-                "delivery attempt counter exhausted".into(),
-            ))
-        })?;
+    batch.attempt = batch.attempt.checked_add(1).ok_or_else(|| {
+        HeadFailure::Store(StoreError::Internal(
+            "delivery attempt counter exhausted".into(),
+        ))
+    })?;
     m.c.exec(
         "UPDATE @.deliveries \
          SET state='in_flight',attempt=$1,started_at=$2,\
          interval_at=COALESCE(interval_at,$2) \
          WHERE batch_key=$3 AND channel_id=$4 \
          AND state = ANY(ARRAY['pending','retrying'])",
-        &[
-            &i64::from(batch.attempt),
-            &m.ctx.now.0,
-            &batch.key,
-            &id,
-        ],
+        &[&i64::from(batch.attempt), &m.ctx.now.0, &batch.key, &id],
     )
     .map_err(HeadFailure::Store)?;
     m.c.exec(
@@ -1899,16 +1975,17 @@ fn claim_head(
              SELECT MIN(seq) FROM @.deliveries \
              WHERE batch_key=$2 AND channel_id=$3\
          )",
-        &[&encode(&batch).map_err(HeadFailure::Store)?, &batch.key, &id],
+        &[
+            &encode(&batch).map_err(HeadFailure::Store)?,
+            &batch.key,
+            &id,
+        ],
     )
     .map_err(HeadFailure::Store)?;
     Ok(Some(batch))
 }
 
-fn reclaim_row(
-    m: &mut Mutation<'_, '_>,
-    expired: &Expired,
-) -> Result<Option<RowFailure>> {
+fn reclaim_row(m: &mut Mutation<'_, '_>, expired: &Expired) -> Result<Option<RowFailure>> {
     let Ok(batch) = decode::<DeliveryBatch>(&expired.data) else {
         return Ok(Some(RowFailure::Decode));
     };
@@ -1933,9 +2010,8 @@ fn reclaim_in_savepoint(
     expired: &Expired,
     batch: DeliveryBatch,
 ) -> std::result::Result<(), RowFailure> {
-    let row = m
-        .c
-        .opt(
+    let row =
+        m.c.opt(
             "SELECT c.data,c.consecutive_dead \
              FROM @.delivery_channels c JOIN @.agents a ON a.id=c.agent \
              WHERE c.id=$1 AND c.active=1 AND a.state='active'",
@@ -1953,27 +2029,21 @@ fn reclaim_in_savepoint(
         return Err(RowFailure::Decode);
     }
     health_records(&mut m.c, &expired.channel).map_err(|_| RowFailure::Decode)?;
-    let mixed = m
-        .c
-        .flag(
+    let mixed =
+        m.c.flag(
             "SELECT EXISTS(\
                  SELECT 1 FROM @.deliveries \
                  WHERE batch_key=$1 AND channel_id=$2 \
                  AND state='in_flight' AND attempt<>$3\
              )",
-            &[
-                &expired.key,
-                &expired.channel,
-                &i64::from(expired.attempt),
-            ],
+            &[&expired.key, &expired.channel, &i64::from(expired.attempt)],
         )
         .map_err(|_| RowFailure::Decode)?;
     if mixed {
         return Err(RowFailure::Decode);
     }
-    let changed = m
-        .c
-        .exec(
+    let changed =
+        m.c.exec(
             "UPDATE @.deliveries \
              SET state='retrying',next_at=$1,started_at=NULL \
              WHERE batch_key=$2 AND channel_id=$3 AND state='in_flight'",

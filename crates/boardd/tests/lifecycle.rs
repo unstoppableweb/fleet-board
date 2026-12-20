@@ -2031,12 +2031,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in ["delete_board", "delete_comment"] {
             assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
         }
-        for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook"] {
+        for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook", "inbox.delivery"] {
             assert!(manifest.has_feature(name), "{name}");
         }
-        for name in ["inbox.delivery", "comment.delete"] {
-            assert!(!manifest.features.iter().any(|f| f == name), "{name}");
-        }
+        assert!(
+            !manifest.features.iter().any(|f| f == "comment.delete"),
+            "comment.delete"
+        );
         for name in ["attachments", "attachment.paths"] {
             assert!(manifest.has_feature(name), "{name}");
         }

@@ -392,15 +392,14 @@ names another workspace starts with no error.
 Direct inbox messaging, the notices of board, item, comment, member and
 wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
-pruning are served on PostgreSQL, while push delivery (the store
-writes no outbox row) remains a gap. The store has other gaps: delivery,
-favorites, queries and search, comment deletes,
-`delete_item`, `delete_board` and `backup`. The manifest does not list
-them, and a call answers `unsupported` and writes nothing. Hosted mode
-is off. Use `pg_dump` for the database, and back up
-`$BOARD_HOME/attachments` from the same recovery point. The first agent
-registers as on SQLite, over the socket with no token, and without
-delivery channels.
+pruning, push delivery (outbox, probes, reports, hosted payload
+scoping, and fleet repoint) are served on PostgreSQL. The store has
+other gaps: favorites, comment deletes, `delete_item`, `delete_board`,
+and `backup`. The manifest does not list them, and a call answers
+`unsupported` and writes nothing. Hosted mode is off. Use `pg_dump`
+for the database, and back up `$BOARD_HOME/attachments` from the same
+recovery point. The first agent registers as on SQLite, over the socket
+with no token, and without delivery channels.
 
 Attachment rows, the per-digest blob state and the erasure ledger are
 in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes

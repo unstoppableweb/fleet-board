@@ -324,6 +324,7 @@ pub(super) fn mark(
             "UPDATE @.agents SET unread_count=unread_count-$1 WHERE id=$2",
             &[&delta, &agent.to_string()],
         )?;
+        super::delivery::cancel_agent(&mut m.c, agent, m.ctx.now)?;
         for chunk in changed.chunks(1000) {
             emit(
                 m,
