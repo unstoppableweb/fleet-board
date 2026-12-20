@@ -250,6 +250,7 @@ fn walk_scoped(
     probe.bind(
         "SELECT DISTINCT e.seq, e.at FROM @.event_scope_boards esb \
          JOIN @.events e ON e.seq=esb.seq \
+         JOIN @.items i ON i.id=e.item_id \
          WHERE esb.board_id=ANY(?::text[])",
         boards.to_vec(),
     );
@@ -266,7 +267,9 @@ fn walk_scoped(
             member.to_string(),
         );
     }
-    probe.push(" AND e.kind IN ('comment_added','item_moved') ORDER BY e.seq");
+    probe.push(" AND e.kind IN ('comment_added','item_moved') AND ");
+    filter.apply(&mut probe);
+    probe.push(" ORDER BY e.seq");
     probe.bind(" LIMIT ?", cap.saturating_add(1));
     let all_rows = probe.rows(c)?;
     let truncated = i64::try_from(all_rows.len()).unwrap_or(i64::MAX) > cap;
@@ -275,7 +278,14 @@ fn walk_scoped(
         .min(all_rows.len());
     let seq_rows = &all_rows[..cut];
     if seq_rows.is_empty() {
-        return Ok(None);
+        return if truncated {
+            Ok(Some(StatsTruncated {
+                reason: StatsTruncation::EventCap,
+                walked_until: Timestamp(start),
+            }))
+        } else {
+            Ok(None)
+        };
     }
     let walked_until_at: i64 = if truncated {
         col(&all_rows[cut - 1], 1)?

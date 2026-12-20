@@ -418,11 +418,14 @@ fn walk_scoped(
         .prepare(&format!(
             "SELECT DISTINCT e.seq, e.at FROM event_scope_boards esb \
              JOIN events e ON e.seq=esb.seq \
+             JOIN items i ON i.id=e.item_id \
              WHERE esb.board_id IN ({marks}) \
                AND esb.seq >= ? AND esb.seq < ? \
                AND e.at>=? AND e.at<? \
                AND e.kind IN ('comment_added','item_moved'){member_guard} \
-             ORDER BY e.seq LIMIT ?"
+               AND {} \
+             ORDER BY e.seq LIMIT ?",
+            filter.sql
         ))
         .map_err(db::error)?;
     let mut probe_values: Vec<Value> = boards.iter().map(|b| Value::Text(b.clone())).collect();
@@ -433,6 +436,7 @@ fn walk_scoped(
     if let Some(member) = query.member {
         probe_values.push(Value::Text(member.to_string()));
     }
+    probe_values.extend(filter.values.iter().cloned());
     probe_values.push(Value::Integer(cap.saturating_add(1)));
     let all_rows: Vec<(i64, i64)> = probe
         .query_map(params_from_iter(&probe_values), |row| {
@@ -447,7 +451,14 @@ fn walk_scoped(
         .min(all_rows.len());
     let seq_rows = &all_rows[..cut];
     if seq_rows.is_empty() {
-        return Ok(None);
+        return if truncated {
+            Ok(Some(StatsTruncated {
+                reason: StatsTruncation::EventCap,
+                walked_until: Timestamp(start),
+            }))
+        } else {
+            Ok(None)
+        };
     }
     let walked_until_at = if truncated {
         seq_rows.last().map_or(start, |(_, at)| *at)

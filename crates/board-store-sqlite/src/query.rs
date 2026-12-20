@@ -677,6 +677,9 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
                 .key
                 .as_deref()
                 .ok_or_else(|| unsupported(condition))?;
+            if key.contains('\0') {
+                return Err(StoreError::Invalid("field key contains NUL".into()));
+            }
             let wanted: &[String] = match values {
                 ResolvedValues::FieldValues(values) => values,
                 ResolvedValues::None => &[],
@@ -694,6 +697,9 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
                 op,
                 FilterOp::Is | FilterOp::AnyOf | FilterOp::IsNot | FilterOp::NoneOf
             ) {
+                if wanted.iter().any(|v| v.contains('\0')) {
+                    return Err(StoreError::Invalid("field value contains NUL".into()));
+                }
                 match sql.list(wanted.iter().cloned()) {
                     Some(list) => sql.push(&format!(" AND t.value IN {list}")),
                     None => sql.push(" AND 0"),

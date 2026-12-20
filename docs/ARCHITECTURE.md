@@ -401,7 +401,7 @@ messages and enforces ownership.
   fleet mention preview, makes an attempt stale when a grant ends or an
   item moves. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
-  membership grants. Statistics and HTTP MCP task waits remain unavailable.
+  membership grants. HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries

@@ -1021,6 +1021,105 @@ pub async fn stats_member_scoping_contract(store: Arc<dyn Store>) -> CaseResult 
         )));
     }
 
-    let _ = (task_v, task_m);
+    // Probe item-filter contract: a comment written on a granted board
+    // while the item is on that board must not count for a member after the
+    // item moves to an ungranted board. The cap probe must join `items`
+    // and apply the item filter, so the moved-away comment does not
+    // consume `max_events` or distort `walked_until`.
+    let cap_day = DueDate::parse("2026-02-17")?;
+    let cap_start = cap_day.days() * DAY;
+    let task_cap = store
+        .create_item(
+            &at(cap_start + HOUR).await?,
+            item_input(
+                visible.board.id,
+                Some(todo_visible),
+                "Cap probe sub-test",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    // Comment on task_cap while on visible (scope: visible).
+    store
+        .add_comment(
+            &at(cap_start + 2 * HOUR).await?,
+            task_cap.id,
+            CommentBody::parse("before move")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    // Move task_cap to hidden; its current board becomes hidden.
+    store
+        .move_item_board(
+            &at(cap_start + 3 * HOUR).await?,
+            task_cap.id,
+            hidden.board.id,
+            Some(todo_hidden),
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    // Comment on task_v (on visible) after the move.
+    store
+        .add_comment(
+            &at(cap_start + 4 * HOUR).await?,
+            task_v.id,
+            CommentBody::parse("after move")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let cap_base = StatsQuery {
+        from: cap_day,
+        days: 1,
+        ..base.clone()
+    };
+    // Member (holds visible, not hidden), max_events: 1.
+    // task_cap is on hidden: its pre-move comment must not appear.
+    // Only task_v's comment must count.
+    let cap_one = store
+        .stats(StatsQuery {
+            max_events: 1,
+            member: Some(member),
+            ..cap_base.clone()
+        })
+        .await?;
+    if cap_one.days[0].comments != 1 {
+        return Err(internal(format!(
+            "cap probe: comments={}, want 1 (moved-away comment not counted)",
+            cap_one.days[0].comments
+        )));
+    }
+    if cap_one.truncated.is_some() {
+        return Err(internal(format!(
+            "cap probe: truncated={:?}, want None (only 1 eligible event)",
+            cap_one.truncated
+        )));
+    }
+    // max_events: 0 with an eligible event must report truncation, not None.
+    let cap_zero = store
+        .stats(StatsQuery {
+            max_events: 0,
+            member: Some(member),
+            ..cap_base.clone()
+        })
+        .await?;
+    if cap_zero.truncated.is_none() {
+        return Err(internal(
+            "cap probe: max_events 0 must report truncated when events exist".to_owned(),
+        ));
+    }
+
+    let _ = (task_v, task_m, task_cap);
     Ok(())
 }
