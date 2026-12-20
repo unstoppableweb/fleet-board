@@ -677,6 +677,9 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
                 .key
                 .as_deref()
                 .ok_or_else(|| unsupported(condition))?;
+            if key.contains('\0') {
+                return Err(StoreError::Invalid("field key contains NUL".into()));
+            }
             let wanted: &[String] = match values {
                 ResolvedValues::FieldValues(values) => values,
                 ResolvedValues::None => &[],
@@ -694,6 +697,9 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
                 op,
                 FilterOp::Is | FilterOp::AnyOf | FilterOp::IsNot | FilterOp::NoneOf
             ) {
+                if wanted.iter().any(|v| v.contains('\0')) {
+                    return Err(StoreError::Invalid("field value contains NUL".into()));
+                }
                 match sql.list(wanted.iter().cloned()) {
                     Some(list) => sql.push(&format!(" AND t.value IN {list}")),
                     None => sql.push(" AND 0"),
@@ -920,13 +926,33 @@ pub(crate) fn scope(
     member: Option<board_core::AgentId>,
 ) -> Result<BoardScope> {
     let boards: BTreeSet<BoardId> = query.boards.iter().copied().collect();
-    // Only the existence of each board. The page decodes no board record.
-    let mut exists = conn
-        .prepare_cached("SELECT 1 FROM boards WHERE id=?")
-        .map_err(db::error)?;
-    for board in &boards {
-        if !exists.exists([board.to_string()]).map_err(db::error)? {
-            return Err(StoreError::NotFound { what: "board" });
+    // Only the existence (and membership when scoped) of each board.
+    // The page decodes no board record.
+    if let Some(member) = member {
+        let mut exists = conn
+            .prepare_cached(
+                "SELECT 1 FROM boards b \
+                 JOIN board_members bm ON bm.board_id=b.id AND bm.agent_id=?2 \
+                 WHERE b.id=?1",
+            )
+            .map_err(db::error)?;
+        let member_s = member.to_string();
+        for board in &boards {
+            if !exists
+                .exists(rusqlite::params![board.to_string(), &member_s])
+                .map_err(db::error)?
+            {
+                return Err(StoreError::NotFound { what: "board" });
+            }
+        }
+    } else {
+        let mut exists = conn
+            .prepare_cached("SELECT 1 FROM boards WHERE id=?")
+            .map_err(db::error)?;
+        for board in &boards {
+            if !exists.exists([board.to_string()]).map_err(db::error)? {
+                return Err(StoreError::NotFound { what: "board" });
+            }
         }
     }
     Ok(BoardScope { boards, member })

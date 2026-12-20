@@ -31,9 +31,10 @@ flow.
 
 Start from these unless the task needs another composition:
 
-- **Board shell.** The top bar stays anchored: where you are (board or
-  view), what waits on you, the inbox, who you are. It carries the view's
-  actions; it never grows speculative utilities.
+- **Board shell.** Like Linear, keep destinations on the left and the
+  current view's heading and actions above its content. Put live inbox
+  and wait counts where people change views. Separate navigation groups
+  with space, never divider lines. Resize the rail instead of hiding it.
 - **Board view.** Columns of cards. The toolbar filters and sorts in place;
   the item panel opens beside the columns and keeps them visible.
 - **Item panel.** The decision or blocker (a wait on you, an owner

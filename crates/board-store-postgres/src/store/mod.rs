@@ -114,6 +114,8 @@ pub struct PgStore {
     /// Set on lock loss: the writer runs no more jobs.
     fence: WriteFence,
     test_clock: Arc<AtomicI64>,
+    /// The timestamp of the last inbox prune, in milliseconds.
+    last_pruned: Arc<AtomicI64>,
     /// The statements of a test store; `None` for every other store.
     capture: Option<Arc<db::Capture>>,
     /// The private positions of hosted event scans.
@@ -371,6 +373,7 @@ impl PgStore {
             admin_grants_only: Arc::new(AtomicBool::new(false)),
             fence,
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
+            last_pruned: Arc::new(AtomicI64::new(0)),
             capture: None,
             scans: Arc::default(),
         })
@@ -505,6 +508,7 @@ impl PgStore {
         let fence = self.fence.clone();
         let fence_wait = self.fence.clone();
         let clock = Arc::clone(&self.test_clock);
+        let lp = Arc::clone(&self.last_pruned);
         let capture = self.capture.clone();
         let work: Work = Box::new(move |client| {
             retried(&fence, || {
@@ -515,6 +519,7 @@ impl PgStore {
                     (&schema, store_id, capture.as_deref()),
                     context,
                     &fence,
+                    &lp,
                     || db::clock_override(&clock),
                     |m| f(m, input.clone()),
                 )
@@ -537,7 +542,7 @@ impl PgStore {
         let outcome = receive
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
-        // No delete exists in this backend yet, so no write has an erasure.
+        // Blob erasure is not in this backend; writes have no stored erasure.
         Ok(Written {
             erasure: None,
             value: serde_json::from_value(outcome.value).map_err(db::json_error)?,

@@ -2242,6 +2242,115 @@ async fn decode_errors_hold_no_part_of_the_input() -> TestResult {
     h.finish().await
 }
 
+/// A hosted token on the Unix socket must pass the hosted release check to
+/// call `shutdown`. TCP is refused in all modes; a credential revoked at
+/// the release guard is refused without triggering shutdown; local admin is
+/// unaffected by hosted mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_unix_shutdown_requires_valid_credential() -> TestResult {
+    let shutdown_rpc = || json!({"method": "shutdown", "params": {}});
+    // TCP is refused in hosted mode with a forbidden error body.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        assert!(
+            h.board.store().admin_grants_only(),
+            "harness must be hosted"
+        );
+        let (status, body) = h.rpc_as(true, Some(&h.token), shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "hosted TCP shutdown must be refused"
+        );
+        assert_eq!(body["error"]["code"], "forbidden");
+        assert!(body.get("result").is_none());
+        assert!(!*h.board.shutdown_receiver().borrow());
+        h.finish().await?;
+    }
+    // A hosted credential revoked after authentication while held at the
+    // release guard is refused with 401 and does not trigger shutdown.
+    {
+        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Off,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        assert!(
+            h.board.store().admin_grants_only(),
+            "harness must be hosted"
+        );
+        let (held, release) = gate.hold_next_guard();
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(10), held).await??;
+            h.fixture_admin(json!({"method": "disable_agent", "params": {"agent": "test-agent"}}))
+                .await?;
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (reply, revoked) =
+            tokio::join!(h.rpc_as(false, Some(&h.token), shutdown_rpc()), revoke);
+        revoked?;
+        let (status, body) = reply?;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "release-time revoked hosted credential must be refused"
+        );
+        assert_eq!(body["error"]["code"], "unauthorized");
+        assert!(body.get("result").is_none());
+        assert!(
+            !*h.board.shutdown_receiver().borrow(),
+            "refused shutdown must not arm shutdown_receiver"
+        );
+        // Confirm the server stays up and serves subsequent requests.
+        let (probe_status, probe_body) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method": "daemon_status", "params": {}}),
+            )
+            .await?;
+        assert_eq!(probe_status, StatusCode::OK);
+        assert_eq!(probe_body["ok"], true);
+        h.finish().await?;
+    }
+    // A valid hosted credential on the Unix socket succeeds and triggers shutdown.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        assert!(
+            h.board.store().admin_grants_only(),
+            "harness must be hosted"
+        );
+        let (status, ack) = h.rpc_as(false, Some(&h.token), shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "hosted Unix socket shutdown must succeed"
+        );
+        assert_eq!(ack, json!({"ok": true, "result": {}}));
+        tokio::time::timeout(Duration::from_secs(5), h.server).await???;
+    }
+    // Local admin on the Unix socket is unaffected by hosted mode.
+    {
+        let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+        let (status, ack) = h.rpc_as(false, None, shutdown_rpc()).await?;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "local admin Unix socket shutdown must succeed"
+        );
+        assert_eq!(ack, json!({"ok": true, "result": {}}));
+        tokio::time::timeout(Duration::from_secs(5), h.server).await???;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     let h = Harness::start().await?;
@@ -4724,7 +4833,13 @@ fn deadline_stop_probe() -> board_store_sqlite::test_support::Probe {
     }
     Arc::new(|step, _| match step {
         Step::EventScan => {
-            if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+            let count = CHECKS.with(|checks| {
+                let current = checks.get();
+                checks.set(current + 1);
+                current
+            });
+            if count == 2 {
+                CHECKS.with(|checks| checks.set(0));
                 std::thread::sleep(Duration::from_millis(110));
             }
         }
@@ -5134,8 +5249,17 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
         .await;
     let settled = match first {
         // The first read of the paused scan is a read of the stream's log
-        // watch at the stream's cursor.
-        Ok(first) if first.from == first.after => wake_scan_end(&mut reads).await.map(|_| ()),
+        // watch at the stream's cursor and must stop at the query deadline.
+        Ok(first) if first.from == first.after => {
+            use board_http::test_support::McpWakeOutcome;
+            match first.outcome {
+                McpWakeOutcome::Stopped => wake_scan_end(&mut reads).await.map(|_| ()),
+                other => Err(format!(
+                    "expected first wake read to stop at deadline, got: {other:?}"
+                )
+                .into()),
+            }
+        }
         Ok(first) => {
             Err(format!("the first wake read is not at the stream's cursor: {first:?}").into())
         }
@@ -5145,10 +5269,9 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
         set_query_probe(&h.sqlite, None);
     }
     settled?;
-    // The same grants again. The beat starts the next wake scan, which
-    // reads the recount.
+    // Regrant the board without sending a heartbeat: the stream wakes from
+    // the MemberJoined feed event and reads the recount.
     assert_eq!(member("add_member").await?.0, StatusCode::OK);
-    beat.beat();
     let recount = next_within(&mut stream, Duration::from_secs(20), |message| {
         notification(message) == "notifications/events/event"
     })

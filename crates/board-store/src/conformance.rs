@@ -147,6 +147,7 @@ pub use unified::unified_column_contract;
 mod query;
 pub use query::{
     filter_catalog_contract, filter_catalog_without_queries_contract, query_items_filter_contract,
+    query_items_filter_with_comment_mentions_contract, query_items_filter_without_groups_contract,
     query_items_order_contract, query_items_small_set_contract,
 };
 mod group;
@@ -157,7 +158,7 @@ pub use group::{
 mod newest_first;
 pub use newest_first::newest_first_contract;
 mod stats;
-pub use stats::stats_contract;
+pub use stats::{stats_contract, stats_member_scoping_contract};
 mod title_search;
 pub use title_search::title_search_contract;
 mod regressions;
@@ -168,8 +169,8 @@ mod races;
 pub use races::{
     comment_edit_races_contract, comment_thread_races_contract, move_board_races_contract,
     open_child_count_races_contract, precondition_and_retry_races_contract,
-    query_items_paging_race_contract, query_items_scope_snapshot_contract,
-    snapshot_read_race_contract, wait_identity_contract,
+    query_items_paging_race_contract, query_items_paging_race_without_delete_contract,
+    query_items_scope_snapshot_contract, snapshot_read_race_contract, wait_identity_contract,
 };
 mod move_board;
 pub use move_board::{
@@ -3278,6 +3279,7 @@ where
     Box::pin(query_groups_contract(factory().await)).await?;
     Box::pin(facet_counts_contract(factory().await)).await?;
     Box::pin(stats_contract(factory().await)).await?;
+    Box::pin(stats_member_scoping_contract(factory().await)).await?;
     Box::pin(newest_first_contract(factory().await)).await?;
     Box::pin(grouped_paging_change_contract(factory().await)).await?;
     Box::pin(title_search_contract(factory().await)).await?;
@@ -3545,6 +3547,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::stats_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn stats_member_scoping_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::stats_member_scoping_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
