@@ -61,4 +61,28 @@ export interface BoardCtx {
   statusNote?: (card: ItemCard) => string | undefined;
   /** The daemon supports title search (manifest feature `item.title_search`). */
   titleSearch?: boolean;
+  /**
+   * When a server-side filter query is active: whether that query has more
+   * results beyond the first page. Returns `undefined` when no server filter
+   * is active (fall back to `store.hasMore`).
+   */
+  filterHasMore?(status: StatusId): boolean | undefined;
+  /**
+   * When a server-side filter query is active and results have loaded: the
+   * server-reported total for the status group. Returns `undefined` when no
+   * server filter is active or results are not yet loaded (fall back to
+   * `store.total`).
+   */
+  filterTotal?(status: StatusId): number | undefined;
+  /**
+   * When a server-side filter query is active: loads the next page for the
+   * given status group. Pass `force` to retry after a paging error.
+   */
+  loadMoreFiltered?(status: StatusId, force?: boolean): void;
+  /** Per-group paging error when server-filter pagination fails. */
+  filterGroupError?(status: StatusId): string | undefined;
+  /** Error from the most recent server-filter query (first load or background refresh). */
+  filterError?(): string | null;
+  /** True while an initial server-filter query is in flight. */
+  filterLoading?(): boolean;
 }

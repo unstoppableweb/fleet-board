@@ -524,6 +524,22 @@ export class BoardStore {
   card(id: ItemId): ItemCard | undefined { return this.cards.get(id); }
   isPending(id: ItemId): boolean { return this.pendingByTask.has(id); }
 
+  /**
+   * Seeds filtered query cards using the full placement path so a card's
+   * column position is correct when the filter clears. The page cursor seq
+   * is used as the placement rank reference, matching the column-page
+   * contract.
+   */
+  seedHeldCards(cards: readonly ItemCard[], cursor: Cursor): void {
+    if (cards.length === 0) return;
+    const seq = cursorSeq(cursor);
+    this.batch(() => {
+      for (const item of cards) {
+        this.mergeCard(cardOf(item), seq, this.staleRank.has(item.id));
+      }
+    });
+  }
+
   /** @internal */
   /**
    * The timeline the store's seqs belong to: bumped by a snapshot from another

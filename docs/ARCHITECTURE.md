@@ -1440,6 +1440,16 @@ Every agent has an **inbox** of **messages** (`msg_…`):
     16 KiB message limit.
   - A transactionally maintained `unread_count` per agent feeds
     `inbox_counts` and the `X-Board-Unread` notice without counting rows.
+    The daemon caches each agent's count in memory (5 s TTL, at most
+    10,000 agents). A cache hit skips the store read entirely.
+    A generation counter guards against stale writes: the reader
+    captures the generation before the store read; a concurrent
+    dispatch that mutates state bumps the counter first, so the write
+    is rejected on mismatch. Any write clears all entries and bumps the
+    generation: committed `InboxFeed` and `EventFeed` events (covering
+    RPC mutations, expiry sweeps, delivery notices, and queued writes
+    that finish after client disconnect) plus a drop guard on mutating
+    dispatches. A read-only call never touches the cache.
 - Inbox changes are events on the recipient's **private** stream (§5), never
   in the shared board event log.
 
@@ -1761,9 +1771,10 @@ unauthenticated local-administrator Unix socket.
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
   `conflict` 409, `snapshot_required` 410, `rate_limited` 429 (retryable;
-  `send_message` beyond its per-sender limits), `unsupported` 501 (also an
-  operation the store never serves: `details.reason` is `store_unsupported`
-  and `retryable` is false),
+  `send_message` beyond its per-sender limits; `POST /api/v1/rpc` on the
+  TCP listener beyond the per-agent burst ceiling, with `Retry-After`),
+  `unsupported` 501 (also an operation the store never serves:
+  `details.reason` is `store_unsupported` and `retryable` is false),
   `unavailable` 503, `timeout` 504 (the client gave up waiting; the request
   outcome is unknown), `internal` 500. The one exception to the mapping is
   413 for an upload over the file cap, which keeps the code
@@ -1820,6 +1831,23 @@ unauthenticated local-administrator Unix socket.
   `details: {"read_first":true}` (feature `error.read_first`): the client
   reads the current state before it sends the request again (see §5
   "Buffered copies").
+- **RPC reply size ceiling.** A non-mutating result larger than
+  `limits::MAX_RPC_RESPONSE_BYTES` (8 MiB) is refused as `unavailable`
+  (retryable) via a zero-allocation byte counter before building the
+  intermediate JSON value and again via a bounded writer during wire
+  encoding. The daemon logs the method name; it never logs the response
+  body. The client narrows the request scope and retries. Mutating calls
+  skip the cap: the write has already committed and the client needs the
+  full reply to proceed.
+- **Per-agent TCP admission.** `POST /api/v1/rpc` on the TCP listener
+  carries a per-agent in-memory token bucket (burst 600, refill 120
+  tokens/s, at most 10,000 tracked agents). A request that finds its
+  bucket empty is refused as `rate_limited` (retryable) with a
+  `Retry-After` header (rounded up to the next whole second).
+  Unix-socket calls and unauthenticated requests are never
+  rate-checked. When the tracked-agent ceiling is reached, fully
+  replenished buckets are evicted first; if none can be freed, the
+  new agent is refused rather than evicting a depleted bucket.
 
 ### Methods
 
@@ -2364,6 +2392,12 @@ revisited: clients that need every task exactly once page column by column
 returns the statuses, the first `per_status` cards of every column (default
 50, max 200), each column's total count and next-page token, and the
 `cursor` the snapshot is consistent with (§5).
+
+`list_items`, `find_items`, `get_board_view` and `list_comments` each
+carry the same `limits::QUERY_PAGE_BUDGET_MS` (500 ms) store deadline
+as `query_items` (see "Query items"). A page that uses its budget
+returns `unavailable` (retryable, `details.reason: query_budget`); one
+that waits past its deadline for a read connection returns `query_busy`.
 
 ### Filter language
 
@@ -3904,9 +3938,13 @@ against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
 
-**Activity filters.** A local daemon announces `activity.filters` if its
-store supports it. Hosted daemons omit this feature and return
-`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+**Activity filters.** A daemon announces `activity.filters` if its
+store supports it. With hosted read scoping, `activity` applies
+grant-first filtering via `event_scope_boards`: the store uses ESB
+rows to pre-filter candidates before the per-page cap, so members
+read `all_boards`, `source`, `boards` and `projects` with the same
+filters as local callers. A daemon whose store does not support
+activity filters returns `unsupported` for those fields.
 Select one `board`,
 `project`, `item` or `all_boards: true`. The last scope combines the
 feeds of current boards the caller can read. The other optional fields
@@ -3946,8 +3984,13 @@ Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
 Local reads require a registered identity but not board membership.
-Hosted reads apply the same board grants and redaction rules in each
-scope. Neither local administrator form can read activity.
+Hosted reads apply board grants and redaction rules per scope.
+`activity_hosted` uses ESB grant-first filtering and a two-phase
+candidate-window scan: phase 1 fetches candidate seqs from an
+indexed scope predicate; phase 2 loads and checks visibility per
+row. The readable head for the feed cursor is the highest visible
+event in the scope, or the store start when the scope is empty.
+Neither local administrator form can read activity.
 A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
@@ -4682,7 +4725,10 @@ One database file `$BOARD_HOME/board.db`.
     `(seq, board_id)`, a cascading foreign key to `events(seq)` and index
     `event_scope_boards_board_seq(board_id, seq DESC)`. It has one row
     for each distinct board in `Event::board_scope()`, so a read can seek
-    the events of one board. An event with an empty scope has no row.
+    the events of one board. `activity_hosted` uses it for grant-first
+    filtering: a candidate passes when ESB has at least one row for a
+    board the member has and no row for a board the member lacks.
+    An event with an empty scope has no row.
     Every event insert writes its rows in the same transaction. The
     migration decodes the stored events in `seq` order, 1,000 at a time,
     and writes the rows of each; it keeps data, the `store_id` and cursors.
@@ -6381,6 +6427,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   "Omni-search"). An exact board slug pins first if the highlight is still
   on the first row, and Enter opens the highlighted row now (with no row
   it does nothing).
+- **Board filter and `q` semantics**: the board view's filter bar
+  (label, project, PR, category, stale, `q`) is client-side by
+  default. With the `query` feature, an active filter sends
+  `query_items` grouped by status (50 items per group) and calls
+  `parse_filter` to get a resolved filter for SSE event gating;
+  `facet_counts` is available for per-property counts.
+  The `q` field differs between modes: the client fuzzy matcher
+  searches title, refs, labels and owners; the server treats bare
+  words as title substring matches only. In server mode, `q` text
+  applies as a title substring filter on top of the structured
+  filters; clear it to drop the title constraint.
 - **Unified view** (`#/unified`): every readable board's tasks grouped by the
   six status categories, in either the Board layout (six columns) or the List
   layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
@@ -6546,13 +6603,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 346,077 B (about 338.0 KB)
+  and the total JS and CSS stays at or below 350,814 B (about 342.6 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the description editor
+  The current cap is the measured total with activity actor formatting
+  (350,714 B) plus 100 B of room. An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
   B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
   measured total after the Task Activity focus change (311,450 B), plus 124 B

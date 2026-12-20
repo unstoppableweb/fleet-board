@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { ApiError } from "../api/client";
 import type { EventEnvelope, MethodName, Paged, ParamsOf, Rpc } from "../api/types";
-import { ACTIVITY_PAGE, ActivityFeed, admits } from "./activity";
+import { ACTIVITY_PAGE, ActivityFeed, actorLabel, admits } from "./activity";
 import { projectTasksDirty } from "./projectTasks";
 
 const store = "dbs_a";
@@ -35,6 +35,21 @@ function page(items: EventEnvelope[], cursorSeq: number, next?: string): Paged<E
 
 const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
 const seqs = (feed: ActivityFeed): number[] => feed.items.map((e) => e.seq);
+
+it("formats activity actors and redacts token-shaped names", () => {
+  const entry = event(1, "item_created");
+  const tokenShape = "bat_" + "a".repeat(52);
+  const handle = `@${entry.actor_name}`;
+  for (const display of [undefined, "   ", ` ${entry.actor_name} `, ` ${handle} `]) {
+    expect(actorLabel(entry, display)).toEqual({ handle });
+  }
+  expect(actorLabel(entry, " Alice Chen ")).toEqual({ handle, display: "Alice Chen" });
+  expect(actorLabel({ ...entry, actor_name: tokenShape }, tokenShape + " Profile")).toEqual({
+    handle: "@bat_…", display: "bat_… Profile",
+  });
+  expect(actorLabel({ ...entry, actor: null, actor_name: "" }, "Alice Chen")).toEqual({ handle: "administrator" });
+  expect(actorLabel({ ...entry, via: "local_admin" }, "Alice Chen")).toEqual({ handle, display: "Alice Chen" });
+});
 
 describe("project task activity", () => {
   it("shows each event once across pages and replaces the list when reopened", async () => {

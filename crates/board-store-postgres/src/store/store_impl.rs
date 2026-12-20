@@ -24,11 +24,11 @@ use board_store::{
     AgentListQuery, AttachmentAdmission, BlobErasure, BoardView, BoardWithStatuses, CatalogQuery,
     ChannelExclusion, ChannelProbe, CommentAdded, CommentEdited, CommentOptions, DeliveryBatch,
     DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery,
-    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, InboxCounts, InboxFeed, InboxFilter,
-    InboxPage, ItemCreated, ItemTransition, ItemUpdated, MarkDuplicateResult, MemberListQuery,
-    MessageSent, NewAttachment, ReactionTarget, ScopeCatalog, ScopeResolver, ScopedQueryError,
-    SendMessage, Snapshot, StatsQuery, Store, StoreError, StoredResult, ThreadChanged,
-    WaitAnswered, WriteCtx, Written,
+    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest, InboxCounts,
+    InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
+    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ScopeCatalog,
+    ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
+    StoredResult, ThreadChanged, WaitAnswered, WriteCtx, Written,
 };
 
 use board_store::write_scope;
@@ -526,11 +526,11 @@ impl Store for PgStore {
             Ok((snapshot, [status(to)?, status(expected)?]))
         }).await
     }
-    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { self.read(move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
-    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
+    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
     #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
-    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, (&query, None), &page)).await }
-    #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
+    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::list_items(c, store, (&query, None), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::board_view(c, store, board, kind, per_status)).await }
     #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
     #[rustfmt::skip]
     async fn create_item(&self, ctx: &WriteCtx, item: NewItem, key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> {
@@ -571,9 +571,9 @@ impl Store for PgStore {
         })
         .await
     }
-    #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, false, None), &page)).await }
-    #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, true, None), &page)).await }
-    #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
+    #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::comments(c, store, (item, false, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::comments(c, store, (item, true, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
     // Threads, edits, revisions and reactions. A hosted reader checks
     // the comment's item board in the same snapshot; an outsider sees a
     // missing comment or item. A comment delete and a revision purge
@@ -617,6 +617,18 @@ impl Store for PgStore {
         self.scanned(member, move |conn, store, scan| {
             let scans = Arc::clone(&scan.scans);
             items::activity(conn, store, (query, Some(scan), scans), &page)
+        })
+        .await
+    }
+    async fn activity_hosted(
+        &self,
+        request: HostedActivityRequest,
+        page: PageRequest,
+    ) -> Result<Page<Event>> {
+        let member = request.member;
+        self.scanned(member, move |conn, store, scan| {
+            let scans = Arc::clone(&scan.scans);
+            items::activity_hosted(conn, store, (request, scan, scans), &page)
         })
         .await
     }
