@@ -2,11 +2,13 @@
 // private stream's events, paging (unread messages first, then the rest),
 // reads, "mark all read", count corrections and the names of senders and
 // referenced items. Framework-agnostic and unit-tested.
+import { isApiError } from "../api/client";
 import {
   cursorStoreId,
   kindOfId,
   type Cursor,
   type InboxEventEnvelope,
+  type ItemDetail,
   type Message,
   type MessageId,
   type MessageRef,
@@ -16,7 +18,7 @@ import {
   type Rpc,
 } from "../api/types";
 import { boardHash, itemHash } from "../route";
-import { InboxStore, ids } from "./inbox";
+import { InboxStore, ids, inboxEventMessage } from "./inbox";
 
 export interface InboxOptions {
   pageSize?: number;
@@ -33,6 +35,7 @@ export interface InboxOptions {
 export interface RefLink {
   href: string;
   label: string;
+  title?: string;
 }
 
 type Phase = "unread" | "all" | "done";
@@ -49,6 +52,7 @@ export class InboxController {
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private epoch = 0;
+  private accessGeneration = 0;
   private disposed = false;
   private readonly abort = new AbortController();
   private phase: Phase = "unread";
@@ -66,7 +70,6 @@ export class InboxController {
   private readonly names = new Map<string, string | null>();
   /** Requests sent by this controller, the request clock when no `sent` is given. */
   private ownSent = 0;
-  private readonly links = new Map<string, Promise<RefLink | null>>();
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
 
   constructor(private readonly rpc: Rpc, options: InboxOptions = {}) {
@@ -80,6 +83,10 @@ export class InboxController {
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  get accessEpoch(): number {
+    return this.accessGeneration;
   }
 
   /** Whether older messages remain to be paged in. */
@@ -127,12 +134,12 @@ export class InboxController {
       this.clearTimer(this.reloadTimer);
       this.reloadTimer = null;
     }
+    // A gap in the stream can hide a change in board access.
+    this.invalidateAccess();
+    this.store.changed();
     try {
       const page = await this.call("list_inbox", { unread_only: true, limit: this.pageSize });
       if (epoch !== this.epoch) return;
-      // Message bodies never change, so the cache survives a reset: an open
-      // message keeps showing instead of waiting for a re-read. Removed
-      // messages leave it through their `messages_removed` events.
       this.phase = page.next ? "unread" : "all";
       this.next = page.next;
       this.pageError = false;
@@ -157,15 +164,28 @@ export class InboxController {
     }
   }
 
+  private invalidateAccess(): void {
+    this.accessGeneration += 1;
+    this.bodies.clear();
+  }
+
   /** Applies one private stream event; an event from another store re-lists. */
   applyEvent(event: InboxEventEnvelope): void {
-    if (this.disposed || this.loading) return;
+    if (this.disposed) return;
+    const storeId = this.store.storeId;
+    const currentStore = storeId === cursorStoreId(event.cursor);
+    if (currentStore && event.seq > this.store.seq && event.kind === "message_received" &&
+        inboxEventMessage(event.data)?.topic === "member_removed") {
+      // An item can have moved since its message was recorded.
+      this.invalidateAccess();
+      if (this.loading) this.store.changed();
+    }
+    if (this.loading) return;
     if (event.kind === "reset") {
       void this.load().catch(() => undefined);
       return;
     }
-    const storeId = this.store.storeId;
-    if (storeId !== null && cursorStoreId(event.cursor) !== storeId) {
+    if (storeId !== null && !currentStore) {
       void this.load().catch(() => undefined);
       return;
     }
@@ -227,24 +247,21 @@ export class InboxController {
 
   /** The full message, once `open` has read it. */
   message(id: MessageId): Message | undefined {
-    return this.bodies.get(id);
+    if (!this.store.isRemoved(id)) return this.bodies.get(id);
   }
 
   /** Opens a message: `read_messages` returns it whole and marks it read. */
   async open(id: MessageId): Promise<Message | undefined> {
     if (this.disposed) return undefined;
-    const epoch = this.epoch;
-    const result = await this.call("read_messages", { ids: [id] });
-    if (this.disposed) return undefined;
-    // A body never changes, so it is kept even when a reset started while the
-    // read was in flight (the open message would otherwise wait forever). Only
-    // the unread accounting belongs to the epoch; the reset re-reads the count.
+    const accessEpoch = this.accessEpoch;
+    const result = await this.call("read_messages", { ids: [id] }).catch((error: unknown) => {
+      if (accessEpoch === this.accessEpoch && isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
+      throw error;
+    });
+    if (this.disposed || accessEpoch !== this.accessEpoch) return undefined;
     const message = result.messages.find((m) => m.id === id);
     if (message && !this.store.isRemoved(id)) this.bodies.set(id, message);
-    if (epoch !== this.epoch) {
-      this.store.changed();
-      return message;
-    }
+    else this.bodies.delete(id);
     // `inbox_cursor` is present only when the read changed something: an
     // already read message is not counted down again.
     if (result.inbox_cursor !== undefined) {
@@ -294,46 +311,45 @@ export class InboxController {
     );
   }
 
-  /** The board link of a message's `ref` (`slug#n` for an item), or null without a board. */
-  refLink(ref: MessageRef | undefined): Promise<RefLink | null> {
-    if (!ref?.board) return Promise.resolve(null);
-    const key = `${ref.board} ${ref.item ?? ""}`;
-    let link = this.links.get(key);
-    if (!link) {
-      link = this.resolveLink(ref.board, ref.item);
-      this.links.set(key, link);
-    }
-    return link;
-  }
-
-  private async resolveLink(board: string, item: string | undefined): Promise<RefLink | null> {
+  /** Resolve a message link and its current item title for this open. */
+  async refLink(ref: MessageRef | undefined, signal?: AbortSignal): Promise<RefLink | null> {
+    const startEpoch = this.accessEpoch;
+    const request = signal && typeof AbortSignal.any === "function"
+      ? AbortSignal.any([signal, this.abort.signal])
+      : signal ?? this.abort.signal;
+    if (this.disposed || request.aborted) return null;
+    const item = ref?.item;
     const kind = (item && kindOfId(item)) || "task";
     // The item is read by its stable id and linked on the board it is on now:
     // a task moved since the message (phase 17) is on another board, with
     // that board's number, so the message's board never names it.
-    let found: { board_id?: string; number: number } | undefined;
+    let found: ItemDetail | undefined;
     if (item) {
       try {
-        found = (await this.call("get_item", { item })).item;
+        found = (await this.call("get_item", { item }, request)).item;
       } catch {
         // The item is gone: the message's board is still worth a link.
       }
     }
-    const home = found?.board_id ?? board;
+    const home = found?.board_id ?? ref?.board;
+    if (!home || request.aborted || this.disposed || startEpoch !== this.accessEpoch) return null;
     let slug = home;
+    let title: string | undefined;
     try {
-      slug = (await this.call("get_board", { board: home })).board.slug;
+      slug = (await this.call("get_board", { board: home }, request)).board.slug;
+      title = found?.title;
     } catch {
-      // A deleted board, or no access: link by id; the board view says what happened.
+      // Keep the link by board ID when the board lookup fails.
     }
     // The item's detail panel, over its board's view of its kind.
-    if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}` };
+    if (request.aborted || this.disposed || startEpoch !== this.accessEpoch) return null;
+    if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}`, title };
     return { href: boardHash(slug, kind), label: slug };
   }
 
-  private call<M extends MethodName>(method: M, params: ParamsOf<M>): Promise<ResultOf<M>> {
+  private call<M extends MethodName>(method: M, params: ParamsOf<M>, signal = this.abort.signal): Promise<ResultOf<M>> {
     this.ownSent += 1;
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, signal);
   }
 
   private scheduleConfirm(): void {
@@ -363,4 +379,8 @@ export class InboxController {
 
 function hasCode(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
+}
+
+function isMissingOrDenied(error: unknown): boolean {
+  return isApiError(error) && (error.code === "forbidden" || error.code === "not_found" || error.code === "unauthorized");
 }
