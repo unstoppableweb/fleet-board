@@ -1166,6 +1166,8 @@ export function BoardView(props: {
         {(b) => (
           <BoardActivityPanel
             rpc={props.client.rpc}
+            agents={agents}
+            viewer={props.client.agent}
             boardId={b().id}
             slug={slug}
             kind={kind}

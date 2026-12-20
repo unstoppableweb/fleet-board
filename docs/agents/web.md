@@ -159,15 +159,15 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 350,019 B** (about 341.8 KB) covers all JS and CSS in
+- **Total at most 350,814 B** (about 342.6 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is the measured total (349,919 B) plus 100 B of room (above
-  main's 349,263 B / 349,363 B cap). An earlier cap was main's CI-measured total after the description editor font
+  current cap is the measured total with activity actor formatting
+  (350,714 B) plus 100 B of room. An earlier cap was main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
   plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
@@ -1729,13 +1729,15 @@ card carries references.
   filter (`filters.ts`, combined with the label and project filters).
   Invalid text is marked `aria-invalid` and filters nothing. Not in the URL;
   "Clear filters" clears it.
-- **Find PR** (header, on board views and the board picker): `find_items`
-  with `pull_request` (input containing `#` or `://`) or `repo`, across every
-  board, paged with More (50 a page). Each result reads
-  `board#n Title [Status]` (board slug and status names from `get_board`,
-  once per board) and opens that item's detail panel on its board. The
-  daemon's error message shows for invalid input; only the latest search's
-  answers apply.
+- **Find PR** (left navigation) requires the `task.pull_requests` feature
+  and the `find_items` method. It calls `find_items` with `pull_request`
+  (input containing `#` or `://`) or `repo` across accessible boards.
+  More loads the next page (50 results per page). Each result shows
+  the status glyph and name, then `board#n` and the task title. The menu
+  reads the slug and status details from `get_board` once per board.
+  Selecting a result opens its detail panel on its board. The menu shows
+  the daemon's error message for invalid input. Only the latest
+  search results apply.
 
 ## Task dependencies
 
