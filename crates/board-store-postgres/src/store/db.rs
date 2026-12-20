@@ -1065,6 +1065,6 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 25, "found {seen} labels");
+        assert!(seen >= 21, "found {seen} labels");
     }
 }

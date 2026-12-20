@@ -147,8 +147,8 @@ pub use unified::unified_column_contract;
 mod query;
 pub use query::{
     filter_catalog_contract, filter_catalog_without_queries_contract, query_items_filter_contract,
-    query_items_filter_without_groups_contract, query_items_order_contract,
-    query_items_small_set_contract,
+    query_items_filter_with_comment_mentions_contract, query_items_filter_without_groups_contract,
+    query_items_order_contract, query_items_small_set_contract,
 };
 mod group;
 pub use group::{
