@@ -27,7 +27,7 @@
 import { createComputed, createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, onMount, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
-import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
+import { errorCode, errorReason, isApiError, wait, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type ItemKind, type Rpc, type StatusCategory } from "../api/types";
@@ -171,6 +171,8 @@ export interface UnifiedViewProps {
   onUnauthorized: () => void;
 }
 
+const viewTitle = (props: UnifiedViewProps) => props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified";
+
 /** Loads the board list, then shows the view over it. */
 export function UnifiedView(props: UnifiedViewProps): JSX.Element {
   const { boards, reload } = boardResource(props);
@@ -178,7 +180,7 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
   return (
     <Show when={initial() || !boards.error} fallback={
       <div class="app">
-        <Topbar client={props.client} identity={props.identity} unavailable title={props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified"} inbox={props.inbox} />
+        <Topbar client={props.client} identity={props.identity} unavailable title={viewTitle(props)} inbox={props.inbox} />
         <p class="notice error" role="alert">Could not load boards. <Button variant="link" onClick={reload}>Retry</Button></p>
       </div>
     }>
@@ -362,16 +364,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const ids = new Set(chosen());
     return listed().filter((entry) => ids.size === 0 || ids.has(entry.id));
   }, undefined, favorites ? sameBoards : undefined);
-  const deletedBoards = createMemo(() =>
-    entries().filter((entry) => {
-      entry.view.board();
-      return entry.store.boardDeleted;
-    }).map((entry) => entry.name),
-  );
-  const unavailableBoards = createMemo(() => entries().filter((entry) => {
+  const boardNames = (flag: "boardDeleted" | "boardUnavailable") => createMemo(() => entries().filter((entry) => {
     entry.view.board();
-    return entry.store.boardUnavailable;
+    return entry.store[flag];
   }).map((entry) => entry.name));
+  const deletedBoards = boardNames("boardDeleted");
+  const unavailableBoards = boardNames("boardUnavailable");
   const toggleBoard = (id: string, on: boolean): void => {
     const next = new Set(chosen());
     if (favorites && on && next.size >= MAX_NAMED_BOARDS) {
@@ -524,17 +522,14 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   // columns' own effects add their jobs, in no fixed order.)
   const workflow = (category: string): number => UNIFIED_CATEGORIES.indexOf(category as Category);
   const pageQueue = new PageQueue((job) => (job.first ? 0 : 20) + (columnVisible(job.category) ? 0 : 10) + workflow(job.category));
-  const retryTimers = new Set<ReturnType<typeof setTimeout>>();
-  let closed = false;
+  const retries = new AbortController();
   onCleanup(() => {
-    closed = true;
+    retries.abort();
     pageQueue.clear();
-    for (const timer of retryTimers) clearTimeout(timer);
-    retryTimers.clear();
   });
   const loadServerPage = (category: Category, manual: boolean): void => {
     const column = server.get(category);
-    if (closed || column === undefined || !serverOrder || !boardsReady() || column.loading || !serverHasMore(column)) return;
+    if (retries.signal.aborted || column === undefined || !serverOrder || !boardsReady() || column.loading || !serverHasMore(column)) return;
     if (column.failed && !manual) return;
     const shown = included().filter((entry) => entry.store.cursor !== null);
     if (shown.length === 0) {
@@ -551,23 +546,18 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const shownIds = new Set(shown.map((entry) => entry.id));
     const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
     const params = { category, boards, limit: SERVER_PAGE, after: column.next ?? undefined };
-    /** The column, while this request is still its current one. */
-    const current = (): ServerColumn | undefined => {
-      const now = server.get(category);
-      return now !== undefined && now.generation === generation && !closed ? now : undefined;
-    };
+    const current = () => !retries.signal.aborted && column.generation === generation;
     const send = (attempt: number): void =>
       pageQueue.add({
         category,
         first: column.next === null,
         run: async () => {
-          if (current() === undefined) return;
+          if (!current()) return;
           try {
             const page = await props.client.rpc("get_unified_column", params);
-            const now = current();
-            if (now === undefined) return;
+            if (!current()) return;
             applyServerPage(
-              now,
+              column,
               page,
               (id) => {
                 const entry = byId.get(id);
@@ -577,21 +567,18 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
             );
             setServerTick(0);
           } catch (error: unknown) {
-            const now = current();
-            if (now === undefined) return;
+            if (!current()) return;
             // A busy daemon: the same request again, after a jittered wait.
             // The column shows "Loading…" until the last retry fails.
             const delay = autoRetryDelay(error, attempt);
             if (delay !== undefined) {
-              const timer = setTimeout(() => {
-                retryTimers.delete(timer);
-                if (current() !== undefined) send(attempt + 1);
-              }, delay);
-              retryTimers.add(timer);
+              void wait(delay, retries.signal).then(() => {
+                if (current()) send(attempt + 1);
+              }, () => undefined);
               return;
             }
-            now.loading = false;
-            now.failed = true;
+            column.loading = false;
+            column.failed = true;
             setServerTick(0);
             if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
           }
@@ -760,6 +747,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
 
   const [pendingDrop, setPendingDrop] = createSignal<{ entry: Entry; drop: PendingDrop } | null>(null);
 
+  function* heldIds(board: UnifiedBoard) {
+    for (const status of board.store.statuses()) yield* board.store.heldIds(status.id);
+  }
+
   /** Stable id and key of the task actually opened, cleared after focus restoration. */
   let openedItem: { key: string; id: string } | null = null;
   const resolveItemId = (entry: Entry, number: number): string | undefined => {
@@ -771,12 +762,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       }
       return;
     }
-    for (const status of entry.store.statuses()) {
-      for (const id of entry.store.heldIds(status.id)) {
-        if (entry.store.card(id)?.number === number) return id;
-      }
-    }
-    return undefined;
+    for (const id of heldIds(entry)) if (entry.store.card(id)?.number === number) return id;
   };
   /** A task of this view, as the opener takes it (a click or Enter: the page; `Space`: the peek). */
   const openable = (entry: Entry, number: number, id?: string): Openable => {
@@ -827,31 +813,29 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         },
       };
     };
+    const knownCard = (board: UnifiedBoard, card: ItemCard): KnownCard => {
+      const slug = slugOfBoard(board);
+      return { card, slug, labelName: labelNameOn(board), ...describe(card, slug) };
+    };
     const known = function* (): Iterable<KnownCard> {
       if (source) {
         for (const group of source.rows().values()) {
           for (const { board, id } of group) {
             const card = board.store.card(id);
-            const slug = slugOfBoard(board);
-            if (card) yield { card, slug, labelName: labelNameOn(board), ...describe(card, slug) };
+            if (card) yield knownCard(board, card);
           }
         }
         return;
       }
-      for (const entry of included()) {
-        for (const status of entry.store.statuses()) {
-          for (const id of entry.store.heldIds(status.id)) {
-            const card = entry.store.card(id);
-            if (card === undefined) continue;
-          const slug = slugOfBoard(entry);
-          yield { card, slug, labelName: labelNameOn(entry), ...describe(card, slug) };
-          }
+      for (const board of included()) {
+        for (const id of heldIds(board)) {
+          const card = board.store.card(id);
+          if (card) yield knownCard(board, card);
         }
       }
     };
     const server = favorites ? null : titleSearch("daemon", props.client, { kind, slugOf, describe });
-    const boardsProvider = boards("boards", props.client);
-    return server === null ? [loadedCards("unified", known, kind), boardsProvider] : [loadedCards("unified", known, kind), server, boardsProvider];
+    return [loadedCards("unified", known, kind), ...(server ? [server] : []), boards("boards", props.client)];
   };
 
   let root: HTMLElement | undefined;
@@ -887,24 +871,22 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         }
       },
     });
-    const cardAt = (target: EventTarget | null): { entry: Entry; number: number; id: string } | undefined => {
+    const cardAt = (target: EventTarget | null): Openable | undefined => {
       if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
-      const entry = id === undefined ? undefined : entryOf(id);
-      const card = id === undefined ? undefined : entry?.store.card(id);
-      return entry && card && id !== undefined ? { entry, number: card.number, id } : undefined;
+      return id === undefined ? undefined : opener.walk.card(id);
     };
     const onClick = (e: MouseEvent): void => {
       if (suppressClick || e.button !== 0) return;
       const hit = cardAt(e.target);
-      if (hit) openItem(hit.entry, hit.number, hit.id);
+      if (hit) opener.open(hit);
     };
     const onKey = (e: KeyboardEvent): void => {
       if (e.key !== "Enter" || dragging() !== null) return;
       const hit = e.target instanceof HTMLElement && e.target.dataset.task !== undefined ? cardAt(e.target) : undefined;
       if (!hit) return;
       e.preventDefault();
-      openItem(hit.entry, hit.number, hit.id);
+      opener.open(hit);
     };
     root.addEventListener("click", onClick);
     root.addEventListener("keydown", onKey);
@@ -950,7 +932,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     pruneQueued = true;
     queueMicrotask(() => {
       pruneQueued = false;
-      if (closed) return;
+      if (retries.signal.aborted) return;
       const size = byId.size;
       stream.pruneUnavailable(open()?.entry, (entry) => {
         stream.drop(entry);
@@ -964,13 +946,14 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     open();
     queuePrune();
   });
+  const openKey = () => {
+    const current = open();
+    return current && `${current.entry.id} ${current.number}`;
+  };
   const opener = itemOpener({
     root: () => root,
     drawer: drawer[0],
-    openKey: () => {
-      const current = open();
-      return current === null ? null : `${current.entry.id} ${current.number}`;
-    },
+    openKey,
     card: (id) => {
       const entry = entryOf(id);
       const card = entry?.store.card(id);
@@ -990,27 +973,14 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       openMeta = { id: untrack(() => resolveItemId(current.entry, current.number)), layout: opener.layout() };
     }
   });
-  const visibleIn = (el: HTMLElement, box: DOMRect): boolean => {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.bottom > box.top && r.top < box.bottom && r.right > box.left && r.left < box.right;
-  };
-  const fullyVisibleIn = (el: HTMLElement, box: DOMRect): boolean => {
-    const r = el.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && r.left >= box.left - 1 && r.right <= box.right + 1;
-  };
-  const elementVisible = (el: HTMLElement, container: HTMLElement | null | undefined): boolean => {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
-    if (root !== undefined && !visibleIn(el, root.getBoundingClientRect())) return false;
-    return container === null || container === undefined || visibleIn(el, container.getBoundingClientRect());
-  };
-  const elementFullyVisible = (el: HTMLElement, container: HTMLElement | null | undefined): boolean => {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    if (r.top < -1 || r.bottom > window.innerHeight + 1 || r.left < -1 || r.right > window.innerWidth + 1) return false;
-    if (root !== undefined && !fullyVisibleIn(el, root.getBoundingClientRect())) return false;
-    return container === null || container === undefined || fullyVisibleIn(el, container.getBoundingClientRect());
+  const elementVisible = (el: HTMLElement, container: HTMLElement | null, full = false): boolean => {
+    const rect = el.getBoundingClientRect();
+    const inside = (box: Pick<DOMRect, "top" | "bottom" | "left" | "right">) => full
+      ? rect.top >= box.top - 1 && rect.bottom <= box.bottom + 1 && rect.left >= box.left - 1 && rect.right <= box.right + 1
+      : rect.bottom > box.top && rect.top < box.bottom && rect.right > box.left && rect.left < box.right;
+    return rect.width > 0 && rect.height > 0 &&
+      inside({ top: 0, left: 0, bottom: window.innerHeight, right: window.innerWidth }) &&
+      (!root || inside(root.getBoundingClientRect())) && (!container || inside(container.getBoundingClientRect()));
   };
   // When a peek closes, reveal a clipped matching row/card or restore focus
   // to the matching row/card after a layout switch, else the active layout control.
@@ -1034,19 +1004,19 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               active.dataset.task === id &&
               root?.contains(active) === true;
             if (matchingActive) {
-              const scroller = listView() ? active.closest<HTMLElement>(".board-list") : active.closest<HTMLElement>(".column-scroll");
-              if (!elementFullyVisible(active, scroller)) {
+              const scroller = active.closest<HTMLElement>(listView() ? ".board-list" : ".column-scroll");
+              if (!elementVisible(active, scroller, true)) {
                 active.scrollIntoView({ block: "nearest", inline: "nearest" });
                 if (!elementVisible(active, scroller)) focusLayoutControl();
               }
               return;
             }
             if (active !== null && active !== document.body && active !== root) return;
+            if (id === undefined) return focusLayoutControl();
             if (listView()) {
-              if (id !== undefined && listApi?.focusItem(id)) return;
-              focusLayoutControl();
+              if (listApi?.focusItem(id)) return;
             } else {
-              const card = id !== undefined ? root?.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`) : null;
+              const card = root?.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`);
               if (card?.isConnected) {
                 card.scrollIntoView({ block: "nearest", inline: "nearest" });
                 if (elementVisible(card, card.closest<HTMLElement>(".column-scroll"))) {
@@ -1054,8 +1024,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                   return;
                 }
               }
-              focusLayoutControl();
             }
+            focusLayoutControl();
           }),
         );
       },
@@ -1086,8 +1056,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const panelState = createMultiBoardPanelState(props.client);
   /** Remounts the panel on another item, or when it asks for a fresh mount. */
   const panelKey = (): string | undefined => {
-    const current = open();
-    return current === null ? undefined : `${current.entry.id} ${current.number} ${panelMount()}`;
+    const key = openKey();
+    return key === null ? undefined : `${key} ${panelMount()}`;
   };
 
   addBoards(boards);
@@ -1101,7 +1071,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         itemExit={itemExit}
         pageOpen={pageOpen}
         unavailable={!!props.item() && !pageRequested() && !loading()}
-        title={props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified"}
+        title={viewTitle(props)}
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
         inbox={props.inbox}
         connection={conn()}
@@ -1275,11 +1245,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               if (st === undefined) return undefined;
               return { name: st.name, color: st.color && HEX.test(st.color) ? st.color : undefined, note: statusNote(entry.store, card) };
             }}
-            href={(card) => {
-              const entry = byId.get(card.board_id);
-              const slug = entry ? entry.ctx.slug() : (boardSlug(card.board_id) ?? card.board_id);
-              return unifiedRowHref(slug, card.number, query(), base);
-            }}
+            href={(card) => unifiedRowHref(byId.get(card.board_id)?.ctx.slug() ?? card.board_id, card.number, query(), base)}
             open={(card) => {
               const entry = byId.get(card.board_id);
               if (entry !== undefined) openItem(entry, card.number, card.id);
@@ -1308,10 +1274,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               );
             }}
             onOrder={(order) => setListOrder(() => order)}
-            item={() => {
-              const current = open();
-              return current === null ? null : `${current.entry.id} ${current.number}`;
-            }}
+            item={openKey}
             keyboard={() => layoutAvailable() && open() === null}
             fallbackToLayout
             onApi={(api) => { listApi = api; }}
