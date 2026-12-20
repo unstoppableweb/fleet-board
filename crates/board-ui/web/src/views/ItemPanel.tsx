@@ -32,10 +32,9 @@ import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
 import { ago } from "./Inbox";
 import { Markdown, MentionText, type MentionNamer } from "./Markdown";
-import { lazySection, showFull } from "./lazySection";
 import { DependenciesShell } from "./DependenciesShell";
 import { PresenceDot, presenceTitle, type PresenceUi } from "./Presence";
-import { ItemFieldsShell } from "./ItemFieldsShell";
+import { ItemFieldsShell, LinksShell, PullRequestsShell } from "./ItemFieldsShell";
 import { WaitingShell } from "./WaitingShell";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { LazyRichInput } from "./richInputLazy";
@@ -710,6 +709,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   // The same button in either header (the page's or the peek's), a node of its own in each.
   const inbox = useContext(Navigation)?.favoritesInbox;
+  const refreshing = (): JSX.Element => (
+    <Show when={reloading()}>
+      <span class="muted" role="status" data-testid="item-reloading">Refreshing…</span>
+    </Show>
+  );
   const favoriteButton = (): JSX.Element => (
     <Show when={inbox && props.self && !blocked() && !store.deleted && card()?.id} keyed>
       {(item) => <FavoriteButton item={item} inbox={inbox!}
@@ -760,11 +764,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <span class="item-ref" data-testid="item-ref" title={itemRef()}>
             {itemRef()}
           </span>
-          <Show when={reloading()}>
-            <span class="muted" role="status" data-testid="item-reloading">
-              Refreshing…
-            </span>
-          </Show>
+          {refreshing()}
           <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
           {favoriteButton()}
@@ -789,11 +789,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           close={() => props.close()}
           notify={(text, ok) => (ok ? setCopied(text) : setNotice(text))}
         >
-          <Show when={reloading()}>
-            <span class="muted" role="status" data-testid="item-reloading">
-              Refreshing…
-            </span>
-          </Show>
+          {refreshing()}
           <Show when={!blocked() && copied()}>
             {(text) => (
               <span class="muted page-copied" role="status" data-testid="page-copied">
@@ -879,7 +875,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
-                  <References prs controller={controller} track={track} write={write} />
+                  <PullRequestsShell controller={controller} track={track} write={write} />
                 </Show>
               );
               const titleSearch = props.titleSearch === true;
@@ -950,7 +946,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   </Show>
                 </Show>
               );
-              const links = <References controller={controller} track={track} write={write} />;
+              const links = <LinksShell controller={controller} track={track} write={write} />;
               const itemFields = (
                 <Show when={props.fields}>
                   <ItemFieldsShell controller={controller} track={track} write={write} />
@@ -1904,62 +1900,6 @@ function Description(p: { controller: ItemController; track: () => void; write: 
       </Show>
       <MentionNotes notes={notes()} />
     </section>
-  );
-}
-
-type ReferenceProps = { controller: ItemController; track: () => void; write: Write; startAdding?: boolean };
-const linksSection = lazySection<ReferenceProps>(() => import("./ItemLinks").then((module) => module.default), "the links");
-const prsSection = lazySection<ReferenceProps>(() => import("./ItemLinks").then((module) => module.PullRequestsSection), "the pull requests");
-
-function References(p: ReferenceProps & { prs?: boolean }): JSX.Element {
-  const prs = p.prs;
-  const section = prs ? prsSection : linksSection;
-  const Full = section.Full;
-  const heading = prs ? "item-prs-head" : "item-links-head";
-  const buttonTestid = prs ? "pr-open" : "link-add";
-  const [adding, setAdding] = createSignal(false);
-  let button: HTMLButtonElement | undefined;
-  const count = () => {
-    p.track();
-    const store = p.controller.store;
-    return prs ? store.card?.pull_requests?.length ?? 0 : store.links.length;
-  };
-  const full = showFull(section, {
-    needed: () => adding() || count() > 0,
-    item: () => {
-      p.track();
-      return p.controller.store.card?.id ?? null;
-    },
-    button: () => button,
-    buttonTestid,
-  }, adding);
-  return (
-    <Show when={full()} fallback={
-      <section class="item-section" aria-labelledby={heading} data-testid={prs ? "pr-section" : undefined}>
-        <div class="section-head">
-          <h3 id={heading}>
-            {prs ? <>Pull requests <span class="muted" data-testid="pr-count">{count()}</span></> : "Links"}
-          </h3>
-          <span class="spacer" />
-          <Button
-            variant="secondary"
-            size="sm"
-            testid={buttonTestid}
-            aria-expanded={prs ? false : undefined}
-            ref={(element) => {
-              button = element;
-              element.addEventListener("pointerenter", section.preload);
-              element.addEventListener("focus", section.preload);
-            }}
-            onClick={() => setAdding(true)}
-          >
-            {prs ? "Add PR" : "Add link"}
-          </Button>
-        </div>
-      </section>
-    }>
-      <Full controller={p.controller} track={p.track} write={p.write} startAdding={adding()} />
-    </Show>
   );
 }
 
