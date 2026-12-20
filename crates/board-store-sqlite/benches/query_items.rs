@@ -1123,6 +1123,7 @@ fn main() -> BenchResult {
                     days: board_core::limits::STATS_MAX_DAYS,
                     tz_offset_min: 0,
                     max_events: board_core::limits::STATS_MAX_EVENTS,
+                    member: None,
                 }),
             },
         ]);
