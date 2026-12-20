@@ -34,6 +34,7 @@ import "../styles/project-page.css";
 export interface ProjectPageProps {
   /** The item panel's props (the board, the stream, the labels). */
   panel: ItemPanelProps;
+  hidden: () => boolean;
   project: () => ItemCard;
   agent: (id: string) => Agent | undefined;
   /** The board's statuses (both kinds, in board order); empty until read. */
@@ -147,7 +148,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
 
   const tasksFeed = new ActivityFeed(props.rpc, props.boardId, { project: projectId() }, PROJECT_ACTIVITY_PAGE);
   const actors = new ActivityActors(props.rpc, p.agent);
-  createEffect(() => actors.setActive(tab() === "activity"));
+  createEffect(() => actors.setActive(tab() === "activity" && !p.hidden()));
   onCleanup(() => actors.dispose());
   const [tick, setTick] = createSignal(0, { equals: false });
   const track = (): void => void tick();
