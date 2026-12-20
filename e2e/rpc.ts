@@ -65,23 +65,26 @@ function unwrap(method: string, status: number, text: string): unknown {
   throw new RpcError(method, status, body?.error?.code ?? "unknown", body?.error?.message ?? "unexpected RPC response");
 }
 
-/**
- * Calls `method` as the local administrator: over the Unix socket with no
- * Authorization header (ARCHITECTURE §4 access matrix, §9).
- */
-export function adminRpc(socket: string, method: string, params: Record<string, unknown> = {}): Promise<any> {
+function unixRpc(
+  socket: string,
+  method: string,
+  params: Record<string, unknown>,
+  token?: string,
+): Promise<any> {
   const payload = JSON.stringify({ method, params });
+  const headers: Record<string, string | number> = {
+    "Board-Protocol": PROTOCOL,
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(payload),
+  };
+  if (token !== undefined) headers.Authorization = `Bearer ${token}`;
   return new Promise((resolve, reject) => {
     const req = request(
       {
         socketPath: socket,
         path: "/api/v1/rpc",
         method: "POST",
-        headers: {
-          "Board-Protocol": PROTOCOL,
-          "Content-Type": "application/json",
-          "Content-Length": Buffer.byteLength(payload),
-        },
+        headers,
         timeout: 15_000,
       },
       (res) => {
@@ -101,6 +104,27 @@ export function adminRpc(socket: string, method: string, params: Record<string, 
     req.on("error", (error) => reject(new Error(`${method} over the Unix socket failed: ${error.message}`)));
     req.end(payload);
   });
+}
+
+/**
+ * Calls `method` as the local administrator: over the Unix socket with no
+ * Authorization header (ARCHITECTURE §4 access matrix, §9).
+ */
+export function adminRpc(socket: string, method: string, params: Record<string, unknown> = {}): Promise<any> {
+  return unixRpc(socket, method, params);
+}
+
+/**
+ * Calls `method` as an authenticated agent over the Unix socket (unthrottled
+ * local CLI path, ARCHITECTURE §4).
+ */
+export function unixAgentRpc(
+  socket: string,
+  token: string,
+  method: string,
+  params: Record<string, unknown> = {},
+): Promise<any> {
+  return unixRpc(socket, method, params, token);
 }
 
 /** Registers an agent as the local administrator; the token is returned once. */
