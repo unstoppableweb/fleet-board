@@ -6333,7 +6333,7 @@ impl Store for SqliteStore {
         query: board_store::FindItemsQuery,
         page: PageRequest,
     ) -> Result<Page<ItemCard>> {
-        self.read(move |c, b| queries::find_items(c, b, &query, &page, None))
+        self.read_budgeted(move |c, b, _deadline| queries::find_items(c, b, &query, &page, None))
             .await
     }
     async fn find_items_for_member(
@@ -6342,8 +6342,10 @@ impl Store for SqliteStore {
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<ItemCard>> {
-        self.read(move |c, b| queries::find_items(c, b, &query, &page, Some(member)))
-            .await
+        self.read_budgeted(move |c, b, _deadline| {
+            queries::find_items(c, b, &query, &page, Some(member))
+        })
+        .await
     }
     async fn query_items(
         &self,
@@ -6446,7 +6448,7 @@ impl Store for SqliteStore {
             .await
     }
     async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> {
-        self.read(move |c, b| queries::items(c, b, &query, &page, None))
+        self.read_budgeted(move |c, b, _deadline| queries::items(c, b, &query, &page, None))
             .await
     }
     async fn list_items_for_member(
@@ -6456,7 +6458,7 @@ impl Store for SqliteStore {
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<ItemCard>> {
-        self.read(move |conn, store| {
+        self.read_budgeted(move |conn, store, _deadline| {
             queries::require_hosted_board(conn, query.board, member)?;
             if let Some(reference) = references.status {
                 query.status = Some(queries::status(conn, query.board, query.kind, &reference)?);
@@ -6491,8 +6493,10 @@ impl Store for SqliteStore {
         kind: ItemKind,
         per_status: u32,
     ) -> Result<BoardView> {
-        self.read(move |c, b| queries::board_view(c, b, board, kind, per_status))
-            .await
+        self.read_budgeted(move |c, b, _deadline| {
+            queries::board_view(c, b, board, kind, per_status)
+        })
+        .await
     }
     async fn get_board_view_for_member(
         &self,
@@ -6501,7 +6505,7 @@ impl Store for SqliteStore {
         per_status: u32,
         member: AgentId,
     ) -> Result<BoardView> {
-        self.read(move |conn, store| {
+        self.read_budgeted(move |conn, store, _deadline| {
             queries::require_hosted_board(conn, board, member)?;
             let mut view = queries::board_view(conn, store, board, kind, per_status)?;
             let cards = view.columns.iter_mut().flat_map(|column| &mut column.items);
@@ -7564,7 +7568,7 @@ impl Store for SqliteStore {
     }
 
     async fn list_comments(&self, id: ItemId, page: PageRequest) -> Result<Page<Comment>> {
-        self.read(move |c, b| queries::comments(c, b, id, &page, None))
+        self.read_budgeted(move |c, b, _deadline| queries::comments(c, b, id, &page, None))
             .await
     }
     async fn list_comments_newest_first(
@@ -7572,8 +7576,10 @@ impl Store for SqliteStore {
         id: ItemId,
         page: PageRequest,
     ) -> Result<Page<Comment>> {
-        self.read(move |c, b| queries::comments_newest_first(c, b, id, &page, None))
-            .await
+        self.read_budgeted(move |c, b, _deadline| {
+            queries::comments_newest_first(c, b, id, &page, None)
+        })
+        .await
     }
     async fn list_comments_for_member(
         &self,
@@ -7587,7 +7593,7 @@ impl Store for SqliteStore {
         let probe = crate::test_support::MEMBER_READ_PROBE
             .try_with(Arc::clone)
             .ok();
-        self.read(move |conn, store| {
+        self.read_budgeted(move |conn, store, _deadline| {
             let id = queries::item_for_member(conn, &item, member)?;
             #[cfg(feature = "test-support")]
             if let Some(probe) = probe {

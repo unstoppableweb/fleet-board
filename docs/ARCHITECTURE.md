@@ -1440,6 +1440,16 @@ Every agent has an **inbox** of **messages** (`msg_…`):
     16 KiB message limit.
   - A transactionally maintained `unread_count` per agent feeds
     `inbox_counts` and the `X-Board-Unread` notice without counting rows.
+    The daemon caches each agent's count in memory (5 s TTL, at most
+    10,000 agents). A cache hit skips the store read entirely.
+    A generation counter guards against stale writes: the reader
+    captures the generation before the store read; a concurrent
+    dispatch that mutates state bumps the counter first, so the write
+    is rejected on mismatch. Any write clears all entries and bumps the
+    generation: committed `InboxFeed` and `EventFeed` events (covering
+    RPC mutations, expiry sweeps, delivery notices, and queued writes
+    that finish after client disconnect) plus a drop guard on mutating
+    dispatches. A read-only call never touches the cache.
 - Inbox changes are events on the recipient's **private** stream (§5), never
   in the shared board event log.
 
@@ -1761,9 +1771,10 @@ unauthenticated local-administrator Unix socket.
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
   `conflict` 409, `snapshot_required` 410, `rate_limited` 429 (retryable;
-  `send_message` beyond its per-sender limits), `unsupported` 501 (also an
-  operation the store never serves: `details.reason` is `store_unsupported`
-  and `retryable` is false),
+  `send_message` beyond its per-sender limits; `POST /api/v1/rpc` on the
+  TCP listener beyond the per-agent burst ceiling, with `Retry-After`),
+  `unsupported` 501 (also an operation the store never serves:
+  `details.reason` is `store_unsupported` and `retryable` is false),
   `unavailable` 503, `timeout` 504 (the client gave up waiting; the request
   outcome is unknown), `internal` 500. The one exception to the mapping is
   413 for an upload over the file cap, which keeps the code
@@ -1820,6 +1831,23 @@ unauthenticated local-administrator Unix socket.
   `details: {"read_first":true}` (feature `error.read_first`): the client
   reads the current state before it sends the request again (see §5
   "Buffered copies").
+- **RPC reply size ceiling.** A non-mutating result larger than
+  `limits::MAX_RPC_RESPONSE_BYTES` (8 MiB) is refused as `unavailable`
+  (retryable) via a zero-allocation byte counter before building the
+  intermediate JSON value and again via a bounded writer during wire
+  encoding. The daemon logs the method name; it never logs the response
+  body. The client narrows the request scope and retries. Mutating calls
+  skip the cap: the write has already committed and the client needs the
+  full reply to proceed.
+- **Per-agent TCP admission.** `POST /api/v1/rpc` on the TCP listener
+  carries a per-agent in-memory token bucket (burst 600, refill 120
+  tokens/s, at most 10,000 tracked agents). A request that finds its
+  bucket empty is refused as `rate_limited` (retryable) with a
+  `Retry-After` header (rounded up to the next whole second).
+  Unix-socket calls and unauthenticated requests are never
+  rate-checked. When the tracked-agent ceiling is reached, fully
+  replenished buckets are evicted first; if none can be freed, the
+  new agent is refused rather than evicting a depleted bucket.
 
 ### Methods
 
@@ -2364,6 +2392,12 @@ revisited: clients that need every task exactly once page column by column
 returns the statuses, the first `per_status` cards of every column (default
 50, max 200), each column's total count and next-page token, and the
 `cursor` the snapshot is consistent with (§5).
+
+`list_items`, `find_items`, `get_board_view` and `list_comments` each
+carry the same `limits::QUERY_PAGE_BUDGET_MS` (500 ms) store deadline
+as `query_items` (see "Query items"). A page that uses its budget
+returns `unavailable` (retryable, `details.reason: query_budget`); one
+that waits past its deadline for a read connection returns `query_busy`.
 
 ### Filter language
 
