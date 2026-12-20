@@ -51,6 +51,9 @@ export function Shell(props: {
   const pageOpen = () => account()?.pageOpen?.();
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (props.route.item === null || !!account()?.unavailable)), false);
   const view = () => props.route.view;
+  const taskLink = (scope: "mine" | "unified", label: string) => (
+    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{label}</a>
+  );
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
   let content!: HTMLDivElement;
@@ -148,8 +151,9 @@ export function Shell(props: {
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
             <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
+            {props.client.agent && taskLink("mine", "My tasks")}
             <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
-            <a class="nav-row" href="#/unified" aria-current={view() === "unified" ? "page" : undefined}>All tasks</a>
+            {taskLink("unified", "All tasks")}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={loaded()}>
               <LeftNav client={props.client} inbox={props.inbox} view={props.alias ?? view()} route={props.route} wide={wide()} pageOpen={pageOpen()}

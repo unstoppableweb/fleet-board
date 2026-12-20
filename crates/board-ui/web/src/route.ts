@@ -67,8 +67,7 @@ export function hashQuery(hash: string): string {
 
 /** `hash` with its search replaced by `query` (none when blank). */
 export function withQuery(hash: string, query: string): string {
-  const at = hash.indexOf("?");
-  const path = at < 0 ? hash : hash.slice(0, at);
+  const path = pathOf(hash);
   return query.trim() === "" ? path : `${path}?${new URLSearchParams({ q: query }).toString()}`;
 }
 
@@ -89,8 +88,8 @@ export function parseRoute(rawHash: string): BoardRoute | null {
     // changes; an unknown slug that holds a token reaches no link (gate G3).
     const route: BoardRoute = { kind: match[4] ? "project" : "task", slug: redactText(decodeURIComponent(match[1])) };
     if (match[2]) route.settings = match[3] ?? "";
-    const item = match[5] === undefined ? undefined : Number(match[5]);
-    if (item !== undefined && Number.isSafeInteger(item)) {
+    const item = Number(match[5]);
+    if (Number.isSafeInteger(item)) {
       route.item = item;
       if (match[6]) route.tab = match[6] as ProjectTab;
       if (match[7]) route.attachment = match[7];
@@ -120,11 +119,6 @@ export function routeKey(route: BoardRoute | null): string | null {
   return route === null ? null : `${route.kind} ${route.slug}`;
 }
 
-export function parseRouteKey(key: string): BoardRoute {
-  const space = key.indexOf(" ");
-  return { kind: key.slice(0, space) === "project" ? "project" : "task", slug: key.slice(space + 1) };
-}
-
 /** The unified view (every readable board's tasks), with an item panel open on one of them. */
 export interface UnifiedRoute {
   item?: { slug: string; number: number; attachment?: string };
@@ -133,30 +127,21 @@ export interface UnifiedRoute {
 /** The unified view's address: `#/unified`. */
 export const UNIFIED_HASH = "#/unified";
 
-/** An item's panel over the unified view: `#/unified/b/<slug>/i/<number>`. */
-export function unifiedItemHash(slug: string, item: number): string {
-  return `${UNIFIED_HASH}/b/${encodeURIComponent(slug)}/i/${item}`;
+export function taskScope(hash: string): "mine" | "unified" {
+  return hash.startsWith("#/mine") ? "mine" : "unified";
 }
 
-/**
- * The unified view (`#/unified`), or with `view` "waiting" the "Waiting on
- * you" view (`#/waiting`), that a hash names, with its item and the
- * attachment previewed over it; null for any other address.
- */
-export function parseUnifiedRoute(rawHash: string, view: "unified" | "waiting" = "unified"): UnifiedRoute | null {
-  const hash = pathOf(rawHash);
-  const match = /^#\/(unified|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
+export function parseUnifiedRoute(rawHash: string, view: "unified" | "mine" | "waiting" = "unified"): UnifiedRoute | null {
+  const match = /^#\/(unified|mine|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(pathOf(rawHash));
   if (!match || match[1] !== view) return null;
-  if (match[2] === undefined || match[3] === undefined) return {};
+  const number = Number(match[3]);
+  if (!match[2] || !Number.isSafeInteger(number)) return {};
   try {
-    const number = Number(match[3]);
-    if (!Number.isSafeInteger(number)) return {};
-    return { item: { slug: redactText(decodeURIComponent(match[2])), number, ...(match[4] ? { attachment: match[4] } : {}) } };
+    return { item: { slug: redactText(decodeURIComponent(match[2])), number, attachment: match[4] } };
   } catch {
     return {};
   }
 }
-
 
 const ITEM_SUFFIX = /(\/i\/[1-9][0-9]{0,15}|\/projects\/i\/[1-9][0-9]{0,15}\/(?:activity|tasks))(?:\/a\/(att_[0-9A-Za-z]{1,64}))?\/?$/;
 
@@ -174,8 +159,5 @@ export function withAttachment(rawHash: string, attachment: string | null): stri
   // The search (`?q=`) follows the path and is kept as it is.
   const hash = pathOf(rawHash);
   const search = rawHash.slice(hash.length);
-  const match = ITEM_SUFFIX.exec(hash);
-  if (!match?.[1]) return rawHash;
-  const bare = hash.slice(0, match.index) + match[1];
-  return (attachment === null ? bare : `${bare}/a/${attachment}`) + search;
+  return hash.replace(ITEM_SUFFIX, (_suffix, item: string) => attachment === null ? item : `${item}/a/${attachment}`) + search;
 }
