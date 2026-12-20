@@ -52,10 +52,6 @@
   flex: none;
 }
 
-.project-panel .activity-item > .history-actor {
-  overflow-wrap: anywhere;
-}
-
 .project-filter {
   display: flex;
   align-items: center;
