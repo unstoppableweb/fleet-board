@@ -331,4 +331,23 @@ describe("lazy board init (initFromSummary / applyLightBoard)", () => {
 
     controllerA.dispose();
   });
+
+  it("places live SSE item_created events into synthetic columns on an empty light-init board", () => {
+    const rpc: Rpc = () => new Promise(() => undefined) as ReturnType<Rpc>;
+    const sumA = summary("brd_empty", "empty");
+    const col = cursor(5);
+    const controllerA = new BoardController(rpc, sumA.id);
+    controllerA.initFromSummary(sumA, col);
+    expect(controllerA.store.hasLightInit).toBe(true);
+    expect(controllerA.store.statuses()).toHaveLength(0);
+
+    const fresh = cardWithCategory(sumA.id, "tsk_live", "sts_live_active", "a0", "active");
+    controllerA.applyEvent(event(6, sumA.id, "item_created", { item: fresh }));
+
+    expect(controllerA.store.card(fresh.id)).toBeDefined();
+    const boards: UnifiedBoard[] = [{ id: sumA.id, slug: sumA.slug, name: sumA.name, order: 0, store: controllerA.store }];
+    const activeIds = unifiedColumn(boards, "active", undefined, { kind: "server", through: undefined }).map((e) => e.id);
+    expect(activeIds).toContain(fresh.id);
+    controllerA.dispose();
+  });
 });

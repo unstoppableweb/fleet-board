@@ -1138,13 +1138,7 @@ export class BoardStore {
    * bumps no version (the column page rule).
    */
   applyHeldCard(item: ItemCard, cursor: Cursor): void {
-    this.batch(() => {
-      if (this.lightInit && item.status_category !== undefined) {
-        const boardId = item.board_id ?? this.currentBoard?.id;
-        if (boardId !== undefined) this.ensureLightStatus(item.status_id, item.status_category, boardId);
-      }
-      this.mergeCard(cardOf(item), cursorSeq(cursor), this.staleRank.has(item.id));
-    });
+    this.batch(() => { this.mergeCard(cardOf(item), cursorSeq(cursor), this.staleRank.has(item.id)); });
   }
 
   /** @internal */
@@ -1682,6 +1676,10 @@ export class BoardStore {
     // (an answer read through an old number's alias).
     if (!this.mayHold(card)) return false;
     if (this.currentBoard !== null && card.board_id !== undefined && card.board_id !== this.currentBoard.id) return false;
+    if (this.lightInit && card.status_category !== undefined) {
+      const boardId = card.board_id ?? this.currentBoard?.id;
+      if (boardId !== undefined) this.ensureLightStatus(card.status_id, card.status_category, boardId);
+    }
     this.departed.delete(card.id);
     const previous = this.cards.get(card.id);
     if (!partialCounts && this.recountSeq.has(card.id)) {

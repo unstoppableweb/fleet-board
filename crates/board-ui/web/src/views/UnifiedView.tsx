@@ -525,6 +525,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                 return entry.controller.applyForeignCards(cards, cursor);
               },
             );
+            for (const entry of shown) {
+              if (entry.controller.store.storeId === null) {
+                entry.controller.initFromSummary(entry.summary, page.cursor);
+                anyNewInit = true;
+              }
+            }
             if (anyNewInit) stream.queueRestart();
             setServerTick(0);
           } catch (error: unknown) {

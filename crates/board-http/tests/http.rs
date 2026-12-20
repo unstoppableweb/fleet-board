@@ -24641,7 +24641,11 @@ async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
             json!({"method":"get_board_view","params":{"board":board_id,"kind":"task","per_status":5}}),
         )
         .await?;
-    assert_eq!(st, StatusCode::OK, "unrecognized role get_board_view: {unk_view}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "unrecognized role get_board_view: {unk_view}"
+    );
     assert_eq!(
         unk_view["result"]["viewer_role"],
         json!("unknown"),
@@ -24654,7 +24658,11 @@ async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
             json!({"method":"list_boards","params":{}}),
         )
         .await?;
-    assert_eq!(st, StatusCode::OK, "unrecognized role list_boards: {unk_list}");
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "unrecognized role list_boards: {unk_list}"
+    );
     let unk_row = unk_list["result"]["items"]
         .as_array()
         .ok_or("missing items in unrecognized role list_boards")?
