@@ -42,16 +42,17 @@ struct Bucket {
 }
 
 impl Bucket {
-    fn full(capacity: f64) -> Self {
+    fn full_at(capacity: f64, now: Instant) -> Self {
         Self {
             tokens: capacity,
-            last_refill: Instant::now(),
+            last_refill: now,
         }
     }
 
-    fn try_take(&mut self, capacity: f64, rate: f64) -> Result<(), Duration> {
-        let now = Instant::now();
-        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+    fn try_take_at(&mut self, capacity: f64, rate: f64, now: Instant) -> Result<(), Duration> {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         self.tokens = (self.tokens + elapsed * rate).min(capacity);
         self.last_refill = now;
         if self.tokens >= 1.0 {
@@ -67,8 +68,10 @@ impl Bucket {
         }
     }
 
-    fn is_full(&self, capacity: f64, rate: f64) -> bool {
-        let elapsed = self.last_refill.elapsed().as_secs_f64();
+    fn is_full_at(&self, capacity: f64, rate: f64, now: Instant) -> bool {
+        let elapsed = now
+            .saturating_duration_since(self.last_refill)
+            .as_secs_f64();
         (self.tokens + elapsed * rate) >= capacity
     }
 }
@@ -99,6 +102,11 @@ impl RpcLimits {
     /// Returns `Ok(())` when a token is available, or `Err(wait)` when
     /// the bucket is empty: `wait` is how long until the next token.
     pub(crate) fn check(&self, agent: AgentId) -> Result<(), Duration> {
+        self.check_at(agent, Instant::now())
+    }
+
+    /// Checks admission for `agent` at a caller-supplied monotonic `now`.
+    pub(crate) fn check_at(&self, agent: AgentId, now: Instant) -> Result<(), Duration> {
         let capacity = f64::from(self.config.burst);
         let rate = self.config.refill_per_sec;
         let max = self.config.max_agents;
@@ -107,21 +115,21 @@ impl RpcLimits {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(bucket) = buckets.get_mut(&agent) {
-            return bucket.try_take(capacity, rate);
+            return bucket.try_take_at(capacity, rate, now);
         }
         // Evict fully replenished buckets when at the agent ceiling.
         if buckets.len() >= max {
-            buckets.retain(|_, b| !b.is_full(capacity, rate));
+            buckets.retain(|_, b| !b.is_full_at(capacity, rate, now));
         }
         // When the ceiling remains full after removing replenished buckets,
         // refuse the new agent so depleted buckets keep their admission state.
         if buckets.len() >= max {
             return Err(Duration::from_secs(1));
         }
-        let mut bucket = Bucket::full(capacity);
+        let mut bucket = Bucket::full_at(capacity, now);
         // Propagate the result: if burst == 0 the bucket starts empty and
         // the first call is refused just like any subsequent call would be.
-        let result = bucket.try_take(capacity, rate);
+        let result = bucket.try_take_at(capacity, rate, now);
         buckets.insert(agent, bucket);
         result
     }
@@ -140,10 +148,16 @@ mod tests {
             max_response_bytes: 1024,
         });
         let a = AgentId::new();
-        assert!(limits.check(a).is_ok());
-        assert!(limits.check(a).is_err(), "depleted bucket must refuse");
-        std::thread::sleep(Duration::from_millis(20));
-        assert!(limits.check(a).is_ok(), "bucket must replenish after wait");
+        let t0 = Instant::now();
+        assert!(limits.check_at(a, t0).is_ok());
+        assert!(
+            limits.check_at(a, t0).is_err(),
+            "depleted bucket must refuse"
+        );
+        assert!(
+            limits.check_at(a, t0 + Duration::from_millis(20)).is_ok(),
+            "bucket must replenish after wait"
+        );
     }
 
     #[test]
@@ -156,16 +170,18 @@ mod tests {
         });
         let first = AgentId::new();
         let second = AgentId::new();
-        assert!(limits.check(first).is_ok());
+        let t0 = Instant::now();
+        assert!(limits.check_at(first, t0).is_ok());
         // Slot holds a depleted bucket: second agent is refused.
         assert!(
-            limits.check(second).is_err(),
+            limits.check_at(second, t0).is_err(),
             "depleted slot must not be evicted"
         );
         // Once the first bucket fully replenishes, it is reclaimed for second.
-        std::thread::sleep(Duration::from_millis(20));
         assert!(
-            limits.check(second).is_ok(),
+            limits
+                .check_at(second, t0 + Duration::from_millis(20))
+                .is_ok(),
             "replenished slot must be reclaimed for a new agent"
         );
     }

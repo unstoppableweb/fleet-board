@@ -7865,6 +7865,50 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     }
     test_support::set_query_probe(&store, None);
 
+    // Deterministic execution-deadline expiry (`QueryBudget`) for all four
+    // budgeted list/view reads when a free permit is acquired and the query
+    // runs past its deadline.
+    test_support::set_query_budget(&store, Duration::from_millis(50));
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let item_query2: board_core::input::ItemQuery =
+        serde_json::from_value(serde_json::json!({ "board": board, "kind": "task" }))?;
+    let budget_view = store.get_board_view(board, ItemKind::Task, 50).await;
+    assert!(
+        matches!(budget_view, Err(StoreError::QueryBudget(_))),
+        "get_board_view execution deadline: {budget_view:?}"
+    );
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let budget_list = store.list_items(item_query2, PageRequest::first()).await;
+    assert!(
+        matches!(budget_list, Err(StoreError::QueryBudget(_))),
+        "list_items execution deadline: {budget_list:?}"
+    );
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let budget_find = store
+        .find_items(
+            board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+                category: Some(board_core::StatusCategory::Backlog),
+                ..board_store::ItemSearch::default()
+            }),
+            PageRequest::first(),
+        )
+        .await;
+    assert!(
+        matches!(budget_find, Err(StoreError::QueryBudget(_))),
+        "find_items execution deadline: {budget_find:?}"
+    );
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let budget_comments = store.list_comments(first_item, PageRequest::first()).await;
+    assert!(
+        matches!(budget_comments, Err(StoreError::QueryBudget(_))),
+        "list_comments execution deadline: {budget_comments:?}"
+    );
+    test_support::set_query_probe(&store, None);
+
     // With the production budget, the same reads run to their end.
     test_support::set_query_budget(
         &store,

@@ -78,17 +78,23 @@ impl InboxFeed {
         })
     }
 
-    /// Drains all buffered committed events without blocking.
-    /// Returns `true` when at least one event or lag was observed.
-    pub fn drain_ready(&mut self) -> bool {
+    /// Drains up to `max` buffered committed events without blocking.
+    pub fn drain_ready(&mut self, max: usize) -> crate::DrainStatus {
         let mut saw = false;
-        loop {
+        for _ in 0..max {
             match self.receiver.try_recv() {
                 Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => saw = true,
                 Err(
                     broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
-                ) => return saw,
+                ) => {
+                    return if saw {
+                        crate::DrainStatus::Changed
+                    } else {
+                        crate::DrainStatus::Idle
+                    };
+                }
             }
         }
+        crate::DrainStatus::Overflow
     }
 }
