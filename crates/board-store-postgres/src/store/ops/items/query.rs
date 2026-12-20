@@ -4,8 +4,8 @@
 //! - Every value is a bound parameter: no value is written into the
 //!   SQL text. A list is one array parameter (`= ANY($n::text[])`).
 //! - Text keys compare as `COLLATE "C"` (bytewise, as SQLite
-//!   `BINARY`). The title order folds ASCII case only, as SQLite
-//!   `NOCASE` does: `lower` of a `"C"` text changes ASCII only.
+//!   `BINARY`). The title order uses `title_fold`, a column that
+//!   stores the Unicode-lowercase form written by the Rust runtime.
 //! - A token holds the values of the last card's key. The `unified`
 //!   order has no tag. Every other order starts its token with its
 //!   own name, so a token of another order is `Invalid`.
@@ -246,7 +246,7 @@ fn unsupported(condition: &ResolvedCondition) -> StoreError {
 }
 
 /// Wraps `text` in `%...%` and escapes `\`, `%`, and `_` so LIKE treats
-/// them as literals. Matches the GIN index on `lower(title COLLATE "default")`.
+/// them as literals. Matches the GIN index on `title_fold`.
 fn like_pattern(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + 4);
     out.push('%');
@@ -756,12 +756,11 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
             // SQL error.
             board_core::TitleQuery::parse(text).map_err(invalid)?;
             // LIKE with an escaped pattern lets pg_trgm's GIN index on
-            // lower(title COLLATE "default") accelerate the search. Both
-            // sides use the database's LC_CTYPE locale: UTF-8 locales fold
-            // Unicode letters while C locale folds ASCII symmetrically.
+            // title_fold accelerate the search. The pattern is lowercased
+            // by the Rust runtime to match how title_fold is stored.
             sql.bind(
-                r#"lower(i.title COLLATE "default") LIKE lower(?::text COLLATE "default") ESCAPE E'\\'"#,
-                like_pattern(text),
+                r"i.title_fold LIKE ? ESCAPE E'\\'",
+                like_pattern(&text.to_lowercase()),
             );
             Ok(())
         }

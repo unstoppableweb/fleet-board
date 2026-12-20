@@ -40,12 +40,14 @@ const EVENT_SCOPE_SQL: &str = include_str!("../migrations/0010_event_scope_board
 const EVENT_SCOPE_VERSION: i64 = 10;
 const TRGM_SQL: &str = include_str!("../migrations/0011_items_title_trgm.sql");
 const TRGM_VERSION: i64 = 11;
+const TITLE_FOLD_SQL: &str = include_str!("../migrations/0012_items_title_fold.sql");
+const TITLE_FOLD_VERSION: i64 = 12;
 
 /// Events that one scope backfill step reads.
 const EVENT_SCOPE_BATCH: usize = 1000;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = TRGM_VERSION;
+pub const CURRENT_VERSION: i64 = TITLE_FOLD_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1583,6 +1585,73 @@ WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
   AND ci.relname OPERATOR(pg_catalog.=) 'items_title_trgm'::pg_catalog.name
 "#;
 
+/// Verifies that `items.title_fold` exists, is NOT NULL `pg_catalog.text`
+/// with `COLLATE pg_catalog."C"`, and has no default, identity, or generated
+/// expression. Returns one row with a single boolean.
+const TITLE_FOLD_COL_CHECK: &str = r#"
+SELECT (
+    a.attnotnull
+    AND NOT a.atthasdef
+    AND a.attidentity OPERATOR(pg_catalog.=) ''::pg_catalog."char"
+    AND a.attgenerated OPERATOR(pg_catalog.=) ''::pg_catalog."char"
+    AND a.atttypid OPERATOR(pg_catalog.=)
+        'pg_catalog.text'::pg_catalog.regtype
+    AND coll.collname OPERATOR(pg_catalog.=) 'C'::pg_catalog.name
+    AND coll.collnamespace OPERATOR(pg_catalog.=)
+        'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid
+)
+FROM pg_catalog.pg_attribute a
+JOIN pg_catalog.pg_class t ON t.oid OPERATOR(pg_catalog.=) a.attrelid
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) t.relnamespace
+JOIN pg_catalog.pg_collation coll
+    ON coll.oid OPERATOR(pg_catalog.=) a.attcollation
+WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+  AND t.relname OPERATOR(pg_catalog.=) 'items'::pg_catalog.name
+  AND a.attname OPERATOR(pg_catalog.=) 'title_fold'::pg_catalog.name
+  AND NOT a.attisdropped
+"#;
+
+/// Verifies that `items_title_trgm` is a live GIN index on the
+/// `title_fold` column, backed by `gin_trgm_ops` from `pg_trgm`.
+/// Returns one row with a single boolean.
+const TITLE_FOLD_INDEX_CHECK: &str = r"
+SELECT (
+    i.indisvalid AND i.indisready AND i.indislive AND i.indimmediate
+    AND NOT i.indisunique AND NOT i.indisprimary
+    AND NOT i.indnullsnotdistinct
+    AND i.indpred IS NULL
+    AND i.indexprs IS NULL
+    AND i.indnkeyatts OPERATOR(pg_catalog.=) 1::pg_catalog.int2
+    AND i.indnatts OPERATOR(pg_catalog.=) 1::pg_catalog.int2
+    AND am.amname OPERATOR(pg_catalog.=) 'gin'::pg_catalog.name
+    AND op.opcname OPERATOR(pg_catalog.=) 'gin_trgm_ops'::pg_catalog.name
+    AND op.opcnamespace OPERATOR(pg_catalog.=) e.extnamespace
+    AND pg_catalog.array_length(i.indclass::pg_catalog.oid[], 1)
+        OPERATOR(pg_catalog.=) 1
+    AND a.attname OPERATOR(pg_catalog.=) 'title_fold'::pg_catalog.name
+    AND coll.collname OPERATOR(pg_catalog.=) 'C'::pg_catalog.name
+    AND coll.collnamespace OPERATOR(pg_catalog.=)
+        'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid
+)
+FROM pg_catalog.pg_index i
+JOIN pg_catalog.pg_class ci ON ci.oid OPERATOR(pg_catalog.=) i.indexrelid
+JOIN pg_catalog.pg_class ct ON ct.oid OPERATOR(pg_catalog.=) i.indrelid
+JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) ct.relnamespace
+JOIN pg_catalog.pg_am am ON am.oid OPERATOR(pg_catalog.=) ci.relam
+CROSS JOIN LATERAL pg_catalog.unnest(i.indclass::pg_catalog.oid[]) AS k(oid)
+JOIN pg_catalog.pg_opclass op ON op.oid OPERATOR(pg_catalog.=) k.oid
+JOIN pg_catalog.pg_extension e
+    ON e.extname OPERATOR(pg_catalog.=) 'pg_trgm'::pg_catalog.name
+JOIN pg_catalog.pg_attribute a
+    ON a.attrelid OPERATOR(pg_catalog.=) ct.oid
+   AND a.attnum OPERATOR(pg_catalog.=) i.indkey[0]
+JOIN pg_catalog.pg_collation coll
+    ON coll.oid OPERATOR(pg_catalog.=) i.indcollation[0]
+WHERE n.nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+  AND ct.relname OPERATOR(pg_catalog.=) 'items'::pg_catalog.name
+  AND ci.relname OPERATOR(pg_catalog.=) 'items_title_trgm'::pg_catalog.name
+";
+
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
 /// idempotent migration after a commit error.
@@ -1953,6 +2022,9 @@ fn migrate_on(
         if version < TRGM_VERSION {
             transaction.batch_execute(&workspace_sql(TRGM_SQL, schema))?;
         }
+        if version < TITLE_FOLD_VERSION {
+            transaction.batch_execute(&workspace_sql(TITLE_FOLD_SQL, schema))?;
+        }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version >= 1 {
             transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
@@ -1964,6 +2036,9 @@ fn migrate_on(
             }
             if (1..EVENT_SCOPE_VERSION).contains(&version) {
                 backfill_event_scope(&mut transaction, schema)?;
+            }
+            if (5..TITLE_FOLD_VERSION).contains(&version) {
+                backfill_title_fold(&mut transaction, schema)?;
             }
         }
         if version == 0 {
@@ -2233,6 +2308,44 @@ fn backfill_event_scope(transaction: &mut impl Sql, schema: &str) -> Result<(), 
     }
 }
 
+/// Populates `items.title_fold` with Rust Unicode lowercasing for existing rows
+/// upgraded from schema versions 5 through 11.
+fn backfill_title_fold(transaction: &mut impl Sql, schema: &str) -> Result<(), MigrateError> {
+    let select = format!(
+        "SELECT id, title FROM \"{schema}\".items \
+         WHERE id COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.>) $1::pg_catalog.text \
+         ORDER BY id COLLATE pg_catalog.\"C\" LIMIT {EVENT_SCOPE_BATCH}"
+    );
+    let update = format!(
+        "UPDATE \"{schema}\".items AS i \
+         SET title_fold = u.title_fold \
+         FROM ROWS FROM (\
+             pg_catalog.unnest($1::pg_catalog.text[]), \
+             pg_catalog.unnest($2::pg_catalog.text[])) AS u (id, title_fold) \
+         WHERE i.id COLLATE pg_catalog.\"C\" OPERATOR(pg_catalog.=) \
+               u.id COLLATE pg_catalog.\"C\""
+    );
+    let mut after = String::new();
+    loop {
+        let rows = transaction.query(&select, &[&Hidden(&after)])?;
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut folds = Vec::with_capacity(rows.len());
+        let mut last = String::new();
+        for row in rows {
+            let id: String = row.try_get(0)?;
+            let title: String = row.try_get(1)?;
+            folds.push(title.to_lowercase());
+            last.clone_from(&id);
+            ids.push(id);
+        }
+        transaction.query(&update, &[&Hidden(&ids), &Hidden(&folds)])?;
+        after = last;
+    }
+}
+
 pub(crate) fn check_server_settings(transaction: &mut impl Sql) -> Result<(), MigrateError> {
     let settings = transaction.query_one(
         "SELECT pg_catalog.current_setting('server_version_num'), \
@@ -2310,7 +2423,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let trgm = version == TRGM_VERSION.to_string();
+    let title_fold = version == TITLE_FOLD_VERSION.to_string();
+    let trgm = title_fold || version == TRGM_VERSION.to_string();
     let scope = trgm || version == EVENT_SCOPE_VERSION.to_string();
     let waits = scope || version == ITEM_WAITS_VERSION.to_string();
     let favorites = waits || matches!(version, "7" | "8");
@@ -2379,8 +2493,29 @@ pub(crate) fn verify_schema(
                 && row.get(1).map(String::as_str) == Some("items")
                 && row.get(2).map(String::as_str) == Some("items_title_trgm"))
         });
-        let check_rows = transaction.query(TRGM_INDEX_CHECK, &[&schema])?;
+        let idx_check = if title_fold {
+            TITLE_FOLD_INDEX_CHECK
+        } else {
+            TRGM_INDEX_CHECK
+        };
+        let check_rows = transaction.query(idx_check, &[&schema])?;
         let valid: bool = check_rows
+            .first()
+            .ok_or(MigrateError::SchemaCorrupt)?
+            .try_get::<_, bool>(0)
+            .map_err(|_| MigrateError::SchemaCorrupt)?;
+        if !valid {
+            return Err(MigrateError::SchemaCorrupt);
+        }
+    }
+    if title_fold {
+        actual.retain(|row| {
+            !(row.first().map(String::as_str) == Some("column")
+                && row.get(1).map(String::as_str) == Some("items")
+                && row.get(3).map(String::as_str) == Some("title_fold"))
+        });
+        let col_rows = transaction.query(TITLE_FOLD_COL_CHECK, &[&schema])?;
+        let valid: bool = col_rows
             .first()
             .ok_or(MigrateError::SchemaCorrupt)?
             .try_get::<_, bool>(0)

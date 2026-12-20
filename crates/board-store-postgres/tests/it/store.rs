@@ -4346,3 +4346,148 @@ mod prune {
         Ok(())
     }
 }
+
+/// Regression tests for `query_groups` (board, status) sub-group pair cap.
+mod query_groups_sub_pair_cap {
+    use board_core::{
+        PageRequest, TaskId, Timestamp,
+        filter::{Direction, Grouping, QueryOrder, ResolvedFilter},
+        limits::MAX_QUERY_SUB_GROUPS,
+    };
+    use board_store::{FilterQuery, GroupQuery};
+    use board_store_postgres::{conformance_store, migrate};
+    use postgres::NoTls;
+    use serde_json::json;
+
+    use super::items::runtime;
+    use crate::{fixture::Workspace, harness::TestResult};
+
+    fn sub_pair_cap_test(pair_count: usize, expect_truncated: bool) -> TestResult {
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        workspace.grant_store_access()?;
+
+        let mut db = workspace.admin()?;
+        let bid = board_core::BoardId::new().to_string();
+        let agent_id = board_core::AgentId::new().to_string();
+
+        db.execute(
+            &format!(
+                "INSERT INTO {schema}.agents \
+                 (id,name,token_sha256,kind,state,created_at,data) \
+                 VALUES ($1,'subgrp',decode(repeat('01',32),'hex'),'agent','active',1,'{{}}')"
+            ),
+            &[&agent_id],
+        )?;
+        db.execute(
+            &format!(
+                "INSERT INTO {schema}.boards \
+                 (id,slug,name,description,instructions,instructions_version, \
+                  version,created_by,created_at,updated_at,data) \
+                 VALUES ($1,'subgrp-board','SubgrpBoard','','',1,1,$2,1,1,'{{}}')"
+            ),
+            &[&bid, &agent_id],
+        )?;
+
+        let mut sid_list: Vec<String> = Vec::with_capacity(pair_count);
+        for i in 0..pair_count {
+            let sid = board_core::StatusId::new().to_string();
+            let pos = i64::try_from(i + 1)?;
+            db.execute(
+                &format!(
+                    "INSERT INTO {schema}.statuses \
+                     (id,board_id,kind,name,category,position,data) \
+                     VALUES ($1,$2,'task',$3,'active',$4,'{{}}')"
+                ),
+                &[&sid, &bid, &format!("s{i}"), &pos],
+            )?;
+            sid_list.push(sid);
+        }
+
+        let now = Timestamp::now().0;
+        for (i, sid) in sid_list.iter().enumerate() {
+            let iid = TaskId::new().to_string();
+            let num = i64::try_from(i + 1)?;
+            let title = format!("item-{i}");
+            let title_fold = title.to_lowercase();
+            let card = json!({
+                "id": iid, "board_id": bid, "kind": "task", "number": num,
+                "title": title, "status_id": sid, "rank": "a0",
+                "priority": "none", "version": 1, "comment_count": 0,
+                "attachment_count": 0, "subscriber_count": 0,
+                "subscriber_ids": [], "labels": [], "pull_requests": [],
+                "fields": {}, "waits": [],
+                "created_by": { "id": agent_id, "name": "subgrp" },
+                "created_at": now, "updated_at": now,
+                "status_changed_at": now
+            })
+            .to_string();
+            db.execute(
+                &format!(
+                    "INSERT INTO {schema}.items \
+                     (id,board_id,kind,status_id,number,title,title_fold, \
+                      description,priority,rank,version,comment_count, \
+                      created_by,created_by_name,created_at,updated_at, \
+                      status_changed_at,card,data) \
+                     VALUES ($1,$2,'task',$3,$4,$5,$6,'',0,'a0',1,0, \
+                             $7,'subgrp',$8,$9,$10,$11,$12)"
+                ),
+                &[
+                    &iid,
+                    &bid,
+                    sid,
+                    &num,
+                    &title,
+                    &title_fold,
+                    &agent_id,
+                    &now,
+                    &now,
+                    &now,
+                    &card,
+                    &card,
+                ],
+            )?;
+        }
+        drop(db);
+
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let rt = runtime()?;
+        let page = rt.block_on(async {
+            let q = GroupQuery {
+                query: FilterQuery {
+                    boards: vec![],
+                    kind: board_core::ItemKind::Task,
+                    filter: ResolvedFilter { all: vec![] },
+                    order: QueryOrder::Created(Direction::Asc),
+                    now: Timestamp(0),
+                },
+                group_by: Grouping::Board,
+                sub_group_by: Some(Grouping::Status),
+            };
+            store.query_groups(q, PageRequest::first()).await
+        })?;
+
+        let total_sub: usize = page.groups.iter().map(|g| g.sub_groups.len()).sum();
+        assert_eq!(
+            page.truncated, expect_truncated,
+            "truncated flag for {pair_count} pairs"
+        );
+        assert_eq!(
+            total_sub,
+            pair_count.min(MAX_QUERY_SUB_GROUPS),
+            "sub-group count for {pair_count} pairs"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn query_groups_sub_pair_at_cap_not_truncated() -> TestResult {
+        sub_pair_cap_test(MAX_QUERY_SUB_GROUPS, false)
+    }
+
+    #[test]
+    fn query_groups_sub_pair_over_cap_truncated() -> TestResult {
+        sub_pair_cap_test(MAX_QUERY_SUB_GROUPS + 1, true)
+    }
+}

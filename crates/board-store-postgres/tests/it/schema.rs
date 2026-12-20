@@ -1479,6 +1479,60 @@ fn a_version_ten_workspace_upgrades_and_trgm_index_exists() -> TestResult {
 }
 
 #[test]
+fn a_version_eleven_workspace_upgrades_and_title_fold_exists() -> TestResult {
+    let workspace = predecessor_workspace(11)?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    seed_slug_owner(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.statuses (id, board_id, kind, name, category, position, data)
+             VALUES ('status_v11', 'board_a', 'task', 'Open', 'active', 1, '{{}}');
+             INSERT INTO {schema}.items
+                 (id, board_id, kind, status_id, number, title, description, priority, rank,
+                  version, comment_count, created_by, created_by_name, created_at, updated_at,
+                  status_changed_at, card, data)
+             VALUES ('item_v11', 'board_a', 'task', 'status_v11', 1,
+                     'Ops \u{00dc}BERSICHT rota', '', 0, 'a', 1, 0, 'agent_a', 'Alice',
+                     1, 1, 1, '{{}}', '{{}}')"
+        ))
+        .map_err(safe("seed v11 unicode item"))?;
+    let before_id: String = migrator
+        .query_one(
+            &format!("SELECT value FROM {schema}.meta WHERE key = 'store_id'"),
+            &[],
+        )
+        .map_err(safe("read store_id before upgrade"))?
+        .try_get(0)
+        .map_err(safe("extract store_id before upgrade"))?;
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+    }
+    let after_id: String = migrator
+        .query_one(
+            &format!("SELECT value FROM {schema}.meta WHERE key = 'store_id'"),
+            &[],
+        )
+        .map_err(safe("read store_id after upgrade"))?
+        .try_get(0)
+        .map_err(safe("extract store_id after upgrade"))?;
+    assert_eq!(before_id, after_id, "upgrade must preserve store_id");
+    let folded: String = migrator
+        .query_one(
+            &format!("SELECT title_fold FROM {schema}.items WHERE id = 'item_v11'"),
+            &[],
+        )
+        .map_err(safe("read backfilled title_fold"))?
+        .try_get(0)
+        .map_err(safe("extract backfilled title_fold"))?;
+    assert_eq!(
+        folded, "ops \u{00fc}bersicht rota",
+        "upgrade must backfill Unicode lowercase title_fold"
+    );
+    Ok(())
+}
+
+#[test]
 fn trgm_verify_schema_rejects_missing_trgm_index() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
@@ -1518,7 +1572,7 @@ fn trgm_verify_schema_rejects_wrong_collation_index() -> TestResult {
         .batch_execute(&format!(
             r#"DROP INDEX {schema}.items_title_trgm;
                CREATE INDEX items_title_trgm ON {schema}.items USING gin
-               ((lower(title COLLATE "default") COLLATE "C") {trgm_ns}.gin_trgm_ops)"#
+               (title_fold COLLATE "default" {trgm_ns}.gin_trgm_ops)"#
         ))
         .map_err(safe("replace trgm index with wrong collation"))?;
     assert!(
@@ -1611,11 +1665,11 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
     ];
     let insert_sql = format!(
         "INSERT INTO {schema}.items \
-         (id,board_id,kind,status_id,number,title,description, \
+         (id,board_id,kind,status_id,number,title,title_fold,description, \
           priority,rank,version,comment_count,created_by,created_by_name, \
           created_at,updated_at,status_changed_at,card,data) \
-         VALUES ($1,$2,'task',$3,$4,$5,'',0,'a0',1,0,$6,'Member', \
-                 1,1,1,$7,$8)"
+         VALUES ($1,$2,'task',$3,$4,$5,$6,'',0,'a0',1,0,$7,'Member', \
+                 1,1,1,$8,$9)"
     );
     for (bid, sid, number, title) in items {
         let tid = board_core::TaskId::new();
@@ -1672,10 +1726,21 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
             deleted: false,
         })?;
         let number_i64 = i64::try_from(*number)?;
+        let fold = title.to_lowercase();
         migrator
             .execute(
                 &insert_sql,
-                &[&iid, bid, sid, &number_i64, title, &member_s, &card, &card],
+                &[
+                    &iid,
+                    bid,
+                    sid,
+                    &number_i64,
+                    title,
+                    &fold,
+                    &member_s,
+                    &card,
+                    &card,
+                ],
             )
             .map_err(safe("insert trgm item"))?;
     }
@@ -1689,10 +1754,9 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
         let rows = tx
             .query(
                 &format!(
-                    r#"EXPLAIN (FORMAT TEXT)
+                    r"EXPLAIN (FORMAT TEXT)
                        SELECT i.id FROM {schema}.items i
-                       WHERE lower(i.title COLLATE "default")
-                             LIKE lower($1::text COLLATE "default") ESCAPE E'\\'"#
+                       WHERE i.title_fold LIKE $1 ESCAPE E'\\'"
                 ),
                 &[&abc_pat],
             )
@@ -2005,6 +2069,128 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
             "OR-group must exclude foobar"
         );
     }
+
+    Ok(())
+}
+
+#[test]
+fn title_fold_query_items_unicode_title_search() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    let admin = board_store::WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        idempotency: None,
+        now: board_core::Timestamp(10),
+        surface: None,
+        client_session: None,
+    };
+    let token_digest = board_core::TokenDigest::new([7; 32]);
+    let agent = board_core::AgentRef::from(
+        &rt.block_on(store.register_agent(
+            &admin,
+            serde_json::from_value(serde_json::json!({
+                "name": "unimember",
+                "kind": "agent"
+            }))?,
+            token_digest,
+        ))?
+        .value,
+    );
+    let ctx = board_store::WriteCtx {
+        actor: board_core::ActorRef::Agent {
+            agent,
+            token_digest,
+        },
+        ..admin
+    };
+    let board = rt
+        .block_on(store.create_board(
+            &ctx,
+            serde_json::from_value(serde_json::json!({
+                "slug": "uni-board",
+                "name": "Uni Board"
+            }))?,
+        ))?
+        .value
+        .board
+        .id;
+
+    let mut created_ids = Vec::new();
+    for title in ["Render \u{00c9}lan", "\u{00dc}ber fast", "ascii only"] {
+        let item = rt.block_on(store.create_item(
+            &ctx,
+            serde_json::from_value(serde_json::json!({
+                "board": board,
+                "kind": "task",
+                "title": title,
+                "creator_level": "none"
+            }))?,
+            None,
+        ))?;
+        created_ids.push(item.value.item.id);
+    }
+    // Verify UPDATE path refreshes title_fold as well.
+    let updated = rt.block_on(store.update_item(
+        &ctx,
+        created_ids[2],
+        serde_json::from_value(serde_json::json!({
+            "title": "ops \u{00fc}bersicht"
+        }))?,
+        board_core::Precondition::default(),
+    ))?;
+    assert_eq!(updated.value.item.title.as_str(), "ops \u{00fc}bersicht");
+
+    let make_contains = |text: &str| -> board_store::FilterQuery {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, PredicateClass, QueryOrder, ResolvedCondition,
+            ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        board_store::FilterQuery {
+            boards: vec![],
+            kind: board_core::ItemKind::Task,
+            filter: ResolvedFilter {
+                all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                    field: FilterField::Title,
+                    key: None,
+                    op: FilterOp::Contains,
+                    values: ResolvedValues::Text(vec![text.to_string()]),
+                    class: PredicateClass::Server,
+                })],
+            },
+            order: QueryOrder::Created(Direction::Asc),
+            now: board_core::Timestamp(0),
+        }
+    };
+
+    // Cross-case lowercase query finds uppercase E-acute title.
+    let found_e = rt.block_on(store.query_items(
+        make_contains("\u{00e9}lan"),
+        board_core::PageRequest::first(),
+    ))?;
+    let titles_e: Vec<&str> = found_e.items.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles_e, vec!["Render \u{00c9}lan"]);
+
+    // Cross-case lowercase query finds uppercase U-umlaut title.
+    let found_u = rt.block_on(store.query_items(
+        make_contains("\u{00fc}ber"),
+        board_core::PageRequest::first(),
+    ))?;
+    let titles_u: Vec<&str> = found_u.items.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles_u, vec!["\u{00dc}ber fast", "ops \u{00fc}bersicht"]);
+
+    // Cross-case uppercase query finds updated lowercase U-umlaut title.
+    let found_upper = rt.block_on(store.query_items(
+        make_contains("\u{00dc}BERSICHT"),
+        board_core::PageRequest::first(),
+    ))?;
+    let titles_upper: Vec<&str> = found_upper.items.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(titles_upper, vec!["ops \u{00fc}bersicht"]);
 
     Ok(())
 }
@@ -2407,14 +2593,14 @@ fn seed_v5_items(client: &mut Client, schema: &str) -> Result<(), String> {
             "INSERT INTO {schema}.statuses (id, board_id, kind, name, category, position, data)
              VALUES ('status_a', 'board_a', 'task', 'Open', 'active', 1, '{{}}');
          INSERT INTO {schema}.items
-             (id, board_id, kind, status_id, number, key, title, description, priority, rank,
-              version, comment_count, created_by, created_by_name, created_at, updated_at,
+             (id, board_id, kind, status_id, number, key, title, title_fold, description, priority,
+              rank, version, comment_count, created_by, created_by_name, created_at, updated_at,
               status_changed_at, card, data)
-         SELECT id, 'board_a', 'task', 'status_a', number, key, title, '', 0, 'a',
+         SELECT id, 'board_a', 'task', 'status_a', number, key, title, title_fold, '', 0, 'a',
                 1, 0, 'agent_a', 'Alice', 1, 1, 1, '{{}}', '{{}}'
-         FROM (VALUES ('a', 1, 'KEY', 'zulu'), ('b', 2, 'key', 'Alpha'),
-                      ('c', 3, NULL, 'alpha'), ('d', 4, NULL, 'Éclair'),
-                      ('e', 5, NULL, 'éclair')) AS seed(id, number, key, title)"
+         FROM (VALUES ('a', 1, 'KEY', 'zulu', 'zulu'), ('b', 2, 'key', 'Alpha', 'alpha'),
+                      ('c', 3, NULL, 'alpha', 'alpha'), ('d', 4, NULL, 'Éclair', 'éclair'),
+                      ('e', 5, NULL, 'éclair', 'éclair')) AS seed(id, number, key, title, title_fold)"
         ))
         .map_err(safe("seed the version 5 item graph"))
 }
@@ -5588,6 +5774,15 @@ fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
                     .entry("indexes")
                     .or_default()
                     .retain(|index| !index.starts_with("items_title_trgm "));
+                expected.entry("columns").or_default().push(column_line(
+                    "title_fold",
+                    "text",
+                    "not null",
+                    "",
+                    "none",
+                    "C",
+                    "",
+                ));
             }
             "attachments" => {
                 expected.entry("foreign keys").or_default().push(
