@@ -5,6 +5,7 @@ type SubjectFields = Pick<MessageSummary, "kind" | "topic" | "subject" | "ref">;
 
 const COMMENT_PREFIX = /^(?:@(?:[a-z0-9][a-z0-9._-]{0,63}|bat_…)|comment author) commented on /;
 const MENTION_PREFIX = /^(?:(?:@(?:[a-z0-9][a-z0-9._-]{0,63}|bat_…)|comment author) mentioned you in a comment on|@(?:[a-z0-9][a-z0-9._-]{0,63}|bat_…) mentioned you in (?:task|project)) /;
+const SUFFIX_TOPICS = ["status", "owner", "waiting_on", "deps_cleared", "subscribe", "reaction", "duplicate", "board", "item_created"];
 
 function subjectParts(message: SubjectFields, subject: string) {
   if (message.kind !== "notification" || !message.ref?.item) return;
@@ -31,16 +32,24 @@ export function inboxSubject(message: SubjectFields) {
 export function inboxHeading(message: SubjectFields, itemTitle?: string) {
   const raw = message.subject || "(no subject)";
   // Older notices can reach the limit without a clipping marker.
-  const capped = message.kind === "notification" && [...raw].length >= 200;
+  let capped = message.kind === "notification" && [...raw].length >= 200;
   let subject = redactText(raw).trimEnd();
   const title = message.kind === "notification" && itemTitle ? redactText(itemTitle) : "";
   const parts = subjectParts(message, subject);
-  let subjectTitle = parts?.text;
-  if (subjectTitle && !parts?.action) {
-    const separator = subjectTitle.lastIndexOf(": ");
-    subjectTitle = separator < 0 ? undefined : subjectTitle.slice(0, separator);
+  let subjectTitle = parts?.action ? parts.text : undefined;
+  let clipped = subject.endsWith("…");
+  if (parts && !parts.action && SUFFIX_TOPICS.includes(message.topic ?? "")) {
+    const first = parts.text.indexOf(": ");
+    const last = parts.text.lastIndexOf(": ");
+    const suffix = parts.text.slice(first + 2);
+    capped ||= first < 0 || (message.topic === "status" &&
+      !suffix.includes(" → ") && suffix !== "Moved into a done status");
+    if (last >= 0) {
+      const before = parts.text.slice(0, last);
+      clipped ||= before.endsWith("…");
+      if (first === last) subjectTitle = before;
+    }
   }
-  const clipped = subject.endsWith("…") || subjectTitle?.endsWith("…");
   if (capped && !clipped) subject += "…";
   return title && (capped || clipped || subjectTitle !== title) ? { subject, itemTitle: title } : { subject };
 }

@@ -293,6 +293,48 @@ describe("InboxController", () => {
     expect(c.message("msg_a")?.body).toBe("late");
   });
 
+  it.each(["get_item", "get_board"] as const)("membership removal invalidates cached and pending reads during %s", async (step) => {
+    const ref = { board: "work", item: "tsk_a" };
+    const cached = { ...message("msg_cached", 2, 2000, { ref }), body: "Cached message" };
+    const late = { ...message("msg_late", 1, 2000, { ref }), body: "Pending message" };
+    const { r, c } = await loaded([], 0);
+    const opening = c.open(cached.id);
+    await r.answer("read_messages", { messages: [cached] });
+    await opening;
+
+    const link = c.refLink(ref);
+    const item = { item: { board_id: "work", number: 4, title: "Current title" } };
+    if (step === "get_board") await r.answer("get_item", item);
+    const pending = c.open(late.id);
+    const event = received(4, message("msg_access", 4, undefined, { topic: "member_removed", ref: { board: "work" } }));
+    const epoch = c.accessEpoch;
+    const published: (MessageSummary | undefined)[] = [];
+    const unsubscribe = c.store.subscribe(() => published.push(c.message(cached.id)));
+    c.applyEvent(event);
+    unsubscribe();
+    expect.soft(published, "the removal is published with the cache already cleared").toEqual([undefined]);
+    expect(c.accessEpoch).toBe(epoch + 1);
+
+    await r.answer("read_messages", { messages: [late] });
+    expect(await pending).toBeUndefined();
+    expect(c.message(late.id)).toBeUndefined();
+    if (step === "get_item") {
+      await r.answer("get_item", item);
+      expect(r.calls.some((call) => call.method === "get_board")).toBe(false);
+    } else {
+      await r.answer("get_board", { board: { slug: "work" } });
+    }
+    expect(await link).toBeNull();
+
+    const reopened = c.open(cached.id);
+    await r.answer("read_messages", { messages: [{ ...cached, ref: undefined }] });
+    expect((await reopened)?.ref).toBeUndefined();
+    const freshEpoch = c.accessEpoch;
+    c.applyEvent(event);
+    expect(c.accessEpoch).toBe(freshEpoch);
+    expect(c.message(cached.id)?.body).toBe("Cached message");
+  });
+
   it("a failed first history page stays retryable", async () => {
     const r = deferredRpc();
     const t = timers();

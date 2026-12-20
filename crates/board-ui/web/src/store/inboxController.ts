@@ -18,7 +18,7 @@ import {
   type Rpc,
 } from "../api/types";
 import { boardHash, itemHash } from "../route";
-import { InboxStore, ids } from "./inbox";
+import { InboxStore, ids, inboxEventMessage } from "./inbox";
 
 export interface InboxOptions {
   pageSize?: number;
@@ -52,6 +52,7 @@ export class InboxController {
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private epoch = 0;
+  private accessGeneration = 0;
   private disposed = false;
   private readonly abort = new AbortController();
   private phase: Phase = "unread";
@@ -82,6 +83,10 @@ export class InboxController {
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  get accessEpoch(): number {
+    return this.accessGeneration;
   }
 
   /** Whether older messages remain to be paged in. */
@@ -161,13 +166,22 @@ export class InboxController {
 
   /** Applies one private stream event; an event from another store re-lists. */
   applyEvent(event: InboxEventEnvelope): void {
-    if (this.disposed || this.loading) return;
+    if (this.disposed) return;
+    const storeId = this.store.storeId;
+    const currentStore = storeId === cursorStoreId(event.cursor);
+    if (currentStore && event.seq > this.store.seq && event.kind === "message_received" &&
+        inboxEventMessage(event.data)?.topic === "member_removed") {
+      // An item can have moved since its message was recorded.
+      this.accessGeneration += 1;
+      this.bodies.clear();
+      if (this.loading) this.store.changed();
+    }
+    if (this.loading) return;
     if (event.kind === "reset") {
       void this.load().catch(() => undefined);
       return;
     }
-    const storeId = this.store.storeId;
-    if (storeId !== null && cursorStoreId(event.cursor) !== storeId) {
+    if (storeId !== null && !currentStore) {
       void this.load().catch(() => undefined);
       return;
     }
@@ -236,11 +250,12 @@ export class InboxController {
   async open(id: MessageId): Promise<Message | undefined> {
     if (this.disposed) return undefined;
     const epoch = this.epoch;
+    const accessEpoch = this.accessEpoch;
     const result = await this.call("read_messages", { ids: [id] }).catch((error: unknown) => {
-      if (isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
+      if (accessEpoch === this.accessEpoch && isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
       throw error;
     });
-    if (this.disposed) return undefined;
+    if (this.disposed || accessEpoch !== this.accessEpoch) return undefined;
     // A body never changes, so it is kept even when a reset started while the
     // read was in flight (the open message would otherwise wait forever). Only
     // the unread accounting belongs to the epoch; the reset re-reads the count.
@@ -302,6 +317,7 @@ export class InboxController {
 
   /** Resolve a message link and its current item title for this open. */
   async refLink(ref: MessageRef | undefined, signal?: AbortSignal): Promise<RefLink | null> {
+    const startEpoch = this.accessEpoch;
     const request = signal && typeof AbortSignal.any === "function"
       ? AbortSignal.any([signal, this.abort.signal])
       : signal ?? this.abort.signal;
@@ -320,7 +336,7 @@ export class InboxController {
       }
     }
     const home = found?.board_id ?? ref?.board;
-    if (!home || request.aborted || this.disposed) return null;
+    if (!home || request.aborted || this.disposed || startEpoch !== this.accessEpoch) return null;
     let slug = home;
     let title: string | undefined;
     try {
@@ -330,7 +346,7 @@ export class InboxController {
       // Keep the link by board ID when the board lookup fails.
     }
     // The item's detail panel, over its board's view of its kind.
-    if (request.aborted || this.disposed) return null;
+    if (request.aborted || this.disposed || startEpoch !== this.accessEpoch) return null;
     if (found) return { href: itemHash(slug, kind, found.number), label: `${slug}#${found.number}`, title };
     return { href: boardHash(slug, kind), label: slug };
   }

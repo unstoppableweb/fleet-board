@@ -34,18 +34,23 @@ function topicName(message: MessageSummary): string {
   return message.kind === "direct" ? "Message" : TOPIC.unknown;
 }
 
-function InboxSubject(props: { message: MessageSummary }): JSX.Element {
-  const { subject, ref, text } = inboxSubject(props.message);
+function InboxSubject(props: { message: MessageSummary; activeBoard?: string }): JSX.Element {
+  const split = createMemo(() => inboxSubject(props.message));
   return (
-    <span class="inbox-subject" title={subject}>
-      {ref && <span class="inbox-subject-ref"><span>{ref.slug}</span>{ref.number}</span>}
-      <span class="inbox-subject-text">{text}</span>
+    <span class="inbox-subject" title={split().subject}>
+      <Show when={split().ref}>{(ref) =>
+        <span class="inbox-subject-ref">
+          <Show when={ref().slug !== props.activeBoard}><span>{ref().slug}</span></Show>
+          {ref().number}
+        </span>
+      }</Show>
+      <span class="inbox-subject-text">{split().text}</span>
     </span>
   );
 }
 
 /** The inbox panel; same placement as the board's instructions panel. */
-export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null }): JSX.Element {
+export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);
@@ -178,7 +183,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                                 {ago(message.created_at, now())}
                               </time>
                             </span>
-                            <InboxSubject message={message} />
+                            <InboxSubject message={message} activeBoard={props.activeBoard} />
                           </button>
                         </li>
                       )}
@@ -216,9 +221,13 @@ function MessageView(props: {
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
-  const [opened, { refetch }] = createResource(async () => {
+  const accessEpoch = createMemo(() => {
+    props.inbox.tick();
+    return controller.accessEpoch;
+  });
+  const [opened, { refetch }] = createResource(accessEpoch, async (epoch) => {
     try {
-      return Boolean(await controller.open(props.id));
+      return await controller.open(props.id) ? epoch : false;
     } catch {
       return false;
     }
@@ -230,9 +239,21 @@ function MessageView(props: {
   const summary = () => full() ?? controller.store.get(props.id);
   const request = new AbortController();
   onCleanup(() => request.abort());
-  const ref = () => opened.loading ? undefined : full()?.ref;
-  const [link] = createResource(ref, (value) => controller.refLink(value, request.signal));
-  const target = () => ref() && link();
+  const ref = createMemo(() => !opened.loading && opened() === accessEpoch() ? full()?.ref : undefined);
+  const linkSource = createMemo(() => {
+    const value = ref();
+    return value && { ref: value, epoch: accessEpoch() };
+  });
+  const [link] = createResource(linkSource, async (source) => ({
+    source,
+    target: await controller.refLink(source.ref, request.signal),
+  }));
+  const target = () => {
+    const source = linkSource();
+    if (!source || source.epoch !== accessEpoch() || link.state !== "ready") return;
+    const resolved = link();
+    if (resolved.source === source) return resolved.target;
+  };
   const heading = createMemo(() => {
     const message = summary();
     return message && inboxHeading(message, target()?.title);

@@ -72,7 +72,8 @@ test("a comment notification arrives live: badge and open panel, without a reloa
   await expect(comment).toHaveAttribute("data-topic", "comment");
   await expect(comment).toHaveAttribute("data-unread", "true");
   await expect(comment.locator(".inbox-from")).toHaveText("system");
-  await expect(comment.locator(".inbox-subject")).toContainText(reference);
+  await expect(comment.locator(".inbox-subject-ref")).toHaveText(reference.slice(reference.indexOf("#")));
+  await expect(comment.locator(".inbox-subject")).toHaveAttribute("title", new RegExp(reference));
   await stillSameDocument(page);
 });
 
