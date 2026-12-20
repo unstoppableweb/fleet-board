@@ -3,12 +3,11 @@ import { createRoot, createSignal } from "solid-js";
 import type { ApiClient } from "../api/client";
 import type { Board, BoardInfo, BoardSummary, ItemCard, Status } from "../api/types";
 import { BoardStore } from "../store/board";
-import { favoriteBoardGroup } from "./FavoritesView";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { favoritePanel, favoritesLoading, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
+import { favoriteBoardGroup, favoritePanel, favoritesLoading, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
