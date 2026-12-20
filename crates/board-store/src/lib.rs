@@ -1072,6 +1072,37 @@ impl EventFeed {
             broadcast::error::RecvError::Closed => FeedError::Closed,
         })
     }
+
+    /// Drains up to `max` buffered committed events without blocking.
+    pub fn drain_ready(&mut self, max: usize) -> DrainStatus {
+        let mut saw = false;
+        for _ in 0..max {
+            match self.receiver.try_recv() {
+                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => saw = true,
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => {
+                    return if saw {
+                        DrainStatus::Changed
+                    } else {
+                        DrainStatus::Idle
+                    };
+                }
+            }
+        }
+        DrainStatus::Overflow
+    }
+}
+
+/// Result of a bounded non-blocking feed drain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DrainStatus {
+    /// No events or lag were pending.
+    Idle,
+    /// At least one event or lag was drained and the feed is caught up.
+    Changed,
+    /// The per-call drain cap was reached before emptying the feed.
+    Overflow,
 }
 
 /// An event feed receive failure.
@@ -1098,6 +1129,28 @@ pub struct StoreGaps {
     pub methods: &'static [&'static str],
     /// Manifest feature names the store never serves.
     pub features: &'static [&'static str],
+}
+
+/// Input to [`Store::activity_hosted`]: raw refs for in-transaction
+/// resolution, one member's activity request.
+#[derive(Debug, Clone)]
+pub struct HostedActivityRequest {
+    /// The authenticated reader.
+    pub member: AgentId,
+    /// The resolved activity scope.
+    pub scope: board_core::ActivityScope,
+    /// Event groups to include; empty means all.
+    pub kinds: Vec<board_core::ActivityKind>,
+    /// Lower bound for the feed.
+    pub since: Option<board_core::ActivitySince>,
+    /// Actor filter, resolved inside the store transaction.
+    pub source: Option<board_core::AgentLookup>,
+    /// Board filter as raw refs, resolved in the store transaction.
+    pub filter_boards: Option<Vec<board_core::BoardRef>>,
+    /// Project filter as raw item refs, resolved in the store.
+    pub filter_projects: Option<Vec<board_core::ItemRef>>,
+    /// Viewer identity for continuation binding.
+    pub viewer: Option<AgentId>,
 }
 
 /// A backend-neutral storage interface. Every successful mutation commits
@@ -2474,6 +2527,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Event>, StoreError> {
         let _ = (query, page, member);
+        Err(hosted_read_unsupported())
+    }
+
+    /// Reads hosted member activity with grant-first event filtering.
+    /// Resolves source, filter boards, and filter projects inside
+    /// the page transaction. An unknown source or an ungranted board
+    /// takes the same code path as an empty result.
+    async fn activity_hosted(
+        &self,
+        _request: HostedActivityRequest,
+        _page: PageRequest,
+    ) -> Result<Page<Event>, StoreError> {
         Err(hosted_read_unsupported())
     }
 

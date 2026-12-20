@@ -1,24 +1,32 @@
-import { createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { isApiError } from "../api/client";
-import type { ItemCard, PageToken, Rpc } from "../api/types";
+import type { ItemCard, PageToken, Rpc, Status } from "../api/types";
 import { itemHash } from "../route";
 import type { FindMemory } from "./FindPr";
 import { redactText } from "../safeLinks";
+import { Button } from "../ui/Button";
+import { StatusGlyph } from "../ui/StatusGlyph";
 import "../styles/find-pr-menu.css";
 
 const FIND_PAGE = 50;
 
 interface BoardNames {
   slug: string;
-  statuses: Map<string, string>;
+  statuses: Map<string, Status>;
+}
+
+interface BoardRead {
+  names: BoardNames | null;
+  ok: boolean;
 }
 
 interface FindRow {
-  key: string;
   slug: string;
   number: number;
   title: string;
   status: string;
+  category: Status["category"] | "duplicate";
+  color?: string;
 }
 
 export type FindState =
@@ -29,7 +37,7 @@ export type FindState =
 
 /**
  * `find_items` across every board by a reference (either form) or
- * `owner/repo`, listing `board#n Title [Status]`; each result opens that
+ * `owner/repo`, listing the status, reference, and title. Each result opens that
  * item's detail panel on its board. Only the latest search's answers apply.
  */
 export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close: () => void; memory?: FindMemory }): JSX.Element {
@@ -37,9 +45,8 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
   const [query, setQuery] = createSignal(memory?.query ?? "");
   const [state, setState] = createSignal<FindState>(memory?.state ?? { phase: "idle" });
   const [paging, setPaging] = createSignal(false);
-  const boards = new Map<string, Promise<BoardNames | null>>();
-  const abort = new AbortController();
-  let request = 0;
+  const boards = new Map<string, Promise<BoardRead>>();
+  let abort = new AbortController();
   let field: HTMLInputElement | undefined;
   onCleanup(() => {
     abort.abort();
@@ -50,30 +57,58 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
 
   onMount(() => field?.focus());
 
-  const boardNames = (id: string): Promise<BoardNames | null> => {
-    let found = boards.get(id);
-    if (!found) {
-      found = props.rpc("get_board", { board: id }, abort.signal).then(
-        (info) => ({ slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s.name])) }),
-        () => null,
+  const rowsOf = async (items: readonly ItemCard[], signal: AbortSignal): Promise<FindRow[]> => {
+    const fresh = new Map<string, Promise<BoardRead>>();
+    const readBoard = (id: string): Promise<BoardRead> => {
+      const prior = boards.get(id);
+      const found = props.rpc("get_board", { board: id }, signal).then(
+        (info) => ({
+          names: { slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) },
+          ok: true,
+        }),
+        async () => ({ names: (await prior?.catch(() => null))?.names ?? null, ok: false }),
       );
+      fresh.set(id, found);
       boards.set(id, found);
+      return found;
+    };
+    const displayStatus = (item: ItemCard, { names, ok }: BoardRead, fromPage: boolean): Status | undefined => {
+      const status = names?.statuses.get(item.status_id);
+      // A successful read for this page comes after the card snapshot.
+      if (fromPage && ok) return status;
+      return item.status_category && status?.category !== item.status_category ? undefined : status;
+    };
+    const groups = new Map<string, ItemCard[]>();
+    for (const item of items) {
+      const group = groups.get(item.board_id);
+      if (group) group.push(item);
+      else groups.set(item.board_id, [item]);
     }
-    return found;
-  };
-  const rowsOf = async (items: readonly ItemCard[]): Promise<FindRow[]> =>
-    Promise.all(
-      items.map(async (item) => {
-        const names = await boardNames(item.board_id);
-        return {
-          key: `${item.board_id}#${item.number}`,
-          slug: names?.slug ?? item.board_id,
-          number: item.number,
-          title: item.title,
-          status: names?.statuses.get(item.status_id) ?? "…",
-        };
+    const byBoard = new Map(await Promise.all(
+      Array.from(groups, async ([id, group]) => {
+        const cached = boards.get(id) ?? readBoard(id);
+        let read = await cached;
+        let fromPage = cached === fresh.get(id);
+        if (!signal.aborted && !fromPage && group.some((item) => !displayStatus(item, read, false))) {
+          read = await readBoard(id);
+          fromPage = true;
+        }
+        return [id, { read, fromPage }] as const;
       }),
-    );
+    ));
+    return items.map((item) => {
+      const board = byBoard.get(item.board_id);
+      const display = board && displayStatus(item, board.read, board.fromPage);
+      return {
+        slug: board?.read.names?.slug ?? item.board_id,
+        number: item.number,
+        title: item.title,
+        status: display?.name ?? "…",
+        category: display?.role === "duplicate" ? "duplicate" : display?.category ?? item.status_category ?? "unknown",
+        color: display?.color,
+      };
+    });
+  };
   const failed = (error: unknown): void => {
     if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
     setState({ phase: "error", message: error instanceof Error ? error.message : "the search failed" });
@@ -85,35 +120,43 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
     if (text === "") return;
     // The daemon validates: a reference (either form) or a repository.
     const selector = text.includes("#") || text.includes("://") ? { pull_request: text } : { repo: text };
-    const mine = ++request;
+    abort.abort();
+    boards.clear();
+    abort = new AbortController();
+    const { signal } = abort;
+    setPaging(false);
     setState({ phase: "loading" });
     props
-      .rpc("find_items", { ...selector, limit: FIND_PAGE }, abort.signal)
+      .rpc("find_items", { ...selector, limit: FIND_PAGE }, signal)
       .then(async (page) => {
-        const rows = await rowsOf(page.items);
-        if (mine === request) setState({ phase: "done", rows, selector, ...(page.next ? { next: page.next } : {}) });
+        if (signal.aborted) return;
+        const rows = await rowsOf(page.items, signal);
+        if (!signal.aborted) setState({ phase: "done", rows, selector, ...(page.next ? { next: page.next } : {}) });
       })
       .catch((error: unknown) => {
-        if (mine === request) failed(error);
+        if (!signal.aborted) failed(error);
       });
   };
   const more = (): void => {
     const current = state();
     if (current.phase !== "done" || current.next === undefined || paging()) return;
-    const mine = request;
+    const { signal } = abort;
     setPaging(true);
     props
-      .rpc("find_items", { ...current.selector, limit: FIND_PAGE, after: current.next }, abort.signal)
+      .rpc("find_items", { ...current.selector, limit: FIND_PAGE, after: current.next }, signal)
       .then(async (page) => {
-        const rows = await rowsOf(page.items);
-        if (mine !== request) return;
+        if (signal.aborted) return;
+        const rows = await rowsOf(page.items, signal);
+        if (signal.aborted) return;
         const { next: _old, ...rest } = current;
         setState({ ...rest, rows: [...current.rows, ...rows], ...(page.next ? { next: page.next } : {}) });
       })
       .catch((error: unknown) => {
-        if (mine === request) failed(error);
+        if (!signal.aborted) failed(error);
       })
-      .finally(() => setPaging(false));
+      .finally(() => {
+        if (!signal.aborted) setPaging(false);
+      });
   };
   const done = () => {
     const current = state();
@@ -124,7 +167,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
     <>
       <form class="find-pr-form" onSubmit={search}>
         <input
-          ref={field}
+          ref={(el) => (field = el)}
           type="text"
           data-testid="find-pr-input"
           aria-label="Pull request or repository"
@@ -133,9 +176,9 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
           value={query()}
           onInput={(e) => setQuery(e.currentTarget.value)}
         />
-        <button type="submit" class="primary" data-testid="find-pr-submit" disabled={query().trim() === "" || state().phase === "loading"}>
+        <Button type="submit" variant="secondary" size="sm" testid="find-pr-submit" disabled={query().trim() === "" || state().phase === "loading"}>
           Find
-        </button>
+        </Button>
       </form>
       <Show when={state().phase === "loading"}>
         <p class="muted">Searching…</p>
@@ -152,21 +195,23 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
           <Show when={result().rows.length > 0} fallback={<p class="muted" data-testid="find-pr-empty">No tasks reference it.</p>}>
             <ul class="find-pr-results" data-testid="find-pr-results">
               <For each={result().rows}>
-                {(row) => (
-                  <li>
-                    <a
-                      href={itemHash(row.slug, "task", row.number)}
-                      data-testid="find-pr-result"
-                      data-ref={`${row.slug}#${row.number}`}
-                      onClick={() => props.close()}
-                    >
-                      <span class="find-ref">
-                        {row.slug}#{row.number}
-                      </span>{" "}
-                      <span class="find-title">{redactText(row.title)}</span> <span class="find-status">[{redactText(row.status)}]</span>
-                    </a>
-                  </li>
-                )}
+                {({ slug, number, title, status, category, color }) => {
+                  const href = itemHash(slug, "task", number);
+                  const suffix = `#${number}`;
+                  const ref = slug + suffix;
+                  const statusText = createMemo(() => redactText(status));
+                  const titleText = createMemo(() => redactText(title));
+                  return (
+                    <li>
+                      <a href={href} data-testid="find-pr-result" data-ref={ref} onClick={props.close}>
+                        <StatusGlyph category={category} color={color} />
+                        <span class="find-status" title={statusText()}>{statusText()}</span>{" "}
+                        <span class="find-ref" title={ref}><span>{slug}</span><span>{suffix}</span></span>{" "}
+                        <span class="find-title" title={titleText()}>{titleText()}</span>
+                      </a>
+                    </li>
+                  );
+                }}
               </For>
             </ul>
             <Show when={result().next !== undefined}>

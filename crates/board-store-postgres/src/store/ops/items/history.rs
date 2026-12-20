@@ -1,14 +1,14 @@
 //! Item history, activity and mention reads, as in the SQLite store: one
 //! keyset-paged statement each, on the `events` and `mentions` indexes. A
 //! hosted read checks the item or board for its member and keeps only
-//! the events whose boards the member holds, before the limit.
+//! the events whose boards the member has access to, before the limit.
 
 use board_core::{
-    ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, CommentId,
-    Cursor, Event, ItemCard, ItemId, ItemRef, MentionListItem, MentionSource, Page, PageRequest,
-    PageToken, StoreId, Timestamp,
+    ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, BoardId,
+    BoardRef, CommentId, Cursor, Event, ItemCard, ItemId, ItemKey, ItemRef, MentionListItem,
+    MentionSource, Page, PageRequest, PageToken, ProjectId, StoreId, Timestamp,
 };
-use board_store::StoreError;
+use board_store::{HostedActivityRequest, StoreError};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, VecDeque},
@@ -69,7 +69,7 @@ pub(super) fn newest<P>(
 }
 
 /// The newest-first token of a request. A token that another read, item
-/// or `since` made is `Invalid`; the text holds no token content.
+/// or `since` made is `Invalid`; the text carries no token content.
 pub(super) fn newest_token<P: DeserializeOwned>(
     request: &PageRequest,
     read: NewestRead,
@@ -89,7 +89,7 @@ pub(super) fn newest_token<P: DeserializeOwned>(
         .map_err(invalid)
 }
 
-/// Keeps the events of the boards that `member` holds (see [`visible`]).
+/// Keeps the events of the boards that `member` is in (see [`visible`]).
 fn granted(query: &mut Query, member: Option<AgentId>) {
     if let Some(member) = member {
         query.bind(
@@ -132,7 +132,7 @@ fn events(c: &mut Conn<'_, '_>, query: &Query, member: Option<AgentId>) -> Resul
 }
 
 /// A hosted event read: its member, the store's scan positions and the
-/// time at which a scan past hidden events returns what it has.
+/// time at which a scan past withheld events returns what it has.
 pub(in crate::store) struct Scan {
     pub(in crate::store) member: AgentId,
     pub(in crate::store) scans: std::sync::Arc<Scans>,
@@ -183,7 +183,7 @@ impl Progress {
 /// the member last used one.
 type Member = (u64, VecDeque<(PageToken, String, PageToken)>);
 
-/// The private positions of hosted scans that stop past hidden events:
+/// The private positions of hosted scans that stop past withheld events:
 /// opaque tokens, each bound to its member and read. Each member keeps
 /// its 32 newest tokens, and the store the 128 members that used one
 /// last.
@@ -222,7 +222,7 @@ impl Scans {
         })
     }
 
-    /// The token of a member's read at `position`: the one that it holds,
+    /// The token of a member's read at `position`: the existing one,
     /// or a new one.
     pub(in crate::store) fn issue(
         &self,
@@ -303,9 +303,9 @@ fn ended(error: &StoreError) -> bool {
 }
 
 /// The events of `read` (at most `limit` + 1 per batch, past an optional
-/// seq bound) that a hosted member may see: the member holds every board
+/// seq bound) that a hosted member may see: the member is in every board
 /// that an event names, as for a cross-board move, relation or duplicate.
-/// A batch with hidden events reads the next one past it, with the grants
+/// A batch with withheld events reads the next one past it, with the grants
 /// of its boards in one statement. After the first event, the scan ends
 /// each statement by its stop time; at that time, or when a statement
 /// ends at its limit, it returns what it has and the seq of the last
@@ -507,7 +507,7 @@ impl Filters {
 }
 
 /// Item events of one board, project or item, newest first, for the
-/// requested groups (all with none). A hosted reader must hold the board
+/// requested groups (all with none). A hosted reader must be in the board
 /// or see the item.
 pub(in crate::store) fn activity(
     c: &mut Conn<'_, '_>,
@@ -698,10 +698,945 @@ fn activity_query(
     Ok(sql)
 }
 
+/// Candidate window size for the two-phase hosted activity scan.
+const CANDIDATE_WINDOW: i64 = 1024;
+
+/// Phase-1 query: returns up to `CANDIDATE_WINDOW` seqs for the given
+/// scope, bounded by `after` and `since_seq`. No activity filter;
+/// the caller applies those in phase 2.
+fn pg_candidate_query(
+    scope: &ActivityScope,
+    member: AgentId,
+    since_seq: u64,
+    after: Option<u64>,
+) -> Result<Query> {
+    let mut q = Query::new("");
+    match scope {
+        ActivityScope::AllBoards => {
+            q.push(
+                "SELECT DISTINCT esb.seq FROM @.board_members bm \
+                 JOIN @.event_scope_boards esb ON esb.board_id=bm.board_id \
+                 JOIN @.events ev ON ev.seq=esb.seq WHERE bm.agent_id=",
+            );
+            q.bind("?", member.to_string());
+            q.push(
+                " AND ev.kind<>'owner_activity' \
+                 AND (ev.item_id IS NOT NULL OR ev.kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+            if let Some(pos) = after {
+                q.bind(" AND esb.seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND esb.seq>?", integer(since_seq)?);
+            }
+            q.bind(" ORDER BY esb.seq DESC LIMIT ?", CANDIDATE_WINDOW);
+            return Ok(q);
+        }
+        ActivityScope::Board(board) => {
+            q.push("SELECT seq FROM @.events WHERE board_id=");
+            q.bind("?", board.to_string());
+            q.push(
+                " AND (item_id IS NOT NULL OR kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+        }
+        ActivityScope::Item(item) => {
+            q.push("SELECT seq FROM @.events WHERE item_id=");
+            q.bind("?", item.to_string());
+            q.push(NO_DEPARTURE);
+            q.bind(
+                " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+                 JOIN @.board_members bm ON bm.board_id=esb.board_id \
+                 AND bm.agent_id=? WHERE esb.seq=events.seq)",
+                member.to_string(),
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+        }
+        ActivityScope::Project(project) => {
+            q.push("(SELECT seq FROM @.events WHERE project_id=");
+            q.bind("?", project.to_string());
+            q.push(" AND item_id IS NOT NULL");
+            q.bind(
+                " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+                 JOIN @.board_members bm ON bm.board_id=esb.board_id \
+                 AND bm.agent_id=? WHERE esb.seq=events.seq)",
+                member.to_string(),
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+            q.bind(
+                " ORDER BY seq DESC LIMIT ?) UNION (SELECT seq FROM @.events \
+                   WHERE from_project_id=",
+                CANDIDATE_WINDOW,
+            );
+            q.bind("?", project.to_string());
+            q.push(" AND item_id IS NOT NULL");
+            q.bind(
+                " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+                 JOIN @.board_members bm ON bm.board_id=esb.board_id \
+                 AND bm.agent_id=? WHERE esb.seq=events.seq)",
+                member.to_string(),
+            );
+            if let Some(pos) = after {
+                q.bind(" AND seq<?", integer(pos)?);
+            }
+            if since_seq > 0 {
+                q.bind(" AND seq>?", integer(since_seq)?);
+            }
+            q.bind(" ORDER BY seq DESC LIMIT ?", CANDIDATE_WINDOW);
+            q.push(&format!(") ORDER BY seq DESC LIMIT {CANDIDATE_WINDOW}"));
+            return Ok(q);
+        }
+    }
+    q.bind(" ORDER BY seq DESC LIMIT ?", CANDIDATE_WINDOW);
+    Ok(q)
+}
+
+/// Phase-2 query: loads event rows for the given `seqs` with
+/// activity filters applied but no seq bounds (those were in phase 1).
+fn pg_events_for_seqs(scope: &ActivityScope, filters: &Filters, seqs: Vec<i64>) -> Result<Query> {
+    let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
+    let mut q = Query::new(&select);
+    match scope {
+        ActivityScope::AllBoards => {
+            q.push(
+                "(item_id IS NOT NULL OR kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+        }
+        ActivityScope::Board(board) => {
+            q.bind("board_id=?", board.to_string());
+            q.push(
+                " AND (item_id IS NOT NULL OR kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed'))",
+            );
+        }
+        ActivityScope::Item(item) => {
+            q.bind("item_id=?", item.to_string());
+            q.push(NO_DEPARTURE);
+        }
+        ActivityScope::Project(project) => {
+            q.bind("(project_id=?", project.to_string());
+            q.bind(" OR from_project_id=?)", project.to_string());
+            q.push(" AND item_id IS NOT NULL");
+        }
+    }
+    let f = Filters {
+        after: None,
+        since_seq: 0,
+        since_at: filters.since_at,
+        kinds: filters.kinds.clone(),
+        extra: filters.extra.clone(),
+        activity: filters.activity.clone(),
+    };
+    f.apply(&mut q)?;
+    q.bind(" AND seq=ANY(?::int8[])", seqs);
+    q.push(" ORDER BY seq DESC");
+    Ok(q)
+}
+
+/// Two-phase candidate-window scan for all hosted activity scopes.
+/// Phase 1 reads `CANDIDATE_WINDOW` seqs from the event index (no
+/// grant filter). Phase 2 loads event rows for those exact seqs with
+/// activity filters. Per-row grant checks run in Rust. The window
+/// advances on every iteration so a dense withheld range does not
+/// stall the scan. Returns the kept events and a stop position (the
+/// seq to resume from, when a deadline ended the scan early).
+fn pg_hosted_scan(
+    c: &mut Conn<'_, '_>,
+    limit: u32,
+    member: AgentId,
+    scope: &ActivityScope,
+    filters: &Filters,
+    scan: &Scan,
+) -> Result<(Vec<Event>, Option<u64>)> {
+    let want = usize::try_from(limit).map_err(invalid)? + 1;
+    let mut grants = super::relations::Grants::new(member);
+    let mut kept: Vec<Event> = Vec::new();
+    let mut position: Option<u64> = filters.after;
+    let mut examined: Option<u64> = None;
+    let result: Result<Option<u64>> = (|| {
+        loop {
+            let left = scan
+                .stop
+                .saturating_duration_since(Instant::now())
+                .as_millis();
+            if examined.is_some() {
+                if left == 0 {
+                    return Ok(examined);
+                }
+                scan.done.lock().map_err(invalid)?.found = Some((kept.clone(), examined));
+            }
+            let timeout_ms = left.max(1);
+            let limit_sql = format!("SET LOCAL statement_timeout = {timeout_ms}");
+            let _ = match c.exec(&limit_sql, &[]) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            };
+            // Phase 1: candidate seqs.
+            let cand_q = pg_candidate_query(scope, member, filters.since_seq, position)?;
+            let cand_rows = match cand_q.rows(c) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            };
+            let cand_seqs: Vec<i64> = cand_rows
+                .iter()
+                .map(|r| col::<i64>(r, 0))
+                .collect::<Result<_>>()?;
+            let candidates_len = cand_seqs.len();
+            if candidates_len == 0 {
+                return Ok(None);
+            }
+            let min_cand =
+                u64::try_from(cand_seqs.iter().copied().min().unwrap_or(0)).map_err(invalid)?;
+            // Phase 2: load events for those seqs + activity filters.
+            let evt_q = pg_events_for_seqs(scope, filters, cand_seqs)?;
+            let batch = match events(c, &evt_q, Some(member)) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            };
+            // Load grants for the boards named in the batch.
+            let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
+            match grants.load(c, &boards) {
+                Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
+                r => r?,
+            }
+            // Per-row grant check.
+            for event in batch {
+                if examined.is_some() && Instant::now() >= scan.stop {
+                    return Ok(examined);
+                }
+                let seq = event.seq.0;
+                if grants.all(c, &event.board_scope())? {
+                    kept.push(event);
+                    if kept.len() >= want {
+                        return Ok(None);
+                    }
+                }
+                examined = Some(seq);
+            }
+            examined = Some(min_cand);
+            position = Some(min_cand);
+            if candidates_len < usize::try_from(CANDIDATE_WINDOW).map_err(invalid)? {
+                return Ok(None);
+            }
+        }
+    })();
+    let stopped = match result {
+        Err(e) if examined.is_some() && ended(&e) => examined,
+        Err(e) => return Err(e),
+        Ok(stopped) => stopped,
+    };
+    scan.done.lock().map_err(invalid)?.found = Some((kept.clone(), stopped));
+    Ok((kept, stopped))
+}
+
+/// Grant-first event predicate: ESB rows exist for a granted board,
+/// and no ESB row maps to an ungranted board.
+fn grant_first(query: &mut Query, member: AgentId) {
+    query.bind(
+        " AND EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+         WHERE esb.seq=events.seq AND esb.board_id IN \
+         (SELECT board_id FROM @.board_members WHERE agent_id=?))",
+        member.to_string(),
+    );
+    query.bind(
+        " AND NOT EXISTS(SELECT 1 FROM @.event_scope_boards esb \
+         WHERE esb.seq=events.seq AND esb.board_id NOT IN \
+         (SELECT board_id FROM @.board_members WHERE agent_id=?))",
+        member.to_string(),
+    );
+}
+
+/// The statement that reads the newest visible head event for a hosted
+/// activity scope (`Board`, `Item`, or `Project`).
+fn activity_hosted_head_query(
+    scope: &ActivityScope,
+    filters: &Filters,
+    member: AgentId,
+) -> Result<Query> {
+    let limit = 1_i64;
+    let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
+    let mut sql = Query::new("");
+    let arm = |sql: &mut Query, filter: &str, value: String| -> Result<()> {
+        sql.push(&select);
+        sql.bind(filter, value);
+        filters.apply(sql)?;
+        grant_first(sql, member);
+        sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
+        Ok(())
+    };
+    match *scope {
+        ActivityScope::AllBoards => unreachable!("AllBoards head uses lateral ESB query"),
+        ActivityScope::Board(board) => {
+            let filter = "board_id=? AND (item_id IS NOT NULL OR kind IN \
+                ('board_updated','member_joined',\
+                'member_left','member_role_changed'))";
+            arm(&mut sql, filter, board.to_string())?;
+        }
+        ActivityScope::Item(item) => {
+            let filter = format!("item_id=?{NO_DEPARTURE}");
+            arm(&mut sql, &filter, item.to_string())?;
+        }
+        ActivityScope::Project(project) => {
+            for (index, column) in ["project_id", "from_project_id"].into_iter().enumerate() {
+                sql.push(if index == 0 { "(" } else { ") UNION (" });
+                let filter = format!("{column}=? AND item_id IS NOT NULL");
+                arm(&mut sql, &filter, project.to_string())?;
+            }
+            sql.bind(") ORDER BY seq DESC LIMIT ?", limit);
+        }
+    }
+    Ok(sql)
+}
+
+/// Returns a deterministic sentinel that matches no stored agent.
+fn nil_agent_id() -> Result<AgentId> {
+    "agt_00000000000000000000000000".parse().map_err(invalid)
+}
+
+/// Reads hosted member activity with grant-first event filtering.
+/// Resolves source, filter boards and filter projects inside the
+/// page transaction.
+pub(in crate::store) fn activity_hosted(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (request, scan, scans): (HostedActivityRequest, Scan, Arc<Scans>),
+    page_req: &PageRequest,
+) -> Result<Page<Event>> {
+    let member = scan.member;
+    // Resolve source in-tx with shared-board check.
+    // An agent that shares no board with the member maps to a
+    // deterministic sentinel that matches no stored event.
+    let source: Option<AgentId> = match &request.source {
+        None => None,
+        Some(src) => {
+            let resolved: Option<AgentId> = match src {
+                board_core::AgentLookup::Id(id) => {
+                    let id_s = id.to_string();
+                    let m_s = member.to_string();
+                    let row = c.opt(
+                        "SELECT 1 \
+                         WHERE $1::pg_catalog.text=$2::pg_catalog.text \
+                         OR EXISTS(\
+                         SELECT 1 FROM @.board_members bm1 \
+                         JOIN @.board_members bm2 \
+                         ON bm1.board_id=bm2.board_id \
+                         WHERE bm1.agent_id=$2 \
+                         AND bm2.agent_id=$1)",
+                        &[&id_s, &m_s],
+                    )?;
+                    row.map(|_| *id)
+                }
+                board_core::AgentLookup::Name(name) => {
+                    let m_s = member.to_string();
+                    let row = c.opt(
+                        "SELECT a.id FROM @.agents a \
+                         WHERE lower(a.name)=lower($1) \
+                         AND (a.id=$2 \
+                         OR EXISTS(\
+                         SELECT 1 FROM @.board_members bm1 \
+                         JOIN @.board_members bm2 \
+                         ON bm1.board_id=bm2.board_id \
+                         WHERE bm1.agent_id=$2 \
+                         AND bm2.agent_id=a.id))",
+                        &[&name.as_str(), &m_s],
+                    )?;
+                    match row {
+                        Some(r) => Some(col::<&str>(&r, 0)?.parse().map_err(invalid)?),
+                        None => None,
+                    }
+                }
+            };
+            Some(match resolved {
+                Some(id) => id,
+                None => nil_agent_id()?,
+            })
+        }
+    };
+
+    // Resolve filter boards in-tx: single query joined with
+    // board_members so ungranted refs return NotFound.
+    let filter_boards: Option<Vec<BoardId>> = request
+        .filter_boards
+        .as_deref()
+        .map(|refs| -> Result<Vec<BoardId>> {
+            if refs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut id_strs: Vec<String> = Vec::new();
+            let mut slug_strs: Vec<String> = Vec::new();
+            for r in refs {
+                match r {
+                    BoardRef::Id(id) => {
+                        id_strs.push(id.to_string());
+                    }
+                    BoardRef::Slug(s) => {
+                        slug_strs.push(s.to_string());
+                    }
+                }
+            }
+            let mut q = Query::new(
+                "SELECT b.id,b.slug FROM @.boards b \
+                 JOIN @.board_members bm \
+                 ON bm.board_id=b.id AND bm.agent_id=",
+            );
+            q.bind("?", member.to_string());
+            q.push(" WHERE (");
+            let mut first = true;
+            for s in &id_strs {
+                if !first {
+                    q.push(" OR ");
+                }
+                q.bind("b.id=?", s.clone());
+                first = false;
+            }
+            for s in &slug_strs {
+                if !first {
+                    q.push(" OR ");
+                }
+                q.bind("lower(b.slug)=lower(?)", s.clone());
+                first = false;
+            }
+            q.push(")");
+            if !slug_strs.is_empty() {
+                // Return ba.slug so slug_map keys on the alias slug.
+                q.push(
+                    " UNION ALL SELECT b.id,ba.slug \
+                     FROM @.board_aliases ba \
+                     JOIN @.boards b ON b.id=ba.board_id \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=b.id AND bm.agent_id=",
+                );
+                q.bind("?", member.to_string());
+                q.push(" WHERE (");
+                let mut alias_first = true;
+                for s in &slug_strs {
+                    if !alias_first {
+                        q.push(" OR ");
+                    }
+                    q.bind("lower(ba.slug)=lower(?)", s.clone());
+                    alias_first = false;
+                }
+                q.push(")");
+            }
+            let rows = q.rows(c)?;
+            let mut id_map: HashMap<String, BoardId> = HashMap::new();
+            let mut slug_map: HashMap<String, BoardId> = HashMap::new();
+            for row in &rows {
+                let raw_id: &str = col(row, 0)?;
+                let slug: &str = col(row, 1)?;
+                let bid = raw_id.parse::<BoardId>().map_err(invalid)?;
+                id_map.insert(raw_id.to_owned(), bid);
+                slug_map.entry(slug.to_ascii_lowercase()).or_insert(bid);
+            }
+            refs.iter()
+                .map(|r| match r {
+                    BoardRef::Id(id) => id_map
+                        .get(&id.to_string())
+                        .copied()
+                        .ok_or(StoreError::NotFound { what: "board" }),
+                    BoardRef::Slug(s) => slug_map
+                        .get(&s.as_str().to_ascii_lowercase())
+                        .copied()
+                        .ok_or(StoreError::NotFound { what: "board" }),
+                })
+                .collect()
+        })
+        .transpose()?;
+
+    // Resolve filter projects in-tx with membership check.
+    // A Task ref returns Invalid; an ungranted ref returns NotFound.
+    let filter_projects: Option<Vec<ProjectId>> = request
+        .filter_projects
+        .as_deref()
+        .map(|refs| -> Result<Vec<ProjectId>> {
+            if refs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut result = Vec::with_capacity(refs.len());
+            // Batch Project ID lookups, resolve Number/Key per ref.
+            let mut proj_ids: Vec<ProjectId> = Vec::new();
+            for r in refs {
+                if let ItemRef::Id(ItemId::Task(_)) = r {
+                    return Err(StoreError::Invalid(
+                        "expected a project item reference".to_owned(),
+                    ));
+                }
+                if let ItemRef::Id(ItemId::Project(pid)) = r {
+                    proj_ids.push(*pid);
+                }
+            }
+            // Batch-query granted project items.
+            let granted: std::collections::HashSet<ProjectId> = if proj_ids.is_empty() {
+                std::collections::HashSet::new()
+            } else {
+                let mut q = Query::new(
+                    "SELECT i.id FROM @.items i \
+                         JOIN @.board_members bm \
+                         ON bm.board_id=i.board_id \
+                         AND bm.agent_id=",
+                );
+                q.bind("?", member.to_string());
+                q.push(" WHERE i.kind='project' AND (");
+                let mut first = true;
+                for pid in &proj_ids {
+                    if !first {
+                        q.push(" OR ");
+                    }
+                    q.bind("i.id=?", pid.to_string());
+                    first = false;
+                }
+                q.push(")");
+                q.rows(c)?
+                    .iter()
+                    .map(|r| col::<&str>(r, 0)?.parse::<ProjectId>().map_err(invalid))
+                    .collect::<Result<_>>()?
+            };
+            // Batch Number refs: items directly + moved aliases.
+            let mut num_refs: Vec<(usize, &BoardRef, u64)> = Vec::new();
+            let mut key_refs: Vec<(usize, &BoardRef, &ItemKey)> = Vec::new();
+            for (i, r) in refs.iter().enumerate() {
+                match r {
+                    ItemRef::Number(b, n) => {
+                        num_refs.push((i, b, *n));
+                    }
+                    ItemRef::Key(b, k) => {
+                        key_refs.push((i, b, k));
+                    }
+                    ItemRef::Id(_) => {}
+                }
+            }
+            // Resolve board slugs (including board_aliases) in one query
+            // joined with board_members so ungranted slugs return NotFound.
+            let mut slug_to_bid: HashMap<String, String> = HashMap::new();
+            let proj_slugs: Vec<String> = num_refs
+                .iter()
+                .map(|(_, b, _)| *b)
+                .chain(key_refs.iter().map(|(_, b, _)| *b))
+                .filter_map(|b| match b {
+                    BoardRef::Slug(s) => Some(s.to_string()),
+                    BoardRef::Id(_) => None,
+                })
+                .collect();
+            if !proj_slugs.is_empty() {
+                let mut qs = Query::new(
+                    "SELECT b.id,b.slug FROM @.boards b \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=b.id AND bm.agent_id=",
+                );
+                qs.bind("?", member.to_string());
+                qs.push(" WHERE (");
+                for (idx, s) in proj_slugs.iter().enumerate() {
+                    if idx > 0 {
+                        qs.push(" OR ");
+                    }
+                    qs.bind("lower(b.slug)=lower(?)", s.clone());
+                }
+                qs.push(
+                    ") UNION ALL SELECT b.id,ba.slug \
+                     FROM @.board_aliases ba \
+                     JOIN @.boards b ON b.id=ba.board_id \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=b.id AND bm.agent_id=",
+                );
+                qs.bind("?", member.to_string());
+                qs.push(" WHERE (");
+                for (idx, s) in proj_slugs.iter().enumerate() {
+                    if idx > 0 {
+                        qs.push(" OR ");
+                    }
+                    qs.bind("lower(ba.slug)=lower(?)", s.clone());
+                }
+                qs.push(")");
+                for row in &qs.rows(c)? {
+                    let bid: &str = col(row, 0)?;
+                    let slug: &str = col(row, 1)?;
+                    let _ = bid.parse::<BoardId>().map_err(invalid)?;
+                    slug_to_bid
+                        .entry(slug.to_ascii_lowercase())
+                        .or_insert_with(|| bid.to_owned());
+                }
+            }
+            let resolve_bid = |board: &BoardRef| -> Result<String> {
+                match board {
+                    BoardRef::Id(id) => Ok(id.to_string()),
+                    BoardRef::Slug(s) => slug_to_bid
+                        .get(&s.as_str().to_ascii_lowercase())
+                        .cloned()
+                        .ok_or(StoreError::NotFound { what: "item" }),
+                }
+            };
+            let mut num_bid: HashMap<(String, i64), ItemId> = HashMap::new();
+            if !num_refs.is_empty() {
+                // Direct items query.
+                let mut qd = Query::new(
+                    "SELECT i.id,b.id,i.number \
+                     FROM @.items i \
+                     JOIN @.boards b ON b.id=i.board_id \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=i.board_id AND bm.agent_id=",
+                );
+                qd.bind("?", member.to_string());
+                qd.push(" WHERE (");
+                // Alias items query.
+                let mut qa = Query::new(
+                    "SELECT i2.id,b.id,a.number \
+                     FROM @.item_aliases a \
+                     JOIN @.boards b ON b.id=a.board_id \
+                     JOIN @.items i2 ON i2.id=a.item_id \
+                     JOIN @.board_members bm_a \
+                     ON bm_a.board_id=a.board_id AND bm_a.agent_id=",
+                );
+                qa.bind("?", member.to_string());
+                qa.push(
+                    " JOIN @.board_members bm_i \
+                     ON bm_i.board_id=i2.board_id AND bm_i.agent_id=",
+                );
+                qa.bind("?", member.to_string());
+                qa.push(" WHERE (");
+                let mut first = true;
+                for (_, board, num) in &num_refs {
+                    if !first {
+                        qd.push(" OR ");
+                        qa.push(" OR ");
+                    }
+                    let n =
+                        i64::try_from(*num).map_err(|_| StoreError::NotFound { what: "item" })?;
+                    let bid = resolve_bid(board)?;
+                    qd.bind("b.id=?", bid.clone());
+                    qd.bind(" AND i.number=?", n);
+                    qa.bind("b.id=?", bid);
+                    qa.bind(" AND a.number=?", n);
+                    first = false;
+                }
+                qd.push(")");
+                qa.push(")");
+                for row in qd.rows(c)?.iter().chain(qa.rows(c)?.iter()) {
+                    let raw: &str = col(row, 0)?;
+                    let bid: &str = col(row, 1)?;
+                    let n: i64 = col(row, 2)?;
+                    let iid = raw.parse::<ItemId>().map_err(invalid)?;
+                    num_bid.insert((bid.to_owned(), n), iid);
+                }
+            }
+            let mut key_bid: HashMap<(String, String), ItemId> = HashMap::new();
+            if !key_refs.is_empty() {
+                let mut qd = Query::new(
+                    "SELECT i.id,b.id,i.key \
+                     FROM @.items i \
+                     JOIN @.boards b ON b.id=i.board_id \
+                     JOIN @.board_members bm \
+                     ON bm.board_id=i.board_id AND bm.agent_id=",
+                );
+                qd.bind("?", member.to_string());
+                qd.push(" WHERE (");
+                let mut qa = Query::new(
+                    "SELECT i2.id,b.id,a.key \
+                     FROM @.item_key_aliases a \
+                     JOIN @.boards b ON b.id=a.board_id \
+                     JOIN @.items i2 ON i2.id=a.item_id \
+                     JOIN @.board_members bm_a \
+                     ON bm_a.board_id=a.board_id AND bm_a.agent_id=",
+                );
+                qa.bind("?", member.to_string());
+                qa.push(
+                    " JOIN @.board_members bm_i \
+                     ON bm_i.board_id=i2.board_id AND bm_i.agent_id=",
+                );
+                qa.bind("?", member.to_string());
+                qa.push(" WHERE (");
+                let mut first = true;
+                for (_, board, key) in &key_refs {
+                    if !first {
+                        qd.push(" OR ");
+                        qa.push(" OR ");
+                    }
+                    let ks = key.as_str().to_owned();
+                    let bid = resolve_bid(board)?;
+                    qd.bind("b.id=?", bid.clone());
+                    qd.bind(" AND i.key=?", ks.clone());
+                    qa.bind("b.id=?", bid);
+                    qa.bind(" AND a.key=?", ks);
+                    first = false;
+                }
+                qd.push(")");
+                qa.push(")");
+                for row in qd.rows(c)?.iter().chain(qa.rows(c)?.iter()) {
+                    let raw: &str = col(row, 0)?;
+                    let bid: &str = col(row, 1)?;
+                    let k: &str = col(row, 2)?;
+                    let iid = raw.parse::<ItemId>().map_err(invalid)?;
+                    key_bid.insert((bid.to_owned(), k.to_owned()), iid);
+                }
+            }
+            // Build result in original ref order.
+            for r in refs {
+                match r {
+                    ItemRef::Id(ItemId::Project(pid)) => {
+                        if granted.contains(pid) {
+                            result.push(*pid);
+                        } else {
+                            return Err(StoreError::NotFound { what: "item" });
+                        }
+                    }
+                    ItemRef::Id(ItemId::Task(_)) => unreachable!(),
+                    ItemRef::Number(board, num) => {
+                        let n = i64::try_from(*num)
+                            .map_err(|_| StoreError::NotFound { what: "item" })?;
+                        let bid = resolve_bid(board)?;
+                        let iid = num_bid
+                            .get(&(bid, n))
+                            .copied()
+                            .ok_or(StoreError::NotFound { what: "item" })?;
+                        match iid {
+                            ItemId::Project(pid) => result.push(pid),
+                            ItemId::Task(_) => {
+                                return Err(StoreError::Invalid(
+                                    "expected a project item \
+                                     reference"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                    ItemRef::Key(board, key) => {
+                        let k = key.as_str().to_owned();
+                        let bid = resolve_bid(board)?;
+                        let iid = key_bid
+                            .get(&(bid, k))
+                            .copied()
+                            .ok_or(StoreError::NotFound { what: "item" })?;
+                        match iid {
+                            ItemId::Project(pid) => result.push(pid),
+                            ItemId::Task(_) => {
+                                return Err(StoreError::Invalid(
+                                    "expected a project item \
+                                     reference"
+                                        .to_owned(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(result)
+        })
+        .transpose()?;
+
+    let mut query = ActivityQuery {
+        scope: request.scope,
+        kinds: request.kinds,
+        since: request.since,
+        filters: board_core::ActivityFilters {
+            viewer: request.viewer,
+            source,
+            boards: filter_boards,
+            projects: filter_projects,
+        },
+    };
+    query.normalize(page_req).map_err(invalid)?;
+
+    match query.scope {
+        ActivityScope::AllBoards => {}
+        ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
+            .map_err(|error| match error {
+                StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+                    StoreError::NotFound { what: "board" }
+                }
+                error => error,
+            })?,
+        ActivityScope::Item(item) => {
+            member_item(c, &ItemRef::Id(item), member)?;
+        }
+        ActivityScope::Project(project) => {
+            member_item(c, &ItemRef::Id(project.into()), member)?;
+        }
+    }
+
+    let viewer = Some(member).or(query.filters.viewer);
+    let key = format!("activity_hosted {store:?} {member:?} {query:?}");
+    let request_resolved = scans.resolve(viewer, &key, page_req)?;
+    let after: Option<u64> = token(&request_resolved)?;
+    let (since_seq, since_at) = since(c, store, query.since)?;
+
+    let mut kinds = Vec::new();
+    let mut extra = Vec::new();
+    for kind in &query.kinds {
+        match kind {
+            ActivityKind::Handoff => {
+                kinds.extend(["owner_changed", "item_claimed", "item_released"]);
+            }
+            ActivityKind::Status => kinds.push("item_moved"),
+            ActivityKind::Edits => {
+                kinds.extend(["board_updated", "item_updated", "item_board_changed"]);
+            }
+            ActivityKind::Comments => kinds.extend([
+                "comment_added",
+                "comment_edited",
+                "comment_deleted",
+                "comment_revisions_purged",
+            ]),
+            ActivityKind::Subscribers => kinds.extend([
+                "member_joined",
+                "member_left",
+                "member_role_changed",
+                "subscribers_changed",
+            ]),
+            ActivityKind::Attachments => kinds.extend(["attachment_added", "attachment_removed"]),
+            ActivityKind::Relations
+            | ActivityKind::Deps
+            | ActivityKind::Waiting
+            | ActivityKind::Fields
+            | ActivityKind::Mentions => {}
+        }
+    }
+    kinds.sort_unstable();
+    kinds.dedup();
+    #[rustfmt::skip]
+    let filters = [
+        (ActivityKind::Deps, "(jsonb_path_exists(data::jsonb,'$.changes[*].field ? (@ == \"dependencies\" || @ == \"dependents\")') \
+            OR jsonb_path_exists(data::jsonb,'$.fields[*] ? (@ == \"open_deps\")'))"),
+        (ActivityKind::Subscribers, "jsonb_path_exists(data::jsonb,'$.changes[*].field ? (@ == \"subscription_level\")')"),
+        (ActivityKind::Mentions, "EXISTS(SELECT 1 FROM @.mention_events me WHERE me.seq=events.seq)"),
+        (ActivityKind::Waiting, "jsonb_path_exists(data::jsonb,'$.changes[*].field ? (@ == \"waiting_on\")')"),
+        (ActivityKind::Relations, "(kind='relations_changed' OR (kind IN ('item_moved','item_released') \
+            AND data::jsonb->>'reason'='marked_duplicate'))"),
+    ];
+    for (kind, filter) in filters {
+        if query.kinds.contains(&kind) {
+            extra.push(filter);
+        }
+    }
+    let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
+    let activity_filters = query.filters.clone();
+    let scope = query.scope;
+    let limit = page_req.limit;
+    // Bound the readable-head query under the scan deadline too.
+    let head_ms = scan
+        .stop
+        .saturating_duration_since(Instant::now())
+        .as_millis()
+        .max(1);
+    c.exec(&format!("SET LOCAL statement_timeout = {head_ms}"), &[])?;
+    // Compute the readable head before the scan so the cursor stays
+    // monotonic across pages and on empty polls.
+    let head = if scope == ActivityScope::AllBoards {
+        // Per-board bounded head: for each of the member's boards,
+        // find the highest fully-visible seq via the ESB index.
+        let select = format!(
+            "SELECT {EVENT_COLUMNS} FROM @.events WHERE seq=(\
+             SELECT MAX(top.seq) FROM @.board_members bm \
+             CROSS JOIN LATERAL (\
+             SELECT esb.seq FROM @.event_scope_boards esb \
+             JOIN @.events ev ON ev.seq=esb.seq \
+             WHERE esb.board_id=bm.board_id \
+             AND ev.kind<>'owner_activity' \
+             AND (ev.item_id IS NOT NULL OR ev.kind IN \
+             ('board_updated','member_joined',\
+             'member_left','member_role_changed')) \
+             AND NOT EXISTS(\
+             SELECT 1 FROM @.event_scope_boards u \
+             WHERE u.seq=esb.seq AND u.board_id NOT IN (\
+             SELECT board_id FROM @.board_members WHERE agent_id="
+        );
+        let mut q = Query::new(&select);
+        q.bind(
+            "?)) ORDER BY esb.seq DESC LIMIT 1) top \
+             WHERE bm.agent_id=",
+            member.to_string(),
+        );
+        q.bind("?)", member.to_string());
+        events(c, &q, Some(member))?.into_iter().next().map_or_else(
+            || Cursor::start(store),
+            |e| Cursor {
+                store_id: store,
+                seq: e.seq,
+                tag: e.tag,
+            },
+        )
+    } else {
+        let head_f = Filters {
+            after: None,
+            since_seq: 0,
+            since_at: None,
+            kinds: Vec::new(),
+            extra: Vec::new(),
+            activity: board_core::ActivityFilters::default(),
+        };
+        events(
+            c,
+            &activity_hosted_head_query(&scope, &head_f, member)?,
+            Some(member),
+        )?
+        .into_iter()
+        .next()
+        .map_or_else(
+            || Cursor::start(store),
+            |e| Cursor {
+                store_id: store,
+                seq: e.seq,
+                tag: e.tag,
+            },
+        )
+    };
+    if !query.kinds.is_empty() && kinds.is_empty() && extra.is_empty() {
+        return Ok(Page {
+            items: Vec::new(),
+            next: None,
+            cursor: head,
+        });
+    }
+    let (owned, issuer) = (request_resolved.clone(), issuer(Some(&scan)));
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
+        for event in &mut found {
+            event.body.clear_dependency_counts();
+        }
+        let mut found = page(found, &owned, head, |e: &Event| e.seq.0)?;
+        let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
+        resume(&mut found, &issuer, (&key, position))?;
+        Ok(found)
+    });
+    let f_scan = Filters {
+        after,
+        since_seq,
+        since_at,
+        kinds: kinds.clone(),
+        extra: extra.clone(),
+        activity: activity_filters.clone(),
+    };
+    scan.done.lock().map_err(invalid)?.finish = Some(Arc::clone(&finish));
+    let (found, stopped) = pg_hosted_scan(c, limit, member, &scope, &f_scan, &scan)?;
+    scan.done
+        .lock()
+        .map_err(invalid)?
+        .end(&finish, found, stopped)
+}
+
 /// The mentions of `agent` by save time, one row per source (its first
 /// occurrence), keyset-paged by `(created_at, item, start)`. The page is
 /// cut in the CTE, on the agent's own rows, before any join. A hosted
-/// reader sees the items of the boards that it holds.
+/// reader sees the items of the boards that it has access to.
 pub(in crate::store) fn mentions_of(
     c: &mut Conn<'_, '_>,
     store: StoreId,

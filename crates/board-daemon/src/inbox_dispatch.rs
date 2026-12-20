@@ -544,7 +544,7 @@ impl Board {
                     _ => self.store().list_inbox(caller(ctx)?, filter, page).await,
                 }
                 .map_err(map_store_error)?;
-                encode(&inbox::InboxPage {
+                crate::board::value_capped(&inbox::InboxPage {
                     items: list
                         .items
                         .iter()
@@ -604,7 +604,7 @@ impl Board {
                 let read = |cursor: board_core::Cursor, want| async move {
                     store.inbox_after(agent, &cursor, want).await
                 };
-                encode(
+                crate::board::value_capped(
                     &inbox_batch(store.store_id(), read, params.after, limit)
                         .await
                         .map_err(map_store_error)?,
