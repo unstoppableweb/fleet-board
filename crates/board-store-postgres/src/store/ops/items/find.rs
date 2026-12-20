@@ -9,24 +9,6 @@ use crate::store::{
     ops::token,
 };
 
-/// Wraps `text` in `%...%` and escapes `\`, `%`, and `_` so LIKE treats
-/// them as literals. Matches the GIN index on `lower(title COLLATE "default")`.
-fn like_pattern(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 4);
-    out.push('%');
-    for ch in text.chars() {
-        match ch {
-            '\\' | '%' | '_' => {
-                out.push('\\');
-                out.push(ch);
-            }
-            _ => out.push(ch),
-        }
-    }
-    out.push('%');
-    out
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 enum Pass {
     Preferred,
@@ -111,14 +93,7 @@ fn filter(
     if let Some(category) = search.category {
         sql.bind(" AND s.category=?", enum_text(&category)?);
     }
-    if let Some(title) = &search.title {
-        // Push the title filter into SQL so the GIN index on
-        // lower(title COLLATE "default") can be used.
-        sql.bind(
-            r#" AND pg_catalog.lower(i.title COLLATE "default") LIKE pg_catalog.lower(?::pg_catalog.text COLLATE "default") ESCAPE '\'"#,
-            like_pattern(title.as_str()),
-        );
-    }
+
     Ok(())
 }
 

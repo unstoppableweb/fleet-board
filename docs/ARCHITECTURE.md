@@ -848,17 +848,18 @@ again by it (maintainer decision 6).
 - **Title search.** `find_items { title }` (feature `item.title_search`)
   matches items whose title contains the text, ignoring
   case: `board_core::TitleQuery::matches`, Unicode lowercase containment, is
-  the one definition every store and later query (the `query_items`)
-  uses. The text is 1 to 256 characters and not blank. It combines with every
+  the definition every `find_items` path uses. The text is 1 to
+  256 characters and not blank. It combines with every
   other criterion, with `kind` (tasks or projects) and with `prefer_board`:
   that board's matches first, then every other board's, each in `(board,
   number)` order (the token names its pass). A title orders by board and
   number only: `sort: activity` is refused, since its keyset is no
-  index range and a deep page re-reads the rows it skipped. SQLite
-  matches titles in Rust on rows streamed in `(board, number)` order.
-  PostgreSQL pushes the title predicate into SQL using a `LIKE`
-  pattern against a GIN trigram index on `lower(title)` (migration
-  `0011`, `pg_trgm`). In both,
+  index range and a deep page re-reads the rows it skipped.
+  Both SQLite and PostgreSQL `find_items` match titles in Rust on
+  rows streamed in `(board, number)` order. `query_items` title
+  search uses a `LIKE` pattern against the GIN index on
+  `lower(title COLLATE "default")` (migration `0011`, `pg_trgm`),
+  bounded by `statement_timeout`. In `find_items`,
   a title with no indexed
   criterion reads every item from the
   unique index, in passes (the preferred board, then the boards before and

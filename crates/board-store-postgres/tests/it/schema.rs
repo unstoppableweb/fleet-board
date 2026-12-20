@@ -1479,6 +1479,61 @@ fn a_version_ten_workspace_upgrades_and_trgm_index_exists() -> TestResult {
 }
 
 #[test]
+fn trgm_verify_schema_rejects_missing_trgm_index() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!("DROP INDEX {schema}.items_title_trgm"))
+        .map_err(safe("drop trgm index"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "verify_schema must detect a missing trgm index"
+    );
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::SchemaCorrupt),
+        "open_runtime must detect a missing trgm index"
+    );
+    Ok(())
+}
+
+#[test]
+fn trgm_verify_schema_rejects_wrong_collation_index() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let trgm_ns: String = migrator
+        .query_one(
+            "SELECT n.nspname::text \
+             FROM pg_catalog.pg_extension e \
+             JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace \
+             WHERE e.extname = 'pg_trgm'",
+            &[],
+        )
+        .map_err(safe("find pg_trgm namespace for collation test"))?
+        .try_get(0)
+        .map_err(safe("read pg_trgm namespace for collation test"))?;
+    migrator
+        .batch_execute(&format!(
+            r#"DROP INDEX {schema}.items_title_trgm;
+               CREATE INDEX items_title_trgm ON {schema}.items USING gin
+               ((lower(title COLLATE "default") COLLATE "C") {trgm_ns}.gin_trgm_ops)"#
+        ))
+        .map_err(safe("replace trgm index with wrong collation"))?;
+    assert!(
+        migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
+        "verify_schema must detect a wrong collation on the trgm index"
+    );
+    assert_eq!(
+        open_runtime(&mut workspace.runtime()?, schema, None),
+        Err(RuntimeOpenError::SchemaCorrupt),
+        "open_runtime must detect a wrong collation on the trgm index"
+    );
+    Ok(())
+}
+
+#[test]
 fn trgm_verify_schema_detects_wrong_index_expression() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
@@ -1549,6 +1604,8 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
     let items: &[(&str, &str, u64, &str)] = &[
         (&bpct_id, &spct_id, 1, "100% done"),
         (&bpct_id, &spct_id, 2, "some_thing"),
+        (&bpct_id, &spct_id, 3, "foo\\bar"),
+        (&bpct_id, &spct_id, 4, "foobar"),
         (&bx_id, &sx_id, 1, "100x done"),
         (&bx_id, &sx_id, 2, "100% saved"),
     ];
@@ -1628,15 +1685,16 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
         let mut tx = migrator.transaction().map_err(safe("start EXPLAIN tx"))?;
         tx.batch_execute("SET LOCAL enable_seqscan = off")
             .map_err(safe("disable seqscan"))?;
+        let abc_pat = String::from("%abc%");
         let rows = tx
             .query(
                 &format!(
                     r#"EXPLAIN (FORMAT TEXT)
                        SELECT i.id FROM {schema}.items i
                        WHERE lower(i.title COLLATE "default")
-                             LIKE '%abc%' ESCAPE '\'"#
+                             LIKE lower($1::text COLLATE "default") ESCAPE E'\\'"#
                 ),
-                &[],
+                &[&abc_pat],
             )
             .map_err(safe("run EXPLAIN on trgm LIKE"))?;
         let text = rows
@@ -1707,6 +1765,162 @@ fn trgm_title_search_escapes_metacharacters_and_respects_member_scope() -> TestR
         ["100% done"],
         "member-scoped find must hide ungranted boards"
     );
+
+    // (d) query_items: SQL LIKE escaping and board scope.
+    let make_contains = |text: &str| -> board_store::FilterQuery {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, PredicateClass, QueryOrder, ResolvedCondition,
+            ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        board_store::FilterQuery {
+            boards: vec![],
+            kind: board_core::ItemKind::Task,
+            filter: ResolvedFilter {
+                all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                    field: FilterField::Title,
+                    key: None,
+                    op: FilterOp::Contains,
+                    values: ResolvedValues::Text(vec![text.to_string()]),
+                    class: PredicateClass::Server,
+                })],
+            },
+            order: QueryOrder::Created(Direction::Asc),
+            now: board_core::Timestamp(0),
+        }
+    };
+
+    let qi_pct =
+        rt.block_on(store.query_items(make_contains("%"), board_core::PageRequest::first()))?;
+    let qi_pct_titles: Vec<&str> = qi_pct.items.iter().map(|c| c.title.as_str()).collect();
+    assert!(
+        qi_pct_titles.contains(&"100% done"),
+        "query_items for % must include 100% done"
+    );
+    assert!(
+        qi_pct_titles.contains(&"100% saved"),
+        "query_items for % must include 100% saved"
+    );
+    assert!(
+        !qi_pct_titles.contains(&"100x done"),
+        "query_items for % must not include 100x done"
+    );
+
+    let qi_under =
+        rt.block_on(store.query_items(make_contains("_"), board_core::PageRequest::first()))?;
+    let qi_under_titles: Vec<&str> = qi_under.items.iter().map(|c| c.title.as_str()).collect();
+    assert!(
+        qi_under_titles.contains(&"some_thing"),
+        "query_items for _ must include some_thing"
+    );
+    assert!(
+        !qi_under_titles.contains(&"100x done"),
+        "query_items for _ must not include 100x done"
+    );
+
+    let qi_bs =
+        rt.block_on(store.query_items(make_contains("\\"), board_core::PageRequest::first()))?;
+    let qi_bs_titles: Vec<&str> = qi_bs.items.iter().map(|c| c.title.as_str()).collect();
+    assert!(
+        qi_bs_titles.contains(&"foo\\bar"),
+        "query_items for \\ must include foo\\bar"
+    );
+    assert!(
+        !qi_bs_titles.contains(&"foobar"),
+        "query_items for \\ must not include foobar"
+    );
+
+    // Paged query_items for %: limit=1 walks matching rows only (no wildcard leak).
+    {
+        let page1 = rt.block_on(store.query_items(
+            make_contains("%"),
+            board_core::PageRequest {
+                limit: 1,
+                after: None,
+            },
+        ))?;
+        assert_eq!(page1.items.len(), 1, "page1 must return 1 item");
+        assert!(page1.next.is_some(), "page1 must return a next token");
+        let page2 = rt.block_on(store.query_items(
+            make_contains("%"),
+            board_core::PageRequest {
+                limit: 1,
+                after: page1.next,
+            },
+        ))?;
+        let mut all_paged: Vec<&str> = page1
+            .items
+            .iter()
+            .chain(page2.items.iter())
+            .map(|c| c.title.as_str())
+            .collect();
+        all_paged.sort_unstable();
+        assert_eq!(
+            all_paged,
+            ["100% done", "100% saved"],
+            "paged query_items for % must return only literal % titles"
+        );
+    }
+
+    // Member-scoped query_items_in_scope hides ungranted boards.
+    {
+        let q = make_contains("%");
+        let qi_member = rt.block_on(store.query_items_in_scope(
+            board_store::CatalogQuery {
+                boards: None,
+                member: Some(member),
+                statuses: false,
+                labels: false,
+                item_names: std::collections::BTreeSet::new(),
+            },
+            Box::new(move |_| Ok(q)),
+            board_core::PageRequest::first(),
+        ))?;
+        let qi_member_titles: Vec<&str> =
+            qi_member.items.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(
+            qi_member_titles,
+            ["100% done"],
+            "member-scoped query_items must exclude ungranted boards"
+        );
+    }
+
+    // Board-scoped query_items hides the other board.
+    let bpct_bid: board_core::BoardId = bpct_id.parse()?;
+    {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, PredicateClass, QueryOrder, ResolvedCondition,
+            ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        let qi_scoped = rt.block_on(store.query_items(
+            board_store::FilterQuery {
+                boards: vec![bpct_bid],
+                kind: board_core::ItemKind::Task,
+                filter: ResolvedFilter {
+                    all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                        field: FilterField::Title,
+                        key: None,
+                        op: FilterOp::Contains,
+                        values: ResolvedValues::Text(vec!["%".to_string()]),
+                        class: PredicateClass::Server,
+                    })],
+                },
+                order: QueryOrder::Created(Direction::Asc),
+                now: board_core::Timestamp(0),
+            },
+            board_core::PageRequest::first(),
+        ))?;
+        let qi_scoped_titles: Vec<&str> =
+            qi_scoped.items.iter().map(|c| c.title.as_str()).collect();
+        assert!(
+            qi_scoped_titles.contains(&"100% done"),
+            "board-scoped query_items must find 100% done"
+        );
+        assert!(
+            !qi_scoped_titles.contains(&"100% saved"),
+            "board-scoped query_items must hide x-board 100% saved"
+        );
+    }
+
     Ok(())
 }
 

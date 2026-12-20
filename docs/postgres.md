@@ -138,13 +138,15 @@ through the runtime check below.
 **Version 11 prerequisite (`pg_trgm`).** Migration `0011` creates a
 GIN trigram index on `lower(title)`. The `pg_trgm` extension must be
 installed in the database before `boardd migrate` runs. Run
-`CREATE EXTENSION IF NOT EXISTS pg_trgm;` with a superuser as a
-single setup step per database. In PostgreSQL 17 `pg_trgm` is a
-_trusted_ extension: a user with `CREATE` on the database can install
-it without superuser rights. The extension lives at database scope,
+`CREATE EXTENSION IF NOT EXISTS pg_trgm;` per database with a
+superuser or, in PostgreSQL 17+ where `pg_trgm` is a _trusted_
+extension, a role with `CREATE` on the database. If `pg_trgm` is
+installed outside `public`, the migrator and runtime roles also need
+`USAGE` on the extension schema. The extension lives at database scope,
 not per schema, so one installation covers every workspace schema
-that shares the database. The migration is safe to retry: the index
-creation is guarded by the workspace lock.
+that shares the database. The migration is safe to retry: schema
+changes run inside a transaction, and the version check skips steps
+that completed in a prior run.
 
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
@@ -161,7 +163,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 9 (created)        # or "8 -> 9 (upgraded)", or "9 -> 9 (already current)"
+version: 0 -> 11 (created)       # or "10 -> 11 (upgraded)", or "11 -> 11 (already current)"
 ```
 
 The `store_id` stays the same on every next run.

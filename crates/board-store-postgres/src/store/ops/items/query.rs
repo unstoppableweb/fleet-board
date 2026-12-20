@@ -746,10 +746,10 @@ fn condition_sql(condition: &ResolvedCondition, ctx: Ctx, sql: &mut Query) -> Re
             // Validated here, so a bad criterion is `Invalid`, not a SQL error.
             board_core::TitleQuery::parse(text).map_err(invalid)?;
             // LIKE with an escaped pattern lets pg_trgm's GIN index on
-            // lower(title) accelerate the search. The database lowercases
-            // both sides, so UTF-8 locales fold Unicode letters.
+            // lower(title COLLATE "default") accelerate the search. Both
+            // sides use the database locale, so UTF-8 databases fold Unicode.
             sql.bind(
-                r#"pg_catalog.lower(i.title COLLATE "default") LIKE pg_catalog.lower(?::pg_catalog.text COLLATE "default") ESCAPE '\'"#,
+                r#"lower(i.title COLLATE "default") LIKE lower(?::text COLLATE "default") ESCAPE E'\\'"#,
                 like_pattern(text),
             );
             Ok(())
@@ -944,4 +944,25 @@ pub(in crate::store) fn query_items(
         next,
         cursor: head(c, store)?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::like_pattern;
+
+    #[test]
+    fn like_pattern_escapes_metacharacters() {
+        assert_eq!(like_pattern("\\"), "%\\\\%");
+        assert_eq!(like_pattern("%"), "%\\%%");
+        assert_eq!(like_pattern("_"), "%\\_%");
+        assert_eq!(like_pattern("100%"), "%100\\%%");
+        assert_eq!(like_pattern("a_b"), "%a\\_b%");
+        assert_eq!(like_pattern("foo\\bar"), "%foo\\\\bar%");
+    }
+
+    #[test]
+    fn like_pattern_preserves_non_ascii() {
+        assert_eq!(like_pattern("Équipe"), "%Équipe%");
+        assert_eq!(like_pattern("übersicht"), "%übersicht%");
+    }
 }

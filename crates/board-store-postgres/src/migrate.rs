@@ -1562,6 +1562,12 @@ SELECT (
         OPERATOR(pg_catalog.=) 1
     AND pg_catalog.pg_get_expr(i.indexprs, i.indrelid)
         OPERATOR(pg_catalog.=) 'lower((title COLLATE "default"))'::pg_catalog.text
+    AND i.indcollation[0] OPERATOR(pg_catalog.=) (
+            SELECT c.oid FROM pg_catalog.pg_collation c
+            WHERE c.collname OPERATOR(pg_catalog.=) 'default'::pg_catalog.name
+              AND c.collnamespace OPERATOR(pg_catalog.=)
+                  'pg_catalog'::pg_catalog.regnamespace::pg_catalog.oid
+        )
 )
 FROM pg_catalog.pg_index i
 JOIN pg_catalog.pg_class ci ON ci.oid OPERATOR(pg_catalog.=) i.indexrelid
@@ -1956,7 +1962,9 @@ fn migrate_on(
             if (5..ITEM_WAITS_VERSION).contains(&version) {
                 backfill_item_waits(&mut transaction, schema)?;
             }
-            backfill_event_scope(&mut transaction, schema)?;
+            if (1..EVENT_SCOPE_VERSION).contains(&version) {
+                backfill_event_scope(&mut transaction, schema)?;
+            }
         }
         if version == 0 {
             transaction.execute(
