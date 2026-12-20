@@ -74,7 +74,7 @@ export class FavoriteQuery {
     else this.#start(!ready);
   }
 
-  #start(clear: boolean): void {
+  #start(clear: boolean, restarts = 0): void {
     this.#dirty = false;
     this.#abort?.abort();
     this.#abort = undefined;
@@ -96,7 +96,7 @@ export class FavoriteQuery {
     if (this.#ready && params && readable) {
       this.#events = new Map();
       this.#abort = new AbortController();
-      this.#request(params, this.#abort.signal);
+      this.#request(params, this.#abort.signal, restarts);
     }
     if (!this.groups.size) this.changed();
   }
@@ -106,7 +106,7 @@ export class FavoriteQuery {
     if (!group?.next || group.loading || this.#events || this.#dirty || this.failed || !this.#params || !this.#abort) return;
     group.loading = true;
     group.failed = false;
-    this.#request({ ...this.#params, group: key, after: group.next }, this.#abort.signal, group);
+    this.#request({ ...this.#params, group: key, after: group.next }, this.#abort.signal, 0, group);
     this.changed();
   }
 
@@ -157,22 +157,23 @@ export class FavoriteQuery {
     this.loading = false;
   }
 
-  #request(params: ItemQuery, signal: AbortSignal, group?: FavoriteGroup, attempt = 0): void {
+  #request(params: ItemQuery, signal: AbortSignal, restarts: number, group?: FavoriteGroup, attempt = 0): void {
+    const restart = restarts < 2;
+    const stopped = () => signal.aborted || (restart && this.#dirty);
     this.#reads++;
     this.#queue.add({
       first: !group,
       category: group?.key ?? "",
       run: async () => {
-        if (signal.aborted) return;
         let continuation = !!group;
         try {
-          if (this.#dirty) return;
+          if (stopped()) return;
           const page = await this.rpc("query_items", params, signal);
-          if (signal.aborted || this.#dirty) return;
+          if (stopped()) return;
           const locations = group ? this.locations : new Map<ItemId, string>();
           const append = (target: FavoriteGroup, { items: cards = [], next }: Pick<ItemGroup, "items" | "next">, cursor = page.cursor) => {
             const accepted = this.merge(cards, cursor, signal);
-            if (signal.aborted || this.#dirty) return false;
+            if (stopped()) return false;
             for (const card of cards) {
               if (locations.has(card.id) || !accepted.has(card.id)) continue;
               locations.set(card.id, card.board_id);
@@ -191,12 +192,14 @@ export class FavoriteQuery {
               const target: FavoriteGroup = { key, total, next: undefined, rows: [], loading: false, failed: false };
               if (!append(target, entry)) return;
               const previous = this.groups.get(key);
-              const depth = previous ? Math.min(previous.rows.length, previous.total, total, 200) : 0;
-              for (let count = 1; count < 4 && target.next && target.rows.length < depth; count++) {
+              const depth = previous ? Math.min(previous.rows.length, previous.total, total) : 0;
+              while (!this.#dirty && target.next && target.rows.length < depth) {
                 continuation = true;
                 const more = await this.rpc("query_items", { ...params, group: key, after: target.next }, signal);
-                if (signal.aborted || this.#dirty) return;
-                if (this.#stale(page.cursor, true)) return this.invalidate();
+                if (signal.aborted) return;
+                this.#dirty ||= this.#stale(page.cursor, true);
+                if (stopped()) return;
+                if (this.#dirty || more.next === target.next) break;
                 if (!append(target, more, more.cursor)) return;
               }
               groups.set(key, target);
@@ -206,7 +209,7 @@ export class FavoriteQuery {
             this.truncated = !!page.groups_truncated;
             this.loading = false;
             this.#cursor = page.cursor;
-            this.#dirty = this.#stale(page.cursor);
+            this.#dirty = restart && this.#stale(page.cursor);
           }
         } catch (error) {
           if (signal.aborted) return;
@@ -219,7 +222,7 @@ export class FavoriteQuery {
           const delay = autoRetryDelay(error, attempt);
           if (delay !== undefined) {
             await wait(delay, signal);
-            if (!signal.aborted && !this.#dirty) this.#request(params, signal, group, attempt + 1);
+            if (!stopped()) this.#request(params, signal, restarts, group, attempt + 1);
             return;
           }
           const target = group ?? this;
@@ -228,7 +231,7 @@ export class FavoriteQuery {
         } finally {
           if (!signal.aborted && --this.#reads === 0) {
             this.#events = undefined;
-            if (this.#dirty) this.#start(false);
+            if (this.#dirty) this.#start(false, restarts + 1);
           }
         }
         this.changed();

@@ -176,8 +176,8 @@ describe("session favorites", () => {
 
 const query: ItemQuery = { all_boards: true, kind: "task", filter: "favorite:me", group_by: "status_category", order: "unified", limit: 50 };
 const card = (id: string) => ({ id, board_id: "brd_a", kind: "task" }) as ItemCard;
-const page = (ids: string[], next?: string) => ({
-  cursor: "board.9", items: [], groups: [{ key: "active", items: ids.map(card), total: 5, next }],
+const page = (ids: string[], next?: string, total = 5) => ({
+  cursor: "board.9", items: [], groups: [{ key: "active", items: ids.map(card), total, next }],
 });
 
 function listing(params = query) {
@@ -192,7 +192,12 @@ function listing(params = query) {
   pages.load(params);
   const ids = () => pages.groups.get("active")?.rows;
   const next = () => wire.next("query_items");
-  return { pages, ids, next, merged, calls: wire.calls, get signal() { return signal; } };
+  const answer = async (value: unknown) => {
+    const { reply } = await next();
+    reply.resolve(value);
+    await reply.promise;
+  };
+  return { pages, ids, next, answer, merged, calls: wire.calls, get signal() { return signal; } };
 }
 
 describe("favorite pages", () => {
@@ -207,11 +212,11 @@ describe("favorite pages", () => {
     const add = vi.fn();
     try {
       for (const failed of [true, false]) {
-        const first = await view.next();
-        first.reply.resolve(page([item]));
-        await first.reply.promise;
+        await view.answer(page([item]));
         const discovery = view.pages.discover(view.signal, read, add);
-        await vi.advanceTimersByTimeAsync(1500);
+        await vi.advanceTimersByTimeAsync(999);
+        if (failed) expect(read).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(501);
         await discovery;
         expect(view.pages.failed).toBe(failed);
         if (failed) view.pages.invalidate();
@@ -294,6 +299,32 @@ describe("favorite pages", () => {
     await scoped.reply.promise;
     expect(view.ids()).toEqual([item]);
     expect(view.merged).not.toContain("stale");
+    view.pages.dispose();
+  });
+
+  it("refills 250 favorites after a move but yields to Load more after two interrupted restarts", async () => {
+    const view = listing();
+    const ids = Array.from({ length: 250 }, (_, index) => `tsk_${index}`);
+    for (const refresh of [false, true]) {
+      if (refresh) view.pages.applyBoardEvent({ ...update("tsk_other"), kind: "item_moved", board: "brd_a" });
+      for (let offset = 0; offset < ids.length; offset += 50) {
+        if (offset && !refresh) view.pages.more("active");
+        const batch = ids.slice(offset, offset + 50);
+        const next = `${refresh}:${offset + 50}`;
+        await view.answer(offset ? { cursor: "board.9", items: batch.map(card), next } : page(batch, next, 300));
+      }
+      expect(view.ids()).toEqual(ids);
+      expect(view.pages.groups.get("active")?.next).toBe(`${refresh}:250`);
+    }
+    view.pages.invalidate();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await view.answer(page([`tsk_new${attempt}`], `tail${attempt}`));
+      view.pages.applyBoardEvent(update("tsk_other"));
+      await view.answer({ cursor: "board.10", items: [card("obsolete")] });
+    }
+    expect(view.ids()).toEqual(["tsk_new2"]);
+    view.pages.more("active");
+    expect((await view.next()).params).toMatchObject({ after: "tail2" });
     view.pages.dispose();
   });
 
