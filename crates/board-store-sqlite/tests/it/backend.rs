@@ -23627,7 +23627,7 @@ async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
             agent: board_core::AgentRef::from(&agent),
             token_digest: digest,
         },
-        ..admin
+        ..admin.clone()
     };
     let board = store
         .create_board(
@@ -23695,7 +23695,7 @@ async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
     // The injected JSON now has viewer_role; update the board to trigger save_board.
     store
         .update_board(
-            &creator,
+            &admin,
             board,
             board_core::input::BoardPatch {
                 name: Some("Role Unk Renamed".into()),

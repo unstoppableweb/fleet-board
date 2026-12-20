@@ -24631,7 +24631,7 @@ async fn viewer_role_daemon_and_hosted_list_boards() -> TestResult {
         // board_id and admin_id are daemon-issued IDs (brd_…/agt_…); safe to
         // inline here — no SQL-injection risk from these controlled values.
         raw.execute_batch(&format!(
-            "UPDATE board_members SET role = 'observer' WHERE board_id = '{board_id}' AND agent_id = '{admin_id}'"
+            "PRAGMA ignore_check_constraints = ON; UPDATE board_members SET role = 'observer' WHERE board_id = '{board_id}' AND agent_id = '{admin_id}'"
         ))?;
     }
     let (st, unk_view) = h
