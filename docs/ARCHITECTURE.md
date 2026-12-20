@@ -6381,6 +6381,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   "Omni-search"). An exact board slug pins first if the highlight is still
   on the first row, and Enter opens the highlighted row now (with no row
   it does nothing).
+- **Board filter and `q` semantics**: the board view's filter bar
+  (label, project, PR, category, stale, `q`) is client-side by
+  default. With the `query` feature, an active filter sends
+  `query_items` grouped by status (50 items per group) and calls
+  `parse_filter` to get a resolved filter for SSE event gating;
+  `facet_counts` is available for per-property counts.
+  The `q` field differs between modes: the client fuzzy matcher
+  searches title, refs, labels and owners; the server treats bare
+  words as title substring matches only. In server mode, `q` text
+  applies as a title substring filter on top of the structured
+  filters; clear it to drop the title constraint.
 - **Unified view** (`#/unified`): every readable board's tasks grouped by the
   six status categories, in either the Board layout (six columns) or the List
   layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved

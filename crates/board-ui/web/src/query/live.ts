@@ -12,7 +12,7 @@ export const TICK_MS = 60_000;
 const ITEM_CHANGES = ["item_created", "item_updated", "item_moved", "item_board_changed"];
 const OWNER_CHANGES = ["owner_changed", "owner_activity", "item_claimed", "item_released"];
 /** Events that can change what a card-evaluable condition decides. */
-const CARD_CHANGES = [
+export const CARD_CHANGES = [
   ...ITEM_CHANGES,
   "owner_changed",
   "item_claimed",

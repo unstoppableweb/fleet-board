@@ -959,15 +959,6 @@ export interface MutationAck {
   inbox_cursor?: Cursor;
 }
 
-export interface ItemGroup {
-  key: string;
-  name?: string;
-  total: number;
-  items?: ItemCard[];
-  next?: PageToken;
-  sub_groups?: ItemGroup[];
-}
-
 export type ItemQuery = ({ all_boards: true; boards?: never } | { boards: string[]; all_boards?: never }) & {
   kind: ItemKind;
   filter: string;
@@ -983,6 +974,59 @@ export interface Paged<T> {
   next?: PageToken;
   cursor: Cursor;
 }
+
+/** One status group in a grouped `query_items` response. */
+export interface QueryGroup {
+  key: string;
+  name?: string;
+  total: number;
+  items?: ItemCard[];
+  next?: PageToken;
+}
+
+export interface ItemGroup extends QueryGroup {
+  sub_groups?: ItemGroup[];
+}
+
+export interface QueryItemsPage extends Paged<ItemCard> {
+  groups?: ItemGroup[];
+  groups_truncated?: boolean;
+  today?: string;
+}
+
+/** A grouped `query_items` response (when `group_by` is given). */
+export interface QueryGroupsPage extends QueryItemsPage {
+  groups: ItemGroup[];
+}
+
+/** One value in a `facet_counts` response. */
+export interface FacetValue {
+  key: string;
+  name?: string;
+  count: number;
+}
+
+/** `facet_counts` response (manifest feature `query`). */
+export interface FacetResult {
+  values: FacetValue[];
+  total: number;
+  hidden_by_filters: number;
+  truncated?: boolean;
+  cursor?: string;
+}
+
+/** `parse_filter` response. */
+export interface ParseFilterResult {
+  canonical: string;
+  filter: unknown;
+  classes: string[];
+  /** Resolved filter structure when a board scope is given; cast to `ResolvedFilter` for `live.ts`. */
+  resolved?: unknown;
+}
+
+export type QueryItemsParams =
+  | ItemQuery
+  | { boards: string[]; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status"; group?: string; today?: string };
 
 export interface BoardColumn {
   status: Status;
@@ -1429,10 +1473,11 @@ export interface Methods {
     params: { item: ItemId; after?: never; limit?: never } | { item?: never; after?: PageToken; limit?: number };
     result: { items: ItemId[]; next?: PageToken; inbox_cursor: Cursor };
   };
-  query_items: {
-    params: ItemQuery;
-    result: Paged<ItemCard> & { groups?: ItemGroup[]; groups_truncated?: boolean; today?: string };
-  };
+  query_items: { params: QueryItemsParams; result: QueryItemsPage };
+  /** Per-property counts under the other active filters (manifest feature `query`). */
+  facet_counts: { params: { boards?: string[]; all_boards?: boolean; kind: ItemKind; filter?: string; property: string }; result: FacetResult };
+  /** Parses and resolves a filter expression; returns its canonical form and resolved structure. */
+  parse_filter: { params: { text: string; boards?: string[]; all_boards?: boolean }; result: ParseFilterResult };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };

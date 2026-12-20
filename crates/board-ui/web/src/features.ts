@@ -53,11 +53,18 @@ export function hasTitleSearch(manifest: Manifest | null): boolean {
   return (manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false) && hasFindItems(manifest);
 }
 
+export const QUERY_FEATURE = "query";
+
+/** Whether the daemon offers server-side filter queries (`query_items` grouped and `facet_counts`). */
+export function hasQueryFeature(manifest: Manifest | null): boolean {
+  return manifest?.features.includes(QUERY_FEATURE) ?? false;
+}
+
 export function hasFavorites(manifest: Manifest | null): boolean {
   return !!manifest?.features.includes("favorites.v1") &&
     ["list_favorites", "favorite", "unfavorite"].every((method) => manifest.methods.includes(method));
 }
 
 export function hasFavoritesView(manifest: Manifest | null): boolean {
-  return hasFavorites(manifest) && !!manifest?.features.includes("query") && manifest.methods.includes("query_items");
+  return hasFavorites(manifest) && !!manifest?.features.includes(QUERY_FEATURE) && manifest.methods.includes("query_items");
 }
