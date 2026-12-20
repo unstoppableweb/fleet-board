@@ -1,7 +1,7 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, hasFindItems } from "../features";
-import { boardHash, parseRouteKey, settingsHash } from "../route";
+import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
@@ -32,7 +32,13 @@ export default function LeftNav(props: {
   const [open, setOpen] = createSignal(saved.boardsOpen !== false);
   const [expanded, setExpanded] = createSignal<Set<string> | undefined>(Array.isArray(saved.expandedIds)
     ? new Set(saved.expandedIds.slice(0, 10000).filter((id): id is string => typeof id === "string")) : undefined);
-  const route = createMemo(() => props.view?.includes(" ") ? parseRouteKey(props.view) : null);
+  const route = createMemo((): BoardRoute | null => {
+    const key = props.view;
+    if (!key) return null;
+    const space = key.indexOf(" ");
+    if (space < 0) return null;
+    return { kind: key.slice(0, space) === "project" ? "project" : "task", slug: key.slice(space + 1) };
+  });
   const client = props.client;
   const hosted = !allowsBoardSelfJoin(client.manifest?.features);
   const destination = createMemo((previous: string | null | undefined) => {

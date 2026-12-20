@@ -6,7 +6,6 @@ import { EventStream, type ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_ACTIVITY_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, type Agent, type Board, type EventEnvelope, type ItemCard, type ItemKind, type Label, type Position, type StatusCategory, type StatusId } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
 import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
-import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
@@ -36,7 +35,7 @@ import { rowHeight, type BoardCtx } from "./context";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
-const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
+const BoardPalette = lazyPanel(() => import("../search/Palette").then((m) => m.BoardPalette), "quick open");
 const ListView = lazyPanel(() => import("./ListView").then((m) => m.default), "the list");
 const MembersPanel = lazyPanel(() => import("./Members").then((m) => m.MembersPanel), "the members");
 const InstructionsPanel = lazyPanel(() => import("./InstructionsPanel").then((m) => m.default), "the instructions");
@@ -588,30 +587,6 @@ export function BoardView(props: {
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !unavailable() && !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !openerBusy(), run: () => setPaletteOpen(true) }));
-  /** What quick open lists: this board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
-  const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
-    const describe = (card: ItemCard, slug: string) => ({
-      status: card.board_id === store.board()?.id ? store.status(card.status_id) : undefined,
-      fallbackStatus: CATEGORY_NAME[card.status_category ?? ""],
-      open: () => {
-        if (card.board_id === store.board()?.id) openItem(card.number);
-        else setHash(itemHash(slug, kind, card.number));
-      },
-    });
-    const known = function* (): Iterable<KnownCard> {
-      for (const status of store.statuses()) {
-        for (const id of store.heldIds(status.id)) {
-          const card = store.card(id);
-          if (card === undefined) continue;
-          const slug = boardSlugNow();
-          yield { card, slug, labelName, ...describe(card, slug) };
-        }
-      }
-    };
-    const server = titleSearch("daemon", props.client, { kind, preferBoard: () => store.board()?.id, slugOf: (board) => boardSlug(board), describe });
-    const boardsProvider = boards("boards", props.client);
-    return server === null ? [loadedCards("board", known, kind), boardsProvider] : [loadedCards("board", known, kind), server, boardsProvider];
-  };
   /** Opens the create form (from a column's "+", with its status preset). */
   const openCreate = (preset?: StatusId): void => {
     if (settingsOpen() || creating() !== null || pendingDrop() !== null || board() === null || store.boardDeleted) return;
@@ -1240,7 +1215,8 @@ export function BoardView(props: {
         )}
       </Show>
       <Show when={!unavailable() && paletteOpen()}>
-        <Palette providers={paletteProviders} placeholder={kind === "project" ? "Find a project or board" : "Find a task or board"} onClose={() => setPaletteOpen(false)} />
+        <BoardPalette client={props.client} ctx={ctx} slug={boardSlugNow} labelName={labelName}
+          categoryNames={CATEGORY_NAME} openItem={openItem} onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}
       {toast()}

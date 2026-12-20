@@ -153,7 +153,10 @@ fn fields(pairs: &[(&str, &str)]) -> CaseResult<ItemFields> {
 
 /// Three boards (`qf-web`, `qf-api`, `zz-ops`), three people, labels with a
 /// group, and tasks that between them set every filtered property.
-async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
+async fn filter_fixture(
+    store: Arc<dyn Store>,
+    comment_mention_fallback: bool,
+) -> CaseResult<FilterFixture> {
     let me_ctx = context(store.as_ref(), MINUTE).await?;
     let me = me_ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let statuses = || -> CaseResult<_> {
@@ -268,7 +271,26 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
     w1.pull_requests = vec![PullRequestRef::parse("acme/web#1")?];
     w1.fields = fields(&[("env", "prod")])?;
     w1.description = Description::parse("ping @qf-bob")?;
-    let w1 = create(&store, &context(store.as_ref(), tick()).await?, w1).await?;
+    let w1_ctx = context(store.as_ref(), tick()).await?;
+    let w1 = match store.create_item(&w1_ctx, w1.clone(), None).await {
+        Ok(written) => written.value.item,
+        Err(StoreError::Unsupported(_)) if comment_mention_fallback => {
+            w1.description = Description::default();
+            let item = create(&store, &w1_ctx, w1).await?;
+            store
+                .add_comment(
+                    &w1_ctx,
+                    item.id,
+                    board_core::CommentBody::parse("ping @qf-bob")?,
+                    board_core::CommentKind::Comment,
+                    None,
+                    board_core::Precondition::default(),
+                )
+                .await?;
+            store.get_item(item.id).await?.value.card
+        }
+        Err(error) => return Err(error),
+    };
 
     let mut w2 = task(web, 1, "Signup flow", Priority::Urgent)?;
     w2.owner = Some(alice);
@@ -506,7 +528,32 @@ const OPS: [FilterOp; 18] = [
 ///   owner state) selects the expected tasks.
 /// - Together the cases use every field and every operator.
 pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
-    let fx = Box::pin(filter_fixture(store)).await?;
+    filter_cases(store, true, false).await
+}
+
+/// The full filter contract including groups and facets, seeding the
+/// mention fixture via a comment when item-description mentions are
+/// deferred.
+#[doc(hidden)]
+pub async fn query_items_filter_with_comment_mentions_contract(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    filter_cases(store, true, true).await
+}
+
+/// The filter cases without the `query_groups` and `facet_counts`
+/// assertions, for a store that serves `query_items` before them.
+#[doc(hidden)]
+pub async fn query_items_filter_without_groups_contract(store: Arc<dyn Store>) -> CaseResult {
+    filter_cases(store, false, true).await
+}
+
+async fn filter_cases(
+    store: Arc<dyn Store>,
+    include_groups: bool,
+    comment_mention_fallback: bool,
+) -> CaseResult {
+    let fx = Box::pin(filter_fixture(store, comment_mention_fallback)).await?;
     let task_ref = |title: &str| -> CaseResult<String> {
         fx.tasks
             .get(title)
@@ -880,11 +927,11 @@ pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
         titles(&read_all(&fx.store, &projects, 50).await?),
         vec!["Project one".to_owned()]
     );
-    Box::pin(favorite_queries(&fx)).await?;
+    Box::pin(favorite_queries(&fx, include_groups)).await?;
     Ok(())
 }
 
-async fn favorite_queries(fixture: &FilterFixture) -> CaseResult {
+async fn favorite_queries(fixture: &FilterFixture, include_groups: bool) -> CaseResult {
     use board_core::filter::Grouping;
     let store = &fixture.store;
     let filter = resolve(&fixture.catalog, "favorite:me")?;
@@ -948,6 +995,9 @@ async fn favorite_queries(fixture: &FilterFixture) -> CaseResult {
         assert_eq!(pages, pages_of(store, &[&walk], 1).await?);
         assert_eq!(pages, pages_of(store, &[&page, &walk], 1).await?);
         assert_eq!(pages, pages_of(store, &[&walk, &page], 1).await?);
+    }
+    if !include_groups {
+        return Ok(());
     }
 
     let groups = store
@@ -2028,8 +2078,8 @@ pub async fn filter_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     filter_catalog_cases(store, true).await
 }
 
-/// Filter catalog reads without `*_in_scope` query assertions, for a
-/// store that serves `filter_catalog` and `find_items` before `query_items`.
+/// Filter catalog reads without group-query assertions, for a store that
+/// serves `filter_catalog` and `find_items` before group queries are ready.
 #[doc(hidden)]
 pub async fn filter_catalog_without_queries_contract(store: Arc<dyn Store>) -> CaseResult {
     filter_catalog_cases(store, false).await
@@ -2600,39 +2650,42 @@ async fn member_scoped_queries(
             assert_eq!(catalog.boards[0].id, visible_board);
             assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
         }
-        if include_scoped_queries {
-            let resolve_scope = move |catalog: ScopeCatalog, filter| {
-                assert_eq!(catalog.boards.len(), usize::from(granted));
-                assert_eq!(catalog.items.len(), usize::from(granted));
-                if granted {
-                    assert_eq!(catalog.boards[0].id, visible_board);
-                    assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
-                }
-                FilterQuery {
-                    boards: vec![],
-                    kind: ItemKind::Task,
-                    filter,
-                    order: QueryOrder::Unified,
-                    now: Timestamp(0),
-                }
-            };
-            for (text, matches) in [
-                ("", granted),
-                ("is:blocked", false),
-                ("-is:blocked", granted),
-                ("favorite:me", granted),
-                ("favorite:me is:blocked", false),
-            ] {
-                let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
-                let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
-                let query = resolver(filter.clone());
-                let group_query = resolver(filter.clone());
-                let facet_query = resolver(filter);
-                let flat = move |catalog| Ok(query(catalog));
-                let flat = store
-                    .query_items_in_scope(scope.clone(), Box::new(flat), first())
-                    .await
-                    .map_err(internal)?;
+        let resolve_scope = move |catalog: ScopeCatalog, filter| {
+            assert_eq!(catalog.boards.len(), usize::from(granted));
+            assert_eq!(catalog.items.len(), usize::from(granted));
+            if granted {
+                assert_eq!(catalog.boards[0].id, visible_board);
+                assert_eq!(catalog.items[&visible_id.to_string()], visible_id);
+            }
+            FilterQuery {
+                boards: vec![],
+                kind: ItemKind::Task,
+                filter,
+                order: QueryOrder::Unified,
+                now: Timestamp(0),
+            }
+        };
+        for (text, matches) in [
+            ("", granted),
+            ("is:blocked", false),
+            ("-is:blocked", granted),
+            ("favorite:me", granted),
+            ("favorite:me is:blocked", false),
+        ] {
+            let filter = resolve(&Catalog::new(Some(member), Timestamp(0)), text)?;
+            let resolver = |filter| move |catalog| resolve_scope(catalog, filter);
+            let query = resolver(filter.clone());
+            let group_query = resolver(filter.clone());
+            let query_for_sub = resolver(filter.clone());
+            let facet_query = resolver(filter);
+            let flat = move |catalog| Ok(query(catalog));
+            let flat = store
+                .query_items_in_scope(scope.clone(), Box::new(flat), first())
+                .await
+                .map_err(internal)?;
+            assert_eq!(flat.items.len(), usize::from(matches), "{text}");
+            flat.items.iter().for_each(assert_card);
+            if include_scoped_queries {
                 let group = move |catalog| {
                     Ok(GroupQuery {
                         query: group_query(catalog),
@@ -2654,7 +2707,6 @@ async fn member_scoped_queries(
                     .facet_counts_in_scope(scope.clone(), Box::new(facet))
                     .await
                     .map_err(internal)?;
-                assert_eq!(flat.items.len(), usize::from(matches), "{text}");
                 assert_eq!(grouped.groups.len(), usize::from(granted), "{text}");
                 assert_eq!(facets.values.len(), usize::from(granted), "{text}");
                 assert_eq!(facets.total, u64::from(matches), "{text}");
@@ -2666,7 +2718,63 @@ async fn member_scoped_queries(
                     assert_eq!(facets.values[0].key, visible_board.to_string());
                     assert_eq!(facets.values[0].count, u64::from(matches));
                 }
-                flat.items.iter().for_each(assert_card);
+                let sub_grouped = store
+                    .query_groups_in_scope(
+                        scope.clone(),
+                        Box::new(move |catalog| {
+                            Ok(GroupQuery {
+                                query: query_for_sub(catalog),
+                                group_by: Grouping::Status,
+                                sub_group_by: Some(Grouping::Priority),
+                            })
+                        }),
+                        first(),
+                    )
+                    .await
+                    .map_err(internal)?;
+                let sub_total: u64 = sub_grouped.groups.iter().map(|g| g.total).sum();
+                assert_eq!(sub_total, u64::from(matches), "{text}");
+                if !granted {
+                    assert!(sub_grouped.groups.is_empty(), "{text}");
+                }
+                if granted {
+                    // No hidden-board status appears as a group key.
+                    let hidden_statuses = store.list_statuses(hidden_board, ItemKind::Task).await?;
+                    let hidden_ids: HashSet<String> = hidden_statuses
+                        .value
+                        .iter()
+                        .map(|s| s.id.to_string())
+                        .collect();
+                    for g in &sub_grouped.groups {
+                        assert!(
+                            !hidden_ids.contains(&g.key),
+                            "{text}: hidden-board status in group key {}",
+                            g.key
+                        );
+                    }
+                    // Items in sub_groups match the flat query result.
+                    let sub_items: Vec<&ItemCard> = sub_grouped
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.sub_groups.iter())
+                        .flat_map(|sg| sg.items.iter())
+                        .collect();
+                    let sub_group_total: u64 = sub_grouped
+                        .groups
+                        .iter()
+                        .flat_map(|g| g.sub_groups.iter())
+                        .map(|sg| sg.total)
+                        .sum();
+                    assert_eq!(sub_group_total, u64::from(matches), "{text}");
+                    sub_items.iter().copied().for_each(assert_card);
+                    assert_eq!(sub_items.len(), flat.items.len(), "{text}");
+                    for card in &sub_items {
+                        assert!(
+                            flat.items.iter().any(|fi| fi.id == card.id),
+                            "{text}: sub_group item not in flat"
+                        );
+                    }
+                }
             }
         }
         if granted {
@@ -2681,6 +2789,37 @@ async fn member_scoped_queries(
                 assert_eq!(local.items.len(), usize::from(blocked));
                 assert_eq!(scoped.items.len(), usize::from(!blocked));
             }
+            // Positive: a blocker on a granted board counts as blocked for the member.
+            let v_blocker = store
+                .create_item(admin, input(visible_board, "v-blocker")?, None)
+                .await?
+                .value
+                .item;
+            let mut v_blocked_in = input(visible_board, "v-blocked")?;
+            v_blocked_in.dependencies.push(task_id(v_blocker.id)?);
+            let v_blocked = store
+                .create_item(admin, v_blocked_in, None)
+                .await?
+                .value
+                .item;
+            list.blocked = Some(true);
+            let refs = crate::ItemListRefs::default();
+            let scoped = store
+                .list_items_for_member(list.clone(), refs, first(), member)
+                .await?;
+            assert!(
+                scoped.items.iter().any(|c| c.id == v_blocked.id),
+                "granted-board blocker: blocked item appears in is:blocked",
+            );
+            list.blocked = Some(false);
+            let refs = crate::ItemListRefs::default();
+            let scoped_unblocked = store
+                .list_items_for_member(list, refs, first(), member)
+                .await?;
+            assert!(
+                !scoped_unblocked.items.iter().any(|c| c.id == v_blocked.id),
+                "granted-board blocker: blocked item absent from -is:blocked",
+            );
         }
     }
     Ok(())

@@ -8,13 +8,15 @@ rules for each view: docs/agents/web.md.
 
 | Linear | fleet-board | Route |
 | --- | --- | --- |
+| Sidebar | Left nav | every view but the task page |
 | Workspace's team list | Board picker | `#/` |
 | Team | Board (`slug`) | `#/b/<slug>` |
 | Team's issues, board layout | Task view | `#/b/<slug>` |
 | Team's issues, list layout | Switch layouts per board. List groups items by status and does not support drag. | `#/b/<slug>` |
 | Team's projects | Project view | `#/b/<slug>/projects` |
 | Issue, opened over the list | Item panel | `…/i/<number>` |
-| A view across teams | Unified view | `#/unified` |
+| My issues | My tasks | `#/mine` |
+| A view across teams | All tasks (Unified) | `#/unified` |
 | Inbox / Triage: a list and the selected issue | Waiting on you view | `#/waiting`, `#/waiting/b/<board id>/i/<number>` (a link by `<slug>` is accepted) |
 | Team settings | Board settings, instructions, members | |
 
@@ -27,28 +29,19 @@ presence shows who is live.
 
 ## The top bar
 
-Every view opens with one top bar, in this order:
-
-1. Where you are: `fleet-board / <board name>` with the slug quiet beside
-   it, or the view's name (the board picker, Unified). This is the view's
-   `h1`, kept compact as in Linear: `--text-s` at 450.
-2. A spacer.
-3. The board's own panels (Instructions with its version, Activity,
-   Members) and its tools (Find PR).
-4. What concerns the viewer across boards: "Waiting on you", then the
-   inbox.
-5. Who the tab is signed in as, or the "Not signed in" / "Reconnecting…"
-   chip. The signed-in chip opens My Activity only if the daemon lists
-   `activity.filters` in its manifest.
+Keep the view name or board title in a compact `h1`. Show the board
+slug or view count when space permits. Keep Instructions with its version,
+Activity and Members here. The local heading has no global controls except
+Open navigation on narrow screens. Keep item breadcrumbs in the item page.
 
 My Activity shows the signed-in viewer's own actions across readable
 boards. It opens in the same side panel as board Activity. Board chips
 identify where actions occurred. Item links use the item's current
 location. Boards, Projects and action types narrow the feed. Older reads
 the next page. Window focus refreshes the feed. Escape closes the innermost
-control first. Closing the drawer returns focus to the signed-in chip.
+control first. Closing the panel returns focus to the chip or the narrow opener.
 
-The top bar never recreates navigation the switcher already gives, and
+The top bar never recreates navigation the left nav already gives, and
 never adds a speculative utility. A view's own actions (New task, filters,
 sort) go in its toolbar, not the top bar.
 
@@ -58,6 +51,24 @@ A list of boards the viewer can read, with "Unified" first. One row per
 board: its name, its slug in mono, nothing else that does not help choose.
 An empty picker says why (no boards yet) and what to run
 ([feedback](feedback.md#empty-states)).
+
+## Left nav
+
+Use one landmark named “Boards and views”. The brand links to the board
+picker. Then show Inbox, My tasks, Waiting on me, All tasks and Find PR
+when available. Inbox opens its panel. The wait count links to the Waiting
+view when supported. Its chevron opens the quick list. Find PR searches
+across boards. Leave room before Boards for future Favorites.
+
+Boards lists readable boards in daemon order. The group and each board
+have independent disclosures. A board contains Tasks, Projects and
+Settings. Mark the accepted destination with `aria-current="page"`.
+If a board read fails, keep global actions available and offer Retry.
+
+Preferences, identity and connection state belong at the bottom. The
+identity opens My Activity only with `activity.filters`. A signed-out
+viewer gets sign-in help instead. The rail remains on the picker, views,
+settings and item peek. Only full item pages and session gates omit it.
 
 ## Board view
 
@@ -90,12 +101,22 @@ teams, each board keeps its own workflow; the departure is that the order
 within a category is fixed (priority, then board, then rank), since rank is
 per board. Wording and keys match the board view.
 
+## My tasks
+
+`#/mine` uses Unified with a fixed owner scope. Show only tasks whose
+current owner ID matches the viewer. Include Done and all other statuses.
+Start with every readable board. Boards and Board/List choices are
+independent of All tasks. Keep search, label, PR and stale filters. Add
+status category or board-specific status, and priority. Combine filters
+with AND. Clear filters keeps ownership and board choice. All boards
+resets only the latter. A plus sign means more pages may contain matches.
+
 ## Waiting on you view
 
 The items whose question waits on the viewer, from every board, in one
 list on the left (about 360 px, with its own scroll), and the selected item
-in the main panel (the item panel's `pane` layout). The top bar's "Waiting
-on you" opens it; its chevron opens the quick view (the dropdown) as
+in the main panel (the item panel's `pane` layout). The rail's "Waiting
+on me" opens it; its chevron opens the quick view (the dropdown) as
 before.
 
 - **Rows** show the title (one line, with an ellipsis), the ID in mono, who
@@ -125,7 +146,7 @@ before.
   wide or less, as the task page does on a window of that width.
 - **Project tabs** change the content of the pane. The waiting address,
   selected row and list scroll stay in place.
-- **Below 768 px** there is one column: the list, or the selected item.
+- **Below 768 px of view width** there is one column: the list, or the selected item.
   Back or Esc returns to the list, also while the address shows an item the
   pane cannot open (loading, failed, or not waiting on the viewer).
 - **Departs from Linear:** the list holds waits on the viewer, not all
@@ -186,7 +207,7 @@ Follow Linear's settings:
 - A setting applies at once (a switch, a select) or saves with the group's
   one Save; never both in one group.
 
-The viewer's settings today are the Settings menu in the top bar (stored
+The viewer's settings today are Preferences in the rail (stored
 per viewer in `localStorage`). Board settings (statuses, labels, members,
 instructions) follow Linear's team settings as they move into the UI;
 admin-only rows are hidden from a known non-admin and refused by the
