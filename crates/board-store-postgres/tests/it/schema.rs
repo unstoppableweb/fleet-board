@@ -2192,6 +2192,39 @@ fn title_fold_query_items_unicode_title_search() -> TestResult {
     let titles_upper: Vec<&str> = found_upper.items.iter().map(|c| c.title.as_str()).collect();
     assert_eq!(titles_upper, vec!["ops \u{00fc}bersicht"]);
 
+    // Title ordering follows SQLite NOCASE (ASCII-only lower(title COLLATE "C"))
+    // and paginates deterministically with keyset tokens.
+    let title_order_query = board_store::FilterQuery {
+        boards: vec![board],
+        kind: board_core::ItemKind::Task,
+        filter: board_core::filter::ResolvedFilter { all: vec![] },
+        order: board_core::filter::QueryOrder::Title(board_core::filter::Direction::Asc),
+        now: board_core::Timestamp(0),
+    };
+    let page1 = rt.block_on(store.query_items(
+        title_order_query.clone(),
+        board_core::PageRequest {
+            limit: 2,
+            after: None,
+        },
+    ))?;
+    let p1_titles: Vec<&str> = page1.items.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(
+        p1_titles,
+        vec!["ops \u{00fc}bersicht", "Render \u{00c9}lan"]
+    );
+    assert!(page1.next.is_some(), "expected second page for title order");
+    let page2 = rt.block_on(store.query_items(
+        title_order_query,
+        board_core::PageRequest {
+            limit: 2,
+            after: page1.next,
+        },
+    ))?;
+    let p2_titles: Vec<&str> = page2.items.iter().map(|c| c.title.as_str()).collect();
+    assert_eq!(p2_titles, vec!["\u{00dc}ber fast"]);
+    assert!(page2.next.is_none());
+
     Ok(())
 }
 

@@ -41,6 +41,31 @@ const EVENT_SCOPE_VERSION: i64 = 10;
 const TRGM_SQL: &str = include_str!("../migrations/0011_items_title_trgm.sql");
 const TRGM_VERSION: i64 = 11;
 const TITLE_FOLD_SQL: &str = include_str!("../migrations/0012_items_title_fold.sql");
+/// Builds the replacement `items_title_trgm` GIN index on `title_fold`.
+/// Runs after `backfill_title_fold` so the batch UPDATE does not maintain
+/// the GIN index per row.
+const TITLE_FOLD_INDEX_SQL: &str = r#"
+DO $$
+DECLARE
+    trgm_ns pg_catalog.text;
+BEGIN
+    SELECT n.nspname::pg_catalog.text
+      INTO trgm_ns
+      FROM pg_catalog.pg_extension e
+      JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) e.extnamespace
+     WHERE e.extname OPERATOR(pg_catalog.=) 'pg_trgm'::pg_catalog.name;
+    IF trgm_ns IS NULL THEN
+        RAISE EXCEPTION
+            'pg_trgm is not installed; run CREATE EXTENSION pg_trgm first';
+    END IF;
+    EXECUTE pg_catalog.format(
+        'CREATE INDEX items_title_trgm ON "__workspace__".items'
+        ' USING gin'
+        ' (title_fold %I.gin_trgm_ops)',
+        trgm_ns
+    );
+END $$;
+"#;
 const TITLE_FOLD_VERSION: i64 = 12;
 
 /// Events that one scope backfill step reads.
@@ -2040,6 +2065,9 @@ fn migrate_on(
             if (5..TITLE_FOLD_VERSION).contains(&version) {
                 backfill_title_fold(&mut transaction, schema)?;
             }
+        }
+        if version < TITLE_FOLD_VERSION {
+            transaction.batch_execute(&workspace_sql(TITLE_FOLD_INDEX_SQL, schema))?;
         }
         if version == 0 {
             transaction.execute(

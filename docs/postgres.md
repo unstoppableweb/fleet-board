@@ -204,9 +204,18 @@ prerequisite above). Migration `0011` adds a GIN index only; no
 new table is created and no existing grant changes.
 
 For an upgrade to version 12, no additional grant is needed.
-Migration `0012` adds `title_fold` to `items` and replaces the GIN
-index. The existing runtime role grant on `items` covers the new
-column.
+Migration `0012` adds `title_fold` to `items`, backfills existing
+rows, and then builds the replacement GIN index. The existing runtime
+role grant on `items` covers the new column.
+
+Plan an offline upgrade window for version 12 on large workspaces:
+adding the column acquires an `ACCESS EXCLUSIVE` lock on `items` for
+the duration of the migration transaction, including the batch
+backfill and the GIN index build. Version 12 is forward-only with no
+down migration: a version 11 binary does not populate `title_fold`
+and fails on inserts into `items` against a version 12 schema. Stop
+version 11 binaries before running `boardd migrate` and start only
+version 12 binaries afterward.
 
 Use the runtime role for the open check. On the `board_store_postgres`
 runtime `Endpoint`, call `open_runtime(schema, Some(store_id))` with the

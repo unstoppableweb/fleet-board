@@ -4,8 +4,10 @@
 //! - Every value is a bound parameter: no value is written into the
 //!   SQL text. A list is one array parameter (`= ANY($n::text[])`).
 //! - Text keys compare as `COLLATE "C"` (bytewise, as SQLite
-//!   `BINARY`). The title order uses `title_fold`, a column that
-//!   stores the Unicode-lowercase form written by the Rust runtime.
+//!   `BINARY`). The title order folds ASCII case only, as SQLite
+//!   `NOCASE` does: `lower` of a `"C"` text changes ASCII only.
+//!   Title substring search compares against `title_fold`, which
+//!   stores the Rust Unicode-lowercase form.
 //! - A token holds the values of the last card's key. The `unified`
 //!   order has no tag. Every other order starts its token with its
 //!   own name, so a token of another order is `Invalid`.

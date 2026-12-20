@@ -4513,4 +4513,202 @@ mod query_groups_sub_pair_cap {
     fn query_groups_sub_pair_over_cap_truncated() -> TestResult {
         sub_pair_cap_test(MAX_QUERY_SUB_GROUPS + 1, true)
     }
+
+    #[test]
+    fn favorite_me_counts_and_isolation_across_members() -> TestResult {
+        use board_core::filter::{
+            Direction, FilterField, FilterOp, Grouping, PredicateClass, QueryOrder,
+            ResolvedCondition, ResolvedFilter, ResolvedTerm, ResolvedValues,
+        };
+        use board_store::{CatalogQuery, FacetQuery, FilterQuery, ScopedQueryError, StoreError};
+
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        workspace.grant_store_access()?;
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let rt = runtime()?;
+
+        let admin_ctx = board_store::WriteCtx {
+            actor: board_core::ActorRef::LocalAdmin,
+            idempotency: None,
+            now: Timestamp(100),
+            surface: None,
+            client_session: None,
+        };
+        let register = |name: &str,
+                        seed: u8|
+         -> Result<
+            (board_core::AgentRef, board_core::TokenDigest),
+            Box<dyn std::error::Error>,
+        > {
+            let digest = board_core::TokenDigest::new([seed; 32]);
+            let agent = board_core::AgentRef::from(
+                &rt.block_on(store.register_agent(
+                    &admin_ctx,
+                    serde_json::from_value(serde_json::json!({
+                        "name": name,
+                        "kind": "agent"
+                    }))?,
+                    digest,
+                ))?
+                .value,
+            );
+            Ok((agent, digest))
+        };
+        let (alice, alice_tok) = register("fav-alice", 11)?;
+        let (bob, _bob_tok) = register("fav-bob", 12)?;
+        let (charlie, _charlie_tok) = register("fav-charlie", 13)?;
+
+        let alice_ctx = board_store::WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: alice.clone(),
+                token_digest: alice_tok,
+            },
+            ..admin_ctx.clone()
+        };
+        let board = rt
+            .block_on(store.create_board(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "slug": "fav-iso",
+                    "name": "Favorite Isolation"
+                }))?,
+            ))?
+            .value
+            .board
+            .id;
+        for other in [&bob, &charlie] {
+            rt.block_on(store.add_member(
+                &admin_ctx,
+                board,
+                board_core::AgentLookup::Id(other.id),
+                Some(board_core::BoardRole::Member),
+            ))?;
+        }
+        let mut items = Vec::new();
+        for title in ["Alpha fav", "Beta fav", "Gamma plain"] {
+            let item = rt
+                .block_on(store.create_item(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({
+                        "board": board,
+                        "kind": "task",
+                        "title": title,
+                        "creator_level": "none"
+                    }))?,
+                    None,
+                ))?
+                .value
+                .item
+                .id;
+            items.push(item);
+        }
+
+        // Seed distinct private favorites for alice (items[0]) and bob (items[1]);
+        // charlie has no favorites.
+        let mut db = workspace.admin()?;
+        db.execute(
+            &format!("INSERT INTO {schema}.favorites (agent, item) VALUES ($1, $2), ($3, $4)"),
+            &[
+                &alice.id.to_string(),
+                &items[0].to_string(),
+                &bob.id.to_string(),
+                &items[1].to_string(),
+            ],
+        )?;
+        drop(db);
+
+        let fav_filter = move |target: board_core::AgentId| -> FilterQuery {
+            FilterQuery {
+                boards: vec![board],
+                kind: board_core::ItemKind::Task,
+                filter: ResolvedFilter {
+                    all: vec![ResolvedTerm::Condition(ResolvedCondition {
+                        field: FilterField::Favorite,
+                        key: None,
+                        op: FilterOp::Is,
+                        values: ResolvedValues::Agents(vec![target]),
+                        class: PredicateClass::Server,
+                    })],
+                },
+                order: QueryOrder::Created(Direction::Asc),
+                now: Timestamp(200),
+            }
+        };
+        let member_scope = |caller: board_core::AgentId| CatalogQuery {
+            boards: None,
+            member: Some(caller),
+            statuses: false,
+            labels: false,
+            item_names: std::collections::BTreeSet::new(),
+        };
+
+        // Each caller sees only their own favorite count and items.
+        for (caller, expected_count, expected_items) in [
+            (alice.id, 1_u64, vec![items[0]]),
+            (bob.id, 1_u64, vec![items[1]]),
+            (charlie.id, 0_u64, vec![]),
+        ] {
+            let facets = rt.block_on(store.facet_counts_in_scope(
+                member_scope(caller),
+                Box::new(move |_| {
+                    Ok(FacetQuery {
+                        query: fav_filter(caller),
+                        property: Grouping::Board,
+                    })
+                }),
+            ))?;
+            assert_eq!(
+                facets.total, expected_count,
+                "facet total mismatch for caller"
+            );
+            let sum: u64 = facets.values.iter().map(|v| v.count).sum();
+            assert_eq!(sum, expected_count, "facet sum mismatch for caller");
+
+            let page = rt.block_on(store.query_items_in_scope(
+                member_scope(caller),
+                Box::new(move |_| Ok(fav_filter(caller))),
+                PageRequest::first(),
+            ))?;
+            let got_ids: Vec<_> = page.items.iter().map(|c| c.id).collect();
+            assert_eq!(
+                got_ids, expected_items,
+                "favorite items mismatch for caller"
+            );
+        }
+
+        // Cross-member favorite query is rejected by the store guard.
+        let bob_id = bob.id;
+        let cross_facet = rt.block_on(store.facet_counts_in_scope(
+            member_scope(alice.id),
+            Box::new(move |_| {
+                Ok(FacetQuery {
+                    query: fav_filter(bob_id),
+                    property: Grouping::Board,
+                })
+            }),
+        ));
+        assert!(
+            matches!(
+                cross_facet,
+                Err(ScopedQueryError::Store(StoreError::Invalid(_)))
+            ),
+            "cross-member favorite facet_counts must be rejected: {cross_facet:?}"
+        );
+        let cross_query = rt.block_on(store.query_items_in_scope(
+            member_scope(alice.id),
+            Box::new(move |_| Ok(fav_filter(bob_id))),
+            PageRequest::first(),
+        ));
+        assert!(
+            matches!(
+                cross_query,
+                Err(ScopedQueryError::Store(StoreError::Invalid(_)))
+            ),
+            "cross-member favorite query_items must be rejected: {cross_query:?}"
+        );
+
+        Ok(())
+    }
 }
