@@ -704,7 +704,7 @@ mod tests {
 
         /// Subscribes before replaying the private inbox log.
         fn inbox_feed(&self) -> board_store::InboxFeed {
-            unimplemented!("not used by EventHub tests")
+            board_store::InboxFeed::new(tokio::sync::broadcast::channel(1).1)
         }
         /// Reads this agent's latest private cursor, retained after event pruning.
         async fn inbox_head(&self, _agent: AgentId) -> Result<Cursor, StoreError> {
