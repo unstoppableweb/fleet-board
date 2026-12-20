@@ -2,6 +2,7 @@
 // private stream's events, paging (unread messages first, then the rest),
 // reads, "mark all read", count corrections and the names of senders and
 // referenced items. Framework-agnostic and unit-tested.
+import { isApiError } from "../api/client";
 import {
   cursorStoreId,
   kindOfId,
@@ -228,20 +229,24 @@ export class InboxController {
 
   /** The full message, once `open` has read it. */
   message(id: MessageId): Message | undefined {
-    return this.bodies.get(id);
+    if (!this.store.isRemoved(id)) return this.bodies.get(id);
   }
 
   /** Opens a message: `read_messages` returns it whole and marks it read. */
   async open(id: MessageId): Promise<Message | undefined> {
     if (this.disposed) return undefined;
     const epoch = this.epoch;
-    const result = await this.call("read_messages", { ids: [id] });
+    const result = await this.call("read_messages", { ids: [id] }).catch((error: unknown) => {
+      if (isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
+      throw error;
+    });
     if (this.disposed) return undefined;
     // A body never changes, so it is kept even when a reset started while the
     // read was in flight (the open message would otherwise wait forever). Only
     // the unread accounting belongs to the epoch; the reset re-reads the count.
     const message = result.messages.find((m) => m.id === id);
     if (message && !this.store.isRemoved(id)) this.bodies.set(id, message);
+    else this.bodies.delete(id);
     if (epoch !== this.epoch) {
       this.store.changed();
       return message;
@@ -317,12 +322,11 @@ export class InboxController {
     const home = found?.board_id ?? ref?.board;
     if (!home || request.aborted || this.disposed) return null;
     let slug = home;
-    let title: string | undefined;
+    let title = found?.title;
     try {
       slug = (await this.call("get_board", { board: home }, request)).board.slug;
-      title = found?.title;
-    } catch {
-      // A deleted board, or no access: link by id; the board view says what happened.
+    } catch (error) {
+      if (isMissingOrDenied(error)) title = undefined;
     }
     // The item's detail panel, over its board's view of its kind.
     if (request.aborted || this.disposed) return null;
@@ -362,4 +366,8 @@ export class InboxController {
 
 function hasCode(error: unknown, code: string): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === code;
+}
+
+function isMissingOrDenied(error: unknown): boolean {
+  return isApiError(error) && (error.code === "forbidden" || error.code === "not_found" || error.code === "unauthorized");
 }

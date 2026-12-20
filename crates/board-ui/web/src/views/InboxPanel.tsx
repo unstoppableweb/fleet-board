@@ -3,7 +3,6 @@
 // inbox's state stay in the first load (`Inbox.tsx`).
 import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
-import { isApiError } from "../api/client";
 import type { Message, MessageSummary, Topic } from "../api/types";
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { ago } from "../time";
@@ -99,16 +98,6 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
     props.inbox.tick();
     return controller.isPaging;
   };
-
-  const [opened] = createResource(selected, async (id): Promise<Message | null> => {
-    setFailure(null);
-    try {
-      return (await controller.open(id)) ?? null;
-    } catch (error) {
-      if (!(isApiError(error) && error.code === "forbidden")) setFailure("Could not open this message.");
-      return null;
-    }
-  });
 
   const markAll = (): void => {
     if (busy()) return;
@@ -210,7 +199,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
               </>
             }
           >
-            {(id) => <MessageView id={id} inbox={props.inbox} opened={() => opened.state === "ready" ? opened() : undefined} now={now()} sender={sender} senderDot={senderDot} back={() => setSelected(null)} />}
+            {(id) => <MessageView id={id} inbox={props.inbox} now={now()} sender={sender} senderDot={senderDot} back={() => setSelected(null)} />}
           </Show>
         </div>
       </aside>
@@ -221,21 +210,27 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
 function MessageView(props: {
   id: string;
   inbox: InboxUi;
-  opened: () => Message | null | undefined;
   now: number;
   sender: (message: MessageSummary) => string;
   senderDot: (message: MessageSummary) => JSX.Element;
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
+  const [opened, { refetch }] = createResource(async () => {
+    try {
+      return Boolean(await controller.open(props.id));
+    } catch {
+      return false;
+    }
+  });
   const full = (): Message | undefined => {
     props.inbox.tick();
-    if (props.opened()?.id === props.id) return controller.message(props.id);
+    return controller.message(props.id);
   };
   const summary = () => full() ?? controller.store.get(props.id);
   const request = new AbortController();
   onCleanup(() => request.abort());
-  const ref = () => full()?.ref;
+  const ref = () => opened.loading ? undefined : full()?.ref;
   const [link] = createResource(ref, (value) => controller.refLink(value, request.signal));
   const target = () => ref() && link();
   const heading = createMemo(() => {
@@ -269,7 +264,13 @@ function MessageView(props: {
                 </p>
               )}
             </Show>
-            <Show when={full()} fallback={<p class="muted">Loading…</p>}>
+            <Show when={opened.latest === false}>
+              <p class="notice error" role="alert">{full() ? "Could not refresh this message." : "Could not open this message."}</p>
+              <Button size="sm" busy={opened.loading} onClick={() => void refetch()}>Retry</Button>
+            </Show>
+            <Show when={full()} fallback={
+              <Show when={opened.loading && opened.latest !== false}><p class="muted" role="status">Loading…</p></Show>
+            }>
               {(whole) => (
                 <>
                   {/* Written by another agent: untrusted, shown as text, never as HTML, and a
