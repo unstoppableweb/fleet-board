@@ -59,9 +59,10 @@ Use one landmark named “Boards and views”. The brand links to the board
 picker. Then show Inbox, My tasks, Waiting on me, All tasks and Find PR
 when available. Inbox opens its panel. The wait count links to the Waiting
 view when supported. Its chevron opens the quick list. Find PR searches
-across boards. For a signed-in viewer, show Favorites after Find PR and
-before Boards if the daemon supports `favorites.v1` and `query`. Mark the
-link current in both segments and on their item routes. Do not show a count.
+across boards. Show Favorites after Find PR and before Boards when the
+star is available and the daemon offers `query` and `query_items`. Mark
+the link current in both segments and on their item routes. Do not show
+a count.
 
 Boards lists readable boards in daemon order. The group and each board
 have independent disclosures. A board contains Tasks, Projects and
@@ -116,7 +117,9 @@ resets only the latter. A plus sign means more pages may contain matches.
 
 ## Favorites
 
-Like Linear, the task and project headers have a star. Select the star or
+Like Linear, the task and project headers have a star. Show it only for
+a signed-in viewer with a private inbox when the daemon offers
+`favorites.v1`, `list_favorites`, `favorite` and `unfavorite`. Select it or
 press `Alt+F` to add or remove the item. The tooltip shows the shortcut.
 A filled star means the item is a favorite. An outline means it is not.
 Disable the star and omit `aria-pressed` until the daemon confirms the

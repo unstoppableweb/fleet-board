@@ -8,7 +8,7 @@ import type { ListGroup } from "./ListView";
 import UnifiedView, { type Entry, type UnifiedViewProps } from "./UnifiedView";
 
 export default function FavoritesView(props: UnifiedViewProps): JSX.Element {
-  return <UnifiedView {...props} source={createFavoriteSource} />;
+  return UnifiedView({ ...props, source: createFavoriteSource });
 }
 
 export function createFavoriteSource(props: UnifiedViewProps, context: {

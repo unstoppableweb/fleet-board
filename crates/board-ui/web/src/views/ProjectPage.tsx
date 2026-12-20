@@ -17,7 +17,6 @@ import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
 import { hashQuery, panelItemHash, parseListedRoute, parseRoute, parseUnifiedRoute, withAttachment, withQuery } from "../route";
-import { unifiedItemHash } from "../store/unified";
 import { redactText } from "../safeLinks";
 import { ActivityFeed, actorLabel, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
@@ -68,6 +67,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   // ---- The tab, local to the waiting pane or in the page address -------
   const inPane = props.layout === "pane";
   const favorite = () => parseUnifiedRoute(location.hash, "favorites/projects")?.item;
+  const favoritePath = (slug: string) => `#/favorites/projects/b/${encodeURIComponent(slug)}/i/${props.number}`;
   const route = inPane ? null : parseRoute(location.hash);
   const listed = !inPane && route === null ? parseListedRoute(location.hash) : null;
   const source = listed?.view;
@@ -75,7 +75,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   if (source !== "favorites/projects" && route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => {
       const path = source === "favorites" && unified
-        ? withAttachment(unifiedItemHash(unified.slug, props.number, "#/favorites/projects"), unified.attachment ?? null)
+        ? withAttachment(favoritePath(unified.slug), unified.attachment ?? null)
         : panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment);
       relocate(withQuery(path, hashQuery(location.hash)));
     });
@@ -96,7 +96,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     }
     const source = favorite();
     const path = source
-      ? withAttachment(unifiedItemHash(source.slug, props.number, "#/favorites/projects") + (next ? `/${next}` : ""), source.attachment ?? null)
+      ? withAttachment(favoritePath(source.slug) + (next ? `/${next}` : ""), source.attachment ?? null)
       : panelItemHash(props, "project", props.number, next, parseRoute(location.hash)?.attachment);
     const hash = withQuery(path, hashQuery(location.hash));
     if (!replace) setHash(hash);

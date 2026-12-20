@@ -2,7 +2,7 @@ import { createContext, createEffect, createMemo, createSignal, on, onCleanup, S
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
-import { hasFavorites, hasFavoritesView } from "../features";
+import { hasFavorites } from "../features";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -54,8 +54,8 @@ export function Shell(props: {
   const pageOpen = () => account()?.pageOpen?.();
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && ((props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
   const view = () => props.route.view;
-  const taskLink = (scope: "mine" | "unified" | "favorites", label: string) => (
-    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope || (scope === "favorites" && view() === "favorites/projects") ? "page" : undefined}>{label}</a>
+  const taskLink = (scope: "mine" | "unified", label: string) => (
+    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{label}</a>
   );
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
@@ -156,7 +156,6 @@ export function Shell(props: {
             </div>
             <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
             {props.client.agent && taskLink("mine", "My tasks")}
-            {props.client.agent && hasFavoritesView(props.client.manifest) && taskLink("favorites", "Favorites")}
             <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
             {taskLink("unified", "All tasks")}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>

@@ -683,8 +683,9 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
-          const canList = (view: string | null) => view === "unified" || !!c.agent &&
-            (view === "mine" || (view === "favorites" || view === "favorites/projects") && hasFavoritesView(c.manifest));
+          const canList = (view: string | null): view is Exclude<ListedView, "waiting"> =>
+            view === "unified" || !!c.agent && (view === "mine" ||
+              (view === "favorites" || view === "favorites/projects") && !!inbox && hasFavoritesView(c.manifest));
           const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
           const picker = () => BoardPicker(shared);
           return (
@@ -702,7 +703,7 @@ export function App(): JSX.Element {
                   if (!canList(view)) return picker();
                   const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
                   return View({
-                    ...shared, scope: view as Exclude<ListedView, "waiting">,
+                    ...shared, scope: view,
                     replaceItem(hash) {
                       replaceAddress(history.state, location.search + hash);
                       setCurrent(route(hash));
