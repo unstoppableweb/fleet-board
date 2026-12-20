@@ -131,6 +131,12 @@
   overflow-wrap: anywhere;
 }
 
+.inbox-item-title {
+  margin: 0 0 var(--space-tight);
+  color: var(--fg-secondary);
+  overflow-wrap: anywhere;
+}
+
 .inbox-meta {
   margin: 0 0 var(--space-inline);
   font-size: var(--text-xs);

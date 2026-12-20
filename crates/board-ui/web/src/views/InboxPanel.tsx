@@ -240,7 +240,7 @@ function MessageView(props: {
   const target = () => ref() && link();
   const heading = createMemo(() => {
     const message = summary();
-    return message ? inboxHeading(message, message.kind === "notification" ? target()?.title : undefined) : "";
+    return message && inboxHeading(message, target()?.title);
   });
   return (
     <article class="inbox-message" data-testid="inbox-message" data-id={props.id}>
@@ -250,7 +250,10 @@ function MessageView(props: {
       <Show when={summary()} fallback={<p class="muted">This message is no longer in the inbox.</p>}>
         {(message) => (
           <>
-            <h3 class="inbox-message-subject" title={heading()}>{heading()}</h3>
+            <h3 class="inbox-message-subject" title={heading()?.subject}>{heading()?.subject}</h3>
+            <Show when={heading()?.itemTitle}>
+              {(title) => <p class="inbox-item-title">{title()}</p>}
+            </Show>
             <p class="inbox-meta muted">
               {props.senderDot(message())}
               <span class="inbox-from">{props.sender(message())}</span> · {topicName(message())} ·{" "}

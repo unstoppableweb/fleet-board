@@ -29,12 +29,16 @@ export function inboxSubject(message: SubjectFields): {
   return { subject, text: action ? (title ? `${title} · ${action}` : action) : title, ref: { slug, number } };
 }
 
-export function inboxHeading(message: Pick<MessageSummary, "kind" | "subject">, itemTitle?: string): string {
+export function inboxHeading(message: Pick<MessageSummary, "kind" | "subject">, itemTitle?: string): {
+  subject: string;
+  itemTitle?: string;
+} {
   const raw = message.subject || "(no subject)";
   // Count the received subject before trimming or redacting it.
   const capped = message.kind === "notification" && [...raw].length >= 200;
-  const subject = redactText(raw).trimEnd();
-  const title = itemTitle && redactText(itemTitle);
-  if (title && !subject.includes(title)) return title;
-  return capped && !subject.endsWith("…") ? `${subject}…` : subject;
+  let subject = redactText(raw).trimEnd();
+  if (capped && !subject.endsWith("…")) subject += "…";
+  const title = message.kind === "notification" && itemTitle ? redactText(itemTitle) : "";
+  // The subject carries the action. Show the item title separately when needed.
+  return title && !subject.includes(title) ? { subject, itemTitle: title } : { subject };
 }
