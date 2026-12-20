@@ -1,10 +1,9 @@
-import { errorCode } from "../api/client";
-import type { Cursor, EventEnvelope, ItemCard, ItemId, ItemQuery, PageToken, Rpc } from "../api/types";
+import { errorCode, wait } from "../api/client";
+import { kindOfId, type Cursor, type EventEnvelope, type ItemCard, type ItemId, type ItemQuery, type PageToken, type Rpc } from "../api/types";
 import { autoRetryDelay, PageQueue } from "./unifiedLoad";
 
 export interface FavoriteGroup {
   key: string;
-  name?: string;
   total: number;
   rows: { id: ItemId; board: string }[];
   next: PageToken | undefined;
@@ -13,18 +12,18 @@ export interface FavoriteGroup {
 }
 
 export class FavoriteQuery {
-  readonly locations = new Map<ItemId, string>();
-  readonly groups = new Map<string, FavoriteGroup>();
+  locations = new Map<ItemId, string>();
+  groups = new Map<string, FavoriteGroup>();
   loading = false;
   failed = false;
   truncated = false;
-  private params?: ItemQuery;
-  private readonly queue = new PageQueue((job) => job.first ? 0 : 1);
-  private readonly reads = new Set<Set<ItemId>>();
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
-  private abort?: AbortController;
-  private ready = true;
-  private disposed = false;
+  #params?: ItemQuery;
+  readonly #queue = new PageQueue((job) => job.first ? 0 : 1);
+  readonly #reads = new Set<Set<ItemId>>();
+  #dirty = false;
+  #abort?: AbortController;
+  #ready = true;
+  #disposed = false;
 
   constructor(
     private readonly rpc: Rpc,
@@ -34,81 +33,95 @@ export class FavoriteQuery {
   ) {}
 
   load(params?: ItemQuery): void {
-    if (this.disposed) return;
-    this.params = params;
-    this.invalidate();
+    if (this.#disposed) return;
+    this.#params = params;
+    this.#start(true);
   }
 
-  invalidate(ready = this.ready): void {
-    if (this.disposed) return;
-    this.ready = ready;
-    this.abort?.abort();
-    this.abort = undefined;
-    this.queue.clear();
-    for (const timer of this.timers) clearTimeout(timer);
-    this.timers.clear();
-    this.reads.clear();
-    this.locations.clear();
-    this.groups.clear();
-    this.truncated = false;
-    const params = this.params;
+  invalidate(ready = this.#ready): void {
+    if (this.#disposed) return;
+    this.#ready = ready;
+    if (ready && this.#reads.size) this.#dirty = true;
+    else this.#start(!ready);
+  }
+
+  #start(clear: boolean): void {
+    this.#dirty = false;
+    this.#abort?.abort();
+    this.#abort = undefined;
+    if (clear) {
+      this.#queue.clear();
+      this.#reads.clear();
+      this.locations.clear();
+      this.groups.clear();
+      this.truncated = false;
+    }
+    const params = this.#params;
     const count = params?.boards?.length;
     this.failed = count !== undefined && count > 200;
     this.loading = !this.failed && count !== 0;
-    if (ready && params && this.loading) {
-      this.abort = new AbortController();
-      this.request(params, this.abort.signal);
+    if (this.#ready && params && this.loading) {
+      this.#abort = new AbortController();
+      this.#request(params, this.#abort.signal);
     }
-    this.changed();
+    if (!this.groups.size) this.changed();
   }
 
   more(key: string): void {
     const group = this.groups.get(key);
-    if (!group?.next || group.loading || !this.params || !this.abort) return;
+    if (!group?.next || group.loading || this.loading || this.#dirty || this.failed || !this.#params || !this.#abort) return;
     group.loading = true;
     group.failed = false;
-    this.request({ ...this.params, group: key, after: group.next }, this.abort.signal, group);
+    this.#request({ ...this.#params, group: key, after: group.next }, this.#abort.signal, group);
     this.changed();
   }
 
-  applyBoardEvent(event: EventEnvelope): void {
-    if (!this.params || this.disposed) return;
-    if (event.board && this.params.boards && !this.params.boards.includes(event.board)) return;
-    if (event.kind === "item_board_changed" || /^(board_|status_|member_|label_|column_reranked|reset)/.test(event.kind)) {
-      this.invalidate();
-      return;
-    }
-    const item = event.item ?? (event.data as { item_id?: unknown } | null)?.item_id;
-    if (typeof item !== "string") return;
-    if (this.locations.has(item)) this.invalidate();
-    else for (const read of this.reads) read.add(item);
+  applyBoardEvent({ board, kind, item, data }: EventEnvelope): void {
+    const params = this.#params;
+    if (!params || (board && params.boards && !params.boards.includes(board))) return;
+    const body = data as { fields?: string[]; item_id?: string; item?: ItemCard } | null;
+    const fields = Array.isArray(body?.fields) ? body.fields : undefined;
+    const priority = params.order === "unified";
+    if (kind === "board_updated" && (!fields || fields.includes("slug")) && (priority || params.group_by === "board")) return this.invalidate();
+    if (priority && kind === "column_reranked") return this.invalidate();
+    item ??= body?.item_id ?? body?.item?.id;
+    if (typeof item !== "string" || (kindOfId(item) ?? params.kind) !== params.kind) return;
+    if (kind === "item_board_changed") return this.invalidate();
+    if (kind === "item_updated") {
+      if (priority && fields && !fields.some((field) => /^(priority|status|status_category|rank)$/.test(field))) return;
+    } else if (!/^item_(moved|deleted|claimed|released)$/.test(kind) &&
+      (priority || !/^(owner|subscribers|relations)_changed$/.test(kind))) return;
+    if (this.locations.has(item) || this.truncated || [...this.groups.values()].some((group) => group.next !== undefined)) this.invalidate();
+    else for (const read of this.#reads) read.add(item);
   }
 
   dispose(): void {
     this.load();
-    this.disposed = true;
+    this.#disposed = true;
     this.loading = false;
   }
 
-  private request(params: ItemQuery, signal: AbortSignal, group?: FavoriteGroup, attempt = 0): void {
-    this.queue.add({
+  #request(params: ItemQuery, signal: AbortSignal, group?: FavoriteGroup, attempt = 0): void {
+    const touched = new Set<ItemId>();
+    this.#reads.add(touched);
+    this.#queue.add({
       first: !group,
       category: group?.key ?? "",
       run: async () => {
         if (signal.aborted) return;
-        const touched = new Set<ItemId>();
-        this.reads.add(touched);
         try {
+          if (this.#dirty) return;
           const page = await this.rpc("query_items", params, signal);
-          if (signal.aborted) return;
-          const stale = (card: ItemCard) => touched.has(card.id);
-          if (page.items.some(stale) || page.groups?.some((entry) => entry.items?.some(stale))) return this.invalidate();
+          if (signal.aborted || this.#dirty) return;
+          if (touched.size && (page.groups_truncated || page.groups?.some((entry) =>
+            entry.next !== undefined || entry.items?.some((card) => touched.has(card.id))))) return this.invalidate();
+          const locations = group ? this.locations : new Map<ItemId, string>();
           const append = (target: FavoriteGroup, cards: ItemCard[], next?: PageToken) => {
             const accepted = this.merge(cards, page.cursor, signal);
             if (signal.aborted) return;
             for (const card of cards) {
-              if (this.locations.has(card.id) || !accepted.has(card.id)) continue;
-              this.locations.set(card.id, card.board_id);
+              if (locations.has(card.id) || !accepted.has(card.id)) continue;
+              locations.set(card.id, card.board_id);
               target.rows.push({ id: card.id, board: card.board_id });
             }
             target.next = next;
@@ -117,34 +130,38 @@ export class FavoriteQuery {
           if (group) append(group, page.items, page.next);
           else {
             if (!page.groups) throw Error("Missing favorite groups");
-            for (const { key, name, total, items, next } of page.groups) {
-              const target: FavoriteGroup = { key, name, total, next, rows: [], loading: false, failed: false };
+            const groups = new Map<string, FavoriteGroup>();
+            for (const { key, total, items, next } of page.groups) {
+              const target: FavoriteGroup = { key, total, next, rows: [], loading: false, failed: false };
               append(target, items ?? [], next);
-              if (signal.aborted) return;
-              this.groups.set(key, target);
+              if (signal.aborted || this.#dirty) return;
+              groups.set(key, target);
             }
+            this.groups = groups;
+            this.locations = locations;
             this.truncated = !!page.groups_truncated;
             this.loading = false;
           }
         } catch (error) {
           if (signal.aborted) return;
           const code = errorCode(error);
-          if (code === "unauthorized") return this.unauthorized();
+          if (code === "unauthorized") {
+            this.dispose();
+            return this.unauthorized();
+          }
           if (group && (code === "invalid_request" || code === "snapshot_required")) return this.invalidate();
           const delay = autoRetryDelay(error, attempt);
           if (delay !== undefined) {
-            const timer = setTimeout(() => {
-              this.timers.delete(timer);
-              if (!signal.aborted) this.request(params, signal, group, attempt + 1);
-            }, delay);
-            this.timers.add(timer);
+            await wait(delay, signal);
+            if (!signal.aborted && !this.#dirty) this.#request(params, signal, group, attempt + 1);
             return;
           }
           const target = group ?? this;
           target.loading = false;
           target.failed = true;
         } finally {
-          this.reads.delete(touched);
+          this.#reads.delete(touched);
+          if (this.#dirty && !this.#reads.size) this.#start(false);
         }
         if (!signal.aborted) this.changed();
       },

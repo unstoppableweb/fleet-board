@@ -180,20 +180,125 @@ const page = (ids: string[], next?: string) => ({
   cursor: "board.9", items: [], groups: [{ key: "active", items: ids.map(card), total: 5, next }],
 });
 
-function listing() {
+function listing(params = query) {
   const wire = transport();
   const merged: string[] = [];
   const pages = new FavoriteQuery(wire.rpc, (cards) => {
     merged.push(...cards.map((entry) => entry.id));
     return new Set(cards.map((entry) => entry.id).filter((id) => id !== "deleted"));
   }, () => {}, () => { throw Error("unexpected sign-out"); });
-  pages.load(query);
+  pages.load(params);
   const ids = () => pages.groups.get("active")?.rows.map((row) => row.id);
   const next = () => wire.next("query_items");
   return { pages, ids, next, merged, calls: wire.calls };
 }
 
 describe("favorite pages", () => {
+  const update = (item: string, field = "priority"): EventEnvelope => ({
+    cursor: "board.10", seq: 10, at: 10, actor: null, actor_name: "admin", kind: "item_updated", item, data: { fields: [field] },
+  });
+
+  it("replaces a stale cursor when an unseen favorite jumps ahead of it", async () => {
+    const view = listing();
+    const first = await view.next();
+    first.reply.resolve(page([item], "old"));
+    await first.reply.promise;
+    view.pages.applyBoardEvent(update("tsk_unseen"));
+    view.pages.more("active");
+    const fresh = await view.next();
+    expect(fresh.params).toEqual(query);
+    expect(view.ids()).toEqual([item]);
+    fresh.reply.resolve(page(["tsk_unseen"], "new"));
+    await fresh.reply.promise;
+    expect(view.ids()).toEqual(["tsk_unseen"]);
+    view.pages.more("active");
+    const more = await view.next();
+    expect(more.params).toEqual({ ...query, group: "active", after: "new" });
+    view.pages.applyBoardEvent({ kind: "item_moved", item } as EventEnvelope);
+    view.pages.applyBoardEvent(update("tsk_unseen"));
+    more.reply.resolve({ cursor: "board.11", items: [card("stale")] });
+    const refresh = await view.next();
+    expect(refresh.params).toEqual(query);
+    expect(view.ids()).toEqual(["tsk_unseen"]);
+    expect(view.merged).not.toContain("stale");
+    refresh.reply.resolve(page([item]));
+    await refresh.reply.promise;
+    expect(view.ids()).toEqual([item]);
+    expect(view.calls).toHaveLength(4);
+    view.pages.dispose();
+  });
+
+  it("keeps later pages for routine events and until a private refresh commits", async () => {
+    const view = listing();
+    const client = session();
+    const off = client.favorites.observe((ready) => view.pages.invalidate(ready));
+    const current = await view.next();
+    current.reply.resolve(page([item], "more"));
+    await current.reply.promise;
+    view.pages.more("active");
+    const more = await view.next();
+    more.reply.resolve({ cursor: "board.10", items: [card("tsk_more")], next: "next" });
+    await more.reply.promise;
+    for (const kind of ["comment_added", "label_updated", "member_joined", "item_counters"]) {
+      view.pages.applyBoardEvent({ kind, item } as EventEnvelope);
+    }
+    view.pages.applyBoardEvent(update(item, "title"));
+    expect(view.pages.loading).toBe(false);
+    expect(view.ids()).toEqual([item, "tsk_more"]);
+    client.event();
+    const fresh = await view.next();
+    expect(view.ids()).toEqual([item, "tsk_more"]);
+    fresh.reply.resolve(page([item]));
+    await fresh.reply.promise;
+    expect(view.ids()).toEqual([item]);
+    off();
+    client.favorites.dispose();
+    view.pages.dispose();
+  });
+
+  it("refreshes truncated activity groups for an updated card, not a plain comment", async () => {
+    const params = { ...query, order: "updated_desc" };
+    const view = listing(params);
+    const first = await view.next();
+    first.reply.resolve({ ...page([item]), groups_truncated: true });
+    await first.reply.promise;
+    view.pages.applyBoardEvent({ kind: "comment_added", item } as EventEnvelope);
+    expect(view.pages.loading).toBe(false);
+    view.pages.applyBoardEvent(update("tsk_other", "title"));
+    expect((await view.next()).params).toEqual(params);
+    view.pages.dispose();
+  });
+
+  it("coalesces changes during a rate-limited continuation without bypassing the wait", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const view = listing();
+    try {
+      const first = await view.next();
+      first.reply.resolve(page([item], "old"));
+      await first.reply.promise;
+      view.pages.more("active");
+      const more = await view.next();
+      more.reply.reject({ code: "rate_limited", retryable: true });
+      await vi.advanceTimersByTimeAsync(500);
+      view.pages.applyBoardEvent({ kind: "label_deleted" } as EventEnvelope);
+      view.pages.applyBoardEvent(update(item));
+      view.pages.applyBoardEvent(update("tsk_unseen"));
+      await vi.advanceTimersByTimeAsync(499);
+      expect(view.calls).toHaveLength(2);
+      expect(view.ids()).toEqual([item]);
+      await vi.advanceTimersByTimeAsync(501);
+      const fresh = await view.next();
+      expect(fresh.params).toEqual(query);
+      fresh.reply.resolve(page(["tsk_unseen"]));
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(view.ids()).toEqual(["tsk_unseen"]);
+      expect(view.calls).toHaveLength(3);
+    } finally {
+      view.pages.dispose();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps the page loading through a rate limit until the retry succeeds", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const view = listing();
@@ -223,8 +328,7 @@ describe("favorite pages", () => {
     expect(first.params).toEqual(query);
     first.reply.resolve(page(["third", "deleted", "first"], "more"));
     await first.reply.promise;
-    const event = (item: string) => ({ item, kind: "item_updated" }) as EventEnvelope;
-    view.pages.applyBoardEvent(event("other"));
+    view.pages.applyBoardEvent(update("other", "labels"));
     expect(view.ids()).toEqual(["third", "first"]);
     view.pages.more("active");
     view.pages.more("active");
@@ -234,7 +338,9 @@ describe("favorite pages", () => {
     await more.reply.promise;
     expect(view.ids()).toEqual(["third", "first", "second"]);
     expect(view.calls).toHaveLength(2);
-    view.pages.applyBoardEvent(event("first"));
+    view.pages.applyBoardEvent(update("other"));
+    expect(view.pages.loading).toBe(false);
+    view.pages.applyBoardEvent(update("first"));
     expect((await view.next()).params).toEqual(query);
     view.pages.dispose();
   });
@@ -247,7 +353,7 @@ describe("favorite pages", () => {
     const current = await view.next();
     expect(current.params).toEqual(query);
     expect(view.merged).toHaveLength(0);
-    view.pages.applyBoardEvent({ kind: "item_updated", item: "other" } as EventEnvelope);
+    view.pages.applyBoardEvent(update("prj_other"));
     current.reply.resolve(page([item], "fresh"));
     await current.reply.promise;
     expect(view.ids()).toEqual([item]);

@@ -122,7 +122,6 @@ export class Favorites {
   invalidate(): void {
     if (this.#disposed || this.#paused) return;
     this.#generation++;
-    this.#notify(false);
     if (this.#queued) return;
     this.#queued = true;
     queueMicrotask(() => {

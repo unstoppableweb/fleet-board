@@ -87,7 +87,7 @@ export function queryStopRetryDelay(error: unknown, attempt: number, random?: ()
 }
 
 /** Waits `ms`, or rejects with the signal's reason when it aborts first. */
-function wait(ms: number, signal?: AbortSignal): Promise<void> {
+export function wait(ms: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
     const timer = setTimeout(() => {
