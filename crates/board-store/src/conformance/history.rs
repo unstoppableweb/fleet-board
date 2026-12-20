@@ -2241,26 +2241,37 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
         ActivityScope::Board(board_a.board.id),
         ActivityScope::Project(proj_a_id),
     ] {
-        let p1 = store
-            .activity_hosted(pag_req(scope), PageRequest::new(Some(3), None)?)
-            .await?;
-        assert_eq!(
-            p1.items.len(),
-            3,
-            "scope {scope:?}: first page must be full"
-        );
+        let mut all_events = Vec::new();
+        let mut next = None;
+        let mut pages = 0usize;
+        loop {
+            let page = store
+                .activity_hosted(pag_req(scope), PageRequest::new(Some(3), next)?)
+                .await?;
+            pages += 1;
+            if pages == 1 {
+                assert_eq!(
+                    page.items.len(),
+                    3,
+                    "scope {scope:?}: first page must be full"
+                );
+                assert!(
+                    page.next.is_some(),
+                    "scope {scope:?}: first page must have a next token"
+                );
+            }
+            all_events.extend(page.items);
+            match page.next {
+                Some(tok) => next = Some(tok),
+                None => break,
+            }
+            assert!(pages <= 16, "scope {scope:?}: pagination did not terminate");
+        }
         assert!(
-            p1.next.is_some(),
-            "scope {scope:?}: first page must have a next token"
+            pages >= 2 && all_events.len() >= 6,
+            "scope {scope:?}: expected multi-page traversal of all 6+ edits"
         );
-        let p2 = store
-            .activity_hosted(pag_req(scope), PageRequest::new(Some(3), p1.next.clone())?)
-            .await?;
-        assert!(
-            !p2.items.is_empty(),
-            "scope {scope:?}: second page must not be empty"
-        );
-        for ev in p1.items.iter().chain(p2.items.iter()) {
+        for ev in &all_events {
             assert!(
                 matches!(
                     &ev.body,
@@ -2271,12 +2282,10 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
                 "scope {scope:?}: non-Edits event in filtered page"
             );
         }
-        let mut seqs: HashSet<_> = p1.items.iter().map(|e| e.seq).collect();
-        for ev in &p2.items {
+        for pair in all_events.windows(2) {
             assert!(
-                seqs.insert(ev.seq),
-                "scope {scope:?}: duplicate seq {} across pages",
-                ev.seq
+                pair[0].seq > pair[1].seq,
+                "scope {scope:?}: seqs must be strictly descending without duplicates"
             );
         }
     }
@@ -2294,30 +2303,37 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
             )
             .await?;
     }
-    let ip1 = store
-        .activity_hosted(
-            pag_req(ActivityScope::Item(item_a.item.id)),
-            PageRequest::new(Some(3), None)?,
-        )
-        .await?;
-    assert_eq!(ip1.items.len(), 3, "Item scope: first page must be full");
-    assert!(
-        ip1.next.is_some(),
-        "Item scope: first page must have a next token"
-    );
-    let ip2 = store
-        .activity_hosted(
-            pag_req(ActivityScope::Item(item_a.item.id)),
-            PageRequest::new(Some(3), ip1.next.clone())?,
-        )
-        .await?;
-    assert!(
-        !ip2.items.is_empty(),
-        "Item scope: second page must not be empty"
-    );
-    let mut item_seqs: HashSet<_> = ip1.items.iter().map(|e| e.seq).collect();
-    for ev in &ip2.items {
-        assert!(item_seqs.insert(ev.seq), "Item scope: duplicate seq");
+    let mut item_all = Vec::new();
+    let mut item_next = None;
+    let mut item_pages = 0usize;
+    loop {
+        let page = store
+            .activity_hosted(
+                pag_req(ActivityScope::Item(item_a.item.id)),
+                PageRequest::new(Some(3), item_next)?,
+            )
+            .await?;
+        item_pages += 1;
+        if item_pages == 1 {
+            assert_eq!(page.items.len(), 3, "Item scope: first page must be full");
+            assert!(
+                page.next.is_some(),
+                "Item scope: first page must have a next token"
+            );
+        }
+        item_all.extend(page.items);
+        match page.next {
+            Some(tok) => item_next = Some(tok),
+            None => break,
+        }
+        assert!(item_pages <= 16, "Item scope: pagination did not terminate");
+    }
+    assert!(item_pages >= 2 && item_all.len() >= 6);
+    for pair in item_all.windows(2) {
+        assert!(
+            pair[0].seq > pair[1].seq,
+            "Item scope: seqs must be strictly descending without duplicates"
+        );
     }
 
     // Out-of-range number ref in filter_projects returns NotFound.
@@ -2422,6 +2438,60 @@ pub async fn activity_hosted_grant_first_contract(store: Arc<dyn Store>) -> Case
     assert!(
         fields_only.cursor.seq >= page_tail.cursor.seq,
         "empty-kinds poll must preserve the readable head cursor"
+    );
+
+    // Readable head stays accurate past >16 consecutive newest withheld
+    // cross-board events on board A (never falls back to Cursor::start or
+    // lags behind the newest returned visible item).
+    for i in 0..10i64 {
+        let patch = if i % 2 == 0 {
+            ItemPatch {
+                remove_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        } else {
+            ItemPatch {
+                add_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        };
+        store
+            .update_item(&member2, item_a.item.id, patch, Precondition::default())
+            .await?;
+    }
+    // 10 dependency toggles plus 10 more to exceed 16 consecutive withheld
+    // cross-board events on board A.
+    for i in 0..10i64 {
+        let patch = if i % 2 == 0 {
+            ItemPatch {
+                remove_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        } else {
+            ItemPatch {
+                add_dependencies: vec![item_b_tid],
+                ..Default::default()
+            }
+        };
+        store
+            .update_item(&member2, item_a.item.id, patch, Precondition::default())
+            .await?;
+    }
+    let deep_head = store
+        .activity_hosted(
+            req(member1_id, ActivityScope::AllBoards),
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        !deep_head.items.is_empty(),
+        "AllBoards must still return older visible events past >16 withheld rows"
+    );
+    assert!(
+        deep_head.cursor.seq >= deep_head.items[0].seq,
+        "AllBoards readable head {} must not lag behind newest visible item {}",
+        deep_head.cursor.seq,
+        deep_head.items[0].seq
     );
 
     Ok(())

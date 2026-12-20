@@ -2785,67 +2785,41 @@ fn activity_hosted_head(
     member: AgentId,
     timeline: StoreId,
 ) -> Result<Cursor> {
-    // For AllBoards: per-board bounded scan via the ESB index.
-    // For each of the member's boards find the highest fully-visible
-    // seq (at most 16 per board), then take the global max.
+    // For AllBoards: single ESB-indexed query finding the highest
+    // fully-visible event across the member's boards.
     if matches!(scope, ActivityScope::AllBoards) {
         let ms = member.to_string();
-        let board_ids: Vec<String> = conn
-            .prepare_cached("SELECT board_id FROM board_members WHERE agent_id=?")
+        let row: Option<(i64, u32)> = conn
+            .prepare_cached(
+                "SELECT esb.seq, e.tag \
+                 FROM board_members bm \
+                 JOIN event_scope_boards esb ON esb.board_id=bm.board_id \
+                 JOIN events e ON e.seq=esb.seq \
+                 WHERE bm.agent_id=? \
+                 AND e.kind<>'owner_activity' \
+                 AND (e.item_id IS NOT NULL OR e.kind IN \
+                 ('board_updated','member_joined',\
+                 'member_left','member_role_changed')) \
+                 AND NOT EXISTS(\
+                 SELECT 1 FROM event_scope_boards u \
+                 WHERE u.seq=esb.seq AND u.board_id NOT IN (\
+                 SELECT board_id FROM board_members WHERE agent_id=?)) \
+                 ORDER BY esb.seq DESC LIMIT 1",
+            )
             .map_err(db::error)?
-            .query_map(rusqlite::params![ms], |r| r.get(0))
-            .map_err(db::error)?
-            .collect::<rusqlite::Result<_>>()
+            .query_row(rusqlite::params![&ms, &ms], |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))
+            })
+            .optional()
             .map_err(db::error)?;
-        let mut best: Option<(u64, u32)> = None;
-        for bid in &board_ids {
-            let top: Vec<(i64, u32)> = conn
-                .prepare_cached(
-                    "SELECT esb.seq, e.tag FROM event_scope_boards esb \
-                     JOIN events e ON e.seq=esb.seq \
-                     WHERE esb.board_id=? \
-                     AND (e.item_id IS NOT NULL OR e.kind IN \
-                     ('board_updated','member_joined',\
-                     'member_left','member_role_changed')) \
-                     AND e.kind<>'owner_activity' \
-                     ORDER BY esb.seq DESC LIMIT 16",
-                )
-                .map_err(db::error)?
-                .query_map(rusqlite::params![bid], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, u32>(1)?))
-                })
-                .map_err(db::error)?
-                .collect::<rusqlite::Result<_>>()
-                .map_err(db::error)?;
-            for (seq_i64, tag) in top {
-                let seq = u64::try_from(seq_i64).map_err(db::invalid)?;
-                if best.is_none_or(|(b, _)| seq > b) {
-                    let blocked: bool = conn
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM event_scope_boards u \
-                             WHERE u.seq=? AND u.board_id NOT IN \
-                             (SELECT board_id FROM board_members WHERE agent_id=?))",
-                            rusqlite::params![seq_i64, &ms],
-                            |r| r.get(0),
-                        )
-                        .map_err(db::error)?;
-                    if !blocked {
-                        best = Some((seq, tag));
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-        return Ok(best.map_or_else(
-            || Cursor::start(timeline),
-            |(seq, tag)| Cursor {
+        return match row {
+            Some((seq, tag)) => Ok(Cursor {
                 store_id: timeline,
-                seq: Seq(seq),
+                seq: Seq(u64::try_from(seq).map_err(db::invalid)?),
                 tag: EventTag(tag),
-            },
-        ));
+            }),
+            None => Ok(Cursor::start(timeline)),
+        };
     }
     let head_q = ActivityQuery {
         scope,
@@ -2944,7 +2918,8 @@ pub(crate) fn activity_hosted(
                     )
                     .optional()
                     .map_err(db::error)?
-                    .and_then(|s| s.parse().ok()),
+                    .map(|s| s.parse().map_err(db::invalid))
+                    .transpose()?,
             };
             Some(match resolved {
                 Some(id) => id,

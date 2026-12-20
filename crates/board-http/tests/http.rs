@@ -2724,25 +2724,6 @@ async fn hosted_activity_filters_validate_limits_before_resolution_and_work() ->
             .fixture_ok(None, json!({"method":"create_item","params":params}))
             .await?;
     }
-    // At-limit board and project counts pass size validation and return 200.
-    let at_boards: Vec<&str> = vec!["granted"; 200];
-    let at_projects: Vec<&str> = vec!["granted#1"; 50];
-    for (scope, params) in [
-        ("boards", json!({"all_boards":true,"boards":at_boards})),
-        (
-            "projects",
-            json!({"all_boards":true,"projects":at_projects}),
-        ),
-    ] {
-        let (status, _) = harness
-            .rpc_as(
-                true,
-                Some(&reader),
-                json!({"method":"activity","params":params}),
-            )
-            .await?;
-        assert_eq!(status, StatusCode::OK, "at-limit {scope} must succeed");
-    }
     // Ungranted board in filter_boards returns 404 (not_found).
     let (status, reply) = harness
         .rpc_as(
@@ -2807,6 +2788,50 @@ async fn hosted_activity_filters_validate_limits_before_resolution_and_work() ->
             .await?;
         assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
         assert!(tool.body.get("error").is_none(), "MCP error: {}", tool.body);
+    }
+    // At-limit distinct board (200) and distinct project (50) counts
+    // pass size validation and return 200.
+    let mut at_boards: Vec<String> = vec!["granted".to_owned()];
+    for idx in 1..200 {
+        let slug = format!("cap-brd-{idx:03}");
+        harness.create_fixture_board(&slug).await?;
+        let (status, _) = harness
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"add_member","params":{"board":slug,"agent":"event-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        at_boards.push(slug);
+    }
+    let mut at_projects: Vec<String> = vec!["granted#1".to_owned()];
+    for idx in 1..50 {
+        let (_, created) = harness
+            .rpc(json!({"method":"create_item","params":{
+                "board":"granted","kind":"project","title":format!("CapProj {idx}")
+            }}))
+            .await?;
+        let num = created["result"]["item"]["number"]
+            .as_u64()
+            .ok_or("project number")?;
+        at_projects.push(format!("granted#{num}"));
+    }
+    for (scope, params) in [
+        ("boards", json!({"all_boards":true,"boards":at_boards})),
+        (
+            "projects",
+            json!({"all_boards":true,"projects":at_projects}),
+        ),
+    ] {
+        let (status, _) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "at-limit {scope} must succeed");
     }
     for mut params in [
         json!({"board":"granted","since":0,"limit":1}),
