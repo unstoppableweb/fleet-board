@@ -29,6 +29,7 @@ export class FavoriteQuery {
   #events?: Map<ItemId, number>;
   #dirty = false;
   #abort?: AbortController;
+  #discovery?: AbortSignal;
   #ready = true;
   #disposed = false;
 
@@ -43,6 +44,27 @@ export class FavoriteQuery {
     if (this.#disposed) return;
     this.#params = params;
     this.#start(true);
+  }
+
+  async discover<Boards>(signal: AbortSignal, read: () => Promise<Boards>, add: (boards: Boards) => void): Promise<void> {
+    if (this.#discovery === signal) return;
+    this.#discovery = signal;
+    for (let attempt = 0; !signal.aborted; attempt++) {
+      try {
+        const boards = await read();
+        if (!signal.aborted) add(boards);
+        return;
+      } catch (error) {
+        if (signal.aborted) return;
+        if (errorCode(error) === "unauthorized") return this.unauthorized();
+        const delay = autoRetryDelay(error, attempt);
+        if (delay === undefined) {
+          this.failed = true;
+          return this.changed();
+        }
+        await wait(delay, signal).catch(() => undefined);
+      }
+    }
   }
 
   invalidate(ready = this.#ready): void {

@@ -183,19 +183,41 @@ const page = (ids: string[], next?: string) => ({
 function listing(params = query) {
   const wire = transport();
   const merged: string[] = [];
-  const pages = new FavoriteQuery(wire.rpc, (cards) => {
+  let signal!: AbortSignal;
+  const pages = new FavoriteQuery(wire.rpc, (cards, _cursor, active) => {
+    signal = active;
     merged.push(...cards.map((entry) => entry.id));
     return new Set(cards.map((entry) => entry.id).filter((id) => id !== "deleted"));
   }, () => {}, () => { throw Error("unexpected sign-out"); });
   pages.load(params);
   const ids = () => pages.groups.get("active")?.rows;
   const next = () => wire.next("query_items");
-  return { pages, ids, next, merged, calls: wire.calls };
+  return { pages, ids, next, merged, calls: wire.calls, get signal() { return signal; } };
 }
 
 describe("favorite pages", () => {
   const update = (item: string, field = "priority"): EventEnvelope => ({
     cursor: "board.10", seq: 10, at: 10, actor: null, actor_name: "admin", kind: "item_updated", item, data: { fields: [field] },
+  });
+
+  it("backs off during discovery and allows Retry after a terminal failure", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const view = listing();
+    const read = vi.fn().mockRejectedValueOnce({ code: "rate_limited", retryable: true }).mockRejectedValueOnce({}).mockResolvedValue(["destination"]);
+    const add = vi.fn();
+    try {
+      for (const failed of [true, false]) {
+        const first = await view.next();
+        first.reply.resolve(page([item]));
+        await first.reply.promise;
+        const discovery = view.pages.discover(view.signal, read, add);
+        await vi.advanceTimersByTimeAsync(1500);
+        await discovery;
+        expect(view.pages.failed).toBe(failed);
+        if (failed) view.pages.invalidate();
+      }
+      expect(add).toHaveBeenCalledWith(["destination"]);
+    } finally { view.pages.dispose(); vi.useRealTimers(); }
   });
 
   it("replaces a stale cursor when an unseen favorite jumps ahead of it", async () => {

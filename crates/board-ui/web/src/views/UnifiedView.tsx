@@ -203,7 +203,8 @@ interface FavoriteContext {
   matches: (board: UnifiedBoard, card: ItemCard) => boolean;
   filtering: () => boolean;
   clear: () => void;
-  discover: (board: string, signal: AbortSignal) => void;
+  known: (id: string) => Entry | undefined;
+  addBoards: (boards: BoardSummary[]) => void;
 }
 
 export function favoriteBoardGroup(board: Pick<Entry, "id" | "store">, name: string, rows: string[], total: number): ListGroup {
@@ -231,7 +232,9 @@ function createFavoriteSource(props: UnifiedViewProps, context: FavoriteContext,
     for (const card of cards) {
       const entry = boards().get(card.board_id);
       if (!entry) {
-        if (!context.chosen().length) context.discover(card.board_id, signal);
+        if (!context.chosen().length && !context.known(card.board_id)) {
+          void pages.discover(signal, () => allBoards(props.client, signal), context.addBoards);
+        }
         continue;
       }
       if (card.kind !== kind) continue;
@@ -569,19 +572,11 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     setChosen([]);
     writePreference(boardKey, []);
   };
-  let discovery: AbortSignal | undefined;
   const source = props.source?.(props, {
     kind, list: listView, chosen, included, matches, filtering,
     loading: createMemo(() => loading() > 0 && favoritesLoading(pending, chosen().length ? included() : undefined)),
-    discover: (id, signal) => {
-      if (byId.get(id) || discovery === signal) return;
-      discovery = signal;
-      void allBoards(props.client, signal).then((list) => {
-        if (!signal.aborted) addBoards(list);
-      }, (error: unknown) => {
-        if (!signal.aborted && errorCode(error) === "unauthorized") props.onUnauthorized();
-      });
-    },
+    known: (id) => byId.get(id),
+    addBoards: (list) => addBoards(list),
     clear: () => { clearFilters(); clearBoards(); },
   });
 
