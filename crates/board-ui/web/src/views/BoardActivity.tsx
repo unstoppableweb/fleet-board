@@ -2,11 +2,13 @@
 // board's recent activity, newest first, with a kind filter and paging.
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { errorCode } from "../api/client";
-import type { ActivityKind, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
+import type { ActivityKind, Agent, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described, type Part } from "../history";
-import { ACTIVITY_FILTERS, ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
+import { ACTIVITY_FILTERS, ActivityFeed, eventItemId, itemLink } from "../store/activity";
+import { ActivityActors } from "../store/activityActors";
 import type { MenuItem } from "../ui/Menu";
 import { MoreRows, Row, type PartContext } from "./Activity";
+import { ActivityActor } from "./ActivityActor";
 import { BoardActivityFilter, ProjectActivityFilter, toggleChoice } from "./ActivityFilters";
 import { ago } from "./Inbox";
 import { Markdown } from "./Markdown";
@@ -34,6 +36,7 @@ function excerpt(body: string): string {
 function ActivityEntry(p: {
   event: EventEnvelope;
   feed: ActivityFeed;
+  actors: ActivityActors;
   /** Read to track the feed's changes. */
   track: () => void;
   describe: (event: EventEnvelope) => Described;
@@ -85,7 +88,7 @@ function ActivityEntry(p: {
       </div>
       <div class="history-line">
         <Show when={!described().actorless}>
-          <span class="history-actor">{actorLabel(p.event)}</span>{" "}
+          <ActivityActor event={p.event} actors={p.actors} />{" "}
         </Show>
         <span class="history-text">
           <Row parts={described().rows[0] ?? []} ctx={p.ctx} />
@@ -119,6 +122,8 @@ function ActivityEntry(p: {
  */
 export type ActivityPanelProps = {
   rpc: Rpc;
+  agents?: () => readonly Agent[] | undefined;
+  viewer?: Agent | null;
   close: () => void;
   features?: readonly string[];
   attachments?: boolean;
@@ -141,6 +146,9 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
   const mine = props.mine === true;
   const title = mine ? "My Activity" : "Activity";
   const feed = new ActivityFeed(props.rpc, props.mine ? { mine: true, resolveRefs: props.features?.includes("item.resolve_refs") } : props.boardId);
+  const knownAgents = createMemo(() => new Map(props.agents?.()?.map((agent) => [agent.id, agent])));
+  const actors = new ActivityActors(props.rpc, (id) => knownAgents().get(id) ?? (props.viewer?.id === id ? props.viewer : undefined));
+  onCleanup(() => actors.dispose());
   const filters = ACTIVITY_FILTERS.filter((filter) => filter.kind !== "attachments"
     || (mine ? props.features?.includes("attachments") : props.attachments));
   const [tick, setTick] = createSignal(0, { equals: false });
@@ -254,7 +262,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
         })),
       };
     };
-    return <ActivityEntry event={event} feed={feed} track={track} describe={describe} ctx={ctx}
+    return <ActivityEntry event={event} feed={feed} actors={actors} track={track} describe={describe} ctx={ctx}
       boardId={boardId} slug={slug} now={now} board={mine ? () => boards().get(boardId) : undefined} />;
   };
   const trigger = (): HTMLElement | undefined => {

@@ -18,14 +18,19 @@ import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { errorCode } from "../api/client";
 import { cursorSeq, cursorStoreId, type ActivityKind, type ActivityParams, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
+import { agentLabel } from "./agents";
 
 export const ACTIVITY_PAGE = 50;
 export const PROJECT_ACTIVITY_PAGE = 200;
 /** Live events held while the first page loads (more and the page is simply read again). */
 export const MAX_HELD = 1000;
 
-export function actorLabel(event: EventEnvelope): string {
-  return redactText(event.actor_name || "administrator") + (event.via === "local_admin" ? " (as local admin)" : "");
+export function actorLabel(event: EventEnvelope, displayName?: string): { handle: string; display?: string } {
+  if (!event.actor || !event.actor_name) return { handle: redactText(event.actor_name || "administrator") };
+  const handle = agentLabel({ name: event.actor_name });
+  const display = displayName?.trim();
+  if (!display || display === event.actor_name || display === `@${event.actor_name}`) return { handle };
+  return { handle, display: redactText(display) };
 }
 
 /** The filters the panel offers, with the event kinds each admits live (the daemon's groups). */

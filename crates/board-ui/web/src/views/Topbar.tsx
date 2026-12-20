@@ -70,6 +70,7 @@ export function Topbar(props: {
         {(_id) => <BoardActivityPanel
           mine
           rpc={props.client.rpc}
+          viewer={props.client.agent}
           features={props.client.manifest?.features}
           close={() => setDrawer(null)}
         />}
