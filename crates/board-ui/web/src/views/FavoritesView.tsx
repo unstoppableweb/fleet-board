@@ -1,13 +1,13 @@
 import { createComputed, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import type { ItemCard, ItemKind, ItemQuery } from "../api/types";
 import { FavoriteQuery } from "../store/favoriteQuery";
-import { sessionFavorites } from "./FavoriteButton";
+import type { Favorites } from "../store/favorites";
 import { categoryOf, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { Button } from "../ui/Button";
 import type { ListGroup } from "./ListView";
 import type { Entry, UnifiedViewProps } from "./UnifiedView";
 
-export function createFavoriteSource(props: UnifiedViewProps, context: {
+interface FavoriteContext {
   kind: ItemKind;
   list: () => boolean;
   chosen: () => readonly string[];
@@ -17,7 +17,15 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
   filtering: () => boolean;
   clear: () => void;
   discover: (board: string, signal: AbortSignal) => void;
-}) {
+}
+
+export async function loadFavoriteSource() {
+  const { sessionFavorites } = await import("./FavoriteButton");
+  return (props: UnifiedViewProps, context: FavoriteContext) =>
+    createFavoriteSource(props, context, props.inbox && sessionFavorites(props.inbox));
+}
+
+export function createFavoriteSource(props: UnifiedViewProps, context: FavoriteContext, stars: Favorites | null) {
   const kind = context.kind;
   const [order, setOrder] = createSignal("unified");
   const [byBoard, setByBoard] = createSignal(false);
@@ -48,10 +56,7 @@ export function createFavoriteSource(props: UnifiedViewProps, context: {
     return accepted;
   }, () => changed(0), props.onUnauthorized);
   onCleanup(() => pages.dispose());
-  if (props.inbox) {
-    const stars = sessionFavorites(props.inbox);
-    onCleanup(stars.observe((ready) => pages.invalidate(ready)));
-  }
+  if (stars) onCleanup(stars.observe((ready) => pages.invalidate(ready)));
   createComputed(() => {
     if (context.loading()) return pages.load();
     const ids = [...boards().keys()];

@@ -19,7 +19,7 @@ const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.In
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
 const loadLists = () => import("./views/UnifiedView");
 const UnifiedView = lazyPanel(() => loadLists().then((module) => module.default), "the unified view");
-const FavoritesView = lazyPanel(() => loadLists().then((module) => module.FavoritesView), "favorites");
+const FavoritesView = lazyPanel(() => loadLists().then((module) => module.loadFavoritesView()), "favorites");
 const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");

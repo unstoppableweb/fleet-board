@@ -56,7 +56,7 @@ import { Entries } from "./entries";
 import { Card } from "./Card";
 import { minuteNow } from "./clock";
 import { HEX, OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
-import { createFavoriteSource } from "./FavoritesView";
+import { loadFavoriteSource } from "./FavoritesView";
 import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import type { GroupedListHandle, ListGroup } from "./ListView";
@@ -141,7 +141,7 @@ export function watchBoardAlias(
 
 export interface UnifiedViewProps {
   scope: Exclude<ListedView, "waiting">;
-  source?: typeof createFavoriteSource;
+  source?: Awaited<ReturnType<typeof loadFavoriteSource>>;
   client: ApiClient;
   /** Who the session is signed in as (`session.ts`). */
   identity: Identity;
@@ -174,8 +174,9 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
 
 export default UnifiedView;
 
-export function FavoritesView(props: UnifiedViewProps): JSX.Element {
-  return UnifiedView({ ...props, source: createFavoriteSource });
+export async function loadFavoritesView() {
+  const source = await loadFavoriteSource();
+  return (props: UnifiedViewProps) => UnifiedView({ ...props, source });
 }
 
 /** One board in the view: its controller, store bridge and card context. */
