@@ -590,6 +590,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const rowOrder = createMemo(() => ({ rows: catEntries().map((entry) => entry.id) }), undefined, { equals: false });
     const ids = (): readonly string[] => rowOrder().rows;
     const stats = createMemo(() => {
+      const selected = status();
+      let canMatch = !selected;
       let total = 0;
       let loaded = 0;
       const more: StatusPage[] = [];
@@ -598,6 +600,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         entry.view.board();
         for (const { id, category: group } of entry.store.statuses()) {
           if (group !== category) continue;
+          if (selected && selected !== group && selected !== `${entry.id}:${id}`) continue;
+          canMatch = true;
           entry.view.column(id);
           total += entry.store.total(id);
           if (serverOrder) continue;
@@ -606,11 +610,11 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           if (entry.store.pageError(id)) failed.push({ entry, id });
         }
       }
-      return { total, loaded, more, failed };
+      return { total, loaded, more, failed, canMatch };
     });
     const hasMore = (): boolean => {
       const column = serverCol();
-      return column ? serverHasMore(column) : stats().more.length > 0;
+      return column ? stats().canMatch && serverHasMore(column) : stats().more.length > 0;
     };
     const count = () => props.mine ? `${ids().length}${hasMore() ? "+" : ""}` : stats().total;
     return {
@@ -1189,7 +1193,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
               const cat = categoryByName.get(group.id as Category);
               const col = (): ServerColumn | null => cat?.server() ?? null;
               return (
-                <Show when={col() !== null && serverHasMore(col()!)}>
+                <Show when={col() !== null && cat?.hasMore()}>
                   <Show when={col()!.failed}>
                     <span class="column-error" role="alert" data-testid="page-error">
                       Could not load more tasks.
@@ -1214,10 +1218,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                 when={
                   filtering() &&
                   loading() === 0 &&
-                  categories.every((cat) => {
-                    const col = cat.server();
-                    return col !== null && !serverHasMore(col) && cat.ids().length === 0;
-                  })
+                  categories.every((cat) => !cat.hasMore() && cat.ids().length === 0)
                 }
               >
                 <NoMatches
@@ -1388,7 +1389,7 @@ function UnifiedColumn(props: {
     const { end } = range();
     if (end + PREFETCH < model.ids().length) return;
     if (props.mine && column && column.next !== null) return;
-    if (!column || (serverHasMore(column) && !column.loading && !column.failed)) load(false);
+    if (!column || (hasMore() && !column.loading && !column.failed)) load(false);
   });
   onMount(() => {
     if (!scroll) return;
