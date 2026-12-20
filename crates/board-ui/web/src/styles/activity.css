@@ -227,6 +227,10 @@
   border-bottom: 1px solid var(--line-primary);
 }
 
+.activity-entry .history-actor {
+  overflow-wrap: anywhere;
+}
+
 .activity-item {
   display: flex;
   align-items: center;
