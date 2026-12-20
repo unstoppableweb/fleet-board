@@ -474,9 +474,9 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    fence: &WriteFence,
-    last_pruned: &AtomicI64,
+    (fence, last_pruned): (&WriteFence, &AtomicI64),
     test_clock: impl FnOnce() -> Option<Timestamp>,
+    gate: impl FnOnce(&mut Conn<'_, '_>, &WriteCtx, Timestamp) -> Result<()>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
     let mut tx = client
@@ -504,6 +504,12 @@ pub(super) fn write_once<T: Serialize>(
         }
         _ => None,
     };
+    if let Err(err) = gate(&mut c, ctx, now_at_write) {
+        return Err(match hosted {
+            Some((member, _)) => hosted::error(&mut c, member, err),
+            None => err,
+        });
+    }
     let replayed = match hosted {
         Some((member, scope)) => {
             hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
@@ -653,6 +659,15 @@ fn read_clock(c: &Conn<'_, '_>) -> Timestamp {
 pub(super) fn authorize_reader(c: &mut Conn<'_, '_>, actor: &ActorRef) -> Result<()> {
     let now = read_clock(c);
     authorize_actor(c, actor, now)
+}
+
+pub(super) fn authorize_reader_at(
+    c: &mut Conn<'_, '_>,
+    actor: &ActorRef,
+    now: Timestamp,
+) -> Result<()> {
+    let effective = now.max(read_clock(c));
+    authorize_actor(c, actor, effective)
 }
 
 fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {

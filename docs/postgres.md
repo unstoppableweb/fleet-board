@@ -389,7 +389,7 @@ wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
 pruning are served on PostgreSQL, while push delivery (the store
 writes no outbox row) remains a gap. The store has other gaps: delivery,
-favorites, queries and search, comment deletes, wiki pages,
+favorites, queries and search, comment deletes,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
 them, and a call answers `unsupported` and writes nothing. Hosted mode
 is off. Use `pg_dump` for the database, and back up
