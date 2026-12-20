@@ -11,6 +11,10 @@ export interface FavoriteGroup {
   failed: boolean;
 }
 
+function snapshotSeq(cursor?: Cursor, store?: string): number {
+  return cursor && store === cursorStoreId(cursor) ? cursorSeq(cursor) : -1;
+}
+
 export class FavoriteQuery {
   locations = new Map<ItemId, string>();
   groups = new Map<string, FavoriteGroup>();
@@ -84,17 +88,24 @@ export class FavoriteQuery {
     this.changed();
   }
 
-  #affected(item: ItemId, locations = this.locations, groups = this.groups, truncated = this.truncated): boolean {
-    return !item || locations.has(item) || truncated || [...groups.values()].some((group) => group.next !== undefined);
+  #affected(item: ItemId): boolean {
+    return !item || this.locations.has(item) || this.truncated || [...this.groups.values()].some((group) => group.next !== undefined);
   }
 
-  #touch({ cursor, seq }: EventEnvelope, item = ""): void {
+  #stale(cursor: Cursor, partial = false): boolean {
+    const through = snapshotSeq(cursor, this.#store);
+    for (const [item, seq] of this.#events!) {
+      if (seq > through && (partial || this.#affected(item))) return true;
+    }
+    return false;
+  }
+
+  #touch({ cursor, seq = Infinity }: EventEnvelope, item = ""): void {
     const store = cursor && cursorStoreId(cursor);
-    if (this.#cursor && store === cursorStoreId(this.#cursor) && seq <= cursorSeq(this.#cursor)) return;
     if (this.#events) {
       this.#store ??= store;
-      this.#events.set(item, store && store === this.#store ? Math.max(this.#events.get(item) ?? 0, seq ?? Infinity) : Infinity);
-    } else if (this.#affected(item)) this.invalidate();
+      this.#events.set(item, store && store === this.#store ? Math.max(this.#events.get(item) ?? 0, seq) : Infinity);
+    } else if (seq > snapshotSeq(this.#cursor, store) && this.#affected(item)) this.invalidate();
   }
 
   applyBoardEvent(event: EventEnvelope): void {
@@ -162,21 +173,18 @@ export class FavoriteQuery {
               for (let count = 1; count < 4 && target.next && target.rows.length < depth; count++) {
                 continuation = true;
                 const more = await this.rpc("query_items", { ...params, group: key, after: target.next }, signal);
-                if (signal.aborted || this.#dirty || !append(target, more, more.cursor)) return;
+                if (signal.aborted || this.#dirty) return;
+                if (this.#stale(page.cursor, true)) return this.invalidate();
+                if (!append(target, more, more.cursor)) return;
               }
               groups.set(key, target);
-            }
-            const through = this.#store === cursorStoreId(page.cursor) ? cursorSeq(page.cursor) : -1;
-            for (const [item, seq] of this.#events!) {
-              if (seq <= through) continue;
-              if (continuation) return this.invalidate();
-              if (this.#affected(item, locations, groups, !!page.groups_truncated)) this.#dirty = true;
             }
             this.groups = groups;
             this.locations = locations;
             this.truncated = !!page.groups_truncated;
             this.loading = false;
             this.#cursor = page.cursor;
+            this.#dirty = this.#stale(page.cursor);
           }
         } catch (error) {
           if (signal.aborted) return;

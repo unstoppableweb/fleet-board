@@ -250,6 +250,7 @@ describe("favorite pages", () => {
     const retry = await view.next();
     expect(retry.params).toEqual(query);
     expect(view.ids()).toEqual([item, "tsk_two"]);
+    expect(view.merged).not.toContain("obsolete");
     retry.reply.resolve({ ...page(["tsk_unseen"], "retry"), cursor: "board.11" });
     const tail = await view.next();
     expect(tail.params).toEqual({ ...query, group: "active", after: "retry" });
