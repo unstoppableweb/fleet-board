@@ -1,32 +1,24 @@
 /* ---- Activity feed (item panel) and board activity ------------------------ */
 
-.conflict {
-  margin: 0 0 var(--space-inline);
-}
-
+.conflict,
 .conflict > p {
   margin: 0 0 var(--space-inline);
 }
 
+.comment,
 .conflict .md {
-  padding: var(--space-inline) var(--space-inline);
+  padding: var(--space-inline);
   border-radius: var(--radius-sm);
   background: var(--bg-base);
 }
 
-.comments,
 .history {
   list-style: none;
   margin: 0 0 var(--space-inline);
   padding: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--space-inline);
-}
-
-.comment {
-  padding: var(--space-inline) var(--space-inline);
-  border-radius: var(--radius-sm);
-  background: var(--bg-base);
 }
 
 .comment-meta,
@@ -48,10 +40,7 @@
 .history-line {
   margin: 0;
   gap: var(--space-tight);
-}
-
-.history-text {
-  overflow-wrap: anywhere;
+  flex-wrap: wrap;
 }
 
 .history time,
@@ -65,23 +54,15 @@
    or URL widened the whole feed; each track and item may now shrink, code blocks
    scroll in their own box (markdown.css) and long words wrap. */
 
-.comments,
-.history {
-  grid-template-columns: minmax(0, 1fr);
-}
-
 .comment,
 .history-entry,
 .item-section {
   min-width: 0;
 }
 
-.history-line {
-  flex-wrap: wrap;
-}
-
 .history-text {
   display: inline-flex;
+  overflow-wrap: anywhere;
   flex-wrap: wrap;
   align-items: center;
   gap: 0 var(--space-tight);
