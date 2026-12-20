@@ -10,14 +10,12 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "delete_item", "delete_board", "test_delivery", "delivery_report",
         "favorite", "unfavorite", "list_favorites",
         "repoint_fleet_channel",
-        "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
         "backup", "delete_comment", "purge_comment_revisions",
     ],
     features: &[
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status",
-        "query", "query.due", "query.waiting_order", "stats",
-        "favorites.v1", "board.unified_column",
+        "favorites.v1",
         "comment.delete", "wiki.write", "wiki.read", "wait.target_expired",
     ],
 };
@@ -69,20 +67,6 @@ mod tests {
             store_fns: &["repoint_fleet_channel", "accept_fleet_repoint", "refuse_fleet_repoint"],
             methods: &["repoint_fleet_channel"],
             features: &[],
-        },
-        Group { // query engine
-            store_fns: &[
-                "query_items", "query_groups", "facet_counts",
-                "stats", "query_items_in_scope", "query_groups_in_scope",
-                "facet_counts_in_scope",
-            ],
-            methods: &[
-                "query_items", "facet_counts", "stats",
-                "get_unified_column", "parse_filter",
-            ],
-            features: &[
-                "query", "query.due", "query.waiting_order", "stats", "board.unified_column",
-            ],
         },
         Group { // backup
             store_fns: &["backup"],

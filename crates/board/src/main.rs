@@ -16,7 +16,7 @@ mod query;
 mod wait;
 mod wiki;
 
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
 use std::process::{ExitCode, Stdio};
 use std::time::Duration;
@@ -752,6 +752,17 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     if let Command::Wiki { command } = cli.command {
         return wiki::run(&app, command).await;
     }
+    let replacement = match &mut cli.command {
+        Command::Board {
+            command:
+                Board::Update {
+                    instructions: source,
+                    allow_empty,
+                    ..
+                },
+        } => instructions(source.take(), *allow_empty).await?,
+        _ => None,
+    };
     let board_membership_command = matches!(
         &cli.command,
         Command::Board {
@@ -909,7 +920,7 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
             }
         }
     }
-    let (value, verb) = dispatch(&app, &client, cli.command).await?;
+    let (value, verb) = dispatch(&app, &client, cli.command, replacement).await?;
     let empty_claim = verb == "next" && value.get("task").is_none_or(Value::is_null);
     if app.json {
         println!("{}", serde_json::to_string(&value)?);
@@ -1074,11 +1085,30 @@ async fn body(raw: String) -> Result<String> {
     .context("read stdin")
 }
 
-async fn instructions(source: Option<String>) -> Result<Option<Instructions>> {
+async fn instructions(source: Option<String>, allow_empty: bool) -> Result<Option<Instructions>> {
     let Some(source) = source else {
         return Ok(None);
     };
-    Ok(Some(Instructions::parse(&instruction_text(source).await?)?))
+    let text = instruction_text(source).await?;
+    if !allow_empty && trimmed_instructions(&text).is_empty() {
+        return Err(ApiError::invalid_request(
+            "instructions are empty or whitespace-only. Pass --allow-empty to clear them intentionally.",
+        )
+        .into());
+    }
+    Ok(Some(Instructions::parse(&text)?))
+}
+
+fn trimmed_instructions(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text).trim()
+}
+
+fn warn_instruction_replacement(message: std::fmt::Arguments<'_>) {
+    // A failed warning write must not hide the result of a committed update.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "board: warning: {message}. Revisions linked from inbox notifications can be used for rollback."
+    );
 }
 
 /// Reads instruction text from a file, or stdin for `-`.
@@ -1203,7 +1233,12 @@ fn field_map(fields: Vec<FieldFilter>) -> board_core::ItemFields {
         .collect()
 }
 
-async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value, &'static str)> {
+async fn dispatch(
+    app: &App,
+    client: &Client,
+    command: Command,
+    replacement: Option<Instructions>,
+) -> Result<(Value, &'static str)> {
     Ok(match command {
         Command::Mentions { agent, page } => {
             require_mentions(client)?;
@@ -1235,7 +1270,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                         slug,
                         name,
                         description,
-                        instructions: instructions(source).await?,
+                        instructions: instructions(source, true).await?,
                         task_statuses: new_statuses(task_statuses)?,
                         project_statuses: new_statuses(project_statuses)?,
                     },
@@ -1288,10 +1323,10 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 slug,
                 name,
                 description,
-                instructions: source,
                 append_instructions,
                 move_policy,
                 estimate_scale,
+                ..
             } => {
                 // The daemon appends in its write transaction, so the request
                 // doesn't depend on what this client read, and a keyed retry
@@ -1306,24 +1341,101 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 if estimate_scale.is_some() {
                     require_item_estimate(client)?;
                 }
-                (
-                    value::<UpdateBoardMethod>(
-                        client,
-                        UpdateBoardParams {
-                            estimate_scale: estimate_scale.map(Into::into),
-                            board,
-                            slug,
-                            name,
-                            description,
-                            instructions: instructions(source).await?,
-                            move_policy: move_policy.map(Into::into),
-                            append_instructions,
-                            if_instructions_version: None,
-                        },
-                    )
-                    .await?,
-                    "updated",
-                )
+                let current = if replacement.is_some() {
+                    // A keyed retry can replay even after its board ref stops resolving.
+                    client
+                        .call::<GetBoardMethod>(GetBoardParams {
+                            board: board.clone(),
+                        })
+                        .await
+                        .ok()
+                } else {
+                    None
+                };
+                // Keyed retries need the same fingerprint. Older daemons ignore this precondition.
+                let guarded_snapshot = current.as_ref().filter(|_| {
+                    app.idempotency_key.is_none()
+                        && client
+                            .welcome()
+                            .manifest
+                            .has_feature(board_protocol::feature::BOARD_INSTRUCTIONS_EDIT)
+                });
+                let mut params = UpdateBoardParams {
+                    estimate_scale: estimate_scale.map(Into::into),
+                    board,
+                    slug,
+                    name,
+                    description,
+                    instructions: replacement,
+                    move_policy: move_policy.map(Into::into),
+                    append_instructions,
+                    if_instructions_version: guarded_snapshot
+                        .map(|snapshot| snapshot.board.instructions_version),
+                };
+                let (updated, retry_baseline) = if let Some(snapshot) = guarded_snapshot {
+                    match client.call::<UpdateBoardMethod>(params.clone()).await {
+                        Err(ClientError::Api(error))
+                            if error.code == ErrorCode::Conflict
+                                && error.details.as_ref().and_then(|details| {
+                                    details.get("reason").and_then(Value::as_str)
+                                }) == Some("instructions_version_mismatch") =>
+                        {
+                            params.board = BoardRef::Id(snapshot.board.id);
+                            let baseline = match error
+                                .details
+                                .as_ref()
+                                .and_then(|details| details.get("current_version"))
+                                .and_then(Value::as_u64)
+                            {
+                                Some(version) => version,
+                                None => {
+                                    client
+                                        .call::<GetBoardMethod>(GetBoardParams {
+                                            board: params.board.clone(),
+                                        })
+                                        .await?
+                                        .board
+                                        .instructions_version
+                                }
+                            };
+                            params.if_instructions_version = Some(baseline);
+                            (
+                                client.call::<UpdateBoardMethod>(params).await?,
+                                Some(baseline),
+                            )
+                        }
+                        result => (result?, None),
+                    }
+                } else {
+                    (client.call::<UpdateBoardMethod>(params).await?, None)
+                };
+                if let Some(current) = guarded_snapshot
+                    && updated.board.id == current.board.id
+                    && !updated.replayed
+                {
+                    let old_version = current.board.instructions_version;
+                    let new_version = updated.board.instructions_version;
+                    if let Some(baseline) = retry_baseline {
+                        if new_version > baseline {
+                            warn_instruction_replacement(format_args!(
+                                "instructions changed concurrently before this replacement"
+                            ));
+                        }
+                    } else if new_version > old_version {
+                        let old_len = trimmed_instructions(current.board.instructions.as_str())
+                            .chars()
+                            .count();
+                        let new_len = trimmed_instructions(updated.board.instructions.as_str())
+                            .chars()
+                            .count();
+                        if old_len >= 100 && new_len * 4 < old_len {
+                            warn_instruction_replacement(format_args!(
+                                "instructions shrank from {old_len} to {new_len} characters"
+                            ));
+                        }
+                    }
+                }
+                (serde_json::to_value(updated)?, "updated")
             }
             Board::Delete { board, yes: _ } => (
                 value::<DeleteBoardMethod>(client, DeleteBoardParams { board }).await?,

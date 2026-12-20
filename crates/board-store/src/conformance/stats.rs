@@ -222,6 +222,7 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
         days: 3,
         tz_offset_min: 0,
         max_events: 100_000,
+        member: None,
     };
     let all = store.stats(query(None)).await?;
     let days: Vec<DueDate> = all.days.iter().map(|d| d.day).collect();
@@ -421,5 +422,704 @@ pub async fn stats_contract(store: Arc<dyn Store>) -> CaseResult {
             other => return Err(internal(format!("{what}: {other:?}"))),
         }
     }
+    Ok(())
+}
+
+/// Stats reads scoped to a hosted member's grants.
+///
+/// - `boards: None` with a member returns only items on the member's boards.
+/// - An explicit board the member holds resolves and counts correctly.
+/// - An explicit board the member does not hold returns `NotFound`.
+/// - A project on an ungranted board returns `NotFound`.
+/// - A project on a granted board returns the correct counts.
+/// - `owners` resolves by agent identity, independent of board membership.
+pub async fn stats_member_scoping_contract(store: Arc<dyn Store>) -> CaseResult {
+    let from = DueDate::parse("2026-02-10")?;
+    let start = from.days() * DAY;
+    let admin = context(store.as_ref(), MINUTE).await?;
+    let statuses = || -> CaseResult<_> {
+        Ok(Some(vec![
+            status_input("Todo", StatusCategory::Backlog)?,
+            status_input("Done", StatusCategory::Done)?,
+        ]))
+    };
+    let visible = store
+        .create_board(&admin, board_input("sv-visible", statuses()?)?)
+        .await?
+        .value;
+    let hidden = store
+        .create_board(&admin, board_input("sv-hidden", statuses()?)?)
+        .await?
+        .value;
+
+    let member_ctx = context_as(store.as_ref(), "sv-member", MINUTE).await?;
+    let member: AgentId = member_ctx
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing member id"))?;
+    store.join_board(&member_ctx, visible.board.id).await?;
+
+    let outsider_ctx = context_as(store.as_ref(), "sv-outsider", MINUTE).await?;
+    let outsider: AgentId = outsider_ctx
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing outsider id"))?;
+
+    let at = |now: i64| context(store.as_ref(), now);
+    let todo_visible = visible
+        .task_statuses
+        .first()
+        .map(|s| s.id)
+        .ok_or_else(|| internal("no visible status"))?;
+    let todo_hidden = hidden
+        .task_statuses
+        .first()
+        .map(|s| s.id)
+        .ok_or_else(|| internal("no hidden status"))?;
+
+    // One task on the visible board, one on the hidden board, same day.
+    let task_v = store
+        .create_item(
+            &at(start + HOUR).await?,
+            item_input(
+                visible.board.id,
+                Some(todo_visible),
+                "Visible task",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let task_h = store
+        .create_item(
+            &at(start + HOUR).await?,
+            item_input(
+                hidden.board.id,
+                Some(todo_hidden),
+                "Hidden task",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+
+    // A project on the visible board (for project-scoping tests).
+    let mut proj_input = item_input(
+        visible.board.id,
+        None,
+        "Visible project",
+        board_core::input::Position::Bottom,
+        None,
+        None,
+    )?;
+    proj_input.kind = ItemKind::Project;
+    proj_input.status = None;
+    let project_v = store
+        .create_item(&at(start + 2 * HOUR).await?, proj_input, None)
+        .await?
+        .value
+        .item;
+    let project_v_id = project_v.id;
+
+    // A project on the hidden board.
+    let mut proj_hidden = item_input(
+        hidden.board.id,
+        None,
+        "Hidden project",
+        board_core::input::Position::Bottom,
+        None,
+        None,
+    )?;
+    proj_hidden.kind = ItemKind::Project;
+    proj_hidden.status = None;
+    let project_h = store
+        .create_item(&at(start + 2 * HOUR).await?, proj_hidden, None)
+        .await?
+        .value
+        .item;
+
+    let base = StatsQuery {
+        boards: None,
+        projects: Vec::new(),
+        owners: Vec::new(),
+        kind: ItemKind::Task,
+        from,
+        days: 1,
+        tz_offset_min: 0,
+        max_events: 100_000,
+        member: None,
+    };
+
+    // No member: sees both boards (2 tasks created).
+    let all = store.stats(base.clone()).await?;
+    if all.days[0].created != 2 {
+        return Err(internal(format!(
+            "no member: created={}, want 2",
+            all.days[0].created
+        )));
+    }
+
+    // Member, all boards (None): sees only the granted board (1 task).
+    let scoped = store
+        .stats(StatsQuery {
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if scoped.days[0].created != 1
+        || scoped.days[0].comments != 0
+        || scoped.days[0].status_changes != 0
+        || scoped.waits_open_now != 0
+    {
+        return Err(internal(format!(
+            "member all-boards: created={} comments={} status_changes={} waits={}, \
+             want 1/0/0/0",
+            scoped.days[0].created,
+            scoped.days[0].comments,
+            scoped.days[0].status_changes,
+            scoped.waits_open_now
+        )));
+    }
+
+    // Member, explicit granted board: same as above.
+    let explicit_granted = store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(visible.board.id)]),
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if explicit_granted.days[0].created != 1
+        || explicit_granted.days[0].comments != 0
+        || explicit_granted.days[0].status_changes != 0
+        || explicit_granted.waits_open_now != 0
+    {
+        return Err(internal(format!(
+            "member explicit granted: created={} comments={} status_changes={} waits={}, \
+             want 1/0/0/0",
+            explicit_granted.days[0].created,
+            explicit_granted.days[0].comments,
+            explicit_granted.days[0].status_changes,
+            explicit_granted.waits_open_now
+        )));
+    }
+
+    // Member, explicit ungranted board: NotFound.
+    match store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(hidden.board.id)]),
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+    {
+        Err(StoreError::NotFound { .. }) => {}
+        other => {
+            return Err(internal(format!(
+                "member ungranted board: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Member, project kind scoped to granted boards: sees only the
+    // visible project (1 project created on day 0).
+    let proj_scoped = store
+        .stats(StatsQuery {
+            kind: ItemKind::Project,
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if proj_scoped.days[0].scope != 1 || proj_scoped.waits_open_now != 0 {
+        return Err(internal(format!(
+            "member project kind: scope={} waits={}, want 1 and 0",
+            proj_scoped.days[0].scope, proj_scoped.waits_open_now
+        )));
+    }
+
+    // Member, explicit project filter on the granted board: resolves
+    // and returns zero tasks (no tasks assigned to this project).
+    let proj_explicit = store
+        .stats(StatsQuery {
+            projects: vec![ItemRef::Id(project_v_id)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+        .map_err(|e| internal(format!("member granted project: {e:?}")))?;
+    if proj_explicit.days[0].created != 0 || proj_explicit.waits_open_now != 0 {
+        return Err(internal(format!(
+            "member explicit project: created={} waits={}, want 0 and 0",
+            proj_explicit.days[0].created, proj_explicit.waits_open_now
+        )));
+    }
+
+    // Member, project on hidden board via ItemRef: NotFound.
+    match store
+        .stats(StatsQuery {
+            projects: vec![ItemRef::Id(project_h.id)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+    {
+        Err(StoreError::NotFound { .. }) => {}
+        other => {
+            return Err(internal(format!(
+                "member hidden project: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Member, owner filter: resolves the agent whether or not on member's boards.
+    store
+        .stats(StatsQuery {
+            owners: vec![AgentLookup::Id(outsider)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+        .map_err(|e| internal(format!("member outsider owner: {e:?}")))?;
+
+    // Task on visible board with member as owner: counted in scoped stats.
+    let mut owned_input = item_input(
+        visible.board.id,
+        Some(todo_visible),
+        "Owned by member",
+        board_core::input::Position::Bottom,
+        None,
+        None,
+    )?;
+    owned_input.owner = Some(member);
+    store
+        .create_item(&at(start + 3 * HOUR).await?, owned_input, None)
+        .await?;
+    let member_owned = store
+        .stats(StatsQuery {
+            owners: vec![AgentLookup::Id(member)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if member_owned.days[0].created == 0 {
+        return Err(internal(
+            "member owner filter on granted board: expected >0 items",
+        ));
+    }
+
+    // A task on the hidden board passed in projects: returns NotFound, not Invalid.
+    match store
+        .stats(StatsQuery {
+            projects: vec![ItemRef::Id(task_h.id)],
+            member: Some(member),
+            ..base.clone()
+        })
+        .await
+    {
+        Err(StoreError::NotFound { .. }) => {}
+        other => {
+            return Err(internal(format!(
+                "task on hidden board as project: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Board-move invariant: an event written on board X is not counted
+    // for a member of board Y, even after the item moves to board Y.
+    // The cross-board move event itself has scope {X, Y}, so it is also
+    // excluded for a member who lacks a grant on X.
+    // Admin stats (global walk) count all events on the item after it
+    // is on the visible board; the event scope is not checked for admin.
+    let move_day = DueDate::parse("2026-02-15")?;
+    let move_start = move_day.days() * DAY;
+    let task_m = store
+        .create_item(
+            &at(move_start + HOUR).await?,
+            item_input(
+                hidden.board.id,
+                Some(todo_hidden),
+                "Move sub-test",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    // Pre-move comment: scope board is hidden.
+    store
+        .add_comment(
+            &at(move_start + 2 * HOUR).await?,
+            task_m.id,
+            CommentBody::parse("pre-move")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .move_item_board(
+            &at(move_start + 3 * HOUR).await?,
+            task_m.id,
+            visible.board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    // Post-move comment: scope board is visible.
+    store
+        .add_comment(
+            &at(move_start + 4 * HOUR).await?,
+            task_m.id,
+            CommentBody::parse("post-move")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let move_base = StatsQuery {
+        from: move_day,
+        days: 1,
+        ..base.clone()
+    };
+    // Admin global (no boards): item is on visible, global walk counts
+    // all events on the item. Expect both comments.
+    let admin_mv = store.stats(move_base.clone()).await?;
+    if admin_mv.days[0].comments < 2 {
+        return Err(internal(format!(
+            "admin move-global: comments={}, want >=2",
+            admin_mv.days[0].comments
+        )));
+    }
+    // Admin with explicit board filter: global walk, item board_id is
+    // visible. Pre-move comment is included via the item join.
+    let admin_mv_board = store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(visible.board.id)]),
+            ..move_base.clone()
+        })
+        .await?;
+    if admin_mv_board.days[0].comments < 2 {
+        return Err(internal(format!(
+            "admin move-board: comments={}, want >=2",
+            admin_mv_board.days[0].comments
+        )));
+    }
+    // Member (holds visible, not hidden): walk_scoped checks event scope.
+    // Pre-move comment scope is {hidden}: not counted for member.
+    // Post-move comment scope is {visible}: counted for member.
+    let member_mv = store
+        .stats(StatsQuery {
+            member: Some(member),
+            ..move_base.clone()
+        })
+        .await?;
+    if member_mv.days[0].comments != 1 {
+        return Err(internal(format!(
+            "member move-global: comments={}, want 1 (post-move only)",
+            member_mv.days[0].comments
+        )));
+    }
+    // Member with explicit granted board: same result as member-global.
+    let member_mv_board = store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(visible.board.id)]),
+            member: Some(member),
+            ..move_base.clone()
+        })
+        .await?;
+    if member_mv_board.days[0].comments != 1 {
+        return Err(internal(format!(
+            "member move-board: comments={}, want 1 (post-move only)",
+            member_mv_board.days[0].comments
+        )));
+    }
+
+    // Multi-board event_scope_boards invariant: mark task_m (on visible) as
+    // duplicate of task_h (on hidden), then reopen task_m on reopen_day.
+    // The reopen ItemMoved carries cleared_relation pointing to hidden, so
+    // its event_scope_boards is {visible, hidden}: admin counts status_changes=1,
+    // while member (missing hidden) must see status_changes=0.
+    store
+        .mark_duplicate(
+            &at(move_start + 5 * HOUR).await?,
+            task_m.id,
+            task_h.id,
+            crate::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    let reopen_day = DueDate::parse("2026-02-16")?;
+    let reopen_start = reopen_day.days() * DAY;
+    store
+        .move_item(
+            &at(reopen_start + HOUR).await?,
+            task_m.id,
+            MoveTo {
+                status: todo_visible,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let reopen_base = StatsQuery {
+        from: reopen_day,
+        days: 1,
+        ..base.clone()
+    };
+    let admin_reopen = store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(visible.board.id)]),
+            ..reopen_base.clone()
+        })
+        .await?;
+    if admin_reopen.days[0].status_changes != 1 {
+        return Err(internal(format!(
+            "admin reopen-board: status_changes={}, want 1",
+            admin_reopen.days[0].status_changes
+        )));
+    }
+    let member_reopen = store
+        .stats(StatsQuery {
+            member: Some(member),
+            ..reopen_base.clone()
+        })
+        .await?;
+    if member_reopen.days[0].status_changes != 0 {
+        return Err(internal(format!(
+            "member reopen-global: status_changes={}, want 0 (multi-board scope)",
+            member_reopen.days[0].status_changes
+        )));
+    }
+    let member_reopen_board = store
+        .stats(StatsQuery {
+            boards: Some(vec![BoardRef::Id(visible.board.id)]),
+            member: Some(member),
+            ..reopen_base
+        })
+        .await?;
+    if member_reopen_board.days[0].status_changes != 0 {
+        return Err(internal(format!(
+            "member reopen-board: status_changes={}, want 0 (multi-board scope)",
+            member_reopen_board.days[0].status_changes
+        )));
+    }
+
+    // Member query_items_in_scope naming an ungranted board in FilterQuery:
+    // exercises store-level scope() membership check directly.
+    let hidden_board_id = hidden.board.id;
+    match store
+        .query_items_in_scope(
+            crate::CatalogQuery {
+                boards: None,
+                member: Some(member),
+                statuses: false,
+                labels: false,
+                item_names: std::collections::BTreeSet::new(),
+            },
+            Box::new(move |_| {
+                Ok(crate::FilterQuery {
+                    boards: vec![hidden_board_id],
+                    kind: ItemKind::Task,
+                    filter: board_core::filter::ResolvedFilter::default(),
+                    order: board_core::filter::QueryOrder::Rank,
+                    now: Timestamp(move_start + 5 * HOUR),
+                })
+            }),
+            board_core::PageRequest::first(),
+        )
+        .await
+    {
+        Err(crate::ScopedQueryError::Store(StoreError::NotFound { .. })) => {}
+        other => {
+            return Err(internal(format!(
+                "member query_items named ungranted board: want NotFound, got {other:?}"
+            )));
+        }
+    }
+
+    // Hidden-board events do not count against the member's event cap.
+    let scope_day = DueDate::parse("2026-02-20")?;
+    let scope_start = scope_day.days() * DAY;
+    for i in 0..5_i64 {
+        store
+            .add_comment(
+                &at(scope_start + (i + 1) * HOUR).await?,
+                task_h.id,
+                CommentBody::parse("note")?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    store
+        .add_comment(
+            &at(scope_start + HOUR).await?,
+            task_v.id,
+            CommentBody::parse("note")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let scoped_walk = store
+        .stats(StatsQuery {
+            from: scope_day,
+            days: 1,
+            max_events: 2,
+            member: Some(member),
+            ..base.clone()
+        })
+        .await?;
+    if scoped_walk.days[0].comments != 1 {
+        return Err(internal(format!(
+            "scoped walk: comments={}, want 1",
+            scoped_walk.days[0].comments
+        )));
+    }
+    if scoped_walk.truncated.is_some() {
+        return Err(internal(format!(
+            "scoped walk: truncated={:?}, want None",
+            scoped_walk.truncated
+        )));
+    }
+
+    // A member with zero board grants sees all-zero counts and no truncation.
+    let zero_ctx = context_as(store.as_ref(), "sv-zero-grants", MINUTE).await?;
+    let zero_id: AgentId = zero_ctx
+        .actor
+        .id()
+        .ok_or_else(|| internal("missing zero-grants id"))?;
+    let zero_stats = store
+        .stats(StatsQuery {
+            member: Some(zero_id),
+            ..base.clone()
+        })
+        .await?;
+    if zero_stats.days[0].created != 0 || zero_stats.truncated.is_some() {
+        return Err(internal(format!(
+            "zero grants: created={}, truncated={:?}, want 0 and None",
+            zero_stats.days[0].created, zero_stats.truncated
+        )));
+    }
+
+    // Probe item-filter contract: a comment written on a granted board
+    // while the item is on that board must not count for a member after the
+    // item moves to an ungranted board. The cap probe must join `items`
+    // and apply the item filter, so the moved-away comment does not
+    // consume `max_events` or distort `walked_until`.
+    let cap_day = DueDate::parse("2026-02-22")?;
+    let cap_start = cap_day.days() * DAY;
+    let task_cap = store
+        .create_item(
+            &at(cap_start + HOUR).await?,
+            item_input(
+                visible.board.id,
+                Some(todo_visible),
+                "Cap probe sub-test",
+                board_core::input::Position::Bottom,
+                None,
+                None,
+            )?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    // Comment on task_cap while on visible (scope: visible).
+    store
+        .add_comment(
+            &at(cap_start + 2 * HOUR).await?,
+            task_cap.id,
+            CommentBody::parse("before move")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    // Move task_cap to hidden; its current board becomes hidden.
+    store
+        .move_item_board(
+            &at(cap_start + 3 * HOUR).await?,
+            task_cap.id,
+            hidden.board.id,
+            Some(board_core::StatusRef::Id(todo_hidden)),
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    // Comment on task_v (on visible) after the move.
+    store
+        .add_comment(
+            &at(cap_start + 4 * HOUR).await?,
+            task_v.id,
+            CommentBody::parse("after move")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let cap_base = StatsQuery {
+        from: cap_day,
+        days: 1,
+        ..base.clone()
+    };
+    // Member (holds visible, not hidden), max_events: 1.
+    // task_cap is on hidden: its pre-move comment must not appear.
+    // Only task_v's comment must count.
+    let cap_one = store
+        .stats(StatsQuery {
+            max_events: 1,
+            member: Some(member),
+            ..cap_base.clone()
+        })
+        .await?;
+    if cap_one.days[0].comments != 1 {
+        return Err(internal(format!(
+            "cap probe: comments={}, want 1 (moved-away comment not counted)",
+            cap_one.days[0].comments
+        )));
+    }
+    if cap_one.truncated.is_some() {
+        return Err(internal(format!(
+            "cap probe: truncated={:?}, want None (only 1 eligible event)",
+            cap_one.truncated
+        )));
+    }
+    // max_events: 0 with an eligible event must report truncation, not None.
+    let cap_zero = store
+        .stats(StatsQuery {
+            max_events: 0,
+            member: Some(member),
+            ..cap_base.clone()
+        })
+        .await?;
+    if cap_zero.truncated.is_none() {
+        return Err(internal(
+            "cap probe: max_events 0 must report truncated when events exist".to_owned(),
+        ));
+    }
+
+    let _ = (task_v, task_m, task_cap);
     Ok(())
 }

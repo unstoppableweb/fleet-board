@@ -3,7 +3,7 @@ import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type Link
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
-import { parseRoute, parseUnifiedRoute, routeKey, type BoardRoute } from "./route";
+import { parseRoute, parseUnifiedRoute, routeKey, taskScope, type BoardRoute } from "./route";
 import { Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
@@ -27,21 +27,9 @@ const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.
  * blocks a move. Until it is in, nothing is adopted or left; a failed fetch
  * shows Retry and is fetched afresh.
  */
-let prompts: Promise<typeof import("./views/prompts")> | undefined;
-const loadPrompts = (): Promise<typeof import("./views/prompts")> =>
-  (prompts ??= import("./views/prompts").catch((error: unknown) => {
-    prompts = undefined;
-    throw error;
-  }));
-/** Starts fetching the questions' chunk early (while a link's `hello` is asked), so the question shows without waiting for it. */
-const preloadPrompts = (): void => void loadPrompts().catch(() => undefined);
+const loadPrompts = () => import("./views/prompts");
 const TokenSwitch = lazyPanel(() => loadPrompts().then((m) => m.TokenSwitch), "the sign-in question");
 const UnsavedPrompt = lazyPanel(() => loadPrompts().then((m) => m.UnsavedPrompt), "the unsaved-changes question");
-
-/** The view key `"unified"` is never a board view's (theirs are `"<kind> <slug>"`). */
-const UNIFIED = "unified" as const;
-/** The "Waiting on you" view's key; its selected item rides in `unifiedItem`. */
-const WAITING = "waiting" as const;
 
 type Route = ReturnType<typeof route>;
 
@@ -61,7 +49,7 @@ function route(hash: string, boardId?: string): {
   settings: string | null;
   unifiedItem: { slug: string; number: number } | null;
 } {
-  const view = hash.startsWith("#/waiting") ? WAITING : UNIFIED;
+  const view = hash.startsWith("#/waiting") ? "waiting" : taskScope(hash);
   const listed = parseUnifiedRoute(hash, view);
   if (listed !== null) return { view, item: null, settings: null, unifiedItem: listed.item ?? null };
   const parsed = parseRoute(hash);
@@ -378,7 +366,7 @@ export function App(): JSX.Element {
   const ask = (token: string, to: string, consent: number | null = null): void => {
     const current = supersede();
     setLinkSignIn({ token, to, generation: current, under: session(), consent });
-    preloadPrompts();
+    TokenSwitch.preload();
     const answer = (agent: Agent | false): void => {
       if (current !== generation) return;
       setLinkSignIn((held) => (held !== null && held.generation === current ? { ...held, agent } : held));
@@ -391,7 +379,7 @@ export function App(): JSX.Element {
   };
   /** A link that carried no usable token: say so, and keep who the tab is. */
   const refuse = (to: string): void => {
-    preloadPrompts();
+    TokenSwitch.preload();
     const current = supersede();
     setLinkSignIn({ token: null, to, agent: false, generation: current, under: session(), consent: null });
   };
@@ -613,7 +601,7 @@ export function App(): JSX.Element {
   // refused in-app link (below), or Confirm on the switch question with
   // drafts open.
   const askLeave = (leave: Leave): void => {
-    preloadPrompts();
+    UnsavedPrompt.preload();
     // Discard goes on only once an undo in flight has landed (above).
     const proceed = leave.proceed ?? ((): void => navigateAnyway(leave.to));
     setLeaving({ to: leave.to, proceed: () => whenSettledAsking(leave.to, proceed) });
@@ -694,24 +682,31 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
+          const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
+          const picker = () => BoardPicker(shared);
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
               isCurrent={isCurrent} onUnauthorized={unauthorized}>
-              {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
-              <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} onUnauthorized={unauthorized} />}>
-                <Match when={current().view === UNIFIED}>
-                  <UnifiedView client={c} identity={identity} item={unifiedItem} replaceItem={(hash) => {
-                    replaceAddress(history.state, location.search + hash);
-                    setCurrent(route(hash));
-                  }} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
-                </Match>
-                <Match when={current().view === WAITING && waiting?.ordered && waiting}>
-                  {(w) => <WaitingView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={w()} onUnauthorized={unauthorized} />}
-                </Match>
-                <Match when={current().board} keyed>
-                  {(board) => <BoardView slug={board.slug} boardId={board.id} kind={board.kind} item={item} settings={settings} onSlug={(slug, id) => onRenamed(board, slug, id)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />}
-                </Match>
-              </Switch>
+              <Show when={current().board ?? current().view} keyed fallback={picker()}>
+                {(view) => {
+                  if (typeof view !== "string") {
+                    return BoardView({
+                      ...shared, slug: view.slug, boardId: view.id, kind: view.kind, item, settings,
+                      onSlug: (slug, id) => onRenamed(view, slug, id),
+                    });
+                  }
+                  if (view === "waiting") return waiting?.ordered ? WaitingView({ ...shared, waiting }) : picker();
+                  const mine = view === "mine";
+                  if (mine && !c.agent) return picker();
+                  return UnifiedView({
+                    ...shared, mine,
+                    replaceItem(hash) {
+                      replaceAddress(history.state, location.search + hash);
+                      setCurrent(route(hash));
+                    },
+                  });
+                }}
+              </Show>
               <Show when={inbox}>{(i) => <Show when={i().open()}><InboxPanel inbox={i()} presence={presence} /></Show>}</Show>
             </Shell>
           );

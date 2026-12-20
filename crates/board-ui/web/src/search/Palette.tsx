@@ -5,13 +5,17 @@
 // it does nothing); Esc closes and returns focus to the opener. Lazy chunk.
 import { createEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
+import type { ApiClient } from "../api/client";
+import type { ItemCard } from "../api/types";
+import { setHash } from "../egress";
+import { itemHash } from "../route";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
 import { SearchIcon } from "../ui/icons";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { HEX } from "../views/context";
+import { HEX, type BoardCtx } from "../views/context";
 import { prepare } from "./fuzzy";
-import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteItemDetail, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
+import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type KnownCard, type PaletteItemDetail, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
 import { redactText } from "../safeLinks";
 import "../ui/field.css";
 import "../ui/dialog.css";
@@ -49,6 +53,43 @@ function ItemDetail({ slug, number, status }: PaletteItemDetail): JSX.Element {
       {status && <span class="palette-status">{redactText(status)}</span>}
     </span>
   );
+}
+
+export function BoardPalette(props: {
+  client: ApiClient;
+  ctx: BoardCtx;
+  slug: () => string;
+  labelName: KnownCard["labelName"];
+  categoryNames: Readonly<Record<string, string>>;
+  openItem: (number: number) => void;
+  onClose: () => void;
+}): JSX.Element {
+  const { store, kind, boardSlug } = props.ctx;
+  const providers = (kit: PaletteKit): PaletteProvider[] => {
+    const describe = (card: ItemCard, slug: string) => ({
+      status: card.board_id === store.board()?.id ? store.status(card.status_id) : undefined,
+      fallbackStatus: props.categoryNames[card.status_category ?? ""],
+      open: () => {
+        if (card.board_id === store.board()?.id) props.openItem(card.number);
+        else setHash(itemHash(slug, kind, card.number));
+      },
+    });
+    const known = function* (): Iterable<KnownCard> {
+      for (const status of store.statuses()) {
+        for (const id of store.heldIds(status.id)) {
+          const card = store.card(id);
+          if (card === undefined) continue;
+          const slug = props.slug();
+          yield { card, slug, labelName: props.labelName, ...describe(card, slug) };
+        }
+      }
+    };
+    const server = kit.titleSearch("daemon", props.client, { kind, preferBoard: () => store.board()?.id, slugOf: boardSlug, describe });
+    const local = kit.loadedCards("board", known, kind);
+    const places = kit.boards("boards", props.client);
+    return server === null ? [local, places] : [local, server, places];
+  };
+  return <Palette providers={providers} placeholder={kind === "project" ? "Find a project or board" : "Find a task or board"} onClose={props.onClose} />;
 }
 
 export function Palette(props: PaletteProps): JSX.Element {
