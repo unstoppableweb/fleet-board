@@ -970,6 +970,53 @@ export interface Paged<T> {
   cursor: Cursor;
 }
 
+/** One status group in a grouped `query_items` response. */
+export interface QueryGroup {
+  key: string;
+  name?: string;
+  total: number;
+  items?: ItemCard[];
+  next?: PageToken;
+}
+
+/** A grouped `query_items` response (when `group_by` is given). */
+export interface QueryGroupsPage {
+  items: ItemCard[];
+  groups: QueryGroup[];
+  groups_truncated?: boolean;
+  cursor: Cursor;
+  next?: PageToken;
+}
+
+/** One value in a `facet_counts` response. */
+export interface FacetValue {
+  key: string;
+  name?: string;
+  count: number;
+}
+
+/** `facet_counts` response (manifest feature `query`). */
+export interface FacetResult {
+  values: FacetValue[];
+  total: number;
+  hidden_by_filters: number;
+  truncated?: boolean;
+  cursor?: string;
+}
+
+/** `parse_filter` response. */
+export interface ParseFilterResult {
+  canonical: string;
+  filter: unknown;
+  classes: string[];
+  /** Resolved filter structure when a board scope is given; cast to `ResolvedFilter` for `live.ts`. */
+  resolved?: unknown;
+}
+
+export type QueryItemsParams =
+  | { all_boards: true; kind: ItemKind; filter: string; order: string; limit?: number; after?: PageToken }
+  | { boards: string[]; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status"; group?: string; today?: string };
+
 export interface BoardColumn {
   status: Status;
   items: ItemCard[];
@@ -1414,8 +1461,12 @@ export interface Methods {
   list_items: { params: ListItemsParams; result: Paged<ItemCard> };
   /** Items across every board, ordered by `(board_id, number)`. */
   find_items: { params: FindItemsParams; result: Paged<ItemCard> };
-  /** Cards matching a filter across boards, in one order (manifest feature `query`); the web UI reads only waits with it. */
-  query_items: { params: { all_boards: true; kind: ItemKind; filter: string; order: string; limit?: number; after?: PageToken }; result: Paged<ItemCard> };
+  /** Cards matching a filter, in one order (manifest feature `query`). With `group_by: "status"` returns `QueryGroupsPage`. */
+  query_items: { params: QueryItemsParams; result: Paged<ItemCard> | QueryGroupsPage };
+  /** Per-property counts under the other active filters (manifest feature `query`). */
+  facet_counts: { params: { boards?: string[]; all_boards?: boolean; kind: ItemKind; filter?: string; property: string }; result: FacetResult };
+  /** Parses and resolves a filter expression; returns its canonical form and resolved structure. */
+  parse_filter: { params: { text: string; boards?: string[]; all_boards?: boolean }; result: ParseFilterResult };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };

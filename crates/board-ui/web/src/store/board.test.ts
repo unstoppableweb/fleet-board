@@ -23,6 +23,8 @@ import { StatusSets } from "./statuses";
 import { MembersList } from "./members";
 import { AliasList } from "./aliases";
 import type { Presence, PresenceFrame, PresenceResult } from "../api/types";
+import type { CardFilters } from "../filters";
+import { BoardFilterController, filtersToServerText } from "./boardFilter";
 
 const boardA = "dbs_a";
 const boardB = "dbs_b";
@@ -3431,5 +3433,823 @@ describe("MembersList role changes (board settings: the newer of an answer and a
     fake.resolve("list_members", { items: [member("member")], cursor: cursor(boardA, 5) });
     await restored;
     expect(roleOf(list)).toBe("member");
+  });
+});
+
+// ---- filter-query contract ------------------------------------------------
+
+const f = (p: Partial<CardFilters> = {}): CardFilters => ({ label: "", project: "", pr: null, ...p });
+
+describe("filtersToServerText", () => {
+  it("produces an empty string when no filters are active", () => {
+    expect(filtersToServerText(f(), "")).toBe("");
+  });
+
+  it("translates a label filter", () => {
+    expect(filtersToServerText(f({ label: "lbl_123" }), "")).toBe("label:lbl_123");
+  });
+
+  it("translates project:none and a project id", () => {
+    expect(filtersToServerText(f({ project: "none" }), "")).toBe("project:none");
+    expect(filtersToServerText(f({ project: "prj_abc" }), "")).toBe("project:prj_abc");
+  });
+
+  it("translates a PR reference filter", () => {
+    const pr = { kind: "pr" as const, ref: { owner: "org", repo: "app", number: 42, canonical: "org/app#42" } };
+    expect(filtersToServerText(f({ pr }), "")).toBe("pr:org/app#42");
+  });
+
+  it("translates a repo filter", () => {
+    const pr = { kind: "repo" as const, repo: { owner: "org", repo: "app", canonical: "org/app" } };
+    expect(filtersToServerText(f({ pr }), "")).toBe("repo:org/app");
+  });
+
+  it("translates status category", () => {
+    expect(filtersToServerText(f({ category: "active" }), "")).toBe("status-category:active");
+  });
+
+  it("translates stale durations", () => {
+    expect(filtersToServerText(f({ staleMs: 3_600_000 }), "")).toBe("stale:1h");
+    expect(filtersToServerText(f({ staleMs: 14_400_000 }), "")).toBe("stale:4h");
+    expect(filtersToServerText(f({ staleMs: 86_400_000 }), "")).toBe("stale:1d");
+  });
+
+  it("appends the q text as bare words (server title search)", () => {
+    expect(filtersToServerText(f(), "my task")).toBe("my task");
+    expect(filtersToServerText(f({ label: "lbl_1" }), "bug")).toBe("label:lbl_1 bug");
+  });
+
+  it("wraps q text with filter grammar characters in a title search", () => {
+    expect(filtersToServerText(f(), "foo:bar")).toBe('title:"foo:bar"');
+    expect(filtersToServerText(f(), "foo(bar)")).toBe('title:"foo(bar)"');
+    expect(filtersToServerText(f(), "-foo")).toBe('title:"-foo"');
+    expect(filtersToServerText(f(), "foo OR bar")).toBe('title:"foo OR bar"');
+    expect(filtersToServerText(f(), "OR")).toBe('title:"OR"');
+    expect(filtersToServerText(f(), 'foo"bar')).toBe('title:"foo\\"bar"');
+    expect(filtersToServerText(f(), "priority>=high")).toBe('title:"priority>=high"');
+    expect(filtersToServerText(f(), "updated<7d")).toBe('title:"updated<7d"');
+  });
+
+  it("omits staleMs: 0", () => {
+    expect(filtersToServerText(f({ staleMs: 0 }), "")).toBe("");
+  });
+});
+
+describe("BoardFilterController", () => {
+  const makeEnv = (boardIdGetter: () => string = () => boardId) => {
+    const fake = deferredRpc();
+    const seeded: ItemCard[] = [];
+    let notifications = 0;
+    const ctrl = new BoardFilterController(
+      fake.rpc,
+      boardIdGetter,
+      "task",
+      (cards, _cursor) => seeded.push(...cards),
+      () => notifications++,
+    );
+    return { fake, ctrl, seeded, notifications: () => notifications };
+  };
+
+  it("queries grouped by status and seeds cards on setFilter", async () => {
+    const { fake, ctrl, seeded, notifications } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    // Both parse_filter and query_items start in parallel.
+    expect(fake.calls).toHaveLength(2);
+    expect(fake.calls.find((c) => c.method === "parse_filter")?.params).toEqual({
+      text: "label:lbl_1",
+      boards: [boardId],
+    });
+
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: { all: [] }, resolved: { all: [] }, classes: ["label"] });
+    const c1 = card("tsk_f1", todo, "a0");
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 1, items: [c1] }],
+      cursor: cursor(boardA, 1),
+    });
+
+    await setting;
+
+    expect(ctrl.active).toBe(true);
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.hasMore(todo)).toBe(false);
+    expect(ctrl.total(todo)).toBe(1);
+    expect(seeded).toContainEqual(c1);
+    expect(notifications()).toBeGreaterThan(0);
+
+    ctrl.dispose();
+  });
+
+  it("clears results and notifies when filter is removed", async () => {
+    const { fake, ctrl, notifications } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    const before = notifications();
+    await ctrl.setFilter(f(), "");
+
+    expect(ctrl.active).toBe(false);
+    expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(notifications()).toBeGreaterThan(before);
+
+    ctrl.dispose();
+  });
+
+  it("re-queries on matching SSE events", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    // Load a label filter (server-only: label changes drive re-queries).
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    // A label_updated event should trigger a re-query.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "agt_test", actor_name: "test", board: boardId, kind: "label_updated", data: {} });
+    expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
+
+    ctrl.dispose();
+  });
+
+  it("ignores events from other boards", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "agt_test", actor_name: "test", board: "brd_other", kind: "label_updated", data: {} });
+    expect(fake.calls.every((c) => c.method !== "query_items")).toBe(true);
+
+    ctrl.dispose();
+  });
+
+  it("honours epoch: a stale query result does not overwrite a newer filter", async () => {
+    const { fake, ctrl, seeded } = makeEnv();
+
+    // Start filter A, then immediately change to filter B before A resolves.
+    void ctrl.setFilter(f({ label: "lbl_1" }), "");
+    const setB = ctrl.setFilter(f({ label: "lbl_2" }), "");
+
+    // Filter A's requests resolve first (stale epoch).
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, classes: [] }, 0);
+    const staleCard = card("tsk_stale", todo, "a0");
+    fake.resolve("query_items", { items: [staleCard], groups: [{ key: todo, total: 1, items: [staleCard] }], cursor: cursor(boardA, 1) }, 0);
+
+    // Filter B's requests resolve with fresh results.
+    fake.resolve("parse_filter", { canonical: "label:lbl_2", filter: {}, classes: [] }, 0);
+    const freshCard = card("tsk_fresh", todo, "b0");
+    fake.resolve("query_items", { items: [freshCard], groups: [{ key: todo, total: 1, items: [freshCard] }], cursor: cursor(boardA, 2) }, 0);
+
+    await setB;
+
+    // Only B's card should be in the filter results.
+    expect(ctrl.idsFor(todo)).toEqual([freshCard.id]);
+
+    ctrl.dispose();
+    void seeded;
+  });
+
+  it("matches SSE events against the resolved boardId, not the initial slug", async () => {
+    // The getter starts returning the slug; after the snapshot loads it
+    // returns the real board id.  applyEvent must use the getter's current
+    // value so events are not dropped during the slug-to-id transition.
+    let resolvedId = "my-board";
+    const { fake, ctrl } = makeEnv(() => resolvedId);
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    // Event arrives on the slug before the id resolves: should match.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "agt_test", actor_name: "test", board: "my-board", kind: "label_updated", data: {} });
+    expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
+
+    // Resolve the id; event on the old slug should now miss.
+    resolvedId = boardId;
+    // Reset the calls list by consuming pending queries.
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 2) });
+    await flush();
+    ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "agt_test", actor_name: "test", board: "my-board", kind: "label_updated", data: {} });
+    expect(fake.calls.every((c) => c.method !== "query_items")).toBe(true);
+
+    // Event on the real id now matches.
+    ctrl.applyEvent({ cursor: cursor(boardA, 4), seq: 4, at: 4, actor: "agt_test", actor_name: "test", board: boardId, kind: "label_updated", data: {} });
+    expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
+
+    ctrl.dispose();
+  });
+
+  it("coalesces concurrent SSE events: fires one follow-up query when the in-flight query settles", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    // Both parse_filter and query_items are in flight; hold query_items.
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    // Fire three SSE events while query_items is still in flight.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "label_updated", data: {} });
+    ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "a", actor_name: "a", board: boardId, kind: "label_updated", data: {} });
+    ctrl.applyEvent({ cursor: cursor(boardA, 4), seq: 4, at: 4, actor: "a", actor_name: "a", board: boardId, kind: "label_updated", data: {} });
+    // No extra queries yet — coalesced into pendingRequery.
+    expect(fake.calls.filter((c) => c.method === "query_items")).toHaveLength(1);
+
+    // Settle the initial query_items.
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+    await flush();
+
+    // Exactly one follow-up query was fired (not three).
+    expect(fake.calls.filter((c) => c.method === "query_items")).toHaveLength(1);
+
+    ctrl.dispose();
+  });
+
+  it("skips parse_filter on SSE re-query", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    // SSE re-query: no parse_filter call, only query_items.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "label_updated", data: {} });
+    expect(fake.calls.every((c) => c.method !== "parse_filter")).toBe(true);
+    expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 2) });
+    await flush();
+
+    ctrl.dispose();
+  });
+
+  it("sends order:rank to query_items", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    expect(fake.calls.some((c) =>
+      c.method === "query_items" && (c.params as { order?: string }).order === "rank",
+    )).toBe(true);
+
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    ctrl.dispose();
+  });
+
+  it("preserves groups and sets local error on background re-query failure", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    // Seed a group before the error so we can verify it is kept.
+    const c1 = card("tsk_e1", todo, "a0");
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await setting;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+
+    // Reject a background re-query triggered by an SSE event.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "label_updated", data: {} });
+    fake.reject("query_items", { code: "internal", message: "oops" });
+    await flush();
+
+    // Groups must be preserved (stale but visible) and the error tracked locally.
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.error).not.toBeNull();
+
+    ctrl.dispose();
+  });
+
+  it("passes the query page cursor to the seedCards callback", async () => {
+    const fake = deferredRpc();
+    const cursors: Cursor[] = [];
+    const ctrl = new BoardFilterController(
+      fake.rpc,
+      () => boardId,
+      "task",
+      (_cards, cur) => cursors.push(cur),
+      () => {},
+    );
+
+    const pageCursor = cursor(boardA, 7);
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [card("tsk_c1", todo, "a0")],
+      groups: [{ key: todo, total: 1, items: [card("tsk_c1", todo, "a0")] }],
+      cursor: pageCursor,
+    });
+    await setting;
+
+    expect(cursors).toContain(pageCursor);
+    ctrl.dispose();
+  });
+
+  it("removes a deleted item from groups at once without re-querying", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const c1 = card("tsk_d1", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await setting;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+
+    const callsBefore = fake.calls.length;
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c1.id, data: {} });
+
+    expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(ctrl.total(todo)).toBe(0);
+    // No new RPC call: removal is local.
+    expect(fake.calls.length).toBe(callsBefore);
+
+    ctrl.dispose();
+  });
+
+  it("removes a deleted item when item_id is in event data (not on envelope)", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const c1 = card("tsk_d2", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await setting;
+
+    const callsBefore = fake.calls.length;
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", data: { item_id: c1.id } });
+
+    expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(ctrl.total(todo)).toBe(0);
+    expect(fake.calls.length).toBe(callsBefore);
+
+    ctrl.dispose();
+  });
+
+  it("re-queries on item events when all conditions are card-evaluable", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 1) });
+    await setting;
+
+    // item_updated does not trigger requeryOn for a card-only filter,
+    // but CARD_CHANGES includes it so the result stays current.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
+
+    ctrl.dispose();
+  });
+
+  it("clears groups at once when filter text changes", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    // Load filter A.
+    const settingA = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    const c1 = card("tsk_ab1", todo, "a0");
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await settingA;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+
+    // Change to filter B; groups clear before B's results arrive.
+    void ctrl.setFilter(f({ label: "lbl_2" }), "");
+    expect(ctrl.idsFor(todo)).toEqual([]);
+
+    // Settle B's queries.
+    fake.resolve("parse_filter", { canonical: "label:lbl_2", filter: {}, resolved: { all: [] }, classes: [] }, 0);
+    fake.resolve("query_items", { items: [], groups: [], cursor: cursor(boardA, 2) }, 0);
+    await flush();
+
+    ctrl.dispose();
+  });
+
+  it("loadMoreFiltered appends items to the status group", async () => {
+    const { fake, ctrl, seeded } = makeEnv();
+
+    const c1 = card("tsk_p1", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_next" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.hasMore(todo)).toBe(true);
+
+    // Page the next slice: query_items with `group` returns a flat page.
+    const c2 = card("tsk_p2", todo, "b0");
+    const paging = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", {
+      items: [c2],
+      next: undefined,
+      cursor: cursor(boardA, 2),
+    });
+    await paging;
+
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+    expect(ctrl.hasMore(todo)).toBe(false);
+    expect(seeded).toContainEqual(c2);
+
+    ctrl.dispose();
+  });
+
+  it("still re-queries on item events when parse_filter fails", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const c1 = card("tsk_pf1", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.reject("parse_filter", { code: "invalid_request", message: "parse failed" });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 1, items: [c1] }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+
+    const before = fake.calls.filter((c) => c.method === "query_items").length;
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(before + 1);
+
+    ctrl.dispose();
+  });
+
+  it("ignores abort rejections when disposed while a query is in flight", async () => {
+    const fake = deferredRpc();
+    const notices: string[] = [];
+    const ctrl = new BoardFilterController(
+      fake.rpc,
+      () => boardId,
+      "task",
+      () => {},
+      () => {},
+      (msg) => notices.push(msg),
+    );
+
+    const pending = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    ctrl.dispose();
+    fake.reject("parse_filter", new DOMException("aborted", "AbortError"));
+    fake.reject("query_items", new DOMException("aborted", "AbortError"));
+    await pending;
+
+    expect(ctrl.error).toBeNull();
+    expect(notices).toEqual([]);
+  });
+
+  it("seedHeldCards preserves placement when a later unfiltered column page loads the same version", () => {
+    const store = new BoardStore();
+    const first = card("tsk_pg1", todo, "a0", 1);
+    const second = card("tsk_pg2", todo, "b0", 1);
+    const statusObj = { id: todo, board_id: boardId, kind: "task", name: "Todo", category: "queued", position: 1 } as any;
+    store.applySnapshot({
+      board: { id: boardId, slug: "demo", name: "Demo", created_at: 1, updated_at: 1 } as any,
+      labels: [],
+      members: [],
+      projects: [],
+      columns: [{ status: statusObj, items: [first], next: "tok_2", total: 2 }],
+      cursor: cursor(boardA, 1),
+    } as any);
+    // Seed a card from a filtered query beyond page 1.
+    store.seedHeldCards([second], cursor(boardA, 2));
+    // Later, the unfiltered column pages in `second` at the same version.
+    const req = store.beginPage(todo, 1)!;
+    store.applyPage(todo, req.generation, { items: [second], next: undefined, cursor: cursor(boardA, 3) });
+    expect(store.columnIds(todo)).toEqual([first.id, second.id]);
+  });
+
+  it("total(status) reflects the server group total", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", {
+      canonical: "label:lbl_1",
+      filter: { all: [] },
+      resolved: { all: [{ field: "label", op: "any_of", values: { type: "labels", values: [["lbl_1"]] }, class: "card" }] },
+      classes: ["label"],
+    });
+    const c1 = card("tsk_t1", todo, "a0");
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 42, items: [c1] }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    expect(ctrl.total(todo)).toBe(42);
+    expect(ctrl.total(doing)).toBeUndefined();
+
+    ctrl.dispose();
+  });
+
+  it("re-queries after item_deleted arrives while a query is in flight", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_inflight", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    // Delete arrives while query_items is pending.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c1.id, data: {} });
+    // First response completes with c1, then pendingRequery fires a second query_items (1 pending in fake.calls).
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await setting;
+    expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);
+    fake.resolve("query_items", { items: [], groups: [{ key: todo, total: 0, items: [] }], cursor: cursor(boardA, 2) });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(ctrl.total(todo)).toBe(0);
+    ctrl.dispose();
+  });
+
+  it("re-pages from the server on SSE refresh when membership changes and discards older pages", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_p1", todo, "a0");
+    const c2 = card("tsk_p2", todo, "b0");
+    const c3 = card("tsk_p3", todo, "c0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 3, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    // Load page 2 (now 2 items loaded: c1, c2).
+    const paging = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", { items: [c2], next: "tok_p3", cursor: cursor(boardA, 2) });
+    await paging;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+    expect(ctrl.hasMore(todo)).toBe(true);
+
+    // Start an older page-3 request, then fire an SSE refresh where c2 lost the label
+    // and c3 shifted into page 2 (total now 2: [c1, c3], terminal).
+    const stalePage = ctrl.loadMoreFiltered(todo);
+    ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    // fake.calls has [stalePage (index 0), refreshPage1 (index 1)].
+    // Resolve refreshPage1 first: returns fresh page 1 [c1], total 2, fresh next "tok_fresh_p2".
+    fake.resolve(
+      "query_items",
+      { items: [c1], groups: [{ key: todo, total: 2, items: [c1], next: "tok_fresh_p2" }], cursor: cursor(boardA, 4) },
+      1,
+    );
+    await new Promise((r) => setTimeout(r, 0));
+    // Refresh automatically re-pages from "tok_fresh_p2" to preserve loaded depth (2).
+    // Resolve the refresh re-page (index 1) with c3 and terminal next.
+    fake.resolve("query_items", { items: [c3], next: undefined, cursor: cursor(boardA, 4) }, 1);
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Membership updated cleanly: c2 is gone, c3 is present, total=2, hasMore=false.
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c3.id]);
+    expect(ctrl.total(todo)).toBe(2);
+    expect(ctrl.hasMore(todo)).toBe(false);
+
+    // Now the older stalePage resolves with obsolete c2 and stale token "tok_old_p4";
+    // refreshGen discards it so it cannot overwrite the newer refresh state.
+    fake.resolve("query_items", { items: [c2], next: "tok_old_p4", cursor: cursor(boardA, 2) }, 0);
+    await stalePage;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c3.id]);
+    expect(ctrl.hasMore(todo)).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("re-queries when item_deleted hits an unloaded card and never resurrects deleted IDs from pending pages", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_d10", todo, "a0");
+    const c2 = card("tsk_d20", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    // Start loading page 2, then delete c2 before page 2 resolves.
+    const paging = ctrl.loadMoreFiltered(todo);
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c2.id, data: {} });
+    // Deleting while paging / outside loaded IDs starts a corrective refresh (index 1).
+    expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(2);
+    // Even if page 2 resolves first with c2, deletedIds filters c2 out and lowers total.
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 1) }, 0);
+    await paging;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.total(todo)).toBe(1);
+    // Even if the corrective refresh fails, c2 stays gone.
+    fake.reject("query_items", new Error("refresh failed"), 0);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+    expect(ctrl.total(todo)).toBe(1);
+    ctrl.dispose();
+  });
+
+  it("exposes filtered paging error and retries on force=true", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_e1", todo, "a0");
+    const c2 = card("tsk_e2", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_e2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    const failPage = ctrl.loadMoreFiltered(todo);
+    fake.reject("query_items", new Error("network down"));
+    await failPage;
+    expect(ctrl.groupError(todo)).toBe("network down");
+
+    // Non-forced call does not re-send while errored.
+    const callsBefore = fake.calls.length;
+    await ctrl.loadMoreFiltered(todo);
+    expect(fake.calls.length).toBe(callsBefore);
+
+    // Forced retry clears error and appends page 2.
+    const retryPage = ctrl.loadMoreFiltered(todo, true);
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 2) });
+    await retryPage;
+    expect(ctrl.groupError(todo)).toBeUndefined();
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+    ctrl.dispose();
+  });
+
+  it("retries query_busy automatically and reschedules clock tick after failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const { fake, ctrl } = makeEnv();
+      const c1 = card("tsk_clk", todo, "a0");
+      const setting = ctrl.setFilter(f({ staleMs: 3_600_000 }), "");
+      // Simulate parse_filter rejection + initial query_busy retry -> success.
+      fake.reject("parse_filter", new Error("parse unavailable"));
+      fake.reject("query_items", {
+        code: "unavailable",
+        message: "busy",
+        details: { reason: "query_busy" },
+        retryable: true,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      fake.resolve("query_items", {
+        items: [c1],
+        groups: [{ key: todo, total: 1, items: [c1] }],
+        cursor: cursor(boardA, 1),
+      });
+      await setting;
+      expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+
+      // Clock tick fires at 60s even when parse_filter rejected; fail it and confirm another tick schedules.
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);
+      fake.reject("parse_filter", new Error("down"));
+      fake.reject("query_items", new Error("tick failed"));
+      await vi.advanceTimersByTimeAsync(0);
+      // Failed fallback clock tick preserves existing results instead of clearing groups.
+      expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("never resurrects an item deleted while refresh re-paging is awaiting page 2", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_rdel1", todo, "a0");
+    const c2 = card("tsk_rdel2", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    // Load page 2 so target depth is 2.
+    const load2 = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 2) });
+    await load2;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+
+    // Trigger refresh (page 1 resolves with c1 + next token, starting re-page for page 2).
+    ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_r2" }],
+      cursor: cursor(boardA, 3),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Delete c1 while refresh re-paging awaits page 2.
+    ctrl.applyEvent({ cursor: cursor(boardA, 4), seq: 4, at: 4, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c1.id, data: {} });
+    // Resolve refresh page 2 (with c2); commit-time tombstone filter must drop c1.
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 4) });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(ctrl.idsFor(todo)).toEqual([c2.id]);
+    expect(ctrl.total(todo)).toBe(1);
+    ctrl.dispose();
+  });
+
+  it("seeds each refresh page with its own cursor so page 1 cannot overwrite newer counters", async () => {
+    const fake = deferredRpc();
+    const store = new BoardStore();
+    const c1v1: ItemCard = { ...card("tsk_cur1", todo, "a0"), version: 1, comment_count: 1 };
+    const c1v2: ItemCard = { ...card("tsk_cur1", todo, "a0"), version: 1, comment_count: 5 };
+    const c2: ItemCard = { ...card("tsk_cur2", todo, "b0"), version: 1, comment_count: 0 };
+    store.applySnapshot(snapshot(boardA, 9, [{ status: status(todo, 0), items: [c1v1, c2], total: 2 }]));
+
+    const ctrl = new BoardFilterController(
+      fake.rpc,
+      () => boardId,
+      "task",
+      (cards, cur) => store.seedHeldCards(cards, cur),
+      () => {},
+    );
+
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1v1],
+      groups: [{ key: todo, total: 2, items: [c1v1], next: "tok_p2" }],
+      cursor: cursor(boardA, 9),
+    });
+    await setting;
+
+    const load2 = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 9) });
+    await load2;
+
+    // Refresh page 1 answers at seq 10 with stale comment_count=1.
+    ctrl.applyEvent({ cursor: cursor(boardA, 10), seq: 10, at: 10, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    fake.resolve("query_items", {
+      items: [c1v1],
+      groups: [{ key: todo, total: 2, items: [c1v1], next: "tok_r2" }],
+      cursor: cursor(boardA, 10),
+    });
+    await new Promise((r) => setTimeout(r, 0));
+
+    // Before page 2 arrives, store advances c1's counters at seq 11 (comment_count=5).
+    store.seedHeldCards([c1v2], cursor(boardA, 11));
+    expect(store.card(c1v1.id)?.comment_count).toBe(5);
+
+    // Refresh page 2 answers at seq 12; page 1 must still be seeded at seq 10, keeping seq 11's count.
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 12) });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(store.card(c1v1.id)?.comment_count).toBe(5);
+    ctrl.dispose();
   });
 });

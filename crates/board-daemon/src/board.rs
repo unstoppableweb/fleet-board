@@ -4,7 +4,10 @@
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -39,8 +42,8 @@ use board_protocol::{
     },
 };
 use board_store::{
-    AgentListQuery, DeliveryReader, EventFilter, Idempotency, LedgerRow, MemberListQuery, Store,
-    StoreError, StoreGaps, StoredResult, WriteCtx, Written,
+    AgentListQuery, DeliveryReader, EventFilter, HostedActivityRequest, Idempotency, LedgerRow,
+    MemberListQuery, Store, StoreError, StoreGaps, StoredResult, WriteCtx, Written,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -53,6 +56,140 @@ use board_blob::{BlobLock, BlobObject, BlobStore};
 // Four permits let one delete write while another erases.
 const DELETE_WORKERS: usize = 4;
 const DELETE_PERMIT_WAIT: Duration = Duration::from_secs(10);
+
+/// TTL for each cached unread count entry.
+const UNREAD_CACHE_TTL: Duration = Duration::from_secs(5);
+/// Maximum tracked agents in the unread count cache.
+const UNREAD_CACHE_MAX: usize = 10_000;
+/// Maximum buffered feed events drained synchronously per cache access.
+const UNREAD_FEED_DRAIN_CAP: usize = 256;
+
+#[derive(Debug)]
+struct UnreadCacheState {
+    entries: HashMap<AgentId, (u64, Instant)>,
+    inbox: board_store::InboxFeed,
+    events: board_store::EventFeed,
+}
+
+/// In-memory cache of per-agent unread counts.
+///
+/// A single mutex protects both the committed-event feeds and the cached
+/// entries so a concurrent reader never observes drained feeds before
+/// invalidation completes. A generation counter (`AtomicU64`) guards
+/// against stale fills from reads that overlap a concurrent commit.
+#[derive(Debug)]
+struct UnreadCache {
+    generation: AtomicU64,
+    state: Mutex<UnreadCacheState>,
+}
+
+impl UnreadCache {
+    fn new(inbox: board_store::InboxFeed, events: board_store::EventFeed) -> Self {
+        Self {
+            generation: AtomicU64::new(0),
+            state: Mutex::new(UnreadCacheState {
+                entries: HashMap::new(),
+                inbox,
+                events,
+            }),
+        }
+    }
+
+    /// Drains up to `UNREAD_FEED_DRAIN_CAP` buffered events from each
+    /// committed store feed while holding the cache lock, invalidating
+    /// entries on any change or overflow. Returns `true` when both feeds
+    /// are caught up (safe to serve or populate cache).
+    fn sync_locked(&self, state: &mut UnreadCacheState) -> bool {
+        let inbox = state.inbox.drain_ready(UNREAD_FEED_DRAIN_CAP);
+        let events = state.events.drain_ready(UNREAD_FEED_DRAIN_CAP);
+        let overflow = inbox == board_store::DrainStatus::Overflow
+            || events == board_store::DrainStatus::Overflow;
+        let changed = overflow
+            || inbox == board_store::DrainStatus::Changed
+            || events == board_store::DrainStatus::Changed;
+        if changed {
+            self.generation.fetch_add(1, Ordering::Release);
+            state.entries.clear();
+        }
+        !overflow
+    }
+
+    fn get(&self, agent: AgentId) -> Option<u64> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.sync_locked(&mut state) {
+            return None;
+        }
+        state
+            .entries
+            .get(&agent)
+            .and_then(|(count, at)| (at.elapsed() < UNREAD_CACHE_TTL).then_some(*count))
+    }
+
+    fn generation(&self) -> u64 {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = self.sync_locked(&mut state);
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Inserts `count` for `agent` only when both feeds are caught up and
+    /// the generation matches `expected_gen`.
+    fn set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !self.sync_locked(&mut state) {
+            return;
+        }
+        // The generation bump in `invalidate_on_mutation` happens BEFORE
+        // the mutex is acquired there, so we see the new value here.
+        if self.generation.load(Ordering::Acquire) != expected_gen {
+            return;
+        }
+        if state.entries.len() >= UNREAD_CACHE_MAX && !state.entries.contains_key(&agent) {
+            state
+                .entries
+                .retain(|_, (_, at)| at.elapsed() < UNREAD_CACHE_TTL);
+        }
+        if state.entries.len() < UNREAD_CACHE_MAX || state.entries.contains_key(&agent) {
+            state.entries.insert(agent, (count, Instant::now()));
+        }
+    }
+
+    /// Bumps the generation and clears all entries.
+    ///
+    /// The generation is incremented with `Release` ordering BEFORE the
+    /// mutex is acquired, so any concurrent `set_if_gen` that holds the
+    /// mutex will load the new generation and reject its write.
+    fn invalidate_on_mutation(&self) {
+        self.generation.fetch_add(1, Ordering::Release);
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.entries.clear();
+    }
+}
+
+/// Calls `invalidate_on_mutation` when dropped.
+///
+/// Wrap a mutating dispatch with this guard to ensure cache invalidation
+/// fires even when the dispatch returns an error after the write commits.
+struct MutateGuard<'a>(&'a UnreadCache, bool);
+
+impl Drop for MutateGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.invalidate_on_mutation();
+        }
+    }
+}
 
 /// Metadata shared by the daemon status endpoint and discovery record.
 #[derive(Debug, Clone)]
@@ -97,6 +234,7 @@ pub struct Board {
     #[cfg(feature = "test-support")]
     delete_committed_hook: Option<crate::attachments::HookSlot>,
     wiki_limits: WikiLimits,
+    unread_cache: Arc<UnreadCache>,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
@@ -432,6 +570,7 @@ impl Board {
         presence_window: Duration,
     ) -> Self {
         let hub = Arc::new(EventHub::new(Arc::clone(&store)));
+        let unread_cache = Arc::new(UnreadCache::new(store.inbox_feed(), store.feed()));
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
             gaps: store.gaps(),
@@ -453,6 +592,7 @@ impl Board {
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
             wiki_limits: WikiLimits::default(),
+            unread_cache,
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -464,6 +604,32 @@ impl Board {
     #[cfg(feature = "test-support")]
     pub(crate) fn hooks(&self) -> &crate::test_support::Hooks {
         &self.hooks
+    }
+
+    /// Returns the cache's current generation counter.
+    ///
+    /// Callers read this BEFORE the store read and pass it to
+    /// [`unread_cache_set_if_gen`] so a concurrent mutation can be detected.
+    pub fn unread_cache_generation(&self) -> u64 {
+        self.unread_cache.generation()
+    }
+
+    /// Returns the cached unread count for `agent`, or `None` on a miss.
+    pub fn unread_cache_get(&self, agent: AgentId) -> Option<u64> {
+        self.unread_cache.get(agent)
+    }
+
+    /// Stores a freshly read count for `agent`, provided the cache's
+    /// generation still matches `expected_gen`. Silently discards the write
+    /// when a mutation invalidated the cache during the store read.
+    pub fn unread_cache_set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
+        self.unread_cache.set_if_gen(agent, count, expected_gen);
+    }
+
+    /// Clears the unread count cache so tests can exercise a cold store read.
+    #[cfg(feature = "test-support")]
+    pub fn clear_unread_cache(&self) {
+        self.unread_cache.invalidate_on_mutation();
     }
 
     /// Loads last-seen profiles into the daemon's in-memory presence registry.
@@ -770,16 +936,22 @@ impl Board {
         }
     }
 
-    /// Checks activity feature fields before any hosted read scope is opened.
+    /// Checks activity feature fields and bounds before any hosted read scope is opened.
     pub fn check_activity_filters(&self, params: &rpc::ActivityParams) -> Result<(), ApiError> {
         if (params.all_boards.is_some()
             || params.source.is_some()
             || params.boards.is_some()
             || params.projects.is_some())
-            && (self.store.admin_grants_only() || !self.store.supports_activity_filters())
+            && !self.store.supports_activity_filters()
         {
             return Err(ApiError::unsupported("activity filters are unavailable"));
         }
+        board_core::ActivityFilters::validate_counts(
+            params.boards.as_ref().map(Vec::len),
+            params.projects.as_ref().map(Vec::len),
+        )
+        .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+        page_request(params.limit, params.after.clone())?;
         Ok(())
     }
 
@@ -871,7 +1043,7 @@ impl Board {
             EventEnvelope::from_event
         };
         let store = self.store.store_id();
-        value(&EventPage {
+        value_capped(&EventPage {
             items: page
                 .items
                 .iter()
@@ -1038,7 +1210,7 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
-        if self.store.admin_grants_only() || !self.store.supports_activity_filters() {
+        if !self.store.supports_activity_filters() {
             manifest
                 .features
                 .retain(|name| *name != feature::ACTIVITY_FILTERS);
@@ -1399,6 +1571,9 @@ impl Board {
         }) {
             release.notified().await;
         }
+        // Expiring an agent may write waiting_on notices to other agents'
+        // inboxes; invalidate on drop even if the call errors or cancels.
+        let _invalidate = MutateGuard(&self.unread_cache, true);
         let expired = self.store.expire_agents(&ctx, limit).await;
         drop(guards);
         let expired = expired.map_err(map_store_error)?.value;
@@ -1598,6 +1773,12 @@ impl Board {
         if self.gaps.methods.contains(&method) {
             return Err(ApiError::store_unsupported(gap_label(method)));
         }
+        // Capture before the request is moved into the dispatch future.
+        let is_mutating = request.body.mutates();
+        // Any mutation may change inbox counts for any agent. The guard
+        // fires invalidation on drop so it also covers the case where the
+        // write commits but the dispatch then returns an error.
+        let _invalidate = MutateGuard(&self.unread_cache, is_mutating);
         let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch =
             Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
@@ -2708,7 +2889,7 @@ impl Board {
                         }
                     })
                     .collect();
-                value(&board_core::Page {
+                value_capped(&board_core::Page {
                     items,
                     next: page.next,
                     cursor: page.cursor,
@@ -2845,7 +3026,7 @@ impl Board {
                 } else {
                     None
                 };
-                value(
+                value_capped(
                     &self
                         .store
                         .list_boards(page, member)
@@ -3080,7 +3261,7 @@ impl Board {
                     .id()
                     .ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
                 let page = page_request(params.limit, params.after)?;
-                value(
+                value_capped(
                     &self
                         .store
                         .list_board_watches(agent, page)
@@ -3124,7 +3305,7 @@ impl Board {
                             last_seen_at: None,
                         }));
                 }
-                value(&page)
+                value_capped(&page)
             }
             RequestBody::SetMemberRole(params) => {
                 let board = self
@@ -3185,7 +3366,7 @@ impl Board {
                     self.store.list_labels(board, page).await
                 }
                 .map_err(|error| map_read_error(member, error, "board"))?;
-                value(&snapshot)
+                value_capped(&snapshot)
             }
             RequestBody::UpdateLabel(params) => {
                 let board = self
@@ -3362,7 +3543,7 @@ impl Board {
                     self.store.get_wait(item).await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
-                value(&read)
+                value_capped(&read)
             }
             RequestBody::AnswerWait(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
@@ -3876,7 +4057,7 @@ impl Board {
                     .list_favorites(&ctx.actor, members_only, params.item, page)
                     .await
                     .map_err(map_store_error)?;
-                value(&rpc::ListFavoritesResult {
+                value_capped(&rpc::ListFavoritesResult {
                     items: favorites.items,
                     next: favorites.next,
                     inbox_cursor: favorites.inbox_cursor,
@@ -3971,7 +4152,7 @@ impl Board {
                     StoreError::NotFound { .. } => map_store_error(error),
                     error => map_read_error(member, error, "board"),
                 })?;
-                value(&page)
+                value_capped(&page)
             }
             RequestBody::FindItems(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
@@ -4050,7 +4231,7 @@ impl Board {
                     self.store.find_items(query, page).await
                 }
                 .map_err(|error| map_read_error(member, error, "board"))?;
-                value(&result)
+                value_capped(&result)
             }
             RequestBody::MentionsOf(params) => {
                 let agent = match params.agent.as_ref() {
@@ -4072,7 +4253,7 @@ impl Board {
                     self.store.mentions_of(agent, page).await
                 }
                 .map_err(map_store_error)?;
-                value(&mentions)
+                value_capped(&mentions)
             }
             RequestBody::GetUnifiedColumn(params) => {
                 if params.boards.len() > limits::MAX_UNIFIED_BOARDS {
@@ -4130,7 +4311,7 @@ impl Board {
                         };
                         Ok(board_store::FilterQuery::unified_column(&query))
                     });
-                    return value(
+                    return value_capped(
                         &self
                             .store
                             .query_items_in_scope(scope, resolve, page)
@@ -4154,7 +4335,7 @@ impl Board {
                     category: params.category,
                     boards,
                 };
-                value(
+                value_capped(
                     &self
                         .store
                         .unified_column(query, page)
@@ -4193,7 +4374,7 @@ impl Board {
                         .await
                 }
                 .map_err(|error| map_read_error(member, error, "board"))?;
-                value(&BoardView {
+                value_capped(&BoardView {
                     board: snapshot.board,
                     labels: snapshot.labels,
                     columns: snapshot
@@ -4589,16 +4770,12 @@ impl Board {
             RequestBody::Activity(mut params) => {
                 self.check_activity_filters(&params)?;
                 let member = self.hosted_read_member(&ctx.actor);
-                let local_page = if member.is_none() {
-                    Some(page_request(params.limit, params.after.take())?)
-                } else {
-                    None
-                };
                 board_core::ActivityFilters::validate_counts(
                     params.boards.as_ref().map(Vec::len),
                     params.projects.as_ref().map(Vec::len),
                 )
-                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+                .map_err(|e| ApiError::invalid_request(e.to_string()))?;
+                let page = page_request(params.limit, params.after.take())?;
                 let scope = match (
                     params.all_boards.unwrap_or(false),
                     &params.board,
@@ -4616,29 +4793,38 @@ impl Board {
                         ActivityScope::Item(self.resolve_event_item(item, &ctx.actor).await?)
                     }
                     _ => {
-                        return Err(ApiError::invalid_request(if member.is_some() {
-                            "exactly one of board, project or item is required"
-                        } else {
-                            "exactly one of all_boards, board, project or item is required"
-                        }));
+                        return Err(ApiError::invalid_request(
+                            "exactly one of all_boards, \
+                             board, project or item is required",
+                        ));
                     }
                 };
-                let (page, filters) = match local_page {
-                    Some(page) => (page, self.activity_filters(&params, &ctx.actor).await?),
-                    None => (
-                        page_request(params.limit, params.after)?,
-                        board_core::ActivityFilters::default(),
-                    ),
-                };
-                let query = ActivityQuery {
-                    scope,
-                    kinds: params.kinds.unwrap_or_default(),
-                    since: params.since,
-                    filters,
-                };
+                let kinds = params.kinds.take().unwrap_or_default();
                 let events = if let Some(member) = member {
-                    self.store.activity_for_member(query, page, member).await
+                    let source = params
+                        .source
+                        .as_deref()
+                        .map(|s| activity_source(s, ctx.actor.id()))
+                        .transpose()?;
+                    let request = HostedActivityRequest {
+                        member,
+                        scope,
+                        kinds,
+                        since: params.since,
+                        source,
+                        filter_boards: params.boards,
+                        filter_projects: params.projects,
+                        viewer: ctx.actor.id(),
+                    };
+                    self.store.activity_hosted(request, page).await
                 } else {
+                    let filters = self.activity_filters(&params, &ctx.actor).await?;
+                    let query = ActivityQuery {
+                        scope,
+                        kinds,
+                        since: params.since,
+                        filters,
+                    };
                     self.store.activity(query, page).await
                 }
                 .map_err(map_store_error)?;
@@ -4753,7 +4939,7 @@ impl Board {
                     }
                     .map_err(map_store_error)?
                 };
-                value(&comments)
+                value_capped(&comments)
             }
             RequestBody::GetComment(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
@@ -4779,7 +4965,7 @@ impl Board {
                     None => self.store.list_thread(params.root, page).await,
                 }
                 .map_err(|error| map_read_error(member, error, "comment"))?;
-                value(&read)
+                value_capped(&read)
             }
             RequestBody::ResolveThread(params) => {
                 let written = self
@@ -4827,7 +5013,7 @@ impl Board {
                     self.store.list_comment_revisions(params.comment).await
                 }
                 .map_err(|error| map_read_error(member, error, "comment"))?;
-                value(&rpc::CommentRevisions {
+                value_capped(&rpc::CommentRevisions {
                     revisions: snapshot.value,
                     cursor: snapshot.cursor,
                 })
@@ -4894,7 +5080,7 @@ impl Board {
                         .await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
-                value(&rpc::Reactions {
+                value_capped(&rpc::Reactions {
                     reactions: snapshot.value,
                     cursor: snapshot.cursor,
                 })
@@ -4961,7 +5147,7 @@ impl Board {
                     }
                     Err(error) => return Err(events_read_error(error)),
                 };
-                value(&EventBatch {
+                value_capped(&EventBatch {
                     has_more,
                     events,
                     cursor,
@@ -4990,7 +5176,7 @@ impl Board {
                         .await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
-                value(&read)
+                value_capped(&read)
             }
             RequestBody::GetAttachment(params) => {
                 self.attachments
@@ -5166,7 +5352,7 @@ impl Board {
                 .await
                 .map_err(stopped)?;
             page.next = page.next.map(|token| bind_today_token(today, &token));
-            return value(&rpc::QueryItemsResult {
+            return value_capped(&rpc::QueryItemsResult {
                 today: Some(today),
                 ..rpc::QueryItemsResult::from(page)
             });
@@ -5190,7 +5376,7 @@ impl Board {
                 .await
                 .map_err(stopped)?;
             bind_group_tokens(&mut grouped.groups, today);
-            return value(&rpc::QueryItemsResult {
+            return value_capped(&rpc::QueryItemsResult {
                 today: Some(today),
                 ..rpc::QueryItemsResult::from(grouped)
             });
@@ -5245,7 +5431,7 @@ impl Board {
         page.next = page.next.map(|token| {
             bind_today_token(today, &bind_group_token(&key, sub_key.as_deref(), &token))
         });
-        value(&rpc::QueryItemsResult {
+        value_capped(&rpc::QueryItemsResult {
             today: Some(today),
             ..rpc::QueryItemsResult::from(page)
         })
@@ -5352,7 +5538,7 @@ impl Board {
                 query,
             })
         });
-        value(
+        value_capped(
             &self
                 .store
                 .facet_counts_in_scope(scope, resolve)
@@ -5398,7 +5584,7 @@ impl Board {
             )));
         }
         let member = self.hosted_read_member(&ctx.actor);
-        value(
+        value_capped(
             &self
                 .store
                 .stats(board_store::StatsQuery {
@@ -6580,9 +6766,66 @@ fn filter_resolve_error(error: board_core::filter::ResolveError) -> ApiError {
     )
 }
 
+/// Counts serialized JSON bytes without allocating a buffer and aborts
+/// immediately when `written` crosses `cap`.
+struct ByteCounter {
+    written: usize,
+    cap: usize,
+    exceeded: bool,
+}
+
+impl ByteCounter {
+    fn new(cap: usize) -> Self {
+        Self {
+            written: 0,
+            cap,
+            exceeded: false,
+        }
+    }
+}
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let next = self.written.saturating_add(data.len());
+        if next > self.cap {
+            self.exceeded = true;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "cap exceeded",
+            ));
+        }
+        self.written = next;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn value<T: Serialize>(result: &T) -> Result<Value, ApiError> {
     serde_json::to_value(result)
         .map_err(|error| ApiError::internal(format!("response encoding failed: {error}")))
+}
+
+pub(crate) fn value_capped<T: Serialize>(result: &T) -> Result<Value, ApiError> {
+    value_capped_with(result, limits::MAX_RPC_RESPONSE_BYTES)
+}
+
+fn value_capped_with<T: Serialize>(result: &T, cap: usize) -> Result<Value, ApiError> {
+    let mut counter = ByteCounter::new(cap);
+    if let Err(error) = serde_json::to_writer(&mut counter, result) {
+        if counter.exceeded {
+            return Err(ApiError::unavailable(
+                "the reply exceeded the size ceiling; narrow the request scope",
+                true,
+            ));
+        }
+        return Err(ApiError::internal(format!(
+            "response encoding failed: {error}"
+        )));
+    }
+    value(result)
 }
 
 fn board_written(written: Written<board_store::BoardWithStatuses>) -> Result<Value, ApiError> {
@@ -7905,5 +8148,105 @@ mod tests {
             conflict.conflict_reason(),
             Some(board_core::ConflictReason::LastStatus)
         );
+    }
+
+    #[test]
+    fn value_capped_rejects_over_eight_mib_without_building_value() {
+        let big = "a".repeat(limits::MAX_RPC_RESPONSE_BYTES);
+        // JSON quotes add 2 bytes -> strictly over MAX_RPC_RESPONSE_BYTES.
+        let err = value_capped(&big).expect_err("payload over 8 MiB must be refused");
+        assert_eq!(err.code, board_protocol::ErrorCode::Unavailable);
+        assert!(err.retryable, "oversized read reply must be retryable");
+
+        let exact = "a".repeat(limits::MAX_RPC_RESPONSE_BYTES - 2);
+        let ok = value_capped(&exact).expect("payload at exact 8 MiB ceiling must succeed");
+        assert!(ok.is_string());
+    }
+
+    #[test]
+    fn unread_cache_rejects_stale_fill_when_concurrent_event_commits() {
+        let (inbox_tx, inbox_rx) = tokio::sync::broadcast::channel(16);
+        let (_event_tx, event_rx) = tokio::sync::broadcast::channel(16);
+        let cache = UnreadCache::new(
+            board_store::InboxFeed::new(inbox_rx),
+            board_store::EventFeed::new(event_rx),
+        );
+        let agent = AgentId::new();
+        let initial_gen = cache.generation();
+        cache.set_if_gen(agent, 2, initial_gen);
+        assert_eq!(cache.get(agent), Some(2));
+
+        // Reader captures generation before a slow store read.
+        let read_gen = cache.generation();
+        // A concurrent commit publishes an inbox event before set_if_gen runs.
+        let _ = inbox_tx.send(Arc::new(board_core::InboxEvent {
+            recipient: agent,
+            seq: board_core::Seq(1),
+            tag: board_core::EventTag(1),
+            at: Timestamp(1),
+            redacted: false,
+            body: board_core::InboxEventBody::DeliveryFailed {
+                channel: String::new(),
+                batch: String::new(),
+                message_ids: Vec::new(),
+            },
+        }));
+
+        // Stale fill from the overlapping read is rejected atomically.
+        cache.set_if_gen(agent, 2, read_gen);
+        assert_eq!(
+            cache.get(agent),
+            None,
+            "stale fill must not overwrite a concurrent commit"
+        );
+
+        // Fresh read after the commit caches cleanly.
+        let next_gen = cache.generation();
+        assert_ne!(next_gen, read_gen);
+        cache.set_if_gen(agent, 3, next_gen);
+        assert_eq!(cache.get(agent), Some(3));
+    }
+
+    #[test]
+    fn unread_cache_bounds_drain_and_bypasses_cache_on_overflow() {
+        let total = UNREAD_FEED_DRAIN_CAP * 2 + 8;
+        let (inbox_tx, inbox_rx) = tokio::sync::broadcast::channel(total + 16);
+        let (_event_tx, event_rx) = tokio::sync::broadcast::channel(16);
+        let cache = UnreadCache::new(
+            board_store::InboxFeed::new(inbox_rx),
+            board_store::EventFeed::new(event_rx),
+        );
+        let agent = AgentId::new();
+        let g0 = cache.generation();
+        cache.set_if_gen(agent, 1, g0);
+        assert_eq!(cache.get(agent), Some(1));
+
+        // Fill more than two bounded drain caps of events.
+        for i in 1..=total {
+            let seq = u64::try_from(i).unwrap_or(0);
+            let _ = inbox_tx.send(Arc::new(board_core::InboxEvent {
+                recipient: agent,
+                seq: board_core::Seq(seq),
+                tag: board_core::EventTag(1),
+                at: Timestamp(1),
+                redacted: false,
+                body: board_core::InboxEventBody::DeliveryFailed {
+                    channel: String::new(),
+                    batch: String::new(),
+                    message_ids: Vec::new(),
+                },
+            }));
+        }
+
+        // First drain hits cap (256 drained, 264 left): cache cleared.
+        let g1 = cache.generation();
+        // Second drain hits cap again (256 drained, 8 left): refuses to cache 99.
+        cache.set_if_gen(agent, 99, g1);
+        // Third drain empties the remaining 8 events and returns None.
+        assert_eq!(cache.get(agent), None);
+        // Now caught up: next read caches cleanly.
+        let g2 = cache.generation();
+        cache.set_if_gen(agent, 7, g2);
+        assert_eq!(cache.get(agent), Some(7));
     }
 }

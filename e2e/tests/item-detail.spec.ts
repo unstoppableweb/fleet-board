@@ -2,7 +2,7 @@ import { type Locator, type Page, type Request } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
 import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
-import { adminRpc, registerAgent, SEED, type Credential } from "../rpc";
+import { adminRpc, registerAgent, SEED, unixAgentRpc, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
 const SEED_REF = { board: SEED.board, queued: `${SEED.board}#4`, builder: SEED.builder, reviewer: SEED.reviewer };
@@ -2224,9 +2224,10 @@ test("events overflowing the panel's read are not lost: the panel reads the item
   await hit;
 
   // More events than the panel holds while its read is in flight, then a rename of its item.
+  // Seed the flood over the Unix socket so it does not exhaust the browser token's TCP bucket.
   const FLOOD = 2_005;
   for (let start = 0; start < FLOOD; start += 100) {
-    await Promise.all(Array.from({ length: Math.min(100, FLOOD - start) }, (_, k) => rpc(state, "add_comment", { item: otherRef, body: `noise ${start + k}` })));
+    await Promise.all(Array.from({ length: Math.min(100, FLOOD - start) }, (_, k) => unixAgentRpc(state.socket, state.token, "add_comment", { item: otherRef, body: `noise ${start + k}` })));
   }
   await rpc(state, "update_item", { item: ref, title: "Renamed after the flood" });
   // The board view applied all of them (the stream is ordered): the rename is on the card.

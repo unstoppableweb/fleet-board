@@ -7801,17 +7801,112 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
             "{name}: {stopped:?}"
         );
     }
-    let view = tokio::time::timeout(
-        Duration::from_secs(2),
+    // `get_board_view`, `list_items`, `find_items`, and `list_comments` all
+    // take a query permit under the page budget.
+    let first_item = store
+        .resolve_item(&board_core::ItemRef::Number(
+            board_core::BoardRef::Id(board),
+            1,
+        ))
+        .await?;
+    let busy_view = tokio::time::timeout(
+        Duration::from_secs(5),
         store.get_board_view(board, ItemKind::Task, 50, None),
     )
     .await
-    .map_err(|_| "a read without a budget waited for the budgeted pages")??;
-    assert_eq!(view.board.id, board);
+    .map_err(|_| "get_board_view wait did not count against the budget")?;
+    assert!(
+        matches!(busy_view, Err(StoreError::QueryBusy(_))),
+        "get_board_view: {busy_view:?}"
+    );
+    let item_query: board_core::input::ItemQuery =
+        serde_json::from_value(serde_json::json!({ "board": board, "kind": "task" }))?;
+    let busy_list = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.list_items(item_query, PageRequest::first()),
+    )
+    .await
+    .map_err(|_| "list_items wait did not count against the budget")?;
+    assert!(
+        matches!(busy_list, Err(StoreError::QueryBusy(_))),
+        "list_items: {busy_list:?}"
+    );
+    let busy_find = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.find_items(
+            board_store::FindItemsQuery::from_search(board_store::ItemSearch::default()),
+            PageRequest::first(),
+        ),
+    )
+    .await
+    .map_err(|_| "find_items wait did not count against the budget")?;
+    assert!(
+        matches!(busy_find, Err(StoreError::QueryBusy(_))),
+        "find_items: {busy_find:?}"
+    );
+    let busy_comments = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.list_comments(first_item, PageRequest::first()),
+    )
+    .await
+    .map_err(|_| "list_comments wait did not count against the budget")?;
+    assert!(
+        matches!(busy_comments, Err(StoreError::QueryBusy(_))),
+        "list_comments: {busy_comments:?}"
+    );
+    // An unbudgeted point read still finishes without waiting for query permits.
+    let found_board = tokio::time::timeout(Duration::from_secs(2), store.get_board(board))
+        .await
+        .map_err(|_| "a read without a budget waited for the budgeted pages")??;
+    assert_eq!(found_board.value.board.id, board);
     drop(gate);
     for handle in pages {
         assert_eq!(handle.await??.items.len(), 5);
     }
+    test_support::set_query_probe(&store, None);
+
+    // Deterministic execution-deadline expiry (`QueryBudget`) for all four
+    // budgeted list/view reads when a free permit is acquired and the query
+    // runs past its deadline.
+    test_support::set_query_budget(&store, Duration::from_millis(50));
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let item_query2: board_core::input::ItemQuery =
+        serde_json::from_value(serde_json::json!({ "board": board, "kind": "task" }))?;
+    let budget_view = store.get_board_view(board, ItemKind::Task, 50, None).await;
+    assert!(
+        matches!(budget_view, Err(StoreError::QueryBudget(_))),
+        "get_board_view execution deadline: {budget_view:?}"
+    );
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let budget_list = store.list_items(item_query2, PageRequest::first()).await;
+    assert!(
+        matches!(budget_list, Err(StoreError::QueryBudget(_))),
+        "list_items execution deadline: {budget_list:?}"
+    );
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let budget_find = store
+        .find_items(
+            board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+                category: Some(board_core::StatusCategory::Backlog),
+                ..board_store::ItemSearch::default()
+            }),
+            PageRequest::first(),
+        )
+        .await;
+    assert!(
+        matches!(budget_find, Err(StoreError::QueryBudget(_))),
+        "find_items execution deadline: {budget_find:?}"
+    );
+    let (_, end_probe) = watch(Step::End, 1, PAUSE);
+    test_support::set_query_probe(&store, Some(end_probe));
+    let budget_comments = store.list_comments(first_item, PageRequest::first()).await;
+    assert!(
+        matches!(budget_comments, Err(StoreError::QueryBudget(_))),
+        "list_comments execution deadline: {budget_comments:?}"
+    );
     test_support::set_query_probe(&store, None);
 
     // With the production budget, the same reads run to their end.
@@ -8037,13 +8132,10 @@ async fn budgeted_pages_leave_read_connections_for_other_reads() -> TestResult {
     tokio::time::sleep(Duration::from_millis(200)).await;
 
     // A read without a budget does not wait for the pages.
-    let view = tokio::time::timeout(
-        Duration::from_secs(2),
-        store.get_board_view(board, ItemKind::Task, 50, None),
-    )
-    .await
-    .map_err(|_| "a read without a budget waited for the budgeted pages")??;
-    assert_eq!(view.board.id, board);
+    let found_board = tokio::time::timeout(Duration::from_secs(2), store.get_board(board))
+        .await
+        .map_err(|_| "a read without a budget waited for the budgeted pages")??;
+    assert_eq!(found_board.value.board.id, board);
     assert_eq!(
         inside.load(Ordering::SeqCst),
         2,
