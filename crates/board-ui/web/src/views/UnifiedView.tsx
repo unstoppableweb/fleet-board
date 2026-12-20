@@ -28,9 +28,9 @@ import { createComputed, createEffect, createMemo, createResource, createSignal,
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, boardMembershipGuidance, hasTitleSearch } from "../features";
+import { allowsBoardSelfJoin, boardMembershipGuidance, hasQueryFeature, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
-import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
+import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type Cursor, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
@@ -68,6 +68,7 @@ import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
 import { egressText, setHash } from "../egress";
+import { type UnifiedFilterState, unifiedFiltersToServerText, UnifiedFilterController, type UnifiedScope } from "../store/unifiedFilter";
 
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
 const GroupedList = lazyPanel(() => import("./ListView").then((m) => m.GroupedList), "the list");
@@ -182,6 +183,9 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const prFeature = hasPullRequests(manifest);
   const ownerActivity = manifest?.features.includes(OWNER_ACTIVITY_FEATURE) ?? false;
   const serverOrder = manifest?.features.includes(UNIFIED_COLUMN_FEATURE) ?? false;
+  const hasQuery = hasQueryFeature(manifest);
+  let serverFilter: UnifiedFilterController | null = null;
+  const [filterVersion, setFilterVersion] = createSignal(0, { equals: false });
   const [dragging, setDragging] = createSignal<string | null>(null);
   const [conn, setConn] = createSignal<ConnectionState>("connecting");
   const { notify, view: toast, dispose: disposeToast } = createToast();
@@ -390,6 +394,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     },
     onEvent: (envelope, entry) => {
       if (entry !== undefined) serverEvent(entry, envelope);
+      serverFilter?.applyEvent(envelope);
       props.waiting?.applyBoardEvent(envelope);
     },
   });
@@ -410,8 +415,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           onSubsequent: () => {
             void props.waiting?.feed.load();
             if (selfJoinAllowed) queueServerReset();
+            serverFilter?.refresh();
           },
-          onAny: resetOnEverySnapshot(selfJoinAllowed, queueServerReset),
+          onAny: resetOnEverySnapshot(selfJoinAllowed, () => {
+            queueServerReset();
+            serverFilter?.refresh();
+          }),
         }));
         return entry;
       });
@@ -432,6 +441,76 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     byId.dropAll();
     disposeToast();
   });
+
+  if (hasQuery) {
+    const sf = new UnifiedFilterController(
+      props.client.rpc,
+      (cards: readonly ItemCard[], cur: Cursor) => {
+        const grouped = new Map<string, ItemCard[]>();
+        for (const card of cards) {
+          const list = grouped.get(card.board_id);
+          if (list !== undefined) list.push(card);
+          else grouped.set(card.board_id, [card]);
+        }
+        for (const [boardId, batch] of grouped) {
+          byId.get(boardId)?.controller.applyForeignCards(batch, cur);
+        }
+      },
+      () => setFilterVersion(0),
+      notify,
+    );
+    serverFilter = sf;
+    onCleanup(() => sf.dispose());
+    createEffect(() => {
+      const selectedBoards = included();
+      const rawStatus = status();
+      let statusName: string | undefined;
+      let statusBoardId: string | undefined;
+      let fallbackToClient = false;
+
+      if (Boolean(props.mine) && !props.client.agent) {
+        // Tokenless local human has no agent identity for `owner:@me`; client shows 0.
+        fallbackToClient = true;
+      } else if (chosen().length > 0 && selectedBoards.length === 0) {
+        fallbackToClient = true;
+      } else if (rawStatus.includes(":")) {
+        const sep = rawStatus.indexOf(":");
+        const bId = rawStatus.slice(0, sep);
+        const sId = rawStatus.slice(sep + 1);
+        const target = selectedBoards.find((e) => e.id === bId);
+        target?.view.board();
+        const resolvedName = target?.store.status(sId)?.name;
+        if (resolvedName !== undefined) {
+          statusBoardId = bId;
+          statusName = resolvedName;
+        } else {
+          fallbackToClient = true;
+        }
+      }
+
+      if (fallbackToClient) {
+        void sf.setFilter("", { all_boards: true });
+        return;
+      }
+
+      const state: UnifiedFilterState = {
+        mine: Boolean(props.mine),
+        status: rawStatus,
+        statusName,
+        priority: priority(),
+        labelName: labelName(),
+        prFilter: prFilter(),
+        staleMs: staleMs(),
+      };
+      const text = unifiedFiltersToServerText(state, query());
+      const scope: UnifiedScope = statusBoardId !== undefined
+        ? { boards: [statusBoardId] }
+        : chosen().length === 0
+        ? { all_boards: true }
+        : { boards: selectedBoards.map((e) => e.id) };
+      void sf.setFilter(text, scope);
+    });
+  }
 
   // The daemon's cross-board order for boards with snapshots.
   const server = new Map<Category, ServerColumn>(UNIFIED_CATEGORIES.map((category) => [category, newServerColumn()]));
@@ -573,7 +652,29 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       serverTick();
       return serverOrder ? (server.get(category) ?? null) : null;
     };
+    const sfActive = (): boolean => {
+      filterVersion();
+      return serverFilter !== null && serverFilter.active;
+    };
+    const sfIds = (): readonly string[] => {
+      filterVersion();
+      return serverFilter !== null ? serverFilter.idsFor(category) : [];
+    };
     const catEntries = createMemo(() => {
+      if (sfActive()) {
+        // Server filter: entries for the held cards in filtered IDs, by board.
+        const result: UnifiedEntry[] = [];
+        for (const id of sfIds()) {
+          for (const entry of included()) {
+            entry.view.card(id);
+            if (entry.store.card(id) !== undefined) {
+              result.push({ id, board: entry });
+              break;
+            }
+          }
+        }
+        return result;
+      }
       const col = serverCol();
       for (const board of included()) {
         board.view.board();
@@ -613,10 +714,21 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       return { total, loaded, more, failed, canMatch };
     });
     const hasMore = (): boolean => {
+      filterVersion();
+      if (sfActive()) return serverFilter!.hasMore(category);
       const column = serverCol();
       return column ? stats().canMatch && serverHasMore(column) : stats().more.length > 0;
     };
-    const count = () => props.mine ? `${ids().length}${hasMore() ? "+" : ""}` : stats().total;
+    const sfTotal = (): number | undefined => {
+      filterVersion();
+      if (!sfActive()) return undefined;
+      return serverFilter!.total(category) ?? (serverFilter!.loaded ? 0 : undefined);
+    };
+    const count = (): number | string => {
+      const serverMatch = sfTotal();
+      if (props.mine && serverMatch !== undefined) return serverMatch;
+      return props.mine ? `${ids().length}${hasMore() ? "+" : ""}` : stats().total;
+    };
     return {
       category,
       title: CATEGORY_LABEL[category],
@@ -626,8 +738,34 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       stats,
       hasMore,
       count,
-      label: () => !props.mine && filtering() ? `${ids().length}/${count()}` : count(),
+      label: (): number | string => {
+        const serverMatch = sfTotal();
+        if (serverMatch !== undefined) {
+          return !props.mine && filtering() ? `${serverMatch}/${stats().total}` : serverMatch;
+        }
+        return !props.mine && filtering() ? `${ids().length}/${count()}` : count();
+      },
       server: serverCol,
+      filterActive: sfActive,
+      filterLoading: (): boolean => {
+        filterVersion();
+        return serverFilter?.loading ?? false;
+      },
+      filterError: (): string | null => {
+        filterVersion();
+        return serverFilter?.error ?? null;
+      },
+      filterGroupError: (): string | undefined => {
+        filterVersion();
+        return serverFilter?.groupError(category);
+      },
+      loadMoreFilter: (retry: boolean): void => {
+        if (retry && serverFilter?.error !== null) {
+          serverFilter?.refresh();
+        } else {
+          void serverFilter?.loadMoreFiltered(category, retry);
+        }
+      },
     };
   });
   const categoryByName = new Map<Category, UnifiedCategoryModel>(categories.map((cat) => [cat.category, cat]));
@@ -1218,7 +1356,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                 when={
                   filtering() &&
                   loading() === 0 &&
-                  categories.every((cat) => !cat.hasMore() && cat.ids().length === 0)
+                  categories.every((cat) => !cat.hasMore() && cat.ids().length === 0 && !cat.filterLoading())
                 }
               >
                 <NoMatches
@@ -1314,6 +1452,11 @@ interface UnifiedCategoryModel {
   count: () => number | string;
   label: () => number | string;
   server: () => ServerColumn | null;
+  filterActive: () => boolean;
+  filterLoading: () => boolean;
+  filterError: () => string | null;
+  filterGroupError: () => string | undefined;
+  loadMoreFilter: (retry: boolean) => void;
 }
 
 /** A windowed category column: the merged cards of every included board. */
@@ -1332,11 +1475,16 @@ function UnifiedColumn(props: {
   const [height, setHeight] = createSignal(800);
   const entryById = createMemo(() => new Map(model.entries().map((entry) => [entry.id, entry.board as Entry])));
   const { stats, count, hasMore } = model;
-  const pageFailed = () => model.server()?.failed ?? stats().failed.length > 0;
+  const pageFailed = (): boolean => model.filterActive()
+    ? model.filterError() !== null || model.filterGroupError() !== undefined
+    : model.server()?.failed ?? stats().failed.length > 0;
   const pendingRetry = (entry: Entry, id: string): boolean =>
     entry.store.failures(id) > 0 && !entry.store.pageError(id) && !entry.store.isStale(id);
-  const pageLoading = createMemo(() => model.server()?.loading ?? stats().more.some(({ entry, id }) =>
-    entry.store.isLoading(id) || (props.mine && pendingRetry(entry, id))));
+  const pageLoading = createMemo(() => {
+    if (model.filterActive()) return model.filterLoading();
+    return model.server()?.loading ?? stats().more.some(({ entry, id }) =>
+      entry.store.isLoading(id) || (props.mine && pendingRetry(entry, id)));
+  });
   const bindPager = (button: HTMLButtonElement): void => {
     createEffect(() => button.setAttribute("aria-busy", String(pageLoading())));
     onCleanup(() => {
@@ -1344,6 +1492,10 @@ function UnifiedColumn(props: {
     });
   };
   const load = (retry: boolean): void => {
+    if (model.filterActive()) {
+      model.loadMoreFilter(retry);
+      return;
+    }
     if (model.server()) return props.loadMore(retry);
     for (const { entry, id } of retry ? stats().failed : stats().more) {
       if (!entry.store.isLoading(id)) void entry.controller.loadMore(id, retry);
@@ -1379,6 +1531,12 @@ function UnifiedColumn(props: {
   // Near the end, the next server page loads; in the fallback, each board
   // status in this category with more pages loads its next one.
   createEffect(() => {
+    if (model.filterActive()) {
+      const { end } = range();
+      if (end + PREFETCH < model.ids().length) return;
+      if (hasMore() && !pageFailed()) load(false);
+      return;
+    }
     const column = model.server();
     if (props.mine && !column) {
       for (const { entry, id } of stats().more) {
@@ -1425,7 +1583,7 @@ function UnifiedColumn(props: {
         <span class="column-total" data-total={count()} data-shown={props.filtering() ? model.ids().length : undefined}>
           {model.label()}
         </span>
-        <Show when={!props.mine && model.server() === null && hasMore()}>
+        <Show when={!props.mine && model.server() === null && hasMore() && !model.filterActive()}>
           {/* An older daemon: each board pages its own statuses, so the order covers what is loaded so far. */}
           <span class="column-partial muted" data-testid="column-partial" title="More load as you scroll; they take their place in the order">
             Ordered among {stats().loaded} loaded of {stats().total}
@@ -1464,8 +1622,13 @@ function UnifiedColumn(props: {
               </Show>
             </div>
           </Show>
-          <Show when={model.ids().length === 0 && !hasMore()}>
-            <p class="column-empty muted">{props.filtering() ? "No matches" : "No tasks"}</p>
+          <Show when={model.ids().length === 0 && !hasMore() && !model.filterLoading()}>
+            <Show
+              when={model.filterError() !== null}
+              fallback={<p class="column-empty muted">{props.filtering() ? "No matches" : "No tasks"}</p>}
+            >
+              <span class="column-error" role="alert" data-testid="filter-error">Could not filter tasks.</span>
+            </Show>
           </Show>
         </div>
       </div>

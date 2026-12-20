@@ -6433,6 +6433,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `query_items` grouped by status (50 items per group) and calls
   `parse_filter` to get a resolved filter for SSE event gating;
   `facet_counts` is available for per-property counts.
+  The unified view uses the same `query` feature: an active filter
+  sends `query_items` grouped by `status_category` (50 items per
+  group) with `order: "unified"` and `all_boards: true` (or
+  `boards: [...]` when the Board filter narrows the selection).
+  `UnifiedFilterController` (`src/store/unifiedFilter.ts`) shares the
+  grouped query engine with `BoardFilterController`
+  (`src/store/boardFilter.ts`): SSE event gating, tombstone tracking,
+  refresh-on-snapshot, and per-group pagination.
   The `q` field differs between modes: the client fuzzy matcher
   searches title, refs, labels and owners; the server treats bare
   words as title substring matches only. In server mode, `q` text
