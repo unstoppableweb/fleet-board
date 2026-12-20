@@ -185,6 +185,8 @@ export class InboxStore {
       case "messages_removed":
         this.remove(ids(event.data));
         break;
+      case "favorites_changed":
+        return "applied";
       default:
         result = "skipped";
     }

@@ -169,7 +169,7 @@ export class InboxController {
       void this.load().catch(() => undefined);
       return;
     }
-    if (this.store.applyEvent(event) === "duplicate") return;
+    if (this.store.applyEvent(event) === "duplicate" || event.kind === "favorites_changed") return;
     if (event.kind === "messages_removed") {
       for (const id of ids(event.data)) this.bodies.delete(id);
     }

@@ -57,6 +57,10 @@ describe("InboxStore", () => {
     expect(s.get("msg_old")).toBeUndefined();
     expect(s.seq).toBe(4);
     expect(s.cursor).toBe(cursor(4));
+    const change = { cursor: cursor(5), seq: 5, at: 5, kind: "favorites_changed", data: {} };
+    expect(s.applyEvent(change)).toBe("applied");
+    expect(s.applyEvent(change)).toBe("duplicate");
+    expect(s.unread).toBe(1);
   });
 
   it("follows messages_read, counting each id down once", () => {
@@ -193,6 +197,17 @@ describe("InboxController", () => {
     await r.answer("inbox_counts", { unread: counts });
     return { r, t, c, reloads };
   }
+
+  it("advances the private cursor without a message or count refresh for favorites", async () => {
+    const item = message("msg_a", 2);
+    const { c: controller, t: timers, r: wire } = await loaded([item], 7);
+    controller.applyEvent({ cursor: cursor(4), seq: 4, at: 4, kind: "favorites_changed", data: {} });
+    expect(controller.store.cursor).toBe(cursor(4));
+    expect(controller.store.list()).toEqual([item]);
+    expect(controller.store.unread).toBe(7);
+    expect(timers.pending()).toBe(0);
+    expect(wire.calls).toHaveLength(0);
+  });
 
   it("lists unread first, counts, and streams from the list's cursor", async () => {
     const { r, c, reloads } = await loaded([message("msg_a", 2), message("msg_b", 1)], 7);

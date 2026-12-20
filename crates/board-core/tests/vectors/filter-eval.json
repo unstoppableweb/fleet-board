@@ -1358,6 +1358,26 @@
    "expect": null
   },
   {
+   "name": "favorite:me is server-only even for the card creator",
+   "card": {},
+   "filter": {
+    "all": [
+     {
+      "field": "favorite",
+      "op": "is",
+      "values": {
+       "type": "agents",
+       "values": [
+        "agt_00000000000000000000000008"
+       ]
+      },
+      "class": "server"
+     }
+    ]
+   },
+   "expect": null
+  },
+  {
    "name": "stale: server-only",
    "card": {},
    "filter": {
