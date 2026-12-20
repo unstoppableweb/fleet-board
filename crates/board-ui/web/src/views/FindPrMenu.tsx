@@ -15,6 +15,11 @@ interface BoardNames {
   statuses: Map<string, Status>;
 }
 
+interface BoardRead {
+  names: BoardNames | null;
+  ok: boolean;
+}
+
 interface FindRow {
   slug: string;
   number: number;
@@ -40,7 +45,7 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
   const [query, setQuery] = createSignal(memory?.query ?? "");
   const [state, setState] = createSignal<FindState>(memory?.state ?? { phase: "idle" });
   const [paging, setPaging] = createSignal(false);
-  const boards = new Map<string, Promise<BoardNames | null>>();
+  const boards = new Map<string, Promise<BoardRead>>();
   let abort = new AbortController();
   let field: HTMLInputElement | undefined;
   onCleanup(() => {
@@ -53,14 +58,17 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
   onMount(() => field?.focus());
 
   const rowsOf = (items: readonly ItemCard[], signal: AbortSignal): Promise<FindRow[]> => {
-    const fresh = new Map<string, Promise<BoardNames | null>>();
-    const readBoard = (id: string): Promise<BoardNames | null> => {
+    const fresh = new Map<string, Promise<BoardRead>>();
+    const readBoard = (id: string): Promise<BoardRead> => {
       let found = fresh.get(id);
       if (!found) {
         const prior = boards.get(id);
         found = props.rpc("get_board", { board: id }, signal).then(
-          (info) => ({ slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) }),
-          () => prior ? prior.catch(() => null) : null,
+          (info) => ({
+            names: { slug: info.board.slug, statuses: new Map(info.task_statuses.map((s) => [s.id, s])) },
+            ok: true,
+          }),
+          async () => ({ names: (await prior?.catch(() => null))?.names ?? null, ok: false }),
         );
         fresh.set(id, found);
         boards.set(id, found);
@@ -70,24 +78,27 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
     return Promise.all(
       items.map(async (item) => {
         const id = item.board_id;
-        const displayStatus = (names: BoardNames | null): Status | undefined => {
+        const displayStatus = ({ names, ok }: BoardRead, fromPage: boolean): Status | undefined => {
           const status = names?.statuses.get(item.status_id);
+          // A successful read for this page comes after the card snapshot.
+          if (fromPage && ok) return status;
           return item.status_category && status?.category !== item.status_category ? undefined : status;
         };
         const cached = boards.get(id) ?? readBoard(id);
-        let names = await cached;
-        let display = displayStatus(names);
+        let read = await cached;
+        const fromPage = cached === fresh.get(id);
+        let display = displayStatus(read, fromPage);
         // Only an earlier page's metadata can trigger a refresh.
-        if (!display && !signal.aborted && cached !== fresh.get(id)) {
-          names = await readBoard(id);
-          display = displayStatus(names);
+        if (!display && !signal.aborted && !fromPage) {
+          read = await readBoard(id);
+          display = displayStatus(read, true);
         }
         return {
-          slug: names?.slug ?? id,
+          slug: read.names?.slug ?? id,
           number: item.number,
           title: item.title,
           status: display?.name ?? "…",
-          category: display?.role === "duplicate" ? "duplicate" : item.status_category ?? display?.category ?? "unknown",
+          category: display?.role === "duplicate" ? "duplicate" : display?.category ?? item.status_category ?? "unknown",
           color: display?.color,
         };
       }),
