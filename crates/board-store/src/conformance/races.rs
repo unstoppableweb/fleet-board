@@ -1316,7 +1316,7 @@ pub async fn snapshot_read_race_contract(store: Arc<dyn Store>) -> Result {
         .map_err(|error| StoreError::Internal(error.to_string()))?;
     for _ in 0..40 {
         let board = store
-            .get_board_view(board, board_core::ItemKind::Task, 10)
+            .get_board_view(board, board_core::ItemKind::Task, 10, None)
             .await?;
         let observed = board
             .columns

@@ -199,7 +199,7 @@ pub async fn item_page_status_anchor_contract(store: Arc<dyn Store>) -> CaseResu
             let mut after = first.next;
             if filtered {
                 let board = store
-                    .get_board_view(board.board.id, board_core::ItemKind::Task, 2)
+                    .get_board_view(board.board.id, board_core::ItemKind::Task, 2, None)
                     .await?;
                 let column = board
                     .columns

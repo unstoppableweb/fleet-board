@@ -2598,7 +2598,7 @@ fn member_role(
     })
 }
 
-fn role_from_db(role: &str) -> BoardRole {
+pub(crate) fn role_from_db(role: &str) -> BoardRole {
     match role {
         "admin" => BoardRole::Admin,
         "member" => BoardRole::Member,
@@ -4744,6 +4744,7 @@ impl Store for SqliteStore {
                 created_at: m.ctx.now,
                 updated_at: m.ctx.now,
                 deleted: false,
+                viewer_role: None,
             };
             db::save_board(m.conn, &board)?;
             m.emit(
@@ -6492,9 +6493,10 @@ impl Store for SqliteStore {
         board: BoardId,
         kind: ItemKind,
         per_status: u32,
+        viewer: Option<AgentId>,
     ) -> Result<BoardView> {
         self.read_budgeted(move |c, b, _deadline| {
-            queries::board_view(c, b, board, kind, per_status)
+            queries::board_view(c, b, board, kind, per_status, viewer)
         })
         .await
     }
@@ -6507,7 +6509,7 @@ impl Store for SqliteStore {
     ) -> Result<BoardView> {
         self.read_budgeted(move |conn, store, _deadline| {
             queries::require_hosted_board(conn, board, member)?;
-            let mut view = queries::board_view(conn, store, board, kind, per_status)?;
+            let mut view = queries::board_view(conn, store, board, kind, per_status, Some(member))?;
             let cards = view.columns.iter_mut().flat_map(|column| &mut column.items);
             queries::redact_card_links(conn, cards, member)?;
             Ok(view)

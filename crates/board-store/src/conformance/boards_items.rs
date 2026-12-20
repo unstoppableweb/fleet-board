@@ -3065,7 +3065,9 @@ pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
             .find(|l| l.id == feature.id)
             .is_some_and(|l| l.group.is_none())
     );
-    let view = store.get_board_view(b.board.id, ItemKind::Task, 10).await?;
+    let view = store
+        .get_board_view(b.board.id, ItemKind::Task, 10, None)
+        .await?;
     assert_eq!(view.labels, catalog.items);
     Ok(())
 }

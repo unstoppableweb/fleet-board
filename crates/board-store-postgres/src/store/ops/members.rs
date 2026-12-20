@@ -26,11 +26,7 @@ fn member_row(row: &Row, reader_time: Option<Timestamp>) -> Result<BoardMember> 
         delivery: reader_time.map(|now| DeliveryReach::for_agent(&agent, now)),
         parent: agent.parent,
         joined_at: Timestamp(col(row, 1)?),
-        role: match col::<&str>(row, 2)? {
-            "admin" => BoardRole::Admin,
-            "member" => BoardRole::Member,
-            _ => BoardRole::Unknown,
-        },
+        role: super::parse_board_role(col::<&str>(row, 2)?),
     })
 }
 

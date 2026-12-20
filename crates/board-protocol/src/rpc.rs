@@ -2707,6 +2707,10 @@ pub struct BoardView {
     pub labels: Vec<Label>,
     /// Cursor associated with this snapshot.
     pub cursor: Cursor,
+    /// The signed-in viewer's role; `None` when not a member or when the
+    /// daemon did not populate the field (fall back to `list_members`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_role: Option<BoardRole>,
 }
 
 /// Result of claiming the next eligible task.
