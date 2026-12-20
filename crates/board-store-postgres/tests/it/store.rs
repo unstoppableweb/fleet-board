@@ -1032,7 +1032,9 @@ mod hosted {
             let refused = run(eid, "set_owner", at(item), store.set_owner(&editor, item, assign(oid), none)).await;
             assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { board: b })) if b == board), "{refused:?}");
             let refused = run(eid, "claim_item", at(item), store.claim_item(&editor, item, claim(oid), none)).await;
-            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::NotAMember { board: b })) if b == board), "{refused:?}");
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember { board: b })) if b == board), "{refused:?}");
+            let refused = run(eid, "claim_next_task", on(board), store.claim_next_task(&editor, next_for(oid, None)?)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember { board: b })) if b == board), "{refused:?}");
             // A member claims, heartbeats, moves and releases.
             let ctx = keyed(&editor, "hosted-claim", "claim_item", 1)?;
             let claimed = run(eid, "claim_item", at(item), store.claim_item(&ctx, item, claim(eid), none)).await?;
