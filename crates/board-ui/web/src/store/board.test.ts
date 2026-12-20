@@ -2825,6 +2825,44 @@ describe("BoardController membership and instructions", () => {
       expect(controller.store.admin).toBeNull();
     });
   });
+
+  it("skips list_members when the snapshot carries viewer_role", async () => {
+    const fake = deferredRpc();
+    const controller = new BoardController(fake.rpc, "demo", { self, roles: true });
+    const loading = controller.load();
+    fake.resolve("get_board_view", { ...snapshot(boardA, 5, [{ status: status(todo, 0), total: 0 }]), viewer_role: "admin" });
+    await loading;
+    // No list_members call should have been queued.
+    expect(fake.calls.filter((call) => call.method === "list_members")).toHaveLength(0);
+    expect(controller.store.member).toBe(true);
+    expect(controller.store.admin).toBe(true);
+  });
+
+  it("falls back to list_members when viewer_role is absent", async () => {
+    const fake = deferredRpc();
+    const controller = new BoardController(fake.rpc, "demo", { self, roles: true });
+    const loading = controller.load();
+    // Snapshot without viewer_role (older daemon).
+    fake.resolve("get_board_view", snapshot(boardA, 5, [{ status: status(todo, 0), total: 0 }]));
+    await loading;
+    expect(fake.calls.filter((call) => call.method === "list_members")).toHaveLength(1);
+    fake.resolve("list_members", { items: [{ ...member(self), role: "member" }], cursor: cursor(boardA, 5) });
+    await flush();
+    expect(controller.store.member).toBe(true);
+    expect(controller.store.admin).toBe(false);
+  });
+
+  it("a later member_role_changed event beats a snapshot viewer_role at an earlier seq", async () => {
+    const fake = deferredRpc();
+    const controller = new BoardController(fake.rpc, "demo", { self, roles: true });
+    const loading = controller.load();
+    // Snapshot at seq 5 says member; a promotion at seq 7 arrives after.
+    fake.resolve("get_board_view", { ...snapshot(boardA, 5, [{ status: status(todo, 0), total: 0 }]), viewer_role: "member" });
+    await loading;
+    expect(controller.store.admin).toBe(false);
+    controller.applyEvent(event(boardA, 7, "member_role_changed", { board_id: boardId, agent: { id: self, name: "me" }, role: "admin", previous_role: "member", auto: false }));
+    expect(controller.store.admin).toBe(true);
+  });
 });
 
 describe("PresenceCache (phase 14: presence_rev ordering and recovery)", () => {

@@ -438,7 +438,16 @@ test("an unknown role is read-only with Retry, a reset's failed role re-read too
   let snapshots = 0;
   await page.route("**/api/v1/rpc", async (route) => {
     const body = route.request().postData() ?? "";
-    if (body.includes('"get_board_view"')) snapshots += 1;
+    if (body.includes('"get_board_view"')) {
+      snapshots += 1;
+      if (failMembers) {
+        const response = await route.fetch();
+        const json = await response.json();
+        if (json?.result) delete json.result.viewer_role;
+        await route.fulfill({ response, json });
+        return;
+      }
+    }
     if (failMembers && body.includes('"list_members"')) {
       await route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unavailable", message: "busy", retryable: true } }) });
     } else if (refuseUpdate && body.includes('"update_board"')) {
