@@ -250,6 +250,8 @@ messages and enforces ownership.
   version, so it starts with the process it must follow. Hosted read scoping
   announces `board.join_requires_grant` and disables agent `create_board`,
   `join_board`, and `leave_board` with `forbidden` before resolving the target.
+  `Board::with_hosted_read_scope(true)` turns on hosted read scoping at
+  the library level; `boardd` has no configuration switch for it yet.
   A local administrator provisions a hosted board on behalf of an active
   creator. A board or local administrator uses `add_member`, `remove_member`,
   and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,

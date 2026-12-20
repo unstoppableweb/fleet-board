@@ -1695,6 +1695,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(StoreError::Unsupported("scoped board reads"))
     }
 
+    /// Resolves a board reference and reads it with membership check in
+    /// one consistent snapshot. The default implementation calls
+    /// [`Store::resolve_board_for_member`] then [`Store::get_board_for_member`]
+    /// (two snapshots); backends override this to do it in one.
+    async fn get_board_scoped(
+        &self,
+        board: &BoardRef,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
+        let id = self.resolve_board_for_member(board, member).await?;
+        self.get_board_for_member(id, member).await
+    }
+
     /// Lists boards by slug, optionally restricted to one member before paging.
     /// `None` lists all boards.
     async fn list_boards(
@@ -3679,6 +3692,14 @@ pub enum ForbiddenReason {
     /// behalf.
     #[error("only the agents in delivery.urgent_senders may send an urgent message")]
     UrgentSenderRequired,
+    /// The proposed owner of an item is not a member of the board.
+    #[error(
+        "the proposed owner is not a board member; ask a board administrator to add them"
+    )]
+    ProposedOwnerNotMember {
+        /// Board the proposed owner must join.
+        board: BoardId,
+    },
     /// A forbidden reason this build does not know.
     #[serde(other)]
     #[error("forbidden")]

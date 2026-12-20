@@ -1889,7 +1889,15 @@ pub(crate) fn remember(
     ledger: &serde_json::Value,
 ) -> Result<()> {
     if let Some(idem) = &ctx.idempotency {
-        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string(),idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(ledger)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
+        let agent = ctx.actor.id().ok_or_else(|| StoreError::Invalid("local admin cannot use idempotency".into()))?.to_string();
+        // Remove an expired row for the same (agent, key) pair before
+        // inserting so the UNIQUE constraint does not reject a reuse that
+        // falls after the retention window.
+        conn.execute(
+            "DELETE FROM idempotency WHERE agent=? AND key=? AND created_at<?",
+            params![&agent, idem.key.as_str(), ctx.now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
+        ).map_err(error)?;
+        conn.execute("INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at,inbox_cursor) VALUES(?,?,?,?,?,?,?,?)",params![agent,idem.key.as_str(),idem.method,idem.fingerprint.to_string(),encode(ledger)?,result.cursor.to_string(),ctx.now.0,result.inbox_cursor.map(|c|c.to_string())]).map_err(error)?;
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ pub(crate) struct HostedGate<'a> {
     member: AgentId,
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub(crate) struct Proof {
     boards: Vec<(BoardId, bool)>,
     named: Vec<BoardId>,
@@ -229,13 +229,30 @@ impl<'a> HostedGate<'a> {
         } else {
             None
         };
-        let saved: Ledger = serde_json::from_str(&raw).map_err(|_| item_missing())?;
+        let raw_value: Value = serde_json::from_str(&raw).map_err(db::json_error)?;
+        let saved: Ledger = if is_ledger(&raw_value) {
+            serde_json::from_value(raw_value).map_err(|_| invalid_reply())?
+        } else {
+            // Legacy row: plain JSON payload without a hosted_scope wrapper.
+            // Reconstruct the proof from the live authorization; refuse if
+            // the target was already removed (current is None for deletes).
+            let proof = current.as_ref().ok_or_else(item_missing)?.clone();
+            Ledger { hosted_scope: proof, payload: raw_value }
+        };
+        let created_item_id = if method == "create_item" {
+            keyed_create_id(&saved.payload)
+        } else {
+            None
+        };
         if matched
             && let Some(current) = current
             && (!current
                 .items
                 .iter()
-                .all(|item| saved.hosted_scope.items.contains(item))
+                .all(|item| {
+                    saved.hosted_scope.items.contains(item)
+                        || created_item_id == Some(*item)
+                })
                 || !current
                     .named
                     .iter()
@@ -507,7 +524,70 @@ impl<'a> HostedGate<'a> {
             StoreError::Conflict(ConflictReason::DependencyCycle { dependency }) => {
                 Some((*dependency).into())
             }
-            _ => None,
+            StoreError::Conflict(
+                ConflictReason::VersionMismatch { .. }
+                | ConflictReason::InstructionsVersionMismatch { .. }
+                | ConflictReason::StatusMismatch { .. }
+                | ConflictReason::AlreadyOwned { .. }
+                | ConflictReason::OwnerMismatch { .. }
+                | ConflictReason::ItemDone
+                | ConflictReason::NotAMember { .. }
+                | ConflictReason::InboxFull { .. }
+                | ConflictReason::WaitCleared
+                | ConflictReason::WaitExists { .. }
+                | ConflictReason::AmbiguousWait { .. }
+                | ConflictReason::TooManyWaits { .. }
+                | ConflictReason::IdempotencyKeyReused
+                | ConflictReason::DuplicateStatus
+                | ConflictReason::TooManyRelations { .. }
+                | ConflictReason::MarkDuplicateRequired { .. }
+                | ConflictReason::NotEmpty { .. }
+                | ConflictReason::QuotaExceeded { .. }
+                | ConflictReason::StorageFull { .. }
+                | ConflictReason::TooManyAttachments { .. }
+                | ConflictReason::LastStatus
+                | ConflictReason::HasChildren { .. }
+                | ConflictReason::NoStatusInCategory { .. }
+                | ConflictReason::HasTasks { .. }
+                | ConflictReason::SlugTaken
+                | ConflictReason::SlugReserved { .. }
+                | ConflictReason::TooManyAliases { .. }
+                | ConflictReason::NameTaken
+                | ConflictReason::OwnerOnly { .. }
+                | ConflictReason::LastAdmin { .. }
+                | ConflictReason::CommentDeleted
+                | ConflictReason::RevisionMismatch { .. }
+                | ConflictReason::WikiRevisionMismatch { .. }
+                | ConflictReason::WikiVaultNotEmpty { .. }
+                | ConflictReason::WaitContextOtherItem
+                | ConflictReason::Unknown,
+            )
+            | StoreError::Forbidden(
+                board_store::ForbiddenReason::MembershipGrantRequired
+                | board_store::ForbiddenReason::AdminRequired { .. }
+                | board_store::ForbiddenReason::AttachmentRemoval { .. }
+                | board_store::ForbiddenReason::WaitTargetOnly
+                | board_store::ForbiddenReason::WaitClearRequiresForce { .. }
+                | board_store::ForbiddenReason::MoveBoardSource { .. }
+                | board_store::ForbiddenReason::AuthorRequired
+                | board_store::ForbiddenReason::StructuredAnswer
+                | board_store::ForbiddenReason::CommentDeleteRequired { .. }
+                | board_store::ForbiddenReason::UrgentSenderRequired
+                | board_store::ForbiddenReason::ProposedOwnerNotMember { .. }
+                | board_store::ForbiddenReason::Unknown,
+            )
+            | StoreError::Unauthorized
+            | StoreError::NotFound { .. }
+            | StoreError::LocalAdminRequired
+            | StoreError::Invalid(_)
+            | StoreError::TokenInText { .. }
+            | StoreError::SnapshotRequired
+            | StoreError::Unavailable(_)
+            | StoreError::SchemaMismatch(_)
+            | StoreError::Unsupported(_)
+            | StoreError::QueryBudget(_)
+            | StoreError::QueryBusy(_)
+            | StoreError::Internal(_) => None,
         };
         if let Some(item) = item
             && !self.visible(item)?
@@ -523,9 +603,69 @@ impl<'a> HostedGate<'a> {
             | StoreError::Forbidden(
                 board_store::ForbiddenReason::AdminRequired { board }
                 | board_store::ForbiddenReason::AttachmentRemoval { board }
-                | board_store::ForbiddenReason::CommentDeleteRequired { board },
+                | board_store::ForbiddenReason::CommentDeleteRequired { board }
+                | board_store::ForbiddenReason::ProposedOwnerNotMember { board },
             ) => Some(*board),
-            _ => None,
+            StoreError::Conflict(
+                ConflictReason::VersionMismatch { .. }
+                | ConflictReason::InstructionsVersionMismatch { .. }
+                | ConflictReason::StatusMismatch { .. }
+                | ConflictReason::AlreadyOwned { .. }
+                | ConflictReason::OwnerMismatch { .. }
+                | ConflictReason::ItemDone
+                | ConflictReason::InboxFull { .. }
+                | ConflictReason::WaitCleared
+                | ConflictReason::WaitExists { .. }
+                | ConflictReason::AmbiguousWait { .. }
+                | ConflictReason::TooManyWaits { .. }
+                | ConflictReason::IdempotencyKeyReused
+                | ConflictReason::KeyExists { .. }
+                | ConflictReason::DependencyCycle { .. }
+                | ConflictReason::DuplicateChain { .. }
+                | ConflictReason::DuplicateStatus
+                | ConflictReason::TooManyRelations { .. }
+                | ConflictReason::MarkDuplicateRequired { .. }
+                | ConflictReason::NotEmpty { .. }
+                | ConflictReason::QuotaExceeded { .. }
+                | ConflictReason::StorageFull { .. }
+                | ConflictReason::TooManyAttachments { .. }
+                | ConflictReason::LastStatus
+                | ConflictReason::HasChildren { .. }
+                | ConflictReason::NoStatusInCategory { .. }
+                | ConflictReason::HasTasks { .. }
+                | ConflictReason::SlugTaken
+                | ConflictReason::SlugReserved { .. }
+                | ConflictReason::TooManyAliases { .. }
+                | ConflictReason::NameTaken
+                | ConflictReason::OwnerOnly { .. }
+                | ConflictReason::CommentDeleted
+                | ConflictReason::RevisionMismatch { .. }
+                | ConflictReason::WikiRevisionMismatch { .. }
+                | ConflictReason::WaitContextOtherItem
+                | ConflictReason::Unknown,
+            )
+            | StoreError::Forbidden(
+                board_store::ForbiddenReason::MembershipGrantRequired
+                | board_store::ForbiddenReason::WaitTargetOnly
+                | board_store::ForbiddenReason::WaitClearRequiresForce { .. }
+                | board_store::ForbiddenReason::MoveBoardSource { .. }
+                | board_store::ForbiddenReason::AuthorRequired
+                | board_store::ForbiddenReason::StructuredAnswer
+                | board_store::ForbiddenReason::UrgentSenderRequired
+                | board_store::ForbiddenReason::Unknown,
+            )
+            | StoreError::Unauthorized
+            | StoreError::NotFound { .. }
+            | StoreError::LocalAdminRequired
+            | StoreError::Invalid(_)
+            | StoreError::TokenInText { .. }
+            | StoreError::SnapshotRequired
+            | StoreError::Unavailable(_)
+            | StoreError::SchemaMismatch(_)
+            | StoreError::Unsupported(_)
+            | StoreError::QueryBudget(_)
+            | StoreError::QueryBusy(_)
+            | StoreError::Internal(_) => None,
         };
         if let Some(board) = board
             && !db::is_board_member(self.conn, board, self.member)?
@@ -534,6 +674,12 @@ impl<'a> HostedGate<'a> {
         }
         Ok(error)
     }
+}
+
+fn keyed_create_id(payload: &Value) -> Option<ItemId> {
+    serde_json::from_value::<board_store::ItemCreated>(payload.clone())
+        .ok()
+        .map(|created| created.item.id)
 }
 
 fn keep<T>(items: &mut Vec<T>, visible: impl Fn(&T) -> Result<bool>) -> Result<()> {
