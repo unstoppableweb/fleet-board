@@ -3444,6 +3444,10 @@ describe("filtersToServerText", () => {
   it("wraps q text with filter grammar characters in a title search", () => {
     expect(filtersToServerText(f(), "foo:bar")).toBe('title:"foo:bar"');
     expect(filtersToServerText(f(), "foo(bar)")).toBe('title:"foo(bar)"');
+    expect(filtersToServerText(f(), "-foo")).toBe('title:"-foo"');
+    expect(filtersToServerText(f(), "foo OR bar")).toBe('title:"foo OR bar"');
+    expect(filtersToServerText(f(), "OR")).toBe('title:"OR"');
+    expect(filtersToServerText(f(), 'foo"bar')).toBe('title:"foo\\"bar"');
   });
 
   it("omits staleMs: 0", () => {
@@ -3756,7 +3760,27 @@ describe("BoardFilterController", () => {
     ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c1.id, data: {} });
 
     expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(ctrl.total(todo)).toBe(0);
     // No new RPC call: removal is local.
+    expect(fake.calls.length).toBe(callsBefore);
+
+    ctrl.dispose();
+  });
+
+  it("removes a deleted item when item_id is in event data (not on envelope)", async () => {
+    const { fake, ctrl } = makeEnv();
+
+    const c1 = card("tsk_d2", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await setting;
+
+    const callsBefore = fake.calls.length;
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", data: { item_id: c1.id } });
+
+    expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(ctrl.total(todo)).toBe(0);
     expect(fake.calls.length).toBe(callsBefore);
 
     ctrl.dispose();
@@ -3776,7 +3800,7 @@ describe("BoardFilterController", () => {
     await setting;
 
     // item_updated does not trigger requeryOn for a card-only filter,
-    // but cardDecides triggers a re-query so the result stays current.
+    // but CARD_CHANGES includes it so the result stays current.
     ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
     expect(fake.calls.some((c) => c.method === "query_items")).toBe(true);
 
@@ -3924,5 +3948,135 @@ describe("BoardFilterController", () => {
     expect(ctrl.total(doing)).toBeUndefined();
 
     ctrl.dispose();
+  });
+
+  it("re-queries after item_deleted arrives while a query is in flight", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_inflight", todo, "a0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    // Delete arrives while query_items is pending.
+    ctrl.applyEvent({ cursor: cursor(boardA, 2), seq: 2, at: 2, actor: "a", actor_name: "a", board: boardId, kind: "item_deleted", item: c1.id, data: {} });
+    // First response completes with c1, then pendingRequery fires a second query_items (1 pending in fake.calls).
+    fake.resolve("query_items", { items: [c1], groups: [{ key: todo, total: 1, items: [c1] }], cursor: cursor(boardA, 1) });
+    await setting;
+    expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);
+    fake.resolve("query_items", { items: [], groups: [{ key: todo, total: 0, items: [] }], cursor: cursor(boardA, 2) });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(ctrl.idsFor(todo)).toEqual([]);
+    expect(ctrl.total(todo)).toBe(0);
+    ctrl.dispose();
+  });
+
+  it("preserves loaded pages and paging token on SSE refresh without aborting paging", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_p1", todo, "a0");
+    const c2 = card("tsk_p2", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 3, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    // Load page 2.
+    const paging = ctrl.loadMoreFiltered(todo);
+    fake.resolve("query_items", { items: [c2], next: "tok_p3", cursor: cursor(boardA, 2) });
+    await paging;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+    expect(ctrl.hasMore(todo)).toBe(true);
+
+    // Start page 3 and fire an SSE refresh while page 3 is in flight.
+    const c3 = card("tsk_p3", todo, "c0");
+    const paging3 = ctrl.loadMoreFiltered(todo);
+    ctrl.applyEvent({ cursor: cursor(boardA, 3), seq: 3, at: 3, actor: "a", actor_name: "a", board: boardId, kind: "item_updated", data: {} });
+    // Resolve page 3 (not aborted by SSE refresh).
+    fake.resolve("query_items", { items: [c3], next: undefined, cursor: cursor(boardA, 3) });
+    await paging3;
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id, c3.id]);
+    // Resolve SSE refresh returning page 1 only; tail c2, c3 and terminal next are preserved.
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 3, items: [c1], next: "tok_p2" }],
+      cursor: cursor(boardA, 4),
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id, c3.id]);
+    expect(ctrl.hasMore(todo)).toBe(false);
+    ctrl.dispose();
+  });
+
+  it("exposes filtered paging error and retries on force=true", async () => {
+    const { fake, ctrl } = makeEnv();
+    const c1 = card("tsk_e1", todo, "a0");
+    const c2 = card("tsk_e2", todo, "b0");
+    const setting = ctrl.setFilter(f({ label: "lbl_1" }), "");
+    fake.resolve("parse_filter", { canonical: "label:lbl_1", filter: {}, resolved: { all: [] }, classes: [] });
+    fake.resolve("query_items", {
+      items: [c1],
+      groups: [{ key: todo, total: 2, items: [c1], next: "tok_e2" }],
+      cursor: cursor(boardA, 1),
+    });
+    await setting;
+
+    const failPage = ctrl.loadMoreFiltered(todo);
+    fake.reject("query_items", new Error("network down"));
+    await failPage;
+    expect(ctrl.groupError(todo)).toBe("network down");
+
+    // Non-forced call does not re-send while errored.
+    const callsBefore = fake.calls.length;
+    await ctrl.loadMoreFiltered(todo);
+    expect(fake.calls.length).toBe(callsBefore);
+
+    // Forced retry clears error and appends page 2.
+    const retryPage = ctrl.loadMoreFiltered(todo, true);
+    fake.resolve("query_items", { items: [c2], next: undefined, cursor: cursor(boardA, 2) });
+    await retryPage;
+    expect(ctrl.groupError(todo)).toBeUndefined();
+    expect(ctrl.idsFor(todo)).toEqual([c1.id, c2.id]);
+    ctrl.dispose();
+  });
+
+  it("retries query_busy automatically and reschedules clock tick after failure", async () => {
+    vi.useFakeTimers();
+    try {
+      const { fake, ctrl } = makeEnv();
+      const c1 = card("tsk_clk", todo, "a0");
+      const setting = ctrl.setFilter(f({ staleMs: 3_600_000 }), "");
+      // Simulate parse_filter rejection + initial query_busy retry -> success.
+      fake.reject("parse_filter", new Error("parse unavailable"));
+      fake.reject("query_items", {
+        code: "unavailable",
+        message: "busy",
+        details: { reason: "query_busy" },
+        retryable: true,
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      fake.resolve("query_items", {
+        items: [c1],
+        groups: [{ key: todo, total: 1, items: [c1] }],
+        cursor: cursor(boardA, 1),
+      });
+      await setting;
+      expect(ctrl.idsFor(todo)).toEqual([c1.id]);
+
+      // Clock tick fires at 60s even when parse_filter rejected; fail it and confirm another tick schedules.
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);
+      fake.reject("parse_filter", new Error("down"));
+      fake.reject("query_items", new Error("tick failed"));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fake.calls.filter((c) => c.method === "query_items").length).toBe(1);
+      ctrl.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

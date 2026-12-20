@@ -33,7 +33,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   };
   const failed = (): boolean => {
     ctx.view.column(id());
-    return ctx.store.pageError(id());
+    return ctx.store.pageError(id()) || ctx.filterGroupError?.(id()) !== undefined;
   };
   const stale = (): boolean => {
     ctx.view.column(id());
@@ -154,7 +154,10 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
               <Show when={failed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more {noun()}.{" "}
-                  <button type="button" class="retry" onClick={() => void ctx.controller.loadMore(id(), true)}>
+                  <button type="button" class="retry" onClick={() => {
+                    if (ctx.filterGroupError?.(id()) !== undefined) ctx.loadMoreFiltered?.(id(), true);
+                    else void ctx.controller.loadMore(id(), true);
+                  }}>
                     Retry
                   </button>
                 </span>
@@ -162,7 +165,13 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
             </div>
           </Show>
           <Show when={length() === 0 && !more() && !(ctx.filtering() && ctx.allEmpty?.())}>
-            <div class="column-empty">{ctx.filtering() ? "No matches" : `No ${noun()}`}</div>
+            <div class="column-empty">
+              {ctx.filtering() && ctx.filterError?.()
+                ? "Could not load."
+                : ctx.filtering()
+                ? "No matches"
+                : `No ${noun()}`}
+            </div>
           </Show>
         </div>
       </div>

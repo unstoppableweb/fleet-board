@@ -76,7 +76,11 @@ export interface BoardCtx {
   filterTotal?(status: StatusId): number | undefined;
   /**
    * When a server-side filter query is active: loads the next page for the
-   * given status group.
+   * given status group. Pass `force` to retry after a paging error.
    */
-  loadMoreFiltered?(status: StatusId): void;
+  loadMoreFiltered?(status: StatusId, force?: boolean): void;
+  /** Per-group paging error when server-filter pagination fails. */
+  filterGroupError?(status: StatusId): string | undefined;
+  /** Error from the most recent server-filter query (first load or background refresh). */
+  filterError?(): string | null;
 }

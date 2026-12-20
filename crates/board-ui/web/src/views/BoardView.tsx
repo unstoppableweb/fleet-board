@@ -208,9 +208,9 @@ export function BoardView(props: {
   const [filterVersion, setFilterVersion] = createSignal(0);
   const serverFilterEnabled = hasQueryFeature(props.client.manifest);
   let boardFilter: BoardFilterController | null = null;
-  let boardFilterLoad: Promise<BoardFilterController> | null = null;
+  let boardFilterLoad: Promise<BoardFilterController | null> | null = null;
   let viewDisposed = false;
-  const ensureBoardFilter = (): Promise<BoardFilterController> => {
+  const ensureBoardFilter = (): Promise<BoardFilterController | null> => {
     if (boardFilter !== null) return Promise.resolve(boardFilter);
     boardFilterLoad ??= import("../store/boardFilter").then(({ BoardFilterController: Ctrl }) => {
       const ctrl = new Ctrl(
@@ -224,6 +224,10 @@ export function BoardView(props: {
       if (viewDisposed) ctrl.dispose();
       else boardFilter = ctrl;
       return ctrl;
+    }).catch((err: unknown) => {
+      boardFilterLoad = null;
+      notify(err instanceof Error ? err.message : "Could not load server filter");
+      return null;
     });
     return boardFilterLoad;
   };
@@ -327,8 +331,16 @@ export function BoardView(props: {
       if (boardFilter === null || !boardFilter.active || boardFilter.loading) return undefined;
       return boardFilter.total(status);
     } : undefined,
-    loadMoreFiltered: serverFilterEnabled ? (status: StatusId): void => {
-      void boardFilter?.loadMoreFiltered(status);
+    loadMoreFiltered: serverFilterEnabled ? (status: StatusId, force?: boolean): void => {
+      void boardFilter?.loadMoreFiltered(status, force);
+    } : undefined,
+    filterGroupError: serverFilterEnabled ? (status: StatusId): string | undefined => {
+      filterVersion();
+      return boardFilter?.groupError(status);
+    } : undefined,
+    filterError: serverFilterEnabled ? (): string | null => {
+      filterVersion();
+      return boardFilter?.error ?? null;
     } : undefined,
   };
 
@@ -465,8 +477,8 @@ export function BoardView(props: {
       filterVersion();
       if (boardFilter !== null && boardFilter.active) {
         // Suppress the empty state while the first query for this filter is
-        // still in flight to avoid a false "No matches" flash.
-        if (boardFilter.loading) return false;
+        // still in flight or has errored to avoid a false "No matches" flash.
+        if (boardFilter.loading || boardFilter.error !== null) return false;
         return ids().length === 0;
       }
       return ids().length === 0 && !store.hasMore(status.id) && !store.isStale(status.id);
@@ -603,7 +615,7 @@ export function BoardView(props: {
       void boardFilter.setFilter(f, q);
     } else if (filtering()) {
       void ensureBoardFilter().then((ctrl) => {
-        if (!viewDisposed) void ctrl.setFilter(filters(), query());
+        if (ctrl !== null && !viewDisposed) void ctrl.setFilter(filters(), query());
       });
     }
   });
