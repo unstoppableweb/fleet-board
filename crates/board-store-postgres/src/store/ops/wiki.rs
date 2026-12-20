@@ -87,6 +87,8 @@ pub(in crate::store) fn authorize_write_gate(
     Ok(())
 }
 
+/// Runs inside the mutation after replay lookup so `member(m, board)` records
+/// `(board, false)` in `m.checked_boards` for hosted keyed replay proof.
 fn authorize_write(m: &mut Mutation<'_, '_>, board: BoardId, method: &str) -> Result<()> {
     if m.ctx.actor.is_local_admin() {
         let _: Board = m.c.data("boards", board, "board")?;
@@ -276,6 +278,9 @@ fn edit(
     let revision = current
         .checked_add(1)
         .ok_or_else(|| StoreError::Internal("wiki revision overflow".into()))?;
+    // `WikiLimits::new` enforces `max_prior_revisions >= 1`, so `cutoff_revision`
+    // is strictly less than `current` and the newly archived `current` row is
+    // never pruned by the DELETE below.
     let max_prior = u64::from(limits.max_prior_revisions());
     let cutoff_revision = current.saturating_sub(max_prior);
     let cutoff = integer(cutoff_revision)?;
@@ -317,14 +322,12 @@ fn ensure_board(c: &mut Conn<'_, '_>, board: BoardId) -> Result<()> {
     Ok(())
 }
 
-pub(in crate::store) fn read_wiki_page(
+fn authorize_wiki_read(
     c: &mut Conn<'_, '_>,
-    store: StoreId,
     grants_only: bool,
     actor: &ActorRef,
     board: BoardId,
-    path: &WikiPath,
-) -> Result<Snapshot<WikiPage>> {
+) -> Result<()> {
     if grants_only {
         if let Some(agent) = actor.id() {
             hosted::board(c, &BoardRef::Id(board), agent)?;
@@ -334,6 +337,18 @@ pub(in crate::store) fn read_wiki_page(
     } else {
         ensure_board(c, board)?;
     }
+    Ok(())
+}
+
+pub(in crate::store) fn read_wiki_page(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    grants_only: bool,
+    actor: &ActorRef,
+    board: BoardId,
+    path: &WikiPath,
+) -> Result<Snapshot<WikiPage>> {
+    authorize_wiki_read(c, grants_only, actor, board)?;
     let row = c
         .opt(
             "SELECT id, revision, markdown FROM @.wiki_pages \
@@ -366,15 +381,7 @@ pub(in crate::store) fn list_wiki_pages(
     board: BoardId,
     request: &PageRequest,
 ) -> Result<Page<WikiPageHead>> {
-    if grants_only {
-        if let Some(agent) = actor.id() {
-            hosted::board(c, &BoardRef::Id(board), agent)?;
-        } else {
-            ensure_board(c, board)?;
-        }
-    } else {
-        ensure_board(c, board)?;
-    }
+    authorize_wiki_read(c, grants_only, actor, board)?;
     let invalid_token = || StoreError::Invalid("invalid wiki page token".into());
     let after = match token::<WikiPageId>(request).map_err(|_| invalid_token())? {
         None => String::new(),
@@ -408,12 +415,12 @@ pub(in crate::store) fn list_wiki_pages(
 pub(in crate::store) fn list_wiki_revisions(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    _grants_only: bool,
-    _actor: &ActorRef,
+    grants_only: bool,
+    actor: &ActorRef,
     board: BoardId,
     page_id: WikiPageId,
 ) -> Result<Snapshot<Vec<WikiRevision>>> {
-    ensure_board(c, board)?;
+    authorize_wiki_read(c, grants_only, actor, board)?;
     let page_str = page_id.to_string();
     let board_str = board.to_string();
     if !c.flag(
