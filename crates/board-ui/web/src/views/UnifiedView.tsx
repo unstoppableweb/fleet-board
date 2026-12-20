@@ -159,7 +159,7 @@ export function watchBoardAlias(
 
 export interface UnifiedViewProps {
   scope: Exclude<ListedView, "waiting">;
-  source?: Awaited<ReturnType<typeof loadFavoriteSource>>;
+  source?: (inbox: InboxUi) => Favorites;
   client: ApiClient;
   /** Who the session is signed in as (`session.ts`). */
   identity: Identity;
@@ -194,154 +194,14 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
 
 export default UnifiedView;
 
-interface FavoriteContext {
-  kind: ItemKind;
-  list: () => boolean;
-  chosen: () => readonly string[];
-  included: () => readonly Entry[];
-  loading: () => boolean;
-  matches: (board: UnifiedBoard, card: ItemCard) => boolean;
-  filtering: () => boolean;
-  clear: () => void;
-  discover: (id: string, signal: AbortSignal, pages: FavoriteQuery) => void;
-}
-
 export function favoriteBoardGroup(board: Pick<Entry, "id" | "store">, name: string, rows: string[], total: number): ListGroup {
   const order = { rows };
   return { id: board.id, category: "unknown", rowCategory: (card) => categoryOf(board.store, card),
     name, rows, rowOrder: () => order, count: `${rows.length}/${total}` };
 }
 
-async function loadFavoriteSource() {
-  const { sessionFavorites } = await import("./FavoriteButton");
-  return (props: UnifiedViewProps, context: FavoriteContext) =>
-    createFavoriteSource(props, context, props.inbox && sessionFavorites(props.inbox));
-}
-
-function createFavoriteSource(props: UnifiedViewProps, context: FavoriteContext, stars: Favorites | null) {
-  const kind = context.kind;
-  const [order, setOrder] = createSignal("unified");
-  const [byBoard, setByBoard] = createSignal(false);
-  const grouped = createMemo(() => context.list() && byBoard());
-  const [tick, changed] = createSignal(0, { equals: false });
-  const boards = createMemo(() => new Map(context.included().map((entry) => [entry.id, entry])));
-  const pages = new FavoriteQuery(props.client.rpc, (cards, cursor, signal) => {
-    const accepted = new Set<string>();
-    const batches = new Map<Entry, ItemCard[]>();
-    for (const card of cards) {
-      const entry = boards().get(card.board_id);
-      if (!entry) {
-        if (!context.chosen().length) context.discover(card.board_id, signal, pages);
-        continue;
-      }
-      if (card.kind !== kind) continue;
-      let batch = batches.get(entry);
-      if (!batch) batches.set(entry, batch = []);
-      batch.push(card);
-    }
-    for (const [entry, batch] of batches) {
-      if (!entry.controller.applyForeignCards(batch, cursor)) continue;
-      for (const card of batch) {
-        const held = entry.store.card(card.id);
-        if (held && held.board_id === entry.id && held.version >= card.version) accepted.add(card.id);
-      }
-    }
-    return accepted;
-  }, () => changed(0), props.onUnauthorized);
-  onCleanup(() => pages.dispose());
-  if (stars) onCleanup(stars.observe((ready) => pages.invalidate(ready)));
-  createComputed(() => {
-    if (context.loading()) return pages.load();
-    const ids = [...boards().keys()];
-    const chosen = context.chosen();
-    const scope = chosen.length ? { boards: chosen.length > 200 ? [...chosen] : ids } : { all_boards: true as const };
-    const params: ItemQuery = {
-      ...scope, kind, filter: "favorite:me", limit: 50, order: order(), group_by: grouped() ? "board" : "status_category",
-    };
-    untrack(() => pages.load(params));
-  });
-
-  const entryOf = (id: string) => {
-    tick();
-    const board = pages.locations.get(id);
-    return board ? boards().get(board) : undefined;
-  };
-  const group = (key: string) => (tick(), pages.groups.get(key));
-  const rows = createMemo(() => {
-    tick();
-    const result = new Map<string, UnifiedEntry[]>();
-    for (const { key, rows } of pages.groups.values()) {
-      const shown: UnifiedEntry[] = [];
-      for (const id of rows) {
-        const entry = entryOf(id);
-        if (!entry) continue;
-        entry.view.board();
-        entry.view.labels();
-        entry.view.card(id);
-        const card = entry.store.card(id);
-        if (!card || (grouped() ? entry.id : categoryOf(entry.store, card)) !== key || !context.matches(entry, card)) continue;
-        shown.push({ id, board: entry });
-      }
-      result.set(key, shown);
-    }
-    return result;
-  });
-  const boardGroups = createMemo((): ListGroup[] | undefined => {
-    if (!grouped()) return;
-    const list: ListGroup[] = [];
-    for (const [id, entries] of rows()) {
-      const entry = boards().get(id);
-      if (!entry) continue;
-      list.push(favoriteBoardGroup(entry, entry.ctx.slug(), entries.map((row) => row.id), group(id)?.total ?? 0));
-    }
-    return list;
-  });
-  const controls = () => (
-    <>
-      <nav class="kind-toggle" aria-label="Item kind" data-testid="kind-toggle">
-        <a href="#/favorites" aria-current={kind === "task" ? "page" : undefined} data-kind="task">Tasks</a>
-        <a href="#/favorites/projects" aria-current={kind === "project" ? "page" : undefined} data-kind="project">Projects</a>
-      </nav>
-      <label class="filter">
-        <span>Order</span>
-        <select value={order()} onChange={(event) => setOrder(event.currentTarget.value)}>
-          <option value="unified">Priority</option>
-          <option value="updated_desc">Recent activity</option>
-        </select>
-      </label>
-      <Show when={context.list()}>
-        <label class="filter">
-          <span>Group by</span>
-          <select value={byBoard() ? "board" : "status_category"} onChange={(event) => setByBoard(event.currentTarget.value === "board")}>
-            <option value="status_category">Status category</option>
-            <option value="board">Board</option>
-          </select>
-        </label>
-      </Show>
-    </>
-  );
-  const error = () => <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.invalidate()}>Retry</Button></p>;
-  const loading = () => <p class="muted unified-loading" role="status">Loading…</p>;
-  const truncated = () => <p class="notice" role="status">Some groups are not shown. Select fewer boards.</p>;
-  const empty = () => (
-    <p class="notice" role="status">
-      <Show when={context.filtering() || context.chosen().length} fallback="No favorites yet.">
-        No matches. <Button variant="link" onClick={context.clear}>Clear filters</Button>
-      </Show>
-    </p>
-  );
-  const notice = createMemo(() => {
-    tick();
-    if (pages.failed) return error;
-    if (pages.loading) return loading;
-    if (pages.truncated) return truncated;
-    if (![...rows().values()].some((group) => group.length)) return empty;
-  });
-  return { pages, entryOf, group, rows, grouped, boardGroups, controls, feedback: () => notice()?.() };
-}
-
 export async function loadFavoritesView() {
-  const source = await loadFavoriteSource();
+  const { sessionFavorites: source } = await import("./FavoriteButton");
   return (props: UnifiedViewProps) => UnifiedView({ ...props, source });
 }
 
@@ -569,14 +429,127 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     setChosen([]);
     writePreference(boardKey, []);
   };
-  const source = props.source?.(props, {
-    kind, list: listView, chosen, included, matches, filtering,
-    loading: createMemo(() => loading() > 0 && favoritesLoading(pending, chosen().length ? included() : undefined)),
-    discover: (id, signal, pages) => {
-      if (!byId.get(id)) void pages.discover(signal, () => allBoards(props.client, signal), addBoards);
-    },
-    clear: () => { clearFilters(); clearBoards(); },
-  });
+  const source = createFavoriteSource();
+  function createFavoriteSource() {
+    if (!props.source) return;
+    const waiting = createMemo(() => loading() > 0 && favoritesLoading(pending, chosen().length ? included() : undefined));
+    const stars = props.inbox && props.source(props.inbox);
+    const [order, setOrder] = createSignal("unified");
+    const [byBoard, setByBoard] = createSignal(false);
+    const grouped = createMemo(() => listView() && byBoard());
+    const [tick, changed] = createSignal(0, { equals: false });
+    const boards = createMemo(() => new Map(included().map((entry) => [entry.id, entry])));
+    const pages = new FavoriteQuery(props.client.rpc, (cards, cursor, signal) => {
+      const accepted = new Set<string>();
+      const batches = new Map<Entry, ItemCard[]>();
+      for (const card of cards) {
+        const entry = boards().get(card.board_id);
+        if (!entry) {
+          if (!chosen().length && !byId.get(card.board_id)) {
+            void pages.discover(signal, () => allBoards(props.client, signal), addBoards);
+          }
+          continue;
+        }
+        if (card.kind !== kind) continue;
+        let batch = batches.get(entry);
+        if (!batch) batches.set(entry, batch = []);
+        batch.push(card);
+      }
+      for (const [entry, batch] of batches) {
+        if (!entry.controller.applyForeignCards(batch, cursor)) continue;
+        for (const card of batch) {
+          const held = entry.store.card(card.id);
+          if (held && held.board_id === entry.id && held.version >= card.version) accepted.add(card.id);
+        }
+      }
+      return accepted;
+    }, () => changed(0), props.onUnauthorized);
+    onCleanup(() => pages.dispose());
+    if (stars) onCleanup(stars.observe((ready) => pages.invalidate(ready)));
+    createComputed(() => {
+      if (waiting()) return pages.load();
+      const ids = [...boards().keys()];
+      const selected = chosen();
+      const scope = selected.length ? { boards: selected.length > MAX_NAMED_BOARDS ? [...selected] : ids } : { all_boards: true as const };
+      const params: ItemQuery = {
+        ...scope, kind, filter: "favorite:me", limit: SERVER_PAGE, order: order(), group_by: grouped() ? "board" : "status_category",
+      };
+      untrack(() => pages.load(params));
+    });
+
+    const entryOf = (id: string) => {
+      tick();
+      const board = pages.locations.get(id);
+      return board ? boards().get(board) : undefined;
+    };
+    const group = (key: string) => (tick(), pages.groups.get(key));
+    const visibleGroups = createMemo(() => {
+      tick();
+      const rows = new Map<string, UnifiedEntry[]>();
+      const list: ListGroup[] | undefined = grouped() ? [] : undefined;
+      for (const { key, rows: ids, total } of pages.groups.values()) {
+        const shown: UnifiedEntry[] = [];
+        for (const id of ids) {
+          const entry = entryOf(id);
+          if (!entry) continue;
+          entry.view.board();
+          entry.view.labels();
+          entry.view.card(id);
+          const card = entry.store.card(id);
+          if (!card || (list ? entry.id : categoryOf(entry.store, card)) !== key || !matches(entry, card)) continue;
+          shown.push({ id, board: entry });
+        }
+        rows.set(key, shown);
+        if (list) {
+          const board = boards().get(key);
+          if (board) list.push(favoriteBoardGroup(board, board.ctx.slug(), shown.map((row) => row.id), total));
+        }
+      }
+      return { rows, list };
+    });
+    const controls = () => (
+      <>
+        <nav class="kind-toggle" aria-label="Item kind" data-testid="kind-toggle">
+          <a href="#/favorites" aria-current={kind === "task" ? "page" : undefined} data-kind="task">Tasks</a>
+          <a href="#/favorites/projects" aria-current={kind === "project" ? "page" : undefined} data-kind="project">Projects</a>
+        </nav>
+        <label class="filter">
+          <span>Order</span>
+          <select value={order()} onChange={(event) => setOrder(event.currentTarget.value)}>
+            <option value="unified">Priority</option>
+            <option value="updated_desc">Recent activity</option>
+          </select>
+        </label>
+        <Show when={listView()}>
+          <label class="filter">
+            <span>Group by</span>
+            <select value={byBoard() ? "board" : "status_category"} onChange={(event) => setByBoard(event.currentTarget.value === "board")}>
+              <option value="status_category">Status category</option>
+              <option value="board">Board</option>
+            </select>
+          </label>
+        </Show>
+      </>
+    );
+    const error = () => <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.invalidate()}>Retry</Button></p>;
+    const loadingNotice = () => <p class="muted unified-loading" role="status">Loading…</p>;
+    const truncated = () => <p class="notice" role="status">Some groups are not shown. Select fewer boards.</p>;
+    const empty = () => (
+      <p class="notice" role="status">
+        <Show when={filtering() || chosen().length} fallback="No favorites yet.">
+          No matches. <Button variant="link" onClick={() => { clearFilters(); clearBoards(); }}>Clear filters</Button>
+        </Show>
+      </p>
+    );
+    const notice = createMemo(() => {
+      tick();
+      if (pages.failed) return error;
+      if (pages.loading) return loadingNotice;
+      if (pages.truncated) return truncated;
+      if (![...visibleGroups().rows.values()].some((group) => group.length)) return empty;
+    });
+    return { pages, entryOf, group, visibleGroups, grouped, controls, feedback: () => notice()?.() };
+  }
 
   // Loading, then one stream for every board, resumed from the oldest board's cursor.
   const stream = new MultiBoardStream<Entry>({
@@ -773,7 +746,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       return serverOrder ? (server.get(category) ?? null) : null;
     };
     const catEntries = createMemo(() => {
-      if (source) return source.rows().get(category) ?? [];
+      if (source) return source.visibleGroups().rows.get(category) ?? [];
       const col = serverCol();
       for (const board of included()) {
         board.view.board();
@@ -959,7 +932,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     };
     const known = function* (): Iterable<KnownCard> {
       if (source) {
-        for (const group of source.rows().values()) {
+        for (const group of source.visibleGroups().rows.values()) {
           for (const { board, id } of group) {
             const card = board.store.card(id);
             if (card) yield knownCard(board, card);
@@ -1357,7 +1330,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
           <GroupedList
             viewKey={viewKey}
             ariaLabel={favorites ? `Favorite ${kind}s` : mine ? "My tasks list" : "Unified task list"}
-            groups={() => source?.boardGroups() ?? listGroups}
+            groups={() => source?.visibleGroups().list ?? listGroups}
             card={(id) => {
               const entry = entryOf(id);
               if (entry === undefined) return undefined;
