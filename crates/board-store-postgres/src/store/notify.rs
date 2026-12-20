@@ -1191,7 +1191,9 @@ fn fold(m: &mut Mutation<'_, '_>, mut message: Message) -> Result<()> {
     )?;
     if let Some(row) = old {
         let id: MessageId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        super::delivery::cancel_message(&mut m.c, id, m.ctx.now)?;
         m.c.exec("DELETE FROM @.messages WHERE id=$1", &[&id.to_string()])?;
+        super::delivery::cancel_agent(&mut m.c, agent, m.ctx.now)?;
         m.c.exec(
             "UPDATE @.agents SET unread_count=unread_count-1 WHERE id=$1",
             &[&recipient],

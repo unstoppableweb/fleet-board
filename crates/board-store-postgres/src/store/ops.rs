@@ -20,7 +20,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use super::{
     Conn, Mutation, Result,
     db::{
-        Params, col, decode, deferred, encode, enum_text, error, integer, invalid, slug_guard,
+        Params, col, decode, encode, enum_text, error, integer, invalid, slug_guard,
         unique_violation,
     },
 };
@@ -82,13 +82,10 @@ pub(crate) fn register_agent(
     (new, digest): (NewAgent, TokenDigest),
 ) -> Result<Agent> {
     let new = new.validate().map_err(invalid)?;
-    if !new.delivery_channels.is_empty() {
-        if !m.ctx.actor.is_local_admin() {
-            return Err(StoreError::Invalid(
-                "delivery channels require the local administrator".into(),
-            ));
-        }
-        return Err(deferred("delivery channels"));
+    if !new.delivery_channels.is_empty() && !m.ctx.actor.is_local_admin() {
+        return Err(StoreError::Invalid(
+            "delivery channels require the local administrator".into(),
+        ));
     }
     let parent = new
         .parent
@@ -99,7 +96,7 @@ pub(crate) fn register_agent(
         .ttl_secs
         .map(|ttl| agents::expiry(m.ctx.now, ttl))
         .transpose()?;
-    let agent = Agent {
+    let mut agent = Agent {
         id: AgentId::new(),
         parent,
         expires_at,
@@ -138,6 +135,10 @@ pub(crate) fn register_agent(
          created_at,parent,expires_at,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
         params,
     )?;
+    if !new.delivery_channels.is_empty() {
+        agent.delivery_channels = super::delivery::replace(m, agent.id, new.delivery_channels)?;
+        agents::save_agent(&mut m.c, &agent)?;
+    }
     m.emit(
         None,
         EventBody::AgentRegistered {

@@ -52,10 +52,18 @@ AND state = ANY(ARRAY['pending','retrying','in_flight']) \
 AND seq<=$4 AND state='pending'";
 
 /// A lease expired: no start, or start plus channel timeout plus 60 s is past.
-/// `$1` is the now timestamp.
+/// `$1` is the now timestamp. Guards malformed JSON and non-integer timeouts
+/// so one damaged channel row never aborts workspace-wide maintenance.
 const EXPIRED_LEASE: &str = "\
 (d.started_at IS NULL OR d.started_at + \
-(COALESCE((c.data::jsonb->>'timeout_secs')::bigint,60)+60)*1000 < $1)";
+(COALESCE(\
+    CASE WHEN c.data IS JSON OBJECT \
+        AND (c.data::jsonb->>'timeout_secs') ~ '^[0-9]+$' \
+        AND length(c.data::jsonb->>'timeout_secs') <= 18 \
+    THEN (c.data::jsonb->>'timeout_secs')::bigint \
+    END,\
+    60\
+)+60)*1000 < $1)";
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -697,7 +705,7 @@ pub(super) fn claim_probes(
              AND ($1::text IS NULL OR c.agent=$1) \
              AND ($1::text IS NOT NULL OR c.next_probe_at IS NULL \
                  OR c.next_probe_at<=$2) \
-             ORDER BY c.next_probe_at,c.id LIMIT $3 OFFSET $4",
+             ORDER BY c.next_probe_at NULLS FIRST,c.id LIMIT $3 OFFSET $4",
             &[&agent_id, &now.0, &page, &skipped],
         )?;
         let full = i64::try_from(candidate_rows.len()).unwrap_or(i64::MAX) >= page;
@@ -713,10 +721,13 @@ pub(super) fn claim_probes(
                 skipped += 1;
                 continue;
             };
-            let records = health_records(&mut m.c, &id);
-            let Ok((mut channel, mut owner)) = records else {
-                skipped += 1;
-                continue;
+            let (mut channel, mut owner) = match health_records_checked(&mut m.c, &id) {
+                Ok(records) => records,
+                Err(HeadFailure::Record) => {
+                    skipped += 1;
+                    continue;
+                }
+                Err(HeadFailure::Store(err)) => return Err(err),
             };
             channel.next_probe_at =
                 Some(Timestamp(now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS)));
@@ -1218,6 +1229,67 @@ fn channel(c: &mut Conn<'_, '_>, id: &str) -> Result<DeliveryChannel> {
     ch.pending_session = col::<Option<String>>(&row, 2)?;
     ch.repoint_refused = col::<Option<&str>>(&row, 3)?.map(decode).transpose()?;
     Ok(ch)
+}
+
+/// Cancels pending unbatched deliveries of one message (for example a
+/// superseded overflow digest).
+pub(super) fn cancel_message(
+    c: &mut Conn<'_, '_>,
+    message: MessageId,
+    now: Timestamp,
+) -> Result<()> {
+    c.exec(
+        "UPDATE @.deliveries SET state='cancelled',finished_at=$1 \
+         WHERE message_id=$2 AND state='pending' AND batch_key IS NULL",
+        &[&now.0, &message.to_string()],
+    )?;
+    Ok(())
+}
+
+fn health_records_checked(
+    c: &mut Conn<'_, '_>,
+    id: &str,
+) -> std::result::Result<(DeliveryChannel, Agent), HeadFailure> {
+    let row = c
+        .opt(
+            "SELECT data,next_probe_at,pending_session,repoint_refused,agent \
+             FROM @.delivery_channels WHERE id=$1 AND active=1",
+            &[&id],
+        )
+        .map_err(HeadFailure::Store)?;
+    let Some(row) = row else {
+        return Err(HeadFailure::Record);
+    };
+    let mut ch: DeliveryChannel = decode(col::<&str>(&row, 0).map_err(|_| HeadFailure::Record)?)
+        .map_err(|_| HeadFailure::Record)?;
+    ch.next_probe_at = col::<Option<i64>>(&row, 1)
+        .map_err(|_| HeadFailure::Record)?
+        .map(Timestamp);
+    ch.pending_session = col::<Option<String>>(&row, 2).map_err(|_| HeadFailure::Record)?;
+    ch.repoint_refused = col::<Option<&str>>(&row, 3)
+        .map_err(|_| HeadFailure::Record)?
+        .map(decode)
+        .transpose()
+        .map_err(|_| HeadFailure::Record)?;
+    if ch.id != id {
+        return Err(HeadFailure::Record);
+    }
+    let owner_str: String = col(&row, 4).map_err(|_| HeadFailure::Record)?;
+    let owner = owner_str
+        .parse::<AgentId>()
+        .map_err(|_| HeadFailure::Record)?;
+    let agent_row = c
+        .opt("SELECT data FROM @.agents WHERE id=$1", &[&owner_str])
+        .map_err(HeadFailure::Store)?;
+    let Some(agent_row) = agent_row else {
+        return Err(HeadFailure::Record);
+    };
+    let agent: Agent = decode(col::<&str>(&agent_row, 0).map_err(|_| HeadFailure::Record)?)
+        .map_err(|_| HeadFailure::Record)?;
+    if agent.id != owner {
+        return Err(HeadFailure::Record);
+    }
+    Ok((ch, agent))
 }
 
 fn health_records(c: &mut Conn<'_, '_>, id: &str) -> Result<(DeliveryChannel, Agent)> {
@@ -1723,19 +1795,24 @@ fn hides_item_title_checked(
     };
     let seq_i64 = i64::try_from(seq.0).map_err(|_| HeadFailure::Record)?;
     let row = c
-        .row(
-            "SELECT COALESCE(\
-                 jsonb_path_exists(\
-                     (SELECT data::jsonb FROM @.events \
-                      WHERE seq=$1 AND kind='item_updated'),\
+        .opt(
+            "SELECT CASE WHEN data IS JSON OBJECT \
+                 THEN jsonb_path_exists(\
+                     data::jsonb,\
                      '$.changes[*].target_expired ? (@ == true)'\
-                 ),\
-                 false\
-             )",
+                 ) \
+                 ELSE NULL END \
+             FROM @.events WHERE seq=$1 AND kind='item_updated'",
             &[&seq_i64],
         )
         .map_err(HeadFailure::Store)?;
-    col::<bool>(&row, 0).map_err(HeadFailure::Store)
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    match col::<Option<bool>>(&row, 0).map_err(HeadFailure::Store)? {
+        Some(hides) => Ok(hides),
+        None => Err(HeadFailure::Record),
+    }
 }
 
 fn batch_names_the_row(
@@ -2017,7 +2094,7 @@ fn reclaim_in_savepoint(
              WHERE c.id=$1 AND c.active=1 AND a.state='active'",
             &[&expired.channel],
         )
-        .map_err(|_| RowFailure::Decode)?;
+        .map_err(|_| RowFailure::Store)?;
     let Some(row) = row else {
         return Err(RowFailure::Decode);
     };
@@ -2028,7 +2105,10 @@ fn reclaim_in_savepoint(
     if !names_the_row(expired, &batch, &ch) {
         return Err(RowFailure::Decode);
     }
-    health_records(&mut m.c, &expired.channel).map_err(|_| RowFailure::Decode)?;
+    health_records_checked(&mut m.c, &expired.channel).map_err(|err| match err {
+        HeadFailure::Record => RowFailure::Decode,
+        HeadFailure::Store(_) => RowFailure::Store,
+    })?;
     let mixed =
         m.c.flag(
             "SELECT EXISTS(\
@@ -2038,7 +2118,7 @@ fn reclaim_in_savepoint(
              )",
             &[&expired.key, &expired.channel, &i64::from(expired.attempt)],
         )
-        .map_err(|_| RowFailure::Decode)?;
+        .map_err(|_| RowFailure::Store)?;
     if mixed {
         return Err(RowFailure::Decode);
     }

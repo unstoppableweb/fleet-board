@@ -162,9 +162,7 @@ impl Workspace {
                      {schema}.messages, {schema}.meta, {schema}.settings, {schema}.statuses TO {runtime}; \
                  GRANT INSERT, UPDATE, DELETE ON {schema}.agents, \
                      {schema}.events, {schema}.messages, {schema}.inbox_events, \
-                     {schema}.boards, {schema}.board_aliases TO {runtime}; \
-                 GRANT INSERT, UPDATE, DELETE ON \
-                     {schema}.delivery_channels, {schema}.deliveries TO {runtime};",
+                     {schema}.boards, {schema}.board_aliases TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
             ))
