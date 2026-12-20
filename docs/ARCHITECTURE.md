@@ -2391,7 +2391,12 @@ revisited: clients that need every task exactly once page column by column
 (the UI and `get_board_view` do). `get_board_view { board, kind, per_status }`
 returns the statuses, the first `per_status` cards of every column (default
 50, max 200), each column's total count and next-page token, and the
-`cursor` the snapshot is consistent with (§5).
+`cursor` the snapshot is consistent with (§5). For an authenticated
+agent, the response carries the additive optional `viewer_role` field
+(a `BoardRole` when the viewer is a member, absent otherwise; when
+absent, the client falls back to `list_members`). `list_boards` carries
+the same additive optional `viewer_role` field on each `Board` when a
+`member` filter is active, avoiding extra `list_members` reads on open.
 
 `list_items`, `find_items`, `get_board_view` and `list_comments` each
 carry the same `limits::QUERY_PAGE_BUDGET_MS` (500 ms) store deadline

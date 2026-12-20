@@ -122,7 +122,7 @@ mod items {
         heartbeat_steal_race_contract, hosted_keyed_create_retry_contract, idempotency_contract,
         label_membership_counter_races_contract, member_item_statuses_contract,
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
-        stale_credential_writes_contract, unresolved_mentions_contract,
+        stale_credential_writes_contract, unresolved_mentions_contract, viewer_role_contract,
         // Comments, subscribers, history, activity and mentions.
         activity_filters_refused_for_members, activity_hosted_grant_first_contract,
         activity_paging_filters_and_scope_contract,
@@ -323,7 +323,7 @@ mod rerank {
             let subscribers = detail.subscribers.len();
             assert_eq!((card.pull_requests.len(), subscribers), (1, 1));
             let page = store
-                .get_board_view(board, board_core::ItemKind::Task, 200)
+                .get_board_view(board, board_core::ItemKind::Task, 200, None)
                 .await?;
             let cards = &page.columns[0].items;
             let ranks: Vec<String> = cards.iter().map(|c| c.rank.to_string()).collect();
@@ -719,7 +719,9 @@ mod heartbeat {
                 input::<board_core::input::ItemQuery>(json!({ "board": board, "kind": "task" }))?;
             let listed = store.list_items(query, PageRequest::first()).await?;
             assert_eq!(listed.items[0].owner_active_at, Some(at));
-            let view = store.get_board_view(board, ItemKind::Task, 10).await?;
+            let view = store
+                .get_board_view(board, ItemKind::Task, 10, None)
+                .await?;
             let card = view
                 .columns
                 .iter()

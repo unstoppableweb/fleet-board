@@ -590,7 +590,12 @@ export class BoardController {
       this.board = snapshot.board.id;
       this.store.applySnapshot(snapshot, this.rewound);
       this.rewound = false;
-      void this.loadMembership(epoch);
+      if (this.store.self !== null && snapshot.viewer_role !== undefined) {
+        this.store.setMembershipFailed(false);
+        this.store.applyMembership(true, cursorSeq(snapshot.cursor), snapshot.viewer_role);
+      } else {
+        void this.loadMembership(epoch);
+      }
       if (this.projectList) void this.loadProjects(epoch);
       this.snapshotLoading = false;
       const cursor = snapshot.cursor;
