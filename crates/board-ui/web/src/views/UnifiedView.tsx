@@ -35,7 +35,7 @@ import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
 import { parsePrFilter } from "../pullRequests";
-import { hashQuery, itemHash, parseUnifiedRoute, withAttachment, withQuery, type ListedView } from "../route";
+import { hashQuery, itemHash, parseUnifiedRoute, withAttachment, withQuery, type ListedView, type UnifiedRoute } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
@@ -1063,6 +1063,10 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       { defer: true },
     ),
   );
+  const panelHash = (slug: string, number: number, shown: UnifiedRoute["item"], search: string) => {
+    const path = unifiedItemHash(slug, number, base) + (shown?.tab ? `/${shown.tab}` : "");
+    return egressText(withAttachment(withQuery(path, egressText(search)), shown?.attachment ?? null));
+  };
   // The active route follows the board's current slug in the same history entry.
   createEffect(() => {
     const current = open();
@@ -1071,9 +1075,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     if (shown?.number !== current.number || shown.slug !== current.slug) return;
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
-    const slug = current.entry.ctx.slug();
-    const path = unifiedItemHash(slug, current.number, base) + (shown.tab ? `/${shown.tab}` : "");
-    const hash = egressText(withAttachment(withQuery(path, egressText(q)), shown.attachment ?? null));
+    const hash = panelHash(current.entry.ctx.slug(), current.number, shown, q);
     if (location.hash !== hash) props.replaceItem(hash);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
@@ -1363,8 +1365,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                 const known = boardSlug(to);
                 if (favorites) {
                   const shown = parseUnifiedRoute(location.hash, scope)?.item;
-                  const path = unifiedItemHash(known ?? toSlug ?? to, number, base) + (shown?.tab ? `/${shown.tab}` : "");
-                  relocate(withQuery(withAttachment(path, shown?.attachment ?? null), hashQuery(location.hash)));
+                  relocate(panelHash(known ?? toSlug ?? to, number, shown, hashQuery(location.hash)));
                 } else relocate(known !== undefined ? unifiedItemHash(known, number, base) : itemHash(toSlug ?? to, kind, number));
               }}
               close={panel?.close ?? closeItem}

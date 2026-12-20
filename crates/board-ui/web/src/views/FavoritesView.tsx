@@ -1,4 +1,4 @@
-import { createComputed, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
+import { createComputed, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
 import type { ItemCard, ItemKind, ItemQuery } from "../api/types";
 import { FavoriteQuery } from "../store/favoriteQuery";
 import type { Favorites } from "../store/favorites";
@@ -133,21 +133,22 @@ export function createFavoriteSource(props: UnifiedViewProps, context: FavoriteC
       </Show>
     </>
   );
-  const feedback = () => (
-    <Switch>
-      <Match when={(tick(), pages.failed)}>
-        <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.invalidate()}>Retry</Button></p>
-      </Match>
-      <Match when={(tick(), pages.loading)}><p class="muted unified-loading" role="status">Loading…</p></Match>
-      <Match when={(tick(), pages.truncated)}><p class="notice" role="status">Some groups are not shown. Select fewer boards.</p></Match>
-      <Match when={![...rows().values()].some((group) => group.length)}>
-        <p class="notice" role="status">
-          <Show when={context.filtering() || context.chosen().length} fallback="No favorites yet.">
-            No matches. <Button variant="link" onClick={context.clear}>Clear filters</Button>
-          </Show>
-        </p>
-      </Match>
-    </Switch>
+  const error = () => <p class="notice error" role="alert">Could not load favorites. <Button variant="link" onClick={() => pages.invalidate()}>Retry</Button></p>;
+  const loading = () => <p class="muted unified-loading" role="status">Loading…</p>;
+  const truncated = () => <p class="notice" role="status">Some groups are not shown. Select fewer boards.</p>;
+  const empty = () => (
+    <p class="notice" role="status">
+      <Show when={context.filtering() || context.chosen().length} fallback="No favorites yet.">
+        No matches. <Button variant="link" onClick={context.clear}>Clear filters</Button>
+      </Show>
+    </p>
   );
-  return { pages, entryOf, group, rows, grouped, boardGroups, controls, feedback };
+  const notice = createMemo(() => {
+    tick();
+    if (pages.failed) return error;
+    if (pages.loading) return loading;
+    if (pages.truncated) return truncated;
+    if (![...rows().values()].some((group) => group.length)) return empty;
+  });
+  return { pages, entryOf, group, rows, grouped, boardGroups, controls, feedback: () => notice()?.() };
 }
