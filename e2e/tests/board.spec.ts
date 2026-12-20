@@ -618,7 +618,8 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   const state = readState();
   const alpha = await createBoard(state, "unified-a");
   const beta = uniqueSlug("unified-b");
-  const betaName = "Beta release coordination and long-term planning for shared services";
+  const betaNameQuery = `release ${beta.slice(-10)}`;
+  const betaName = `Beta ${betaNameQuery} coordination and planning for shared services`;
   // Board beta has no Review status, and calls its queued status "Todo".
   await rpc(state, "create_board", {
     slug: beta,
@@ -679,7 +680,7 @@ test("unified: every board's tasks by category, the Board filter, and drags acro
   await expect(rows.first()).toBeFocused();
   await page.keyboard.press("ArrowDown");
   await expect(rows.nth(1)).toBeFocused();
-  await page.keyboard.type("release coordination");
+  await page.keyboard.type(betaNameQuery);
   await expect(rows).toHaveCount(1);
   await expect(item(beta)).toBeFocused();
   await page.keyboard.press("Escape");

@@ -76,6 +76,7 @@
   white-space: nowrap;
   text-overflow: ellipsis;
   font-family: var(--font-mono);
+  color: var(--fg-secondary);
 }
 
 .ui-menu-shortcut {
