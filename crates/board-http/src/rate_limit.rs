@@ -15,8 +15,9 @@ pub(crate) struct RpcLimitsConfig {
     pub(crate) burst: u32,
     /// Token refill rate, in tokens per second.
     pub(crate) refill_per_sec: f64,
-    /// Maximum tracked agents; excess entries are evicted on each
-    /// refusal after full buckets are removed first.
+    /// Maximum tracked agents. When the ceiling is full of depleted
+    /// buckets a new agent is refused; fully replenished buckets are
+    /// evicted first to make room.
     pub(crate) max_agents: usize,
     /// Maximum serialized reply body byte size for `/api/v1/rpc`.
     /// A reply that exceeds this size is refused as `unavailable`.
@@ -108,25 +109,14 @@ impl RpcLimits {
         if let Some(bucket) = buckets.get_mut(&agent) {
             return bucket.try_take(capacity, rate);
         }
-        // Evict full buckets when at the agent ceiling.
+        // Evict fully replenished buckets when at the agent ceiling.
         if buckets.len() >= max {
             buckets.retain(|_, b| !b.is_full(capacity, rate));
         }
-        // If still at the ceiling after evicting full buckets, evict the
-        // entry with the oldest last_refill to make room. Never fail-open:
-        // a new agent must always consume from its own bucket.
+        // When the ceiling remains full after removing replenished buckets,
+        // refuse the new agent so depleted buckets keep their admission state.
         if buckets.len() >= max {
-            if max == 0 {
-                // A zero ceiling means no agents may be tracked; refuse.
-                return Err(Duration::from_secs(1));
-            }
-            let oldest = buckets
-                .iter()
-                .min_by_key(|(_, b)| b.last_refill)
-                .map(|(id, _)| *id);
-            if let Some(id) = oldest {
-                buckets.remove(&id);
-            }
+            return Err(Duration::from_secs(1));
         }
         let mut bucket = Bucket::full(capacity);
         // Propagate the result: if burst == 0 the bucket starts empty and

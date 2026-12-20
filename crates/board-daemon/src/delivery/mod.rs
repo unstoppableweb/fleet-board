@@ -1823,6 +1823,13 @@ fn second_join(
     false
 }
 
+struct WorkerChannels {
+    probes: mpsc::Receiver<Probe>,
+    nudges: mpsc::Receiver<AgentId>,
+    shutdown: watch::Receiver<bool>,
+    invalidate_unread: Arc<dyn Fn() + Send + Sync>,
+}
+
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
 /// Each pass joins ready completions, runs maintenance (when due), claims
@@ -1835,15 +1842,44 @@ fn second_join(
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
+#[cfg(test)]
 pub(crate) async fn run(
     store: Arc<dyn Store>,
     disables: Disables,
     config: DeliveryConfig,
     counts: Arc<DeliveryCounts>,
-    mut probes: mpsc::Receiver<Probe>,
-    mut nudges: mpsc::Receiver<AgentId>,
-    mut shutdown: watch::Receiver<bool>,
+    probes: mpsc::Receiver<Probe>,
+    nudges: mpsc::Receiver<AgentId>,
+    shutdown: watch::Receiver<bool>,
 ) {
+    run_worker(
+        store,
+        disables,
+        config,
+        counts,
+        WorkerChannels {
+            probes,
+            nudges,
+            shutdown,
+            invalidate_unread: Arc::new(|| {}),
+        },
+    )
+    .await;
+}
+
+async fn run_worker(
+    store: Arc<dyn Store>,
+    disables: Disables,
+    config: DeliveryConfig,
+    counts: Arc<DeliveryCounts>,
+    channels: WorkerChannels,
+) {
+    let WorkerChannels {
+        mut probes,
+        mut nudges,
+        mut shutdown,
+        invalidate_unread,
+    } = channels;
     let mut inbox = store.inbox_feed();
     let mut events = store.feed();
     let fleet_bin = config.fleet_bin;
@@ -1877,12 +1913,14 @@ pub(crate) async fn run(
     let mut maintenance = Timestamp(0);
     let mut restarts = 0;
     while !*shutdown.borrow() {
-        join_ended(
+        if join_ended(
             &mut reservations,
             &mut recovery_tasks,
             &mut probe_tasks,
             &mut tasks,
-        );
+        ) {
+            invalidate_unread();
+        }
         let now = Timestamp::now();
         #[cfg(test)]
         let pause = maintenance_pause(&waiting, &probe_tasks);
@@ -1969,6 +2007,7 @@ pub(crate) async fn run(
             seed.before_second_join().await;
         }
         let held = reservations.channels.len();
+        let prev_restarts = restarts;
         if second_join(
             &mut reservations,
             &mut recovery_tasks,
@@ -1976,7 +2015,11 @@ pub(crate) async fn run(
             &mut tasks,
             &mut restarts,
         ) {
+            invalidate_unread();
             continue;
+        }
+        if prev_restarts >= MAX_JOIN_RESTARTS {
+            invalidate_unread();
         }
         // A channel released after the claim may hold a batch due now that
         // the claim could not take: that is no skipped head.
@@ -2094,9 +2137,18 @@ pub(crate) async fn run(
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
-            Some(ended) = tasks.join_next_with_id() => reservations.job_ended(ended),
-            Some(ended) = probe_tasks.join_next_with_id() => reservations.job_ended(ended),
-            Some(ended) = recovery_tasks.join_next_with_id() => reservations.job_ended(ended),
+            Some(ended) = tasks.join_next_with_id() => {
+                reservations.job_ended(ended);
+                invalidate_unread();
+            }
+            Some(ended) = probe_tasks.join_next_with_id() => {
+                reservations.job_ended(ended);
+                invalidate_unread();
+            }
+            Some(ended) = recovery_tasks.join_next_with_id() => {
+                reservations.job_ended(ended);
+                invalidate_unread();
+            }
             Some(ended) = reservations.reaps.join_next_with_id() => reservations.reap_ended(ended),
             agent = nudges.recv(), if nudges_open && carried_nudge.is_none() => match agent {
                 Some(agent) => carried_nudge = Some(agent),
@@ -2154,14 +2206,18 @@ impl crate::Board {
             .set(nudge_sender)
             .map_err(|_| ApiError::internal("delivery worker already started"))?;
         self.start_expiry_sweeper();
-        Ok(tokio::spawn(with_seams(run(
+        let invalidate_unread = self.make_unread_invalidator();
+        Ok(tokio::spawn(with_seams(run_worker(
             Arc::clone(self.store()),
             self.disables.clone(),
             config,
             Arc::clone(&self.delivery_counts),
-            receiver,
-            nudges,
-            self.shutdown_receiver(),
+            WorkerChannels {
+                probes: receiver,
+                nudges,
+                shutdown: self.shutdown_receiver(),
+                invalidate_unread,
+            },
         ))))
     }
 }

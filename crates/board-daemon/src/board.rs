@@ -132,6 +132,20 @@ impl UnreadCache {
     }
 }
 
+/// Calls `invalidate_on_mutation` when dropped.
+///
+/// Wrap a mutating dispatch with this guard to ensure cache invalidation
+/// fires even when the dispatch returns an error after the write commits.
+struct MutateGuard<'a>(&'a UnreadCache, bool);
+
+impl Drop for MutateGuard<'_> {
+    fn drop(&mut self) {
+        if self.1 {
+            self.0.invalidate_on_mutation();
+        }
+    }
+}
+
 /// Metadata shared by the daemon status endpoint and discovery record.
 #[derive(Debug, Clone)]
 pub struct DaemonMeta {
@@ -564,6 +578,14 @@ impl Board {
     /// when a mutation invalidated the cache during the store read.
     pub fn unread_cache_set_if_gen(&self, agent: AgentId, count: u64, expected_gen: u64) {
         self.unread_cache.set_if_gen(agent, count, expected_gen);
+    }
+
+    /// Returns a callback that invalidates the unread count cache.
+    /// The delivery worker uses this to invalidate without holding a
+    /// direct reference to the board.
+    pub(crate) fn make_unread_invalidator(&self) -> std::sync::Arc<dyn Fn() + Send + Sync> {
+        let cache = std::sync::Arc::clone(&self.unread_cache);
+        std::sync::Arc::new(move || cache.invalidate_on_mutation())
     }
 
     /// Clears the unread count cache so tests can exercise a cold store read.
@@ -1505,6 +1527,9 @@ impl Board {
         }) {
             release.notified().await;
         }
+        // Expiring an agent may write waiting_on notices to other agents'
+        // inboxes; invalidate on drop even if the call errors or cancels.
+        let _invalidate = MutateGuard(&self.unread_cache, true);
         let expired = self.store.expire_agents(&ctx, limit).await;
         drop(guards);
         let expired = expired.map_err(map_store_error)?.value;
@@ -1706,6 +1731,10 @@ impl Board {
         }
         // Capture before the request is moved into the dispatch future.
         let is_mutating = request.body.mutates();
+        // Any mutation may change inbox counts for any agent. The guard
+        // fires invalidation on drop so it also covers the case where the
+        // write commits but the dispatch then returns an error.
+        let _invalidate = MutateGuard(&self.unread_cache, is_mutating);
         let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch =
             Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
@@ -1714,12 +1743,6 @@ impl Board {
         } else {
             dispatch.await
         }?;
-        // Any mutation may change inbox counts for any agent (add_comment,
-        // create_item, move_item, add_member, send_message, …). Bump the
-        // generation and clear all cached counts so no stale value survives.
-        if is_mutating {
-            self.unread_cache.invalidate_on_mutation();
-        }
         if matches!(
             method,
             "list_inbox" | "read_messages" | "inbox_hook" | "inbox_after"

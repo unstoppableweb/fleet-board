@@ -23953,6 +23953,63 @@ impl Harness {
             })
         })
     }
+
+    fn start_with_one_agent_slot() -> impl std::future::Future<Output = TestResult<Self>> + Send {
+        Box::pin(async move {
+            let temp = tempfile::Builder::new()
+                .prefix("fb-oas-")
+                .tempdir_in("/tmp")?;
+            let path = temp.path().join("board.db");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            let socket = temp.path().join("boardd.sock");
+            let listeners = Listeners::bind(&socket, "127.0.0.1:0".parse()?).await?;
+            let address = listeners.address();
+            let http_url = listeners.http_url();
+            let meta = DaemonMeta {
+                version: "test".into(),
+                build: "test".into(),
+                pid: std::process::id(),
+                started_at: Timestamp::now(),
+                http_url: Some(http_url.clone()),
+                fleet_bin: None,
+            };
+            let sqlite = Arc::new(store);
+            let store: Arc<dyn board_store::Store> = sqlite.clone();
+            let board = Arc::new(Board::new(store, meta));
+            let registration = board
+                .dispatch(
+                    serde_json::from_value(
+                        json!({"method":"register_agent","params":{"name":"test-agent"}}),
+                    )?,
+                    &ActorRef::LocalAdmin,
+                )
+                .await?;
+            let token = registration["token"]
+                .as_str()
+                .ok_or("missing agent token")?
+                .to_owned();
+            let bearer = format!("Bearer {token}");
+            let rpc_limits = board_http::test_support::one_agent_slot_limits();
+            let server = tokio::spawn(board_http::test_support::serve_with_rpc_limits(
+                Arc::clone(&board),
+                listeners,
+                board.shutdown_receiver(),
+                rpc_limits,
+            ));
+            Ok(Self {
+                temp,
+                socket,
+                address,
+                http_url,
+                token,
+                bearer,
+                board,
+                sqlite,
+                server,
+                upload_admitted: UploadHold::default(),
+            })
+        })
+    }
 }
 
 /// A TCP RPC call past the per-agent burst ceiling returns HTTP 429 with
@@ -23977,8 +24034,10 @@ async fn rpc_rate_limit_tcp_returns_429_after_burst() -> TestResult {
         Some("rate_limited"),
         "error code must be rate_limited"
     );
-    // Unix-socket call: never rate-limited regardless of the TCP bucket.
-    let (su, _) = h.rpc(req).await?;
+    // Unix-socket call with the agent's Bearer token: not rate-limited.
+    // Tokenless LocalAdmin calls also bypass; this call proves
+    // authenticated Unix-socket calls bypass the TCP limiter too.
+    let (su, _) = h.rpc_as(false, Some(h.token.as_str()), req).await?;
     assert_eq!(
         su,
         StatusCode::OK,
@@ -23996,12 +24055,68 @@ async fn rpc_rate_limit_reply_has_retry_after() -> TestResult {
     // Exhaust the burst (2 tokens).
     h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
     h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
-    // The refusal must include Retry-After.
+    // The refusal must include Retry-After and security headers.
     let response = h.rpc_response(true, Some(h.token.as_str()), req).await?;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(
         response.headers().contains_key("retry-after"),
         "rate-limited reply must carry Retry-After"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::REFERRER_POLICY)
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"no-referrer"[..]),
+        "rate-limited reply must carry Referrer-Policy: no-referrer"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(http::header::CACHE_CONTROL)
+            .map(http::HeaderValue::as_bytes),
+        Some(&b"no-store"[..]),
+        "rate-limited reply must carry Cache-Control: no-store"
+    );
+    h.finish().await?;
+    Ok(())
+}
+
+/// When the tracked-agent ceiling is full of depleted buckets a new
+/// authenticated agent is refused with 429 instead of evicting one.
+#[tokio::test]
+async fn rpc_rate_limit_refuses_new_agent_at_full_depleted_ceiling() -> TestResult {
+    let h = Harness::start_with_one_agent_slot().await?;
+    let req = json!({"method": "list_boards", "params": {}});
+    // burst=3: first call creates the bucket and uses one token.
+    let (s1, _) = h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    assert_eq!(s1, StatusCode::OK, "first call must succeed");
+
+    // Register a second agent over Unix (not rate-limited).
+    let (reg_status, reg) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"second-agent"}}),
+        )
+        .await?;
+    assert_eq!(reg_status, StatusCode::OK, "register_agent failed: {reg}");
+    let second_token = reg["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?
+        .to_owned();
+
+    // Exhaust remaining 2 tokens so the slot is fully depleted.
+    for _ in 0..2 {
+        h.rpc_as(true, Some(h.token.as_str()), req.clone()).await?;
+    }
+    // The slot is depleted. A second agent must be refused (not
+    // admitted by evicting the depleted bucket).
+    let (s2, body2) = h.rpc_as(true, Some(second_token.as_str()), req).await?;
+    assert_eq!(
+        s2,
+        StatusCode::TOO_MANY_REQUESTS,
+        "second agent must be refused at full depleted ceiling: {body2}"
     );
     h.finish().await?;
     Ok(())
@@ -24066,8 +24181,8 @@ async fn rpc_unread_cache_coherent_across_mark_read() -> TestResult {
     h.finish().await
 }
 
-/// A reply that exceeds the configured size ceiling is refused with a
-/// structured non-retryable `unavailable` error, not a truncated body.
+/// A read-only reply that exceeds the configured size ceiling is refused
+/// with a retryable `unavailable` error, not a truncated body.
 #[tokio::test]
 async fn rpc_reply_cap_blocks_oversized_response() -> TestResult {
     let h = Harness::start_with_small_reply_cap().await?;
@@ -24092,8 +24207,31 @@ async fn rpc_reply_cap_blocks_oversized_response() -> TestResult {
     );
     assert_eq!(
         body["error"]["retryable"].as_bool(),
-        Some(false),
-        "oversized-reply unavailable must not be retryable"
+        Some(true),
+        "oversized-reply unavailable must be retryable"
+    );
+    h.finish().await
+}
+
+/// Mutating RPC replies skip the response byte cap so clients receive the
+/// committed result rather than a 503 after the write already landed.
+#[tokio::test]
+async fn rpc_reply_cap_skips_mutating_response() -> TestResult {
+    let h = Harness::start_with_small_reply_cap().await?;
+    let (status, body) = h
+        .rpc_as(
+            true,
+            Some(h.token.as_str()),
+            json!({
+                "method": "create_board",
+                "params": {"slug": "cap-bypass", "name": "Cap Bypass"}
+            }),
+        )
+        .await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "mutating reply must skip size cap: {body}"
     );
     h.finish().await
 }

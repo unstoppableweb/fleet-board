@@ -1439,10 +1439,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
     captures the generation before the store read; a concurrent
     dispatch that mutates state bumps the counter first, so the write
     is rejected on mismatch. Any write clears all entries and bumps the
-    generation — `add_comment`, `create_item`, `add_member`,
-    `send_message`, `move_item`, and every other method in
-    `RequestBody::mutates()`. A read-only call never touches the
-    cache.
+    generation: RPC mutations (`RequestBody::mutates()`), the expiry
+    sweeper, and the delivery worker. A read-only call never touches
+    the cache.
 - Inbox changes are events on the recipient's **private** stream (§5), never
   in the shared board event log.
 
@@ -1824,19 +1823,21 @@ unauthenticated local-administrator Unix socket.
   `details: {"read_first":true}` (feature `error.read_first`): the client
   reads the current state before it sends the request again (see §5
   "Buffered copies").
-- **RPC reply size ceiling.** A JSON-encoded result larger than
+- **RPC reply size ceiling.** A non-mutating result larger than
   `limits::MAX_RPC_RESPONSE_BYTES` (8 MiB) is refused as `unavailable`
-  (not retryable). The daemon logs the method and byte count; it never
-  logs the response body. The client narrows the request scope and
-  retries.
+  (retryable). The daemon logs the method name; it never logs the
+  response body. The client narrows the request scope and retries.
+  Mutating calls skip the cap: the write has already committed and
+  the client needs the full reply to proceed.
 - **Per-agent TCP admission.** `POST /api/v1/rpc` on the TCP listener
   carries a per-agent in-memory token bucket (burst 600, refill 120
   tokens/s, at most 10,000 tracked agents). A request that finds its
   bucket empty is refused as `rate_limited` (retryable) with a
-  `Retry-After` header. Unix-socket calls and unauthenticated requests
-  are never rate-checked. When the tracked-agent ceiling is reached,
-  full buckets are evicted first and then the stalest entry, so every
-  authenticated caller draws from a tracked bucket.
+  `Retry-After` header (rounded up to the next whole second).
+  Unix-socket calls and unauthenticated requests are never
+  rate-checked. When the tracked-agent ceiling is reached, fully
+  replenished buckets are evicted first; if none can be freed, the
+  new agent is refused rather than evicting a depleted bucket.
 
 ### Methods
 
