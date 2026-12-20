@@ -37,7 +37,7 @@ pub(super) fn expiry(at: Timestamp, ttl_secs: u64) -> Result<Timestamp> {
         .ok_or_else(|| invalid("expires_at is out of range"))
 }
 
-fn save_agent(c: &mut Conn<'_, '_>, agent: &Agent) -> Result<()> {
+pub(in crate::store) fn save_agent(c: &mut Conn<'_, '_>, agent: &Agent) -> Result<()> {
     c.exec(
         "UPDATE @.agents SET display_name=$2,harness=$3,harness_ref=$4,state=$5,last_seen_at=$6,data=$7 WHERE id=$1",
         &[&agent.id.to_string(), &agent.display_name, &agent.harness.map(|h| enum_text(&h)).transpose()?,
@@ -86,7 +86,8 @@ pub(in crate::store) fn update_agent(
             .map(|channel| &channel.registration)
             .ne(&channels)
         {
-            return Err(deferred("delivery channel changes"));
+            agent.delivery_channels =
+                super::super::delivery::replace(m, id, channels)?;
         }
     }
     if let Some(value) = patch.display_name {
@@ -108,12 +109,23 @@ pub(in crate::store) fn update_agent(
     }
     if let Some(prefs) = patch.delivery_prefs {
         agent.delivery_prefs = prefs.apply(&agent.delivery_prefs).map_err(invalid)?;
-        if agent.delivery_prefs.digest_secs != old.delivery_prefs.digest_secs && m.c.flag(
-            "SELECT EXISTS(SELECT 1 FROM @.delivery_channels c JOIN @.deliveries d ON d.channel_id=c.id \
-             WHERE c.agent=$1 AND d.lane='digest' AND d.state='pending' AND d.batch_key IS NULL)",
-            &[&id.to_string()],
-        )? {
-            return Err(deferred("reschedule pending digests"));
+        if agent.delivery_prefs.digest_secs != old.delivery_prefs.digest_secs
+            && m.c.flag(
+                "SELECT EXISTS(\
+                     SELECT 1 FROM @.delivery_channels c \
+                     JOIN @.deliveries d ON d.channel_id=c.id \
+                     WHERE c.agent=$1 AND d.lane='digest' \
+                     AND d.state='pending' AND d.batch_key IS NULL\
+                 )",
+                &[&id.to_string()],
+            )?
+        {
+            super::super::delivery::lower_digest_rows(
+                &mut m.c,
+                id,
+                &agent.delivery_prefs,
+                m.ctx.now,
+            )?;
         }
     }
     if agent != old {
@@ -140,12 +152,7 @@ fn disable(m: &mut Mutation<'_, '_>, id: AgentId, detail: Option<ReleaseDetail>)
         return Ok(agent);
     }
     let id_text = id.to_string();
-    if m.c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.delivery_channels c JOIN @.deliveries d ON d.channel_id=c.id \
-         WHERE c.agent=$1 AND d.state IN ('pending','retrying','in_flight'))", &[&id_text],
-    )? {
-        return Err(deferred("cancel agent deliveries"));
-    }
+    super::super::delivery::cancel_agent(&mut m.c, id, m.ctx.now)?;
     agent.state = AgentState::Disabled;
     save_agent(&mut m.c, &agent)?;
     items::release_owned_items(m, (id, None), HandOffReason::AgentDisabled, detail)?;

@@ -2,8 +2,7 @@
 //! a write becomes the messages of its recipients in the same transaction:
 //! the recipients follow from the event and from the state that the write
 //! left, and a recipient whose inbox is full gets one overflow digest in
-//! place of the notice. Push delivery of a message is not part of this
-//! backend: no outbox row is written.
+//! place of the notice.
 
 use std::collections::{BTreeMap, BTreeSet};
 

@@ -3,6 +3,7 @@
 
 pub(crate) mod client;
 mod db;
+mod delivery;
 mod favorites;
 mod gaps;
 mod hosted;

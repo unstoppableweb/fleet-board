@@ -39,7 +39,7 @@ use board_store::write_scope;
 use super::{
     PgStore, Result,
     db::{self, deferred},
-    favorites, hosted, inbox,
+    delivery, favorites, hosted, inbox,
     ops::{self, agents, items, labels, members, wiki},
 };
 
@@ -647,17 +647,101 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("item deletion")) }
     #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("board deletion")) }
 
-    // Operations outside the PostgreSQL store surface.
-    #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn renew_delivery(&self, _batch: &DeliveryBatch, _now: Timestamp) -> Result<bool> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn next_delivery_due(&self, _excluded: &ChannelExclusion) -> Result<Option<Timestamp>> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn maintain_deliveries(&self, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
-    #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("message delivery")) }
+    async fn claim_delivery(
+        &self,
+        now: Timestamp,
+        excluded: &ChannelExclusion,
+    ) -> Result<Option<DeliveryBatch>> {
+        let excluded = excluded.clone();
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, excluded, |m, excluded| delivery::claim(m, &excluded))
+            .await
+            .map(|w| w.value)
+    }
+    async fn finish_delivery_with_failure(
+        &self,
+        batch: &DeliveryBatch,
+        outcome: DeliveryOutcome,
+        failure: Option<board_core::DeliveryFailure>,
+        now: Timestamp,
+    ) -> Result<()> {
+        let batch = batch.clone();
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, (batch, outcome, failure), |m, (batch, outcome, failure)| {
+            delivery::finish(m, &batch, outcome, failure)
+        })
+        .await
+        .map(|w| w.value)
+    }
+    async fn delivery_is_current(&self, batch: &DeliveryBatch) -> Result<bool> {
+        let batch = batch.clone();
+        self.read(move |c, _| delivery::current(c, &batch)).await
+    }
+    async fn renew_delivery(&self, batch: &DeliveryBatch, now: Timestamp) -> Result<bool> {
+        let batch = batch.clone();
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, batch, |m, batch| delivery::renew(m, &batch))
+            .await
+            .map(|w| w.value)
+    }
+    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> {
+        self.read(|c, _| delivery::delivery_counts(c)).await
+    }
+    async fn next_delivery_due(
+        &self,
+        excluded: &ChannelExclusion,
+    ) -> Result<Option<Timestamp>> {
+        let excluded = excluded.clone();
+        self.read(move |c, _| delivery::next_due(c, &excluded)).await
+    }
+    async fn maintain_deliveries(&self, now: Timestamp) -> Result<()> {
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, (), |m, ()| delivery::maintain(m))
+            .await
+            .map(|w| w.value)
+    }
+    async fn claim_channel_probes(
+        &self,
+        now: Timestamp,
+        agent: Option<AgentId>,
+        limit: u32,
+    ) -> Result<Vec<ChannelProbe>> {
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, (agent, limit), |m, (agent, limit)| {
+            delivery::claim_probes(m, agent, limit)
+        })
+        .await
+        .map(|w| w.value)
+    }
+    async fn test_delivery_succeeded(
+        &self,
+        agent: AgentId,
+        channel: &str,
+        now: Timestamp,
+    ) -> Result<()> {
+        let channel = channel.to_owned();
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, (agent, channel), |m, (agent, channel)| {
+            delivery::probe_success(m, agent, &channel)
+        })
+        .await
+        .map(|w| w.value)
+    }
+    async fn delivery_probe_failed(
+        &self,
+        agent: AgentId,
+        channel: &str,
+        failure: board_core::DeliveryFailure,
+        now: Timestamp,
+    ) -> Result<()> {
+        let channel = channel.to_owned();
+        let ctx = bookkeeping_at(now);
+        self.write(&ctx, (agent, channel, failure), |m, (agent, channel, failure)| {
+            delivery::probe_failed(m, agent, &channel, failure)
+        })
+        .await
+        .map(|w| w.value)
+    }
     async fn inbox_hook(&self, agent: AgentId, session: &str, limit: u32) -> Result<HookMessages> {
         let session = session.to_owned();
         self.read(move |conn, _store| inbox::hook(conn, agent, &session, limit))
@@ -753,9 +837,55 @@ impl Store for PgStore {
         self.read(move |conn, store| inbox::after(conn, store, agent, cursor, limit))
             .await
     }
-    #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("fleet repoint")) }
-    #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("fleet repoint")) }
-    #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("fleet repoint")) }
+    async fn repoint_fleet_channel(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        channel: String,
+        session: String,
+    ) -> Result<Written<Agent>> {
+        self.write(ctx, (agent, channel, session), |m, (agent, channel, session)| {
+            delivery::request_repoint(m, agent, &channel, &session)
+        })
+        .await
+    }
+    async fn accept_fleet_repoint(
+        &self,
+        agent: AgentId,
+        channel: String,
+        pending_session: String,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let ctx = bookkeeping_at(now);
+        self.write(
+            &ctx,
+            (agent, channel, pending_session),
+            |m, (agent, channel, pending_session)| {
+                delivery::settle_repoint(m, agent, &channel, &pending_session, None)
+            },
+        )
+        .await
+        .map(|w| w.value)
+    }
+    async fn refuse_fleet_repoint(
+        &self,
+        agent: AgentId,
+        channel: String,
+        pending_session: String,
+        reason: board_core::RepointRefusedReason,
+        now: Timestamp,
+    ) -> Result<bool> {
+        let ctx = bookkeeping_at(now);
+        self.write(
+            &ctx,
+            (agent, channel, pending_session, reason),
+            |m, (agent, channel, pending_session, reason)| {
+                delivery::settle_repoint(m, agent, &channel, &pending_session, Some(reason))
+            },
+        )
+        .await
+        .map(|w| w.value)
+    }
     #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Single, None, pre), items::set_waiting).await }
     #[rustfmt::skip]    async fn set_waiting_with_replace(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, replace_wait: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Multiple, replace_wait, pre), items::set_waiting).await }
     #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.clear_waiting_with_options(ctx, item, board_store::ClearWaiting { wait: expected, ..board_store::ClearWaiting::default() }, pre).await }
@@ -1107,6 +1237,18 @@ fn bookkeeping() -> WriteCtx {
     WriteCtx {
         actor: board_core::ActorRef::LocalAdmin,
         now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    }
+}
+
+/// [`bookkeeping`] with a caller-supplied timestamp (delivery workers
+/// provide `now` to test the clock).
+fn bookkeeping_at(now: Timestamp) -> WriteCtx {
+    WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        now,
         idempotency: None,
         surface: None,
         client_session: None,

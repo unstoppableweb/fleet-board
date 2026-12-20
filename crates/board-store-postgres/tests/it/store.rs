@@ -168,6 +168,27 @@ mod items {
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
         delivery_hook_ack_race_contract,
+        // Push delivery: outbox, channels, probes, health and repoint.
+        delivery_batch_cap_contract,
+        delivery_degrade_escalation_contract,
+        delivery_escalate_to_validation_contract,
+        delivery_exclusion_contract,
+        delivery_exclusion_lift_contract,
+        delivery_last_delivery_contract,
+        delivery_last_error_contract,
+        delivery_lease_reclaim_notice_contract,
+        delivery_lease_renewal_contract,
+        delivery_one_pass_reclaims_two_expired_batches,
+        delivery_outbox_contract,
+        delivery_probe_claim_race_contract,
+        delivery_probe_schedule_contract,
+        delivery_quiet_window_contract,
+        delivery_reclaim_disable_contract,
+        delivery_recovery_drain_contract,
+        delivery_recovery_rearm_contract,
+        delivery_repoint_contract,
+        delivery_urgency_contract,
+        delivery_wait_accounting_contract,
         // Attachments. Not here: the usage, quota, blob erasure and
         // hosted delete replay cases (they delete comments, items or
         // boards) and the quota race case (it needs a backup).

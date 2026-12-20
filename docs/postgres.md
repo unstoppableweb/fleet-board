@@ -109,6 +109,8 @@ GRANT DELETE ON SCHEMA.messages, SCHEMA.inbox_events,
 GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
 GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
     SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
+GRANT INSERT, UPDATE, DELETE ON
+    SCHEMA.delivery_channels, SCHEMA.deliveries TO RUNTIME;
 ```
 
 The attachment tables take only the privileges that the store uses.
@@ -132,7 +134,10 @@ Orphaned `instruction_revisions` (no live board version and no pending
 message citing the revision) are removed by reference, not by age. On
 a workspace that predates these grants, re-apply the full grant block
 above, which adds `DELETE` on `SCHEMA.inbox_events` and
-`SCHEMA.instruction_revisions`.
+`SCHEMA.instruction_revisions`. On a workspace that predates push
+delivery, re-apply the full grant block above, which adds `INSERT`,
+`UPDATE`, and `DELETE` on `SCHEMA.delivery_channels` and
+`SCHEMA.deliveries`.
 
 ## Run `boardd migrate`
 

@@ -437,8 +437,8 @@ fn clear_overflow(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
-/// Stores a message and its `message_received` event. Push delivery of the
-/// message is not part of this backend: no outbox row is written.
+/// Stores a message and its `message_received` event, and enqueues it
+/// for push delivery on the recipient's active channels.
 pub(super) fn insert(m: &mut Mutation<'_, '_>, message: &mut Message) -> Result<()> {
     let human = message.kind == MessageKind::Notification
         && message.topic != Some(Topic::Overflow)
@@ -510,6 +510,7 @@ pub(super) fn insert(m: &mut Mutation<'_, '_>, message: &mut Message) -> Result<
         "UPDATE @.messages SET inbox_seq=$1 WHERE id=$2",
         &[&cur_seq, &message.id.to_string()],
     )?;
+    super::delivery::enqueue(m, message, human)?;
     Ok(())
 }
 

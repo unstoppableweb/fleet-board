@@ -46,7 +46,10 @@ writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
 off). Read-message and 30-day inbox-event retention pruning are served.
-Push delivery (no outbox row is written) remains deferred.
+Push delivery (outbox, channels, probes, health, and fleet repoint) is
+served. The runtime role needs `INSERT`, `UPDATE`, `DELETE` on
+`delivery_channels` and `deliveries` (see `docs/postgres.md`).
+`delivery_report` and `scope_delivery_items` remain deferred.
 
 Wait writes and recipient searches are store operations. The store
 serves `find_items` (also by title and for one member), `resolve_items`,
