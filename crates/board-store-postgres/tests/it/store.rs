@@ -4966,6 +4966,22 @@ mod delivery_r2 {
 
     #[test]
     fn maintain_deliveries_survives_malformed_channel_json() -> TestResult {
+        maintain_survives_damaged_channel("{bad-json")
+    }
+
+    #[test]
+    fn maintain_deliveries_survives_an_oversized_channel_timeout() -> TestResult {
+        // 18 digits fits bigint, but the lease arithmetic (x 1000) does not.
+        maintain_survives_damaged_channel(
+            r#"{"kind":"exec","argv":["x"],"timeout_secs":999999999999999999}"#,
+        )?;
+        // Out of the 1-60 range but small: fall back to the default too.
+        maintain_survives_damaged_channel(
+            r#"{"kind":"exec","argv":["x"],"timeout_secs":4000000000}"#,
+        )
+    }
+
+    fn maintain_survives_damaged_channel(payload: &str) -> TestResult {
         let workspace = Workspace::new()?;
         migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
         workspace.grant_store_access()?;
@@ -5039,12 +5055,12 @@ mod delivery_r2 {
 
         // Corrupt the damaged channel's JSON payload.
         let sql = format!(
-            "UPDATE {}.delivery_channels SET data='{{bad-json' WHERE id=$1",
+            "UPDATE {}.delivery_channels SET data=$2 WHERE id=$1",
             workspace.schema
         );
         workspace
             .admin()?
-            .execute(&sql, &[&damaged.delivery_channels[0].id])?;
+            .execute(&sql, &[&damaged.delivery_channels[0].id, &payload])?;
 
         // Maintenance past lease expiry (30s timeout + 60s grace = 90s; +120s for bad-json fallback)
         // must succeed without SQLSTATE 22P02 and reclaim the healthy batch.

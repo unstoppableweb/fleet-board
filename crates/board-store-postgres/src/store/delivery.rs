@@ -52,15 +52,19 @@ AND state = ANY(ARRAY['pending','retrying','in_flight']) \
 AND seq<=$4 AND state='pending'";
 
 /// A lease expired: no start, or start plus channel timeout plus 60 s is past.
-/// `$1` is the now timestamp. Guards malformed JSON and non-integer timeouts
-/// so one damaged channel row never aborts workspace-wide maintenance.
+/// `$1` is the now timestamp. A channel timeout is 1 to 60 s. Malformed JSON,
+/// a non-integer or an out-of-range timeout falls back to 60 s, so one damaged
+/// channel row never aborts workspace-wide maintenance (the largest lease is
+/// (60 + 60) * 1000, which cannot overflow). Nested `CASE` keeps each cast
+/// behind the check that makes it safe.
 const EXPIRED_LEASE: &str = "\
 (d.started_at IS NULL OR d.started_at + \
 (COALESCE(\
-    CASE WHEN c.data IS JSON OBJECT \
-        AND (c.data::jsonb->>'timeout_secs') ~ '^[0-9]+$' \
-        AND length(c.data::jsonb->>'timeout_secs') <= 18 \
-    THEN (c.data::jsonb->>'timeout_secs')::bigint \
+    CASE WHEN c.data IS JSON OBJECT THEN \
+        CASE WHEN (c.data::jsonb->>'timeout_secs') ~ '^[0-9]{1,2}$' THEN \
+            CASE WHEN (c.data::jsonb->>'timeout_secs')::bigint BETWEEN 1 AND 60 \
+            THEN (c.data::jsonb->>'timeout_secs')::bigint END \
+        END \
     END,\
     60\
 )+60)*1000 < $1)";
