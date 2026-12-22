@@ -1259,6 +1259,31 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
             .await,
         board_id,
     );
+
+    let missing = BoardId::new();
+    assert!(
+        matches!(
+            store.get_board(missing).await,
+            Err(StoreError::NotFound { what: "board" })
+        ),
+        "reading a missing board must return board not found"
+    );
+    assert!(
+        matches!(
+            store
+                .create_status(
+                    &member,
+                    missing,
+                    ItemKind::Task,
+                    status_input("new-status", StatusCategory::Queued)?,
+                    None,
+                )
+                .await,
+            Err(StoreError::NotFound { what: "board" })
+        ),
+        "creating a status on a missing board must return board not found"
+    );
+
     assert!(matches!(
         &store
             .update_board(
