@@ -75,6 +75,46 @@ const SECRET = "fake-value-123";
 /** A fake token body in `board`'s own format (52 base32 characters). */
 const BOARD_TAIL = "e6".repeat(26);
 
+test("CSV redacts across cells and rows before Find and keeps the active cell when references load", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "csv-boundaries");
+  await createTask(state, board, "Read the export");
+  const half = BOARD_TAIL.slice(0, 26);
+  const pending = `${"target".repeat(9)}&copy;`;
+  const source = [
+    "Name,Value",
+    `1,!${pending}!`,
+    `"bat_${half}","${half}"`,
+    `Target,"bat_${half}"`,
+    `"${half}",Target`,
+  ].join("\n");
+  await upload(state, { item: `${board}#1`, name: "rows.csv", type: "text/csv" }, Buffer.from(source));
+  let release = (): void => undefined;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/assets/tokenEntities-*.js", async route => {
+    await held;
+    await route.continue();
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  await page.getByTestId("attachment-open").click();
+  const body = page.getByTestId("preview-body");
+  const find = body.getByRole("searchbox", { name: "Find in CSV" });
+  await expect(find).toBeVisible();
+  expect(await tokenOnPage(page, [half])).toEqual({ text: false, html: false, values: false, copied: false });
+  await find.fill(half.slice(0, 8));
+  await expect(body.getByRole("status")).toHaveText("No matches");
+  await find.fill("target");
+  await find.press("Enter");
+  await expect(body.getByRole("status")).toHaveText("2 of 2");
+  release();
+  await showsText(body.locator("td"), pending, "contains", "resolved CSV reference");
+  await expect(find).toBeFocused();
+  await expect(find).toHaveValue("target");
+  await expect(body.getByRole("status")).toHaveText("3 of 3");
+  expect(await tokenOnPage(page, [half])).toEqual({ text: false, html: false, values: false, copied: false });
+});
+
 test("CSV cells and source are inert and redact tokens before display and copy", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "csv-text");

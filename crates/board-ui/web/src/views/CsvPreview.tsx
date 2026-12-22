@@ -13,32 +13,44 @@ interface CsvProps {
 }
 
 export default function CsvPreview(props: CsvProps): JSX.Element {
-  const parsed = createMemo(() => parseCsv(props.text));
+  const parsed = createMemo(() => {
+    const result = parseCsv(props.text);
+    return "error" in result ? { error: result.error } : { table: result };
+  });
   const [source, setSource] = props.tab.mode;
   const raw = () => <pre class="preview-text" data-testid="preview-text">{props.text}</pre>;
   onMount(() => props.panel.scrollTo(props.tab.left, props.tab.top));
   return (
-    <Show when={parsed()} keyed>
+    <Show when={parsed().table} fallback={<><p class="preview-cut" role="status">{parsed().error}</p>{raw()}</>}>
       {result => {
-        if ("error" in result) return <><p class="preview-cut" role="status">{result.error}</p>{raw()}</>;
-        const { rows, header } = result;
-        const columns = rows[0]!.length;
-        const first = header ? 1 : 0;
+        const rows = () => result().rows;
+        const columns = () => rows()[0]!.length;
+        const first = () => result().header ? 1 : 0;
         const [query, setQuery] = createSignal("");
-        const [index, setIndex] = createSignal(0, { equals: false });
+        const [position, setPosition] = createSignal(0, { equals: false });
+        const needle = createMemo(() => new RegExp(query().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
         const matches = createMemo(() => {
           const found: number[] = [];
           if (query().length < 2) return found;
-          const needle = query().toLowerCase();
-          rows.forEach((row, line) => row.forEach((field, column) => {
-            if (field.toLowerCase().includes(needle)) found.push(line * columns + column);
+          const pattern = needle();
+          rows().forEach((row, line) => row.forEach((field, column) => {
+            if (pattern.test(field)) found.push(line * row.length + column);
           }));
           return found;
         });
+        const index = createMemo(() => Math.max(0, matches().indexOf(position())), 0, { equals: false });
         const current = () => matches()[index()];
+        const excerpt = () => {
+          const cell = current();
+          if (cell === undefined) return;
+          const field = rows()[Math.floor(cell / columns())]![cell % columns()]!;
+          const start = field.search(needle());
+          const end = start + query().length + 12;
+          return (start > 12 ? "…" : "") + field.slice(Math.max(0, start - 12), end) + (end < field.length ? "…" : "");
+        };
         const step = (by: number) => {
           const count = matches().length;
-          if (count) setIndex((index() + by + count) % count);
+          if (count) setPosition(matches()[(index() + by + count) % count]!);
         };
         let input!: HTMLInputElement;
         let tools!: HTMLDivElement;
@@ -48,8 +60,10 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && !event.altKey && !event.shiftKey) {
             input.focus({ preventScroll: true });
             input.select();
-          } else if (event.key === "Escape" && query()) setQuery("");
-          else if (event.target === input && event.key === "Enter") step(event.shiftKey ? -1 : 1);
+          } else if (event.key === "Escape" && query()) {
+            input.focus({ preventScroll: true });
+            setQuery("");
+          } else if (event.target === input && event.key === "Enter") step(event.shiftKey ? -1 : 1);
           else return;
           event.preventDefault();
           event.stopPropagation();
@@ -64,8 +78,8 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           const [viewport, setViewport] = createSignal(0);
           const [width, setWidth] = createSignal(0);
           const [top, setTop] = createSignal(0);
-          const start = () => Math.min(rows.length, Math.max(first, Math.floor(top() / height()) - OVERSCAN));
-          const end = () => Math.min(rows.length, Math.ceil((top() + viewport()) / height()) + OVERSCAN);
+          const start = () => Math.min(rows().length, Math.max(first(), Math.floor(top() / height()) - OVERSCAN));
+          const end = () => Math.min(rows().length, Math.ceil((top() + viewport()) / height()) + OVERSCAN);
           const scroll = () => setTop(panel.scrollTop);
           onMount(() => {
             const measure = () => {
@@ -91,34 +105,34 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           createEffect(() => {
             const cell = current();
             if (cell === undefined) return;
-            const line = Math.floor(cell / columns);
-            const columnWidth = table.offsetWidth / columns;
-            panel.scrollTo((cell % columns + 0.5) * columnWidth - width() / 2,
+            const line = Math.floor(cell / columns());
+            const columnWidth = table.offsetWidth / columns();
+            panel.scrollTo((cell % columns() + 0.5) * columnWidth - width() / 2,
               line * height() - (viewport() - toolbar() - height()) / 2);
             scroll();
           });
           const spacer = (count: number) => (
-            <tr aria-hidden="true" style={{ "--csv-space": `${count * height()}px` }}><td colspan={columns} /></tr>
+            <tr aria-hidden="true" style={{ "--csv-space": `${count * height()}px` }}><td colspan={columns()} /></tr>
           );
           return (
-            <table ref={table} class="csv-table" aria-rowcount={rows.length}
-              style={{ "--csv-columns": String(columns), "--csv-tools": `${toolbar()}px` }}>
-              <Show when={header}>
+            <table ref={table} class="csv-table" aria-rowcount={rows().length}
+              style={{ "--csv-columns": String(columns()), "--csv-tools": `${toolbar()}px` }}>
+              <Show when={result().header}>
                 <thead><tr aria-rowindex={1}>
-                  <For each={rows[0]}>{(field, column) => <th scope="col" classList={{ found: current() === column() }}>{field}</th>}</For>
+                  <For each={rows()[0]}>{(field, column) => <th scope="col" classList={{ found: current() === column() }}>{field}</th>}</For>
                 </tr></thead>
               </Show>
               <tbody>
-                {spacer(start() - first)}
-                <For each={rows.slice(start(), end())}>{(row, offset) => {
+                {spacer(start() - first())}
+                <For each={rows().slice(start(), end())}>{(row, offset) => {
                   const line = () => start() + offset();
                   return (
                     <tr aria-rowindex={line() + 1}>
-                      <For each={row}>{(field, column) => <td classList={{ found: current() === line() * columns + column() }}>{field}</td>}</For>
+                      <For each={row}>{(field, column) => <td classList={{ found: current() === line() * columns() + column() }}>{field}</td>}</For>
                     </tr>
                   );
                 }}</For>
-                {spacer(rows.length - end())}
+                {spacer(rows().length - end())}
               </tbody>
             </table>
           );
@@ -137,11 +151,12 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
               {toggle(false)}{toggle(true)}
               <Show when={!source()}>
                 <SearchField label="Find in CSV" placeholder="Find in CSV" ref={element => { input = element; }}
-                  value={query()} onInput={value => { setIndex(0); setQuery(value); }} />
+                  value={query()} onInput={value => { setQuery(value); setPosition(matches()[0] ?? 0); }} />
                 <Show when={query().length >= 2}>
                   <span role="status">{matches().length ? `${index() + 1} of ${matches().length}` : "No matches"}</span>
                   <Button size="sm" disabled={!matches().length} onClick={() => step(-1)}>Previous</Button>
                   <Button size="sm" disabled={!matches().length} onClick={() => step(1)}>Next</Button>
+                  <Show when={excerpt()}>{text => <span class="csv-match">{text()}</span>}</Show>
                 </Show>
               </Show>
             </div>

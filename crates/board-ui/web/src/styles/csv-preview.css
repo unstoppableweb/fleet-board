@@ -21,6 +21,14 @@
   flex: 1 1 9rem;
 }
 
+.csv-match {
+  flex-basis: 100%;
+  max-height: calc(2 * var(--text-xs--line-height));
+  line-height: var(--text-xs--line-height);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+
 .csv-tools + .preview-text {
   padding: var(--space-group);
 }

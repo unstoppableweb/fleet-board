@@ -348,7 +348,7 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await page.goto(`${boardUrl(state, board)}/i/1`);
   const files = section(page);
   const source = "ID,Name,One,Two,Three,Four,Five,Notes\n" + Array.from({ length: 5000 }, (_, index) =>
-    `${index},"West, region",1,2,3,4,5,${index === 3000 || index === 4500 ? "Target" : "Reviewed by the release team this morning"}`,
+    `${index},"West, region",1,2,3,4,5,Reviewed by the release team this morning${index === 3000 || index === 4500 ? " for Target" : ""}`,
   ).join("\n");
   await files.getByTestId("attachment-input").setInputFiles({ name: "export.csv", mimeType: "application/vnd.ms-excel", buffer: Buffer.from(source) });
   const file = files.locator('[data-name="export.csv"]');
@@ -368,6 +368,8 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await expect(find).toBeFocused();
   await find.fill("target");
   await expect(body.getByRole("status")).toHaveText("1 of 2");
+  await expect(body.locator(".csv-match")).toContainText("for Target");
+  await expect(body.locator(".csv-match")).toBeInViewport();
   await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
   await find.press("Shift+Enter");
   await expect(body.getByRole("status")).toHaveText("2 of 2");
@@ -376,8 +378,12 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
   await page.setViewportSize({ width: 1200, height: 720 });
   await expect(table.getByRole("columnheader", { name: "Notes" })).toBeInViewport();
-  await find.press("Escape");
-  await expect(find).toHaveValue("");
+  for (const name of ["Previous", "Next"]) {
+    await find.fill("target");
+    await body.getByRole("button", { name, exact: true }).press("Escape");
+    await expect(find).toHaveValue("");
+    await expect(find).toBeFocused();
+  }
   const position = () => body.evaluate(element => [element.scrollTop, element.scrollLeft]);
   const saved = await position();
   expect(saved[0]).toBeGreaterThan(0);

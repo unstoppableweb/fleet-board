@@ -1,4 +1,4 @@
-import { mayRedact } from "../safeLinks";
+import { mayRedact, redactParts } from "../safeLinks";
 import { redactShown } from "./previewCut";
 
 type CsvResult = { rows: string[][]; header: boolean } | { error: string };
@@ -53,6 +53,13 @@ export function parseCsv(text: string): CsvResult {
     if (text[offset] === "\n") offset++;
   }
   if (!rows[0]) return { error: "No CSV rows found. Showing source." };
+  if (mayRedact(text)) {
+    const safe = redactParts(rows.flat());
+    let index = 0;
+    for (const row of rows) {
+      for (let column = 0; column < row.length; column++) row[column] = safe[index++]!;
+    }
+  }
   const header = rows[0].some(field => /[a-z]/i.test(field)) && rows.some((row, index) => index > 0 && row.some(dataField));
   return { rows, header };
 }
