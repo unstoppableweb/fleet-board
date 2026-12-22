@@ -1264,7 +1264,7 @@ mod tests {
                 );
             }
         }
-        assert!(seen >= 21, "found {seen} labels");
+        assert_eq!(seen, 4, "found {seen} labels");
     }
 
     #[test]

@@ -192,8 +192,9 @@ impl Workspace {
                      {schema}.inbox_overflow_items TO {runtime}; \
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
                  GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
-                     {schema}.board_watches, {schema}.labels \
-                     TO {runtime};",
+                     {schema}.board_watches, {schema}.labels TO {runtime}; \
+                 GRANT INSERT, UPDATE, DELETE ON \
+                     {schema}.delivery_channels, {schema}.deliveries TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
             ))
