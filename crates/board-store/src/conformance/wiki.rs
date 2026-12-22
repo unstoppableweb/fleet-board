@@ -514,7 +514,32 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
             .await,
         Err(StoreError::NotFound { what: "board" })
     ));
+    assert!(matches!(
+        store
+            .list_wiki_revisions(&outsider.actor, board, head.id, outsider.now)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
     store.set_admin_grants_only(false);
+
+    // Duplicate exact path returns Conflict(NameTaken); case-distinct path succeeds.
+    let dup = WriteCtx {
+        idempotency: None,
+        now: Timestamp(8),
+        ..update.clone()
+    };
+    assert!(matches!(
+        store
+            .create_wiki_page(&dup, board, path.clone(), "dup".into(), limits)
+            .await,
+        Err(StoreError::Conflict(ConflictReason::NameTaken))
+    ));
+    let upper_path = WikiPath::parse("Hosted.md")?;
+    let upper = store
+        .create_wiki_page(&dup, board, upper_path.clone(), "case".into(), limits)
+        .await?
+        .value;
+    assert_eq!(upper.path, upper_path);
 
     let local_admin = WriteCtx {
         actor: ActorRef::LocalAdmin,

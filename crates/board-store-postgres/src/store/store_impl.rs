@@ -15,6 +15,8 @@ use board_core::{
     Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind,
     ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page, PageRequest, ProjectId,
     RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest,
+    WikiLimits, WikiPath,
+    id::WikiPageId,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
         NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -22,13 +24,14 @@ use board_core::{
 };
 use board_store::{
     AgentListQuery, AttachmentAdmission, BlobErasure, BoardView, BoardWithStatuses, CatalogQuery,
-    ChannelExclusion, ChannelProbe, CommentAdded, CommentEdited, CommentOptions, DeliveryBatch,
-    DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver, FilterQuery,
-    FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest, InboxCounts,
-    InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
-    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ScopeCatalog,
-    ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
-    StoredResult, ThreadChanged, WaitAnswered, WriteCtx, Written,
+    ChannelExclusion, ChannelProbe, CommentAdded, CommentDeleted, CommentEdited, CommentOptions,
+    DeliveryBatch, DeliveryOutcome, ErasureSource, EventFeed, EventFilter, FacetResolver,
+    FilterQuery, FindItemsQuery, GroupQuery, GroupResolver, HookMessages, HostedActivityRequest,
+    InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition, ItemUpdated,
+    MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ReactionTarget, ReadWatch,
+    ScopeCatalog, ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store,
+    StoreError, StoredResult, ThreadChanged, VisibilityScope, WaitAnswered, WikiPage, WikiPageHead,
+    WikiRevision, WriteCtx, Written,
 };
 
 use board_store::write_scope;
@@ -37,7 +40,7 @@ use super::{
     PgStore, Result,
     db::{self, deferred},
     favorites, hosted, inbox,
-    ops::{self, agents, items, labels, members},
+    ops::{self, agents, items, labels, members, wiki},
 };
 
 #[async_trait]
@@ -290,6 +293,53 @@ impl Store for PgStore {
 
     async fn list_statuses(&self, board: BoardId, kind: ItemKind) -> Result<Snapshot<Vec<Status>>> {
         self.read(move |c, store| {
+            Ok(Snapshot {
+                value: ops::statuses(c, board, kind)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+    fn redaction_generation(&self) -> board_store::RedactionGeneration {
+        self.redaction.generation()
+    }
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.redaction.settled()
+    }
+    async fn watch_visibility(&self, scope: VisibilityScope) -> Result<Arc<ReadWatch>> {
+        Ok(self.read_watches.lock().await.register(scope))
+    }
+    async fn get_board_for_member(
+        &self,
+        board: BoardId,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>> {
+        self.read(move |c, store| {
+            hosted::board(c, &BoardRef::Id(board), member)?;
+            Ok(Snapshot {
+                value: ops::board_with_statuses(c, board)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>> {
+        let boards = boards.to_vec();
+        self.read(move |c, _| members::board_memberships(c, agent, &boards))
+            .await
+    }
+    async fn list_statuses_for_member(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        member: AgentId,
+    ) -> Result<Snapshot<Vec<Status>>> {
+        self.read(move |c, store| {
+            hosted::board(c, &BoardRef::Id(board), member)?;
             Ok(Snapshot {
                 value: ops::statuses(c, board, kind)?,
                 cursor: db::head(c, store)?,
@@ -576,10 +626,9 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
     // Threads, edits, revisions and reactions. A hosted reader checks
     // the comment's item board in the same snapshot; an outsider sees a
-    // missing comment or item. A comment delete and a revision purge
-    // redact stored text in place (events, keyed results, notices),
-    // which the runtime role cannot do, so those two stay with the
-    // other deletes (see `gaps`).
+    // missing comment or item.
+    #[rustfmt::skip]    async fn delete_comment(&self, ctx: &WriteCtx, comment: CommentId) -> Result<Written<CommentDeleted>> { self.write(ctx, comment, items::delete_comment).await }
+    #[rustfmt::skip]    async fn purge_comment_revisions(&self, ctx: &WriteCtx, comment: CommentId) -> Result<Written<u64>> { self.write(ctx, comment, items::purge_comment_revisions).await }
     #[rustfmt::skip]    async fn list_thread(&self, root: CommentId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::thread(c, store, (root, None), &page)).await }
     #[rustfmt::skip]    async fn list_thread_for_member(&self, root: CommentId, page: PageRequest, member: AgentId) -> Result<Page<Comment>> { self.read(move |c, store| items::thread(c, store, (root, Some(member)), &page)).await }
     #[rustfmt::skip]    async fn resolve_thread(&self, ctx: &WriteCtx, root: CommentId, answer: Option<CommentId>) -> Result<Written<ThreadChanged>> { self.write(ctx, (root, answer), items::resolve_thread).await }
@@ -987,6 +1036,114 @@ impl Store for PgStore {
     async fn attachment_bytes_total(&self) -> Result<u64> {
         self.read(|c, _| items::attachment_total(c)).await
     }
+    async fn create_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        path: WikiPath,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>> {
+        let ctx = wiki::bind_key(ctx, board, wiki::ReplayTarget::Create(&path), &markdown);
+        self.write_gated(
+            &ctx,
+            (board, path, markdown, limits),
+            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.create"),
+            wiki::create_wiki_page,
+        )
+        .await
+    }
+    async fn update_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: WikiPageId,
+        expected_revision: u64,
+        markdown: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>> {
+        let ctx = wiki::bind_key(
+            ctx,
+            board,
+            wiki::ReplayTarget::Update(page, expected_revision),
+            &markdown,
+        );
+        self.write_gated(
+            &ctx,
+            (board, page, expected_revision, markdown, limits),
+            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.update"),
+            wiki::update_wiki_page,
+        )
+        .await
+    }
+    async fn append_wiki_page(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        page: WikiPageId,
+        expected_revision: u64,
+        suffix: String,
+        limits: WikiLimits,
+    ) -> Result<Written<WikiPageHead>> {
+        let ctx = wiki::bind_key(
+            ctx,
+            board,
+            wiki::ReplayTarget::Append(page, expected_revision),
+            &suffix,
+        );
+        self.write_gated(
+            &ctx,
+            (board, page, expected_revision, suffix, limits),
+            move |c, ctx, _| wiki::authorize_write_gate(c, ctx, board, "wiki.append"),
+            wiki::append_wiki_page,
+        )
+        .await
+    }
+    async fn read_wiki_page(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        path: &WikiPath,
+        now: Timestamp,
+    ) -> Result<Snapshot<WikiPage>> {
+        let (actor, path) = (actor.clone(), path.clone());
+        let grants_only = self.grants_only();
+        self.read(move |c, store| {
+            db::authorize_reader_at(c, &actor, now)?;
+            wiki::read_wiki_page(c, store, grants_only, &actor, board, &path)
+        })
+        .await
+    }
+    async fn list_wiki_pages(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: PageRequest,
+        now: Timestamp,
+    ) -> Result<Page<WikiPageHead>> {
+        let actor = actor.clone();
+        let grants_only = self.grants_only();
+        self.read(move |c, store| {
+            db::authorize_reader_at(c, &actor, now)?;
+            wiki::list_wiki_pages(c, store, grants_only, &actor, board, &page)
+        })
+        .await
+    }
+    async fn list_wiki_revisions(
+        &self,
+        actor: &board_core::ActorRef,
+        board: BoardId,
+        page: WikiPageId,
+        now: Timestamp,
+    ) -> Result<Snapshot<Vec<WikiRevision>>> {
+        let actor = actor.clone();
+        let grants_only = self.grants_only();
+        self.read(move |c, store| {
+            db::authorize_reader_at(c, &actor, now)?;
+            wiki::list_wiki_revisions(c, store, grants_only, &actor, board, page)
+        })
+        .await
+    }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backups")) }
 }
 
@@ -1034,6 +1191,8 @@ fn touch_once(
         cursor,
         inbox_cursor: None,
         replayed: false,
+        checkpoint: false,
+        generation: 0,
     })
 }
 
