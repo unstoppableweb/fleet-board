@@ -1024,7 +1024,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   onCleanup(() => smallScreen.removeEventListener("change", resize));
 
   const [tabStrip, setTabStrip] = createSignal<HTMLDivElement>();
-  let tabMove: { from: HTMLAnchorElement; to: HTMLAnchorElement } | undefined;
+  let tabMove: { from: Element | null; to: HTMLAnchorElement } | undefined;
   createEffect(() => {
     const active = section();
     const strip = tabStrip();
@@ -1040,21 +1040,24 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     if (left < start) strip.scrollLeft += left - start;
     else if (right > end) strip.scrollLeft += right - end;
 
-    if (move?.to === tab && document.activeElement === move.from) tab.focus({ preventScroll: true });
+    if (move?.to === tab && (document.activeElement === move.from || document.activeElement === document.body)) {
+      tab.focus({ preventScroll: true });
+    }
   });
 
   const activateTab = (tab: HTMLAnchorElement): void => {
     const current = tabStrip()?.querySelector<HTMLAnchorElement>('[aria-selected="true"]');
-    if (!current) return;
-    // The prompt restores focus to the selected tab if the user cancels.
-    current.focus({ preventScroll: true });
-    if (current === tab) return;
+    if (!current || current === tab) return;
+    const from = document.activeElement;
     const go = (): void => {
       if (!tab.isConnected) return;
-      tabMove = { from: current, to: tab };
+      tabMove = { from, to: tab };
       navigateAnyway(tab.hash);
     };
-    if (!navigationBlocked(tab.hash, go)) go();
+    const focusOnCancel = (): void => {
+      tabStrip()?.querySelector<HTMLAnchorElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+    };
+    if (!navigationBlocked(tab.hash, go, focusOnCancel)) go();
   };
 
   const onSectionKey = (e: KeyboardEvent & { currentTarget: HTMLDivElement }): void => {

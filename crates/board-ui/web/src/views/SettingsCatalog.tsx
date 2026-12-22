@@ -92,9 +92,11 @@ function StatusForm(props: {
 
 export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loadError: boolean; retry: () => void }): JSX.Element {
   const ctx = props.ctx;
+  let defaultCategory: StatusCategory = "queued";
+  const blank = (): StatusDraft => ({ name: "", color: null, category: defaultCategory });
   const [kind, setKind] = createSignal<ItemKind>("task");
   const [editing, setEditing] = createSignal<{ status: Status; draft: StatusDraft } | null>(null);
-  const [creating, setCreating] = createSignal<StatusDraft>({ name: "", color: null, category: "queued" });
+  const [creating, setCreating] = createSignal(blank());
   const [deleting, setDeleting] = createSignal<Status | null>(null);
   const [moveTo, setMoveTo] = createSignal("");
   onReadOnly(ctx, () => {
@@ -104,14 +106,16 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
   // An open edit is unsaved only once it differs from what it opened on: its
   // name from the projection it showed (`tokenProjection.ts`), the rest from
   // the status as opened. Opening and leaving with no change asks nothing.
-  const editDirty = (): boolean => {
+  const dirty = (): boolean => {
+    const { name, color, category } = creating();
+    if (name.trim() !== "" || color !== null || category !== defaultCategory) return true;
     const open = editing();
     return (
       open !== null &&
       (open.draft.name !== (open.draft.shown?.text ?? open.status.name) || open.draft.category !== open.status.category || open.draft.color !== (open.status.color ?? null))
     );
   };
-  ctx.trackDirty("Statuses", () => editDirty() || creating().name.trim() !== "");
+  ctx.trackDirty("Statuses", dirty);
   const { busy, error, setError, run } = busyState();
   const [announcement, setAnnouncement] = createSignal("");
   const list = createMemo(() => {
@@ -202,7 +206,10 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
       if (result === undefined) return false;
       if (ctx.accept(result)) ctx.statuses.applyRow(result.status, result.cursor);
       // Only the draft that was sent is cleared: one typed meanwhile stays.
-      if (creating() === draft) setCreating({ name: "", color: null, category: draft.category });
+      if (creating() === draft) {
+        defaultCategory = draft.category;
+        setCreating(blank());
+      }
       return true;
     });
   };
@@ -228,10 +235,12 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
       if (!tab.isConnected) return;
       setKind(next);
       setEditing(null);
+      defaultCategory = "queued";
+      setCreating(blank());
       setError(null);
       tab.focus({ preventScroll: true });
     };
-    if (editDirty()) {
+    if (dirty()) {
       tab.parentElement?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
       if (navigationBlocked(location.hash, select)) return;
     }

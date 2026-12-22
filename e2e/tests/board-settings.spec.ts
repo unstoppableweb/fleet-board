@@ -228,11 +228,13 @@ test("statuses: create, edit with the category warning, reorder by keyboard and 
   await page.locator('[data-testid="status-create"]').click();
   await expect(page.locator('[data-testid="statuses-error"]')).toContainText("32");
 
-  // The projects' set is its own tab, reachable with the arrow keys.
+  // Changing status sets with a draft requires confirmation.
   await page.locator('[data-testid="status-tab"][data-kind="task"]').press("ArrowRight");
+  await page.getByRole("dialog", { name: "Discard unsaved changes?" }).getByRole("button", { name: "Discard changes" }).click();
   const projectTab = page.locator('[data-testid="status-tab"][data-kind="project"]');
   await expect(projectTab).toBeFocused();
   await expect(projectTab).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("status-new-name")).toHaveValue("");
   const projectNames = (await rpc(state, "get_board", { board })).project_statuses.map((s: { name: string }) => s.name);
   await expect.poll(() => names(page)).toEqual(projectNames);
 });
