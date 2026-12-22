@@ -7068,9 +7068,9 @@ pending | retrying → cancelled
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
-  interval that ended in a **wait** does not count. A wait is a receiver
-  that is reachable but not ready (fleet's `state_mismatch`, or a session
-  outside the wake list): it is retried within at most 5 minutes, does not
+  interval that ended in a **wait** does not count. A wait means fleetd
+  is down or the session is not ready (fleet's `state_mismatch`, or a session
+  outside the wake list). The worker retries within at most 5 minutes, does not
   change the channel's health and never counts toward a dead batch, so a
   long busy turn followed by one transient failure does not expire the
   batch. The worker checks the budget before each attempt; the store also
@@ -7195,6 +7195,13 @@ pending | retrying → cancelled
   fleet deliveries fail (so the channel degrades and escalates) until boardd
   restarts with one. `board daemon status` and `board agent test-delivery`
   report the path in use.
+- **Fleet daemon availability.** A session command can start fleetd, so the
+  worker first runs `fleet daemon status` with the same executable and home
+  before each `session show` or `session send`, including retries and probes.
+  Only exit 0 permits the session command. Exit 3 (not running) is a wait.
+  Other status failures and timeouts are retries. A failed status check
+  leaves a pending repoint unresolved. If fleetd stops between the check
+  and the session command, the command can still restart it.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
   program did not start), `maybe_started` (it may have started and the same

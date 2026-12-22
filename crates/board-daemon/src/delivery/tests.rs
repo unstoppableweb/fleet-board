@@ -532,11 +532,20 @@ fn webhook_refuses_any_unchecked_address_and_remote_http() {
 /// A fake `fleet` that records argv and stdin. `$FLEET_HOME/old` makes guarded
 /// sends fail with an old-fleet exit code; `refusal` injects one exit-5 error.
 const FAKE_FLEET: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FLEET_HOME/calls"
+if [ "$*" = 'daemon status' ]; then
+  if [ -f "$FLEET_HOME/down" ]; then exit 3; fi
+  exit 0
+fi
+if [ -f "$FLEET_HOME/down" ]; then : > "$FLEET_HOME/started"; fi
 printf '%s\n' "$*" >> "$FLEET_HOME/argv"
 state=$(/bin/cat "$FLEET_HOME/state")
 if [ "$3" = show ]; then
  if [ -f "$FLEET_HOME/scopes/$4" ]; then
   /bin/cat "$FLEET_HOME/scopes/$4"
+  if [ "$4" = ses_pending ] && [ -f "$FLEET_HOME/stop-after-show" ]; then
+   : > "$FLEET_HOME/down"
+  fi
   exit 0
  fi
  # Fleet's SessionState is internally tagged (`"state": {"state": …}`).
@@ -692,6 +701,125 @@ async fn repoint_fixture(
         .await?
         .ok_or("repoint batch missing")?;
     Ok((store, agent.id, channel_id, batch))
+}
+
+#[derive(Debug)]
+struct FleetStatus(Result<i32, process::RunError>);
+
+#[async_trait::async_trait]
+impl super::channels::FleetRunner for FleetStatus {
+    async fn run(
+        &self,
+        command: tokio::process::Command,
+        _input: process::Input<'_>,
+        _timeout: Duration,
+    ) -> Result<process::ProcessOutput, process::RunError> {
+        assert!(command.as_std().get_args().eq(["daemon", "status"]));
+        Ok(process::ProcessOutput {
+            code: Some(self.0?),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            cut: false,
+        })
+    }
+}
+
+#[tokio::test]
+async fn fleet_status_must_succeed_before_a_session_command() {
+    let agent = agent();
+    let payload = DeliveryPayload::test(agent.clone(), DeliveryContent::Notice);
+    let channel = registration(serde_json::json!({"kind":"fleet","session":"ses_test"}));
+    for status in [Ok(3), Ok(2), Ok(5), Err(process::RunError::Timeout)] {
+        let fleet = FleetChannel::with_runner(Arc::new(FleetStatus(status)));
+        let result = fleet
+            .deliver(&channel, "test", &agent, &payload, "key")
+            .await;
+        if status == Ok(3) {
+            assert_eq!(result, Attempt::Wait);
+        } else {
+            assert!(matches!(result, Attempt::Retry { .. }));
+        }
+    }
+}
+
+#[tokio::test]
+async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let fleet = Arc::new(fake_fleet(home).await?);
+    let (store, agent_id, _, batch) = repoint_fixture(home, Timestamp::now()).await?;
+    let key = batch.key.clone();
+    let deliver = |batch| {
+        deliver_batch(
+            Arc::clone(&store),
+            ExecChannel::default(),
+            transports(home).webhook,
+            Arc::clone(&fleet),
+            batch,
+            store.redaction_generation().finished,
+            Disables::default().watch(agent_id, inactive_shutdown()),
+            None,
+        )
+    };
+    let reclaim = || async {
+        store
+            .claim_delivery(
+                Timestamp(Timestamp::now().0 + 600_000),
+                &board_store::ChannelExclusion::new(),
+            )
+            .await
+    };
+    tokio::fs::create_dir(home.join("scopes")).await?;
+    for session in ["ses_current", "ses_pending"] {
+        tokio::fs::write(
+            home.join("scopes").join(session),
+            r#"{"worktree_id":"same","project_id":"same"}"#,
+        )
+        .await?;
+    }
+    tokio::fs::write(home.join("state"), "idle").await?;
+    tokio::fs::write(home.join("down"), "").await?;
+    assert!(deliver(batch).await.is_none());
+    assert_eq!(
+        tokio::fs::read_to_string(home.join("calls")).await?,
+        "daemon status\n"
+    );
+    let retry = reclaim().await?.ok_or("missing lookup retry")?;
+    assert_eq!(retry.key, key);
+    assert_eq!(retry.failing_ms, 0);
+    assert_eq!(
+        retry.channel.pending_session.as_deref(),
+        Some("ses_pending")
+    );
+    tokio::fs::remove_file(home.join("down")).await?;
+    tokio::fs::write(home.join("stop-after-show"), "").await?;
+    assert!(deliver(retry).await.is_none());
+    assert!(!home.join("started").exists());
+    assert!(!home.join("stdin").exists());
+    let retry = reclaim().await?.ok_or("missing send retry")?;
+    assert_eq!(retry.key, key);
+    assert_eq!(retry.failing_ms, 0);
+    tokio::fs::remove_file(home.join("down")).await?;
+    assert!(deliver(retry).await.is_none());
+    assert!(home.join("stdin").exists());
+    assert!(reclaim().await?.is_none());
+    assert_eq!(
+        tokio::fs::read_to_string(home.join("calls"))
+            .await?
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "daemon status",
+            "daemon status",
+            "--json session show ses_current",
+            "daemon status",
+            "--json session show ses_pending",
+            "daemon status",
+            "daemon status",
+            "--json session send ses_pending - --if-state idle",
+        ]
+    );
+    Ok(())
 }
 
 async fn repoint_worker_case(
@@ -1289,6 +1417,7 @@ async fn fleet_attempt_for_channel(
     let payload = DeliveryPayload::test(agent.clone(), DeliveryContent::Notice);
     tokio::fs::write(dir.join("state"), state).await?;
     tokio::fs::write(dir.join("argv"), "").await?;
+    tokio::fs::write(dir.join("calls"), "").await?;
     let _ = tokio::fs::remove_file(dir.join("stdin")).await;
     let mut value = serde_json::json!({"kind":"fleet","session":"ses_test","fleet_home":dir});
     if let Some(wake) = wake {
@@ -1301,7 +1430,13 @@ async fn fleet_attempt_for_channel(
         .await?
         .lines()
         .map(str::to_owned)
-        .collect();
+        .collect::<Vec<_>>();
+    assert!(
+        tokio::fs::read_to_string(dir.join("calls"))
+            .await?
+            .lines()
+            .eq(args.iter().flat_map(|arg| ["daemon status", arg.as_str()]))
+    );
     let sent = match tokio::fs::read(dir.join("stdin")).await {
         Ok(stdin) => {
             assert_eq!(
@@ -1839,6 +1974,7 @@ async fn worker_waits_then_recovers_degraded_fleet_and_rearms_unread_messages() 
     script(
         &fleet_bin,
         r#"#!/bin/sh
+if [ "$*" = 'daemon status' ]; then exit 0; fi
 printf '%s\n' "$*" >> "$FLEET_HOME/argv"
 if [ "$3" = show ]; then
   /bin/cat "$FLEET_HOME/scopes/$4"
@@ -3091,7 +3227,6 @@ impl super::channels::FleetRunner for ScriptedFleet {
     ) -> Result<super::process::ProcessOutput, super::process::RunError> {
         use super::process::{ProcessOutput, RunError};
         use std::os::unix::process::ExitStatusExt as _;
-        let given = self.pipe.lock().ok().and_then(|mut pipe| pipe.take());
         let args = command
             .as_std()
             .get_args()
@@ -3103,6 +3238,10 @@ impl super::channels::FleetRunner for ScriptedFleet {
             stderr: Vec::new(),
             cut: false,
         };
+        if args == ["daemon", "status"] {
+            return Ok(output(0, b""));
+        }
+        let given = self.pipe.lock().ok().and_then(|mut pipe| pipe.take());
         if self.old && given.is_none() && args.iter().any(|arg| arg == "--if-state") {
             return Ok(output(2, b""));
         }
@@ -4458,11 +4597,19 @@ struct MaybeStartedFleet {
 impl super::channels::FleetRunner for MaybeStartedFleet {
     async fn run(
         &self,
-        _command: tokio::process::Command,
+        command: tokio::process::Command,
         input: super::process::Input<'_>,
         timeout: Duration,
     ) -> Result<super::process::ProcessOutput, super::process::RunError> {
         use std::io::Write as _;
+        if command.as_std().get_args().eq(["daemon", "status"]) {
+            return Ok(process::ProcessOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cut: false,
+            });
+        }
         let run = self.runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         let mut command = tokio::process::Command::new(&self.script);
         command.arg(&self.marks).arg(run.to_string());

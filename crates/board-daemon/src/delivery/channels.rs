@@ -31,7 +31,7 @@ pub enum Attempt {
         retry_after: Option<Duration>,
         failure: DeliveryFailure,
     },
-    /// Receiver is reachable but not ready yet; the interval is excluded from
+    /// Receiver is not ready yet; the interval is excluded from
     /// the batch's failing time.
     Wait,
     /// Permanent refusal, such as an HTTP 4xx, an unsafe destination or a
@@ -806,8 +806,14 @@ impl FleetChannel {
         &self,
         command: Command,
         input: process::Input<'_>,
-        timeout: Duration,
+        deadline: tokio::time::Instant,
     ) -> Result<Result<process::ProcessOutput, process::RunError>, Stale> {
+        let timeout = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(FLEET_COMMAND_TIMEOUT);
+        if timeout.is_zero() {
+            return Ok(Err(process::RunError::Timeout));
+        }
         let output = match &self.runner {
             Some(runner) => runner.run(command, input, timeout).await,
             None => process::run("fleet", command, input, timeout).await,
@@ -826,19 +832,7 @@ impl FleetChannel {
         Duration::from_secs(30)
     }
 
-    pub(crate) async fn show_session_scope(
-        &self,
-        registration: &DeliveryChannelRegistration,
-        session: &str,
-    ) -> Option<(String, String)> {
-        let DeliveryChannelRegistration::Fleet { fleet_home, .. } = registration else {
-            return None;
-        };
-        if !board_core::delivery::valid_session(session)
-            || (self.fleet_bin.is_none() && self.path.is_none())
-        {
-            return None;
-        }
+    fn command(&self, fleet_home: Option<&str>) -> Command {
         let mut command = Command::new(
             self.fleet_bin
                 .as_deref()
@@ -858,17 +852,68 @@ impl FleetChannel {
         if let Some(home) = fleet_home {
             command.env("FLEET_HOME", home);
         }
+        command
+    }
+
+    // If fleetd stops between status and the session call, the call can still
+    // restart it. Only a no-start option on the session command can close this gap.
+    async fn run_session(
+        &self,
+        fleet_home: Option<&str>,
+        command: Command,
+        input: process::Input<'_>,
+        deadline: tokio::time::Instant,
+        check: &super::SendCheck<'_>,
+    ) -> Result<Result<process::ProcessOutput, Attempt>, Stale> {
+        let mut status = self.command(fleet_home);
+        status.args(["daemon", "status"]);
+        match self
+            .run_fleet(status, process::Input::plain(&[]), deadline)
+            .await?
+        {
+            Ok(output) if output.code == Some(0) => {}
+            Ok(output) if output.code == Some(3) => return Ok(Err(Attempt::Wait)),
+            Ok(output) => return Ok(Err(Attempt::retry(exit_failure(&output)))),
+            Err(error) => return Ok(Err(Attempt::retry(run_failure(error)))),
+        }
+        check.current().await?;
+        Ok(self
+            .run_fleet(command, input, deadline)
+            .await?
+            .map_err(|error| Attempt::retry(run_failure(error))))
+    }
+
+    pub(super) async fn show_session_scope(
+        &self,
+        registration: &DeliveryChannelRegistration,
+        session: &str,
+    ) -> Result<Option<(String, String)>, Attempt> {
+        let DeliveryChannelRegistration::Fleet { fleet_home, .. } = registration else {
+            return Ok(None);
+        };
+        if !board_core::delivery::valid_session(session)
+            || (self.fleet_bin.is_none() && self.path.is_none() && self.runner.is_none())
+        {
+            return Ok(None);
+        }
+        let mut command = self.command(fleet_home.as_deref());
         command.args(["--json", "session", "show", session]);
         #[cfg(test)]
         process::attach_lookup_reap().await;
-        let output = process::run(
-            "fleet",
-            command,
-            process::Input::plain(&[]),
-            Self::lookup_timeout(),
-        )
-        .await
-        .ok()?;
+        let output = self
+            .run_session(
+                fleet_home.as_deref(),
+                command,
+                process::Input::plain(&[]),
+                tokio::time::Instant::now() + Self::lookup_timeout(),
+                &super::SendCheck::ALWAYS,
+            )
+            .await
+            .map_err(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))??;
+        Ok(Self::session_scope(&output))
+    }
+
+    fn session_scope(output: &process::ProcessOutput) -> Option<(String, String)> {
         if output.code != Some(0) {
             return None;
         }
@@ -1028,42 +1073,15 @@ impl FleetChannel {
                 DeliveryFailureReason::FleetNotFound,
             )));
         }
-        // One deadline for the whole attempt: the
-        // older-fleet fallback runs up to three commands, and each drains its
-        // output until its own deadline. Each gets at most 30 s and only the
+        // One deadline for the whole attempt, including status checks.
+        // Each command, including its output drain, gets at most 30 s and only the
         // time left, so the attempt ends before the worker's backstop
         // (`attempt_timeout`) and a command that already sent is never retried.
         let attempt_deadline = tokio::time::Instant::now()
             + Duration::from_secs(u64::from(registration.timeout_secs()));
-        let budget = || {
-            attempt_deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .min(FLEET_COMMAND_TIMEOUT)
-        };
-        let base = || {
-            let mut command = Command::new(
-                self.fleet_bin
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new("fleet")),
-            );
-            command.env_clear();
-            for name in ["PATH", "HOME"] {
-                if let Some(value) = std::env::var_os(name) {
-                    command.env(name, value);
-                }
-            }
-            if self.fleet_bin.is_none()
-                && let Some(path) = &self.path
-            {
-                command.env("PATH", path);
-            }
-            if let Some(home) = fleet_home {
-                command.env("FLEET_HOME", home);
-            }
-            command
-        };
+        let home = fleet_home.as_deref();
         let command = |action: &str| {
-            let mut command = base();
+            let mut command = self.command(home);
             command.args(["--json", "session", action, session]);
             command
         };
@@ -1081,6 +1099,15 @@ impl FleetChannel {
         };
         // Each `send` checks again after its process starts.
         let current = || check.is_current();
+        let run_send = |send| {
+            self.run_session(
+                home,
+                send,
+                process::Input::checked(&input, &current),
+                attempt_deadline,
+                check,
+            )
+        };
         if !self.known_old() {
             let no_steering = self.known_no_steering(channel_id);
             let (states, steer) = fleet_predicate(wake, !no_steering);
@@ -1097,11 +1124,7 @@ impl FleetChannel {
                 send.arg("--steer");
             }
             send.args(["--if-state", &states]);
-            check.current().await?;
-            match self
-                .run_fleet(send, process::Input::checked(&input, &current), budget())
-                .await?
-            {
+            match run_send(send).await? {
                 Ok(output) => match output.code {
                     Some(0) => return Ok(Attempt::Delivered),
                     // A stopped input with a flag refusal keeps the child's failure outcome.
@@ -1124,27 +1147,14 @@ impl FleetChannel {
                             }
                             let mut retry = command("send");
                             retry.arg("-").args(["--if-state", &states]);
-                            if budget().is_zero() {
-                                return Ok(Attempt::retry(failure(DeliveryFailureReason::Timeout)));
-                            }
-                            check.current().await?;
-                            return Ok(
-                                match self
-                                    .run_fleet(
-                                        retry,
-                                        process::Input::checked(&input, &current),
-                                        budget(),
-                                    )
-                                    .await?
-                                {
-                                    Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                                    Ok(output) if output.code == Some(FLEET_STATE_MISMATCH) => {
-                                        Attempt::Wait
-                                    }
-                                    Ok(output) => fleet_failure(channel_id, session, &output),
-                                    Err(error) => Attempt::retry(run_failure(error)),
-                                },
-                            );
+                            return Ok(match run_send(retry).await? {
+                                Ok(output) if output.code == Some(0) => Attempt::Delivered,
+                                Ok(output) if output.code == Some(FLEET_STATE_MISMATCH) => {
+                                    Attempt::Wait
+                                }
+                                Ok(output) => fleet_failure(channel_id, session, &output),
+                                Err(attempt) => attempt,
+                            });
                         }
                     },
                     // Exit 4 (`state_mismatch`: the session is in no wake
@@ -1153,18 +1163,21 @@ impl FleetChannel {
                     Some(FLEET_STATE_MISMATCH) => return Ok(Attempt::Wait),
                     _ => return Ok(fleet_failure(channel_id, session, &output)),
                 },
-                Err(error) => return Ok(Attempt::retry(run_failure(error))),
+                Err(attempt) => return Ok(attempt),
             }
         }
-        if budget().is_zero() {
-            return Ok(Attempt::retry(failure(DeliveryFailureReason::Timeout)));
-        }
         let output = match self
-            .run_fleet(command("show"), process::Input::plain(&[]), budget())
+            .run_session(
+                home,
+                command("show"),
+                process::Input::plain(&[]),
+                attempt_deadline,
+                &super::SendCheck::ALWAYS,
+            )
             .await?
         {
             Ok(output) => output,
-            Err(error) => return Ok(Attempt::retry(run_failure(error))),
+            Err(attempt) => return Ok(attempt),
         };
         if output.code != Some(0) {
             return Ok(fleet_failure(channel_id, session, &output));
@@ -1214,19 +1227,10 @@ impl FleetChannel {
         // show and send can restart even without wake:stopped (§8.5).
         // No command starts without time left: a send that cannot finish
         // before the deadline is a retry, never a second send.
-        if budget().is_zero() {
-            return Ok(Attempt::retry(failure(DeliveryFailureReason::Timeout)));
-        }
-        check.current().await?;
-        Ok(
-            match self
-                .run_fleet(send, process::Input::checked(&input, &current), budget())
-                .await?
-            {
-                Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                Ok(output) => fleet_failure(channel_id, session, &output),
-                Err(error) => Attempt::retry(run_failure(error)),
-            },
-        )
+        Ok(match run_send(send).await? {
+            Ok(output) if output.code == Some(0) => Attempt::Delivered,
+            Ok(output) => fleet_failure(channel_id, session, &output),
+            Err(attempt) => attempt,
+        })
     }
 }

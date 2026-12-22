@@ -645,6 +645,10 @@ async fn deliver_batch(
     .await
     {
         RepointSettlement::Stale => return None,
+        RepointSettlement::Deferred(attempt) => {
+            finish_batch(store.as_ref(), &batch, attempt).await;
+            return None;
+        }
         RepointSettlement::Unreaped(overdue) => return Some(overdue),
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
@@ -819,6 +823,11 @@ async fn deliver_batch(
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
     };
+    finish_batch(store.as_ref(), &batch, result).await;
+    None
+}
+
+async fn finish_batch(store: &dyn Store, batch: &DeliveryBatch, result: Attempt) {
     let now = Timestamp::now();
     let failure = result.failure().cloned();
     let outcome = match result {
@@ -841,7 +850,7 @@ async fn deliver_batch(
         }
     };
     if store
-        .finish_delivery_with_failure(&batch, outcome, failure, now)
+        .finish_delivery_with_failure(batch, outcome, failure, now)
         .await
         .is_err()
     {
@@ -849,10 +858,10 @@ async fn deliver_batch(
         // log store error text, which can contain registration parameters.
         tracing::error!(channel = batch.channel.id, "delivery.record.failed");
     }
-    None
 }
 
 enum RepointSettlement {
+    Deferred(Attempt),
     /// The persisted channel is current; a successful repoint supplies the
     /// session that should also be written into the frozen payload.
     Ready(Option<String>),
@@ -866,13 +875,12 @@ enum RepointSettlement {
 /// One fleet repoint lookup in a reap scope of its own, under a backstop
 /// (its timeout, the drain grace and a margin, as an attempt's), followed by
 /// the barrier: the caller's next lookup or send starts only after the
-/// lookup's child is reaped. `Err`: it is not reaped within the bound, which
-/// is never read as an unknown session.
+/// lookup's child is reaped. A deferred lookup is not an unknown session.
 async fn lookup(
     fleet: &FleetChannel,
     registration: &DeliveryChannelRegistration,
     session: &str,
-) -> Result<Option<(String, String)>, process::Overdue> {
+) -> Result<Option<(String, String)>, RepointSettlement> {
     let backstop = FleetChannel::lookup_timeout() + process::DRAIN_GRACE + Duration::from_secs(1);
     let scope = Arc::new(process::ReapScope::default());
     let found = process::REAP_SCOPE
@@ -881,8 +889,14 @@ async fn lookup(
             tokio::time::timeout(backstop, fleet.show_session_scope(registration, session)),
         )
         .await;
-    scope.settle().await?;
-    Ok(found.ok().flatten())
+    scope.settle().await.map_err(RepointSettlement::Unreaped)?;
+    found
+        .unwrap_or_else(|_| {
+            Err(Attempt::retry(channels::failure(
+                DeliveryFailureReason::Timeout,
+            )))
+        })
+        .map_err(RepointSettlement::Deferred)
 }
 
 async fn latest_delivery_channel(
@@ -953,17 +967,18 @@ async fn settle_pending_repoint(
     };
     let current = current.clone();
     let lookups = async {
-        Ok::<_, process::Overdue>((
+        Ok::<_, RepointSettlement>((
             lookup(fleet, &channel.registration, &current).await?,
             lookup(fleet, &channel.registration, &pending).await?,
         ))
     };
     let (current_scope, pending_scope) = match lookups.await {
         Ok(found) => found,
-        Err(overdue) => {
+        Err(RepointSettlement::Unreaped(overdue)) => {
             tracing::error!(channel = channel.id, "delivery.reap_overdue");
             return RepointSettlement::Unreaped(overdue);
         }
+        Err(other) => return other,
     };
     let refusal = match (current_scope, pending_scope) {
         (Some(current), Some(next)) if current == next => None,
@@ -1270,7 +1285,7 @@ async fn deliver_channel_probe(
             .await
         {
             RepointSettlement::Ready(_) => {}
-            RepointSettlement::Stale => return None,
+            RepointSettlement::Stale | RepointSettlement::Deferred(_) => return None,
             RepointSettlement::Unreaped(overdue) => return Some(overdue),
         }
     }
