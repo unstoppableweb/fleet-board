@@ -180,10 +180,23 @@ let loadedCard: CardComponent | undefined;
 let pendingCard: Promise<CardComponent> | undefined;
 let drain: typeof import("./Threads").payOwed | undefined;
 
+export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi): Promise<void> {
+  if (env.frozen()) return;
+  if (drain === undefined) {
+    try {
+      await loadCard();
+    } catch {
+      env.attach?.setNotice("Could not load the attachment uploader. The files are kept.");
+      return;
+    }
+  }
+  await drain?.(env, ui);
+}
+
 export function resumeReplies(env: ThreadEnv, threads: Iterable<ThreadUi>): void {
   if (env.frozen()) return;
   for (const ui of threads) {
-    if (!ui.sending() && ui.owed.length) void drain?.(env, ui);
+    if (!ui.sending() && ui.owed.length) void sendOwedFiles(env, ui);
   }
 }
 

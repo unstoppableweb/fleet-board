@@ -181,7 +181,7 @@ export function ItemFieldsSection(p: {
                         setInvalid(null);
                       }}
                     />
-                    <Button variant="primary" size="sm" type="submit" testid="field-save" disabled={busy() || frozen() || draft().trim() === ""}>
+                    <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="field-save" disabled={busy() || frozen() || draft().trim() === ""}>
                       {busy() ? "Saving…" : "Save"}
                     </Button>
                     <Button variant="secondary" size="sm" testid="field-cancel" onClick={() => {
@@ -239,7 +239,7 @@ export function ItemFieldsSection(p: {
               setInvalid(null);
             }}
           />
-          <Button variant="primary" size="sm" type="submit" testid="field-save-new" disabled={busy() || frozen() || newKey().trim() === "" || newValue().trim() === ""}>
+          <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="field-save-new" disabled={busy() || frozen() || newKey().trim() === "" || newValue().trim() === ""}>
             {busy() ? "Saving…" : "Add"}
           </Button>
           <Button variant="secondary" size="sm" onClick={() => {

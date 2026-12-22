@@ -529,7 +529,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
             <input type="checkbox" data-testid="mark-repoint" checked={repoint()} onChange={(e) => setRepoint(e.currentTarget.checked)} />
             Move dependents to the canonical task
           </label>
-          <Button variant="primary" size="sm" type="submit" testid="mark-submit" disabled={busy() || frozen() || markInput().trim() === ""}>
+          <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="mark-submit" disabled={busy() || frozen() || markInput().trim() === ""}>
             {busy() ? "Marking…" : "Mark duplicate"}
           </Button>
           <Show when={card()?.owner}>

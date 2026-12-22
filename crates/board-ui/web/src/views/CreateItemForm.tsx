@@ -12,6 +12,7 @@
 // Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
 import { HiddenDialog, wrapTab } from "../ui/Popover";
+import { keepFocusOnChange } from "../ui/layers";
 import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
@@ -54,6 +55,7 @@ export interface CreateItemFormProps {
   join: () => Promise<boolean>;
   onCreated: (item: ItemCard) => void;
   onCancel: () => void;
+  restoreFocus: () => void;
   onUnauthorized: () => void;
 }
 
@@ -78,13 +80,12 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   onCleanup(registerDraft(`the new ${noun}`, () => title().trim() !== "" || description().trim() !== "" || project() !== "" || labels().size > 0 || owner() !== "" || subscribers().length > 0));
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
-  const [joinRefusal, setJoinRefusal] = createSignal<"join" | "grant" | null>(null);
+  const [grantRequired, setGrantRequired] = createSignal(false);
   const [joining, setJoining] = createSignal(false);
-  const joinRequired = () => props.readOnly || joinRefusal() !== null;
-  const canJoin = () => props.selfJoinAllowed && joinRefusal() !== "grant";
+  const canJoin = () => props.selfJoinAllowed && !grantRequired();
   const canSubmit = () => !props.hidden && !props.readOnly && !busy() && !joining();
   const notice = () => {
-    if (!joinRequired()) return error();
+    if (!props.readOnly) return error();
     return canJoin()
       ? `Join the board to create a ${noun}; your draft is kept.`
       : "Ask a board administrator for access. Your draft is kept.";
@@ -94,11 +95,15 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   let keyFor: string | null = null;
   let dialog: HTMLFormElement | undefined;
   let titleInput: HTMLInputElement | undefined;
+  let joinButton: HTMLButtonElement | undefined;
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;
   createEffect(() => { if (!props.hidden) titleInput?.focus(); });
+  createEffect(() => { if (!props.readOnly) setGrantRequired(false); });
+  keepFocusOnChange(() => props.readOnly, (element) => dialog?.contains(element) === true, () =>
+    props.hidden ? undefined : (joinButton?.isConnected ? joinButton : titleInput));
   // Mod+Enter creates from anywhere in the form, an open picker's menu included: that menu is
   // portaled out of the dialog, so its keys never reach the dialog's own handler (#130 review).
   // The description (the kit TextArea) submits on its own: one submit per press.
@@ -113,7 +118,8 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   onCleanup(() => document.removeEventListener("keydown", onModEnter));
   onCleanup(() => {
     alive = false;
-    if (opener?.isConnected) opener.focus();
+    if (opener?.isConnected && !opener.matches(":disabled")) opener.focus();
+    else queueMicrotask(props.restoreFocus);
   });
 
   const agents = createMemo(() => (props.agents() ?? []).filter((agent) => agent.state !== "disabled"));
@@ -175,7 +181,6 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     keyFor = fingerprint;
     setBusy(true);
     setError(null);
-    setJoinRefusal(null);
     void props.create(next, key).then((result) => {
       if (!alive) return;
       setBusy(false);
@@ -186,7 +191,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
       const failure = result.error;
       if (isApiError(failure) && failure.code === "unauthorized") props.onUnauthorized();
       else if (result.notMember) {
-        setJoinRefusal(allowsBoardSelfJoinAfterRefusal(props.selfJoinAllowed, failure) ? "join" : "grant");
+        if (props.readOnly) setGrantRequired(!allowsBoardSelfJoinAfterRefusal(props.selfJoinAllowed, failure));
       }
       // The app shows its own "not allowed" toast for every 403.
       else if (isApiError(failure) && failure.code === "forbidden") setError(`You are not allowed to create a ${noun} here.`);
@@ -228,8 +233,9 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
           {(message) => (
             <p class="notice error" role="alert" data-testid="create-error">
               {message()}{" "}
-              <Show when={joinRequired() && canJoin()}>
+              <Show when={props.readOnly && canJoin()}>
                 <Button
+                  ref={(el) => (joinButton = el)}
                   variant="primary"
                   size="sm"
                   testid="create-join"
@@ -241,9 +247,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
                       if (!alive) return;
                       setJoining(false);
                       if (joined) {
-                        setJoinRefusal(null);
                         setError(null);
-                        titleInput?.focus();
                       }
                     });
                   }}

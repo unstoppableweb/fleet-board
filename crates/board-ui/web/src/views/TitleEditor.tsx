@@ -120,7 +120,7 @@ export function TitleEditor(p: TitleEditorProps): JSX.Element {
         <Button variant="secondary" size="sm" testid="title-cancel" disabled={busy()} onClick={() => p.onCancel()}>
           Cancel
         </Button>
-        <Button variant="primary" size="sm" testid="title-save" disabled={busy() || p.frozen() || draft().trim() === ""} onClick={save}>
+        <Button variant={p.frozen() ? "secondary" : "primary"} size="sm" testid="title-save" disabled={busy() || p.frozen() || draft().trim() === ""} onClick={save}>
           {busy() ? "Saving…" : "Save"}
         </Button>
       </div>

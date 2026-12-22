@@ -9,6 +9,7 @@ import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } f
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
+import { keepFocusOnChange, wrapTab } from "../ui/layers";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
@@ -76,16 +77,24 @@ export interface PendingDrop {
   to: string;
 }
 
-export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
+export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; readOnly: boolean; join?: () => Promise<void>; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
   const [message, setMessage] = createSignal("");
+  const [joining, setJoining] = createSignal(false);
   // A move message typed and not sent asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a move message", () => message().trim() !== ""));
   let text: HTMLTextAreaElement | undefined;
+  let form: HTMLFormElement | undefined;
+  const task = props.drop.task;
+  onCleanup(() => queueMicrotask(() => {
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus();
+  }));
+  const submit = (): void => { if (!props.hidden && !props.readOnly) props.confirm(message()); };
   createEffect(() => { if (!props.hidden) text?.focus(); });
+  keepFocusOnChange(() => props.readOnly, (element) => form?.contains(element) === true, () => props.hidden ? undefined : text);
   return (
     <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
       <form
-        ref={countEdits}
+        ref={(el) => countEdits((form = el))}
         class="dialog"
         role="dialog"
         aria-modal={props.hidden ? undefined : "true"}
@@ -93,7 +102,7 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
         data-testid="drop-message"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!props.hidden) props.confirm(message());
+          submit();
         }}
         onKeyDown={(e) => {
           if (props.hidden) return;
@@ -102,13 +111,25 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
             props.cancel();
           } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            props.confirm(message());
+            submit();
+          } else if (e.key === "Tab" && form) {
+            wrapTab(e, form);
           }
         }}
       >
         <h2 id="drop-message-title">
           {redactText(`Move ${props.drop.label} to ${props.drop.to}`)}
         </h2>
+        <Show when={props.readOnly}>
+          <Notice actions={props.join ? (
+            <Button variant="primary" size="sm" busy={joining()} onClick={() => {
+              setJoining(true);
+              void props.join?.().finally(() => setJoining(false));
+            }}>{joining() ? "Joining…" : "Join board"}</Button>
+          ) : undefined}>
+            {boardMembershipGuidance("Join this board to move this item.", props.join !== undefined)}
+          </Notice>
+        </Show>
         <textarea
           ref={text}
           class="editor"
@@ -126,9 +147,9 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
           <button type="button" class="tool" data-testid="drop-message-cancel" onClick={() => props.cancel()}>
             Cancel
           </button>
-          <button type="submit" class="primary" data-testid="drop-message-move">
+          <Button type="submit" size="sm" variant={props.readOnly ? "secondary" : "primary"} disabled={props.readOnly} testid="drop-message-move">
             Move
-          </button>
+          </Button>
         </div>
       </form>
     </div>
@@ -524,6 +545,7 @@ export function BoardView(props: {
     view.board();
     return store.member;
   });
+  keepFocusOnChange(member, (element) => element.matches('[data-testid="new-item"], [data-testid="column-new"], [data-testid="join-board"]'), () => searchField);
   const canCreate = (): boolean => member() !== false && board() !== null && !deleted() && !unavailable();
   /** The membership read failed: the role is unknown until Retry reads it (the join prompt cannot show meanwhile). */
   const membershipFailed = createMemo(() => {
@@ -717,22 +739,24 @@ export function BoardView(props: {
     setConn("offline");
   });
 
-  const join = (): void => {
-    if (!selfJoinAllowed() || joining()) return;
-    setJoining(true);
+  const joinBoard = (): Promise<boolean> =>
     controller.join().then(
-      () => setJoining(false),
+      () => true,
       (e: unknown) => {
-        setJoining(false);
         if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
         // The app shows its own "not allowed" toast for every 403.
         else if (!(isApiError(e) && e.code === "forbidden")) notify(`Could not join the board: ${e instanceof Error ? e.message : "error"}`);
+        return false;
       },
     );
+  const join = (): void => {
+    if (!selfJoinAllowed() || joining()) return;
+    setJoining(true);
+    void joinBoard().finally(() => setJoining(false));
   };
 
   const drop = (task: string, status: string, index: number): void => {
-    if (unavailable()) return;
+    if (unavailable() || member() === false) return;
     const card = store.card(task);
     const label = card ? `${ctx.slug()}#${card.number}` : kind === "project" ? "Project" : "Task";
     let position: Position;
@@ -761,6 +785,7 @@ export function BoardView(props: {
   };
 
   const move = (task: string, status: string, position: Position, label: string, message?: string): void => {
+    if (unavailable() || member() === false) return;
     void controller.move(task, status, position, message).then((result) => {
       if (result.ok || store.boardDeleted || controller.isDisposed) return;
       if (result.notMember) {
@@ -1096,7 +1121,7 @@ export function BoardView(props: {
                       Read instructions
                     </Button>
                   </Show>
-                  <Show when={selfJoinAllowed() && props.item() === null}>
+                  <Show when={selfJoinAllowed() && props.item() === null && !creating() && !pendingDrop()}>
                     <Button variant="primary" size="sm" testid="join-board" busy={joining()} onClick={join}>
                       {joining() ? "Joining…" : "Join board"}
                     </Button>
@@ -1276,21 +1301,13 @@ export function BoardView(props: {
             directory={createDirectory}
             create={(draft, key) => controller.createItem(draft, key)}
             selfJoinAllowed={selfJoinAllowed()}
-            join={() =>
-              controller.join().then(
-                () => true,
-                (e: unknown) => {
-                  if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-                  else if (!(isApiError(e) && e.code === "forbidden")) notify(`Could not join the board: ${e instanceof Error ? e.message : "error"}`);
-                  return false;
-                },
-              )
-            }
+            join={joinBoard}
             onCreated={(item) => {
               setCreating(null);
               openItem(item.number);
             }}
             onCancel={() => setCreating(null)}
+            restoreFocus={() => searchField?.focus()}
             onUnauthorized={props.onUnauthorized}
           />
         )}
@@ -1299,6 +1316,8 @@ export function BoardView(props: {
         {(drop) => (
           <DropMessage
             hidden={unavailable()}
+            readOnly={member() === false}
+            join={selfJoinAllowed() ? async () => { await joinBoard(); } : undefined}
             drop={drop()}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {

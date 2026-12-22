@@ -140,7 +140,10 @@ export function cardTarget(ctx: BoardCtx, id: string): PropertyTarget {
     slugOf: (boardId) => (boardId === ctx.store.board()?.id ? ctx.slug() : ctx.boardSlug(boardId)),
     rpc: ctx.rpc,
     self: ctx.self,
-    unavailable: ctx.unavailable,
+    unavailable: () => {
+      ctx.view.board();
+      return ctx.unavailable?.() === true || ctx.store.member === false;
+    },
     notify,
     report: (error, prop) => {
       const reason = isApiError(error) ? (error.details as { reason?: string } | undefined)?.reason : undefined;

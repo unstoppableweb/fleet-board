@@ -341,7 +341,8 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
         // draft can exist: the box stayed closed), and a retry of the same text reuses its key.
         ui.setDraft(text);
         ui.setFiles(chosen);
-        open();
+        if (env.mayWrite()) open();
+        else ui.setComposing(true);
       });
   };
   return (
@@ -439,7 +440,7 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
     outcome.failed.push(...one.failed);
   }
   if (controller.isDisposed || env.frozen()) return missed;
-  if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the reply. ");
+  if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the comment. ");
   return [];
 }
 

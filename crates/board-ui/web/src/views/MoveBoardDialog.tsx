@@ -495,7 +495,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
           <Button testid="move-board-cancel" shortcut="Escape" disabled={busy()} onClick={() => props.onCancel()}>
             Cancel
           </Button>
-          <Button type="submit" variant="primary" testid="move-board-submit" shortcut="Mod+Enter" busy={busy()} disabled={!canMove() && !busy()}>
+          <Button type="submit" variant={props.readOnly ? "secondary" : "primary"} testid="move-board-submit" shortcut="Mod+Enter" busy={busy()} disabled={!canMove() && !busy()}>
             {busy() ? "Moving…" : slug() !== "" ? `Move to ${slug()}` : "Move"}
           </Button>
         </div>
