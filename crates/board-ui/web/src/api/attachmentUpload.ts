@@ -12,7 +12,8 @@ export function uploadRequest(client: ApiClient, meta: UploadMeta, file: Blob, s
     "X-Board-Idempotency-Key": meta.idempotency_key ?? newIdempotencyKey(),
   };
   if (meta.comment !== undefined) extra["X-Board-Comment"] = meta.comment;
-  const type = meta.content_type ?? file.type;
+  const csv = /\.csv$/i.test(meta.name) && ["", "application/vnd.ms-excel", "application/octet-stream", "text/plain"].includes(file.type);
+  const type = meta.content_type ?? (csv ? "text/csv" : file.type);
   if (type) extra["Content-Type"] = type;
   if (meta.if_owner !== undefined) extra["X-Board-If-Owner"] = meta.if_owner ?? "none";
   return { method: "PUT", headers: client.headers(extra), body: file, signal };

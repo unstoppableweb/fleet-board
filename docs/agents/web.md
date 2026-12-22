@@ -1827,8 +1827,11 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   `PUT /api/v1/attachments` with the raw bytes, the bearer and protocol
   headers, `X-Board-Item`, `X-Board-Comment` (optional),
   `X-Board-Attachment-Name` (`encodeURIComponent`), `Content-Type` from the
-  file when it has one, and a fresh `X-Board-Idempotency-Key` per upload. A
-  file over the manifest's `limits.attachment_max_bytes` is refused before a
+  file when it has one, and a fresh `X-Board-Idempotency-Key` per upload.
+  For `.csv` uploads, `attachmentUpload.ts` sends `text/csv` if the browser
+  reports no type, `text/plain`, `application/octet-stream` or
+  `application/vnd.ms-excel`. Explicit metadata wins. The daemon checks
+  the bytes as usual. A file over the manifest's `limits.attachment_max_bytes` is refused before a
   byte is sent, with the daemon's own `invalid_request`/`too_large` shape
   (the daemon answers 413 the same way), so one message covers both.
   `downloadAttachment(id)` is `GET /api/v1/attachments/<id>/content` with
@@ -1862,8 +1865,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   renderer, with a Copy button on code blocks; `application/json`
   pretty-printed when the whole file parses and the result stays within
   1 MB and 64 levels (the printer counts its output as it builds it and
-  stops at the cap, so a file built to expand shows as it is); `text/plain`, `text/csv`,
-  `text/x-log` as a text node in monospace. See the isolated report exception
+  stops at the cap, so a file built to expand shows as it is); `text/plain`,
+  CSV source and `text/x-log` as a text node in monospace. See the isolated report exception
   below. Other types offer Download. Text keeps the first 256 KB, and reads
   1 KB more so a token across the cut is read whole: the text read is
   redacted in both readings, then its last 768 characters are withheld
@@ -1916,6 +1919,26 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   The preview spans 360–960 px and leaves at least 480 px for the task.
   Below 900 px of available width it sits under the task. Only the wide
   width is saved locally, in `fleet-board.attachment-preview-width`.
+- **CSV preview.** `AttachmentPreview` loads `CsvPreview` and its own
+  `csv-preview.css` only for a complete read when both MIME types are
+  `text/csv` (ignore parameters). A cut shows Source with Show all or
+  Download. Do not parse it or fetch more bytes automatically.
+  `csv.ts` reads comma-separated UTF-8 text with an optional BOM, double
+  quotes, doubled quotes, multiline fields and LF, CRLF or CR endings.
+  It skips blank lines, not empty fields. Empty input, invalid quotes,
+  unequal widths or more than 10,000 rows, 100,000 cells or 256 columns
+  show the reason and Source. Count the header in all limits.
+  The first row stays visible as a header if it contains an ASCII letter
+  and a later field is empty, numeric, boolean or starts with an ISO date.
+  Otherwise all rows scroll. Table keeps file order and mounts only the
+  visible rows plus six on each side. Source shows full values. Each tab
+  keeps its view and scroll position. Switching views resets the position.
+  With focus in Table, Ctrl+F or Cmd+F focuses Find in CSV. Two characters
+  start a case-insensitive search of all cells. Enter and Shift+Enter move
+  forward and back, with wrap. Escape clears the query first.
+  Parse only redacted text. Redact decoded fields again and show only text
+  nodes. Native copy keeps literal formulas. A spreadsheet can evaluate
+  them on paste.
 - **Section** (`AttachmentsSection`, below Links; `attachments-section`,
   `data-count`): all files on the item and its comments, in upload order
   within each folder (`list_attachments`, 100 a page, "More attachments"): the name

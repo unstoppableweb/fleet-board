@@ -1,0 +1,154 @@
+import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { Button } from "../ui/Button";
+import { SearchField } from "../ui/SearchField";
+import { OVERSCAN } from "./context";
+import { parseCsv } from "./csv";
+import type { PreviewTab } from "./previewTabs";
+import "../styles/csv-preview.css";
+
+interface CsvProps {
+  text: string;
+  tab: PreviewTab;
+  panel: HTMLElement;
+}
+
+export default function CsvPreview(props: CsvProps): JSX.Element {
+  const parsed = createMemo(() => parseCsv(props.text));
+  const [source, setSource] = props.tab.mode;
+  const raw = () => <pre class="preview-text" data-testid="preview-text">{props.text}</pre>;
+  onMount(() => props.panel.scrollTo(props.tab.left, props.tab.top));
+  return (
+    <Show when={parsed()} keyed>
+      {result => {
+        if ("error" in result) return <><p class="preview-cut" role="status">{result.error}</p>{raw()}</>;
+        const { rows, header } = result;
+        const columns = rows[0]!.length;
+        const first = header ? 1 : 0;
+        const [query, setQuery] = createSignal("");
+        const [index, setIndex] = createSignal(0, { equals: false });
+        const matches = createMemo(() => {
+          const found: number[] = [];
+          if (query().length < 2) return found;
+          const needle = query().toLowerCase();
+          rows.forEach((row, line) => row.forEach((field, column) => {
+            if (field.toLowerCase().includes(needle)) found.push(line * columns + column);
+          }));
+          return found;
+        });
+        const current = () => matches()[index()];
+        const step = (by: number) => {
+          const count = matches().length;
+          if (count) setIndex((index() + by + count) % count);
+        };
+        let input!: HTMLInputElement;
+        let tools!: HTMLDivElement;
+        const panel = props.panel;
+        const keys = (event: KeyboardEvent) => {
+          if (source() || event.isComposing || event.defaultPrevented) return;
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f" && !event.altKey && !event.shiftKey) {
+            input.focus({ preventScroll: true });
+            input.select();
+          } else if (event.key === "Escape" && query()) setQuery("");
+          else if (event.target === input && event.key === "Enter") step(event.shiftKey ? -1 : 1);
+          else return;
+          event.preventDefault();
+          event.stopPropagation();
+        };
+        panel.addEventListener("keydown", keys);
+        onCleanup(() => panel.removeEventListener("keydown", keys));
+
+        function Table(): JSX.Element {
+          let table!: HTMLTableElement;
+          const [height, setHeight] = createSignal(28);
+          const [toolbar, setToolbar] = createSignal(0);
+          const [viewport, setViewport] = createSignal(0);
+          const [width, setWidth] = createSignal(0);
+          const [top, setTop] = createSignal(0);
+          const start = () => Math.min(rows.length, Math.max(first, Math.floor(top() / height()) - OVERSCAN));
+          const end = () => Math.min(rows.length, Math.ceil((top() + viewport()) / height()) + OVERSCAN);
+          const scroll = () => setTop(panel.scrollTop);
+          onMount(() => {
+            const measure = () => {
+              const size = table.querySelector("tr[aria-rowindex]")?.getBoundingClientRect().height;
+              if (size) setHeight(size);
+              setToolbar(tools.offsetHeight);
+              setViewport(panel.clientHeight);
+              setWidth(panel.clientWidth);
+            };
+            measure();
+            const observer = new ResizeObserver(measure);
+            observer.observe(panel);
+            observer.observe(tools);
+            observer.observe(table);
+            panel.addEventListener("scroll", scroll);
+            panel.scrollTo(props.tab.left, props.tab.top);
+            scroll();
+            onCleanup(() => {
+              observer.disconnect();
+              panel.removeEventListener("scroll", scroll);
+            });
+          });
+          createEffect(() => {
+            const cell = current();
+            if (cell === undefined) return;
+            const line = Math.floor(cell / columns);
+            const columnWidth = table.offsetWidth / columns;
+            panel.scrollTo((cell % columns + 0.5) * columnWidth - width() / 2,
+              line * height() - (viewport() - toolbar() - height()) / 2);
+            scroll();
+          });
+          const spacer = (count: number) => (
+            <tr aria-hidden="true" style={{ "--csv-space": `${count * height()}px` }}><td colspan={columns} /></tr>
+          );
+          return (
+            <table ref={table} class="csv-table" aria-rowcount={rows.length}
+              style={{ "--csv-columns": String(columns), "--csv-tools": `${toolbar()}px` }}>
+              <Show when={header}>
+                <thead><tr aria-rowindex={1}>
+                  <For each={rows[0]}>{(field, column) => <th scope="col" classList={{ found: current() === column() }}>{field}</th>}</For>
+                </tr></thead>
+              </Show>
+              <tbody>
+                {spacer(start() - first)}
+                <For each={rows.slice(start(), end())}>{(row, offset) => {
+                  const line = () => start() + offset();
+                  return (
+                    <tr aria-rowindex={line() + 1}>
+                      <For each={row}>{(field, column) => <td classList={{ found: current() === line() * columns + column() }}>{field}</td>}</For>
+                    </tr>
+                  );
+                }}</For>
+                {spacer(rows.length - end())}
+              </tbody>
+            </table>
+          );
+        }
+
+        const toggle = (rawMode: boolean) => (
+          <Button size="sm" variant={source() === rawMode ? "secondary" : "ghost"}
+            ref={button => createEffect(() => button.setAttribute("aria-pressed", String(source() === rawMode)))}
+            onClick={() => { setQuery(""); setSource(rawMode); }}>
+            {rawMode ? "Source" : "Table"}
+          </Button>
+        );
+        return (
+          <>
+            <div ref={tools} class="csv-tools" role="group" aria-label="CSV preview">
+              {toggle(false)}{toggle(true)}
+              <Show when={!source()}>
+                <SearchField label="Find in CSV" placeholder="Find in CSV" ref={element => { input = element; }}
+                  value={query()} onInput={value => { setIndex(0); setQuery(value); }} />
+                <Show when={query().length >= 2}>
+                  <span role="status">{matches().length ? `${index() + 1} of ${matches().length}` : "No matches"}</span>
+                  <Button size="sm" disabled={!matches().length} onClick={() => step(-1)}>Previous</Button>
+                  <Button size="sm" disabled={!matches().length} onClick={() => step(1)}>Next</Button>
+                </Show>
+              </Show>
+            </div>
+            <Show when={!source()} fallback={raw()}><Table /></Show>
+          </>
+        );
+      }}
+    </Show>
+  );
+}

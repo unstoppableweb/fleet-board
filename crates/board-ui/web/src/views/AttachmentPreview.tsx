@@ -20,6 +20,7 @@ import { Tooltip } from "../ui/Tooltip";
 import { Popover } from "../ui/Popover";
 import { uid } from "../ui/ids";
 import { Divider } from "./Divider";
+import { lazyPanel } from "./lazy";
 import { previewTabs, type PreviewProps, type PreviewTab } from "./previewTabs";
 import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewIcons";
 import { download, type AttachmentsEnv } from "./Attachments";
@@ -31,12 +32,14 @@ import "./panelStyles";
 import "../styles/attachment-preview.css";
 import { writeClipboard } from "../egress";
 
+const CsvPreview = lazyPanel(() => import("./CsvPreview").then(module => module.default), "the CSV preview");
+
 type Loaded =
   | { state: "loading" }
   | { state: "failed"; why: string; detail?: string }
   | { state: "image"; url: string }
   | { state: "report"; source: string }
-  | { state: "text"; text: string; whole: boolean };
+  | { state: "text"; text: string; whole: boolean; csv?: boolean };
 
 /**
  * At most the first `maxBytes` of a response body, typed like the response:
@@ -92,7 +95,8 @@ function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, wh
         const text = plain ?? await blob.text();
         const entire = whole || attachment.size <= TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
         // The read as fetched: its cut is made when it is shown, so a table that loads later reads it again.
-        if (alive) done({ state: "text", text, whole: entire });
+        const csv = entire && blob.size === attachment.size && essence(attachment.content_type) === "text/csv" && essence(blob.type) === "text/csv";
+        if (alive) done({ state: "text", text, whole: entire, csv });
       },
     ).catch(() => {
       if (alive) done({ state: "failed", why: "fetch" });
@@ -266,10 +270,14 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
             </Show>
           </p>
         </Show>
-        <Show when={kind === "markdown" && !mode()} fallback={<pre class="preview-text" data-testid="preview-text">{text()}</pre>}>
-          <div ref={markdown}>
-            <Markdown text={text()} class="preview-markdown" testid="preview-markdown" />
-          </div>
+        <Show when={(() => { const value = loaded(); return value.state === "text" && value.csv; })()} fallback={
+          <Show when={kind === "markdown" && !mode()} fallback={<pre class="preview-text" data-testid="preview-text">{text()}</pre>}>
+            <div ref={markdown}>
+              <Markdown text={text()} class="preview-markdown" testid="preview-markdown" />
+            </div>
+          </Show>
+        }>
+          <CsvPreview text={text()} tab={tab} panel={body} />
         </Show>
       </Show>
     </div>

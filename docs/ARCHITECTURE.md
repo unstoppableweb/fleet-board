@@ -6596,6 +6596,16 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     first, cancelling the stream once it has them. The stored type and the response's
     decide the kind, never the name. Object URLs are revoked when the
     preview closes. Other types, including SVG, offer the download.
+  - **CSV tables.** On upload only, the web client declares `text/csv` for
+    `.csv` files with no browser type or a plain text, generic binary or
+    Excel type. Explicit upload metadata takes precedence. The daemon still
+    checks the bytes. Only a complete read with both stored and response
+    types `text/csv` can open a table. The client parses the redacted text
+    and checks each decoded field for tokens again. It shows fields as text
+    only, in file order. Limits include the header: 10,000 nonblank rows,
+    100,000 cells and 256 columns. Empty, malformed, oversized or partial
+    input stays in the redacted source view. Only Show all can extend the
+    initial 256 KiB read plus 1 KiB lookahead, up to 2 MiB.
   - **Isolated HTML reports.** This narrow exception supports self-contained
     reports with tables, CSS and charts. Check generic binary files only
     on request. Reuse a plain text read. Require matching MIME types, a

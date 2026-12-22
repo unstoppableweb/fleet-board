@@ -75,6 +75,33 @@ const SECRET = "fake-value-123";
 /** A fake token body in `board`'s own format (52 base32 characters). */
 const BOARD_TAIL = "e6".repeat(26);
 
+test("CSV cells and source are inert and redact tokens before display and copy", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "csv-text");
+  await createTask(state, board, "Read the export");
+  const markup = "<img src=/csv-probe>";
+  const formula = '=HYPERLINK("/csv-probe")';
+  const source = `${markup},value\n"${formula.replaceAll('"', '""')}",bat_${BOARD_TAIL}\n1,${state.httpUrl}/#token=${SECRET}`;
+  await upload(state, { item: `${board}#1`, name: "data.csv", type: "text/csv" }, Buffer.from(source));
+  let requests = 0;
+  page.on("request", request => { if (request.url().includes("csv-probe")) requests++; });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  await page.getByTestId("attachment-open").click();
+  const body = page.getByTestId("preview-body");
+  await showsText(body.locator("th"), [markup, "value"], "equals", "literal CSV header");
+  await showsText(body.locator("td"), formula, "contains", "literal CSV formula");
+  const safe = async () => {
+    await expect(body.locator("img, a, iframe, script")).toHaveCount(0);
+    expect(await tokenOnPage(page, [SECRET, BOARD_TAIL])).toEqual({ text: false, html: false, values: false, copied: false });
+    expect(requests).toBe(0);
+  };
+  await safe();
+  await body.getByRole("button", { name: "Source" }).click();
+  await showsText(body.getByTestId("preview-text"), markup, "contains", "literal CSV source");
+  await safe();
+});
+
 /**
  * Waits until `locator` shows `expected` (contained in its text, or each of
  * its matches' texts equal to `expected`), asserting a boolean only: a

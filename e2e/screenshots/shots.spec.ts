@@ -905,6 +905,47 @@ test("captures the panel's attachments with a preview and comment chips, and the
   }
 });
 
+test("captures CSV tables, Find, Source and a malformed file", async ({ page, browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  const state = readState();
+  const board = await createBoard(state, "csv-shots");
+  await createTask(state, board, "Review the release timings");
+  const item = `${board}#1`;
+  const rows = Array.from({ length: 160 }, (_, index) =>
+    `${index + 1},${index === 93 ? "Retry" : "Complete"},${["Build", "Test", "Publish"][index % 3]},${24 + index % 13}`);
+  const data = await upload(state, { item, name: "timings.csv", type: "text/csv" }, Buffer.from(["Run,Status,Stage,Seconds", ...rows].join("\n")));
+  await upload(state, { item, name: "draft.csv", type: "text/csv" }, Buffer.from("Run,Status,Stage,Seconds\n1,Complete,Build,27\n2,Complete,Test"));
+  const capture = async (target: Page, name: string) => target.screenshot({ path: join(output, `csv-${name}.png`), animations: "disabled" });
+  const table = async (target: Page, name: string) => {
+    await target.setViewportSize({ width: 1600, height: 1000 });
+    await authorize(target, state);
+    await target.goto(`${boardUrl(state, board)}/i/1/a/${data.attachment.id}`);
+    await target.getByRole("searchbox", { name: "Find in CSV" }).fill("retry");
+    await expect(target.getByRole("cell", { name: "Retry" })).toBeInViewport();
+    await capture(target, name);
+  };
+  await table(page, "table");
+  const dark = await browser.newContext({ colorScheme: "dark" });
+  try {
+    await table(await dark.newPage(), "table-dark");
+  } finally {
+    await dark.close();
+  }
+  await page.setViewportSize({ width: 720, height: 980 });
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-split", "stack");
+  await expect(page.getByRole("cell", { name: "Retry" })).toBeInViewport();
+  await capture(page, "narrow");
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.getByTestId("preview-body").getByRole("button", { name: "Source" }).click();
+  await expect(page.getByTestId("preview-text")).toBeVisible();
+  await capture(page, "source");
+  await page.getByTestId("attachment-open").filter({ hasText: "draft.csv" }).click();
+  await expect(page.getByTestId("preview-body").getByRole("status")).toContainText("Row 3");
+  await capture(page, "invalid");
+});
+
 test("captures the rich comment input's typeahead and a member chip, light and dark", async ({ page, browser }) => {
   const output = process.env.UI_SHOTS_DIR;
   if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
