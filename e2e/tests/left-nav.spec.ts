@@ -44,6 +44,38 @@ test("the task appears before the rail and the rail causes zero layout shift", a
   expect(await finish.evaluate((read) => read())).toBe(0);
 });
 
+test("the desktop rail works when the item code fails to load", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-load-error");
+  const { item } = await createTask(state, board, "Unavailable panel");
+  await authorize(page, state);
+  await page.route(/\/assets\/ItemPanel-[\w-]+\.js$/, (route) => route.abort());
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await expect(page.getByTestId("lazy-error")).toContainText("Could not load the item");
+  await page.getByTestId("left-nav").getByRole("link", { name: "Projects", exact: true }).click();
+  await expect(page).toHaveURL(boardUrl(state, board, "project"));
+});
+
+test("a cross-board item link keeps the default board section open", async ({ page }) => {
+  const state = readState();
+  const first = await createBoard(state, "nav-source");
+  const second = await createBoard(state, "nav-target");
+  const pr = `owner/${second}#1`;
+  await createTask(state, second, "Review changes", { pull_requests: [pr] });
+  await openBoard(page, state, first);
+  const nav = page.getByTestId("left-nav");
+  const source = nav.locator(`[data-slug="${first}"]`);
+  await expect(source).toHaveAttribute("aria-expanded", "true");
+  await nav.getByTestId("find-pr-toggle").click();
+  const field = page.getByTestId("find-pr-input");
+  await field.fill(pr);
+  await field.press("Enter");
+  await page.getByTestId("find-pr-result").click();
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-loaded", "true");
+  await expect(nav.locator(`[data-slug="${second}"]`)).toHaveAttribute("aria-expanded", "true");
+  await expect(source).toHaveAttribute("aria-expanded", "true");
+});
+
 test("task and project links keep navigation beside the page or in the drawer", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "nav-page");
@@ -59,7 +91,11 @@ test("task and project links keep navigation beside the page or in the drawer", 
       await page.setViewportSize({ width, height: 844 });
       await page.goto(`${boardUrl(state, board, kind)}/i/${item.number}`);
       await expect(panel).toHaveAttribute("data-loaded", "true");
-      if (width < 900) await page.getByTestId("nav-open").click();
+      if (width < 900) {
+        const bar = (await page.locator("header.topbar").boundingBox())!;
+        expect((await panel.boundingBox())!.y).toBe(bar.y + bar.height);
+        await page.getByTestId("nav-open").click();
+      }
       await expect(nav).toBeVisible();
       await expect(parent).toHaveAttribute("data-current", "");
       await expect(parent).toHaveAttribute("aria-expanded", "true");

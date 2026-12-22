@@ -8,10 +8,6 @@
   display: contents;
 }
 
-.item-panel[data-layout="page"] {
-  position: absolute;
-}
-
 .item-panel.item-page {
   container-type: inline-size;
   left: 0;

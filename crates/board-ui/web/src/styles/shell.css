@@ -6,6 +6,7 @@
 }
 
 .nav-content {
+  --bar-height: 52px;
   position: relative;
   grid-column: 2;
   min-width: 0;
@@ -122,6 +123,10 @@ button.nav-row {
 }
 
 @media (width < 900px) {
+  .nav-content {
+    --bar-height: 61px;
+  }
+
   .nav-slot {
     position: fixed;
     inset: 0;
@@ -156,14 +161,18 @@ button.nav-row {
   }
 }
 
+.item-panel[data-layout="page"] {
+  position: absolute;
+  top: var(--bar-height);
+}
+
 .topbar {
   container-type: inline-size;
   display: flex;
   align-items: center;
   gap: var(--space-inline);
   min-width: 0;
-  /* The side panels open below it (`.panel { top: 52px }`). */
-  min-height: 52px;
+  min-height: var(--bar-height);
   padding: var(--space-inline) var(--space-group);
   border-bottom: 1px solid var(--line-primary);
   background: var(--bg-secondary);

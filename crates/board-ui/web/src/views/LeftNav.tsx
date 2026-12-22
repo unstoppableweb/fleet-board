@@ -21,7 +21,7 @@ export default function LeftNav(props: {
   client: ApiClient;
   inbox: InboxUi | null;
   view: string | null;
-  route: { board?: { id?: string }; settings: string | null };
+  route: { board?: { id?: string }; settings: string | null; item: number | null };
   pageOpen?: boolean;
   wide: boolean;
   connection?: string;
@@ -54,6 +54,9 @@ export default function LeftNav(props: {
   }));
   const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
+  createEffect(on(current, (id, previous) => {
+    if (previous && id && props.route.item && !expanded()) setExpanded(new Set([previous, id]));
+  }));
   createEffect(on(() => props.pageOpen && current(), (id) => {
     if (!props.pageOpen) return;
     setOpen(true);
