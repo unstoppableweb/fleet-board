@@ -106,7 +106,7 @@ GRANT UPDATE (batch_data) ON SCHEMA.deliveries TO RUNTIME;
 GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
     SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items TO RUNTIME;
-GRANT DELETE ON SCHEMA.messages, SCHEMA.inbox_events,
+GRANT DELETE ON SCHEMA.boards, SCHEMA.messages, SCHEMA.inbox_events,
     SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items,
     SCHEMA.instruction_revisions TO RUNTIME;
@@ -141,10 +141,11 @@ above, which adds `DELETE` on `SCHEMA.inbox_events` and
 `SCHEMA.instruction_revisions`. On a workspace that predates push
 delivery, re-apply the full grant block above, which adds `INSERT`,
 `UPDATE`, and `DELETE` on `SCHEMA.delivery_channels` and
-`SCHEMA.deliveries`. When upgrading an existing workspace for comment
-deletes and revision purges, connect as the owner and add:
+`SCHEMA.deliveries`. To enable board, item and comment deletes and
+revision purges in an existing workspace, connect as the owner and add:
 
 ```sql
+GRANT DELETE ON SCHEMA.boards TO RUNTIME;
 GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
 GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
 GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
@@ -405,9 +406,9 @@ Direct inbox messaging, the notices of board, item, comment, member and
 wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
 pruning, push delivery (outbox, probes, reports, hosted payload
-scoping, and fleet repoint) are served on PostgreSQL. The store has
-other gaps: favorites, `delete_item`, `delete_board`, and `backup`.
-The manifest does not list them, and a call answers `unsupported` and
+scoping, and fleet repoint) are served on PostgreSQL. The store also
+serves private favorites, `delete_item` and `delete_board`. The manifest
+omits `backup` and `wait.target_expired`. A call to `backup` returns `unsupported` and
 writes nothing. Hosted mode is off in `boardd`, while the store serves
 hosted scoped reads (`get_board_for_member`, `board_memberships`,
 `list_statuses_for_member`, `watch_visibility`). Use `pg_dump` for the
@@ -419,17 +420,20 @@ Attachment rows, the per-digest blob state and the erasure ledger are
 in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes
 in the `attachments` directory of its data root, on local disk.
 Object storage is not wired into `boardd`. A `pg_dump` does not
-include those bytes. Attachment and comment deletes record the freed
-digest; item and board deletes are gaps and do not record erasures.
-The `backup` method is a gap too.
+include those bytes. Attachment, comment, item and board deletes record
+each digest that loses its last reference. Item and board deletes also
+take responsibility for pending erasures of the rows they remove.
 
 Comment threads, edits, revision reads, reactions, comment deletes and
 revision purges are served; deleted and purged content is redacted in
 place across events, keyed results, inbox notices and deliveries. The
 runtime role needs column `UPDATE` grants on `events(data, redacted)`,
 `idempotency(result)`, `inbox_events(data)` and
-`deliveries(batch_data)` for comment redaction (see the grant block
-above).
+`deliveries(batch_data)` for redaction. Item and board deletes use the
+same grants. A board delete also needs `DELETE` on `boards` and
+`instruction_revisions`. A nonempty wiki vault prevents board deletion.
+Redaction changes live rows. It does not erase old PostgreSQL row
+versions, WAL, or backups.
 
 | Exit | Meaning |
 |---|---|

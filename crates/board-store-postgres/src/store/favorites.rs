@@ -27,6 +27,20 @@ pub(super) fn set(
     Ok(())
 }
 
+pub(super) fn notify_delete(mutation: &mut Mutation<'_, '_>, items: &[String]) -> Result<()> {
+    let rows = mutation.c.rows(
+        "SELECT DISTINCT f.agent FROM @.favorites f JOIN @.items i ON i.id=f.item \
+         WHERE f.item=ANY($1) AND (NOT $2 OR EXISTS(SELECT 1 FROM @.board_members \
+         WHERE board_id=i.board_id AND agent_id=f.agent)) ORDER BY f.agent",
+        &[&items, &mutation.admin_grants_only],
+    )?;
+    for row in rows {
+        let agent = db::col::<&str>(&row, 0)?.parse().map_err(db::invalid)?;
+        inbox::emit(mutation, agent, InboxEventBody::FavoritesChanged {})?;
+    }
+    Ok(())
+}
+
 impl PgStore {
     pub(super) async fn favorite_page(
         &self,

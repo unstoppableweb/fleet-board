@@ -153,12 +153,21 @@ pub(super) enum ReadRevocation {
 }
 
 impl ReadRevocation {
-    pub(super) fn collect(events: &[Arc<Event>], revoked_agents: &[AgentId]) -> Vec<Revocation> {
+    pub(super) fn collect(
+        events: &[Arc<Event>],
+        revoked_agents: &[AgentId],
+        deleted_board_grants: &[(AgentId, BoardId)],
+    ) -> Vec<Revocation> {
         let seq = events.last().map(|event| event.seq);
         let mut out: Vec<Revocation> = revoked_agents
             .iter()
             .copied()
             .map(|id| (None, Self::Agent(id)))
+            .chain(
+                deleted_board_grants
+                    .iter()
+                    .map(|&(agent, board)| (seq, Self::Grant(agent, board))),
+            )
             .chain(events.iter().filter_map(|event| {
                 let change = match &event.body {
                     EventBody::MemberLeft {

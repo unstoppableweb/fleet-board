@@ -183,7 +183,7 @@ impl Workspace {
                  GRANT UPDATE (result) ON {schema}.idempotency TO {runtime}; \
                  GRANT UPDATE (data) ON {schema}.inbox_events TO {runtime}; \
                  GRANT UPDATE (batch_data) ON {schema}.deliveries TO {runtime}; \
-                 GRANT DELETE ON {schema}.instruction_revisions TO {runtime}; \
+                 GRANT DELETE ON {schema}.boards, {schema}.instruction_revisions TO {runtime}; \
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
                      {schema}.messages, {schema}.hook_cursors, {schema}.inbox_overflow_topics, \
                      {schema}.inbox_overflow_items TO {runtime}; \

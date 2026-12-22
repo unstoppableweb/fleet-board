@@ -1969,9 +1969,8 @@ before replying (§9). The method is a read and writes no event.
 `favorites.v1` announces all three methods, `favorite:me` and the private
 `favorites_changed` event. A store without `supports_favorites()` omits the
 feature, methods and event kind. Direct calls and filters using the field
-return `unsupported` on that store. PostgreSQL implements favorites at the
-store layer only. The daemon omits the feature, methods and event kind
-while PostgreSQL lacks filter queries.
+return `unsupported` on that store. SQLite and PostgreSQL serve the
+methods, the filter and the private event.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
@@ -4109,10 +4108,10 @@ normal scoped filter for pages, group totals and facets. A mandatory
 range. A term inside an OR group cannot drive the page. Both paths use
 the same ordering, page tokens and deadline.
 
-PostgreSQL item and board deletes are off. Before enabling them, the writer
-must record one `favorites_changed` per owner with current read access in
-the delete transaction. The cascade must remove hidden favorites without
-notifying their owners.
+Both stores record one `favorites_changed` per owner with current read
+access in the delete transaction. The writer checks access before the
+cascade removes the grants. The cascade also removes hidden favorites
+without notifying their owners.
 
 `StoreError::Unsupported(&'static str)` is the answer of a store that never
 serves an operation: the daemon maps it to `unsupported` with

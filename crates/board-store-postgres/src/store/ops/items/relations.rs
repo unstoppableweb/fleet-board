@@ -40,6 +40,55 @@ fn too_many() -> StoreError {
     StoreError::Conflict(ConflictReason::TooManyRelations { limit: 64 })
 }
 
+pub(super) fn cleanup_for_delete(
+    mutation: &mut Mutation<'_, '_>,
+    deleting: ItemId,
+    deleted: &BTreeSet<ItemId>,
+) -> Result<()> {
+    let rows = mutation.c.rows(
+        "DELETE FROM @.item_relations WHERE (kind IN ('duplicates','related') AND a=$1) \
+         OR b=$1 RETURNING kind,a,b",
+        &[&deleting.to_string()],
+    )?;
+    let mut edges = rows
+        .iter()
+        .map(|row| {
+            Ok((
+                col::<&str>(row, 0)?,
+                col::<&str>(row, 1)?.parse::<ItemId>().map_err(invalid)?,
+                col::<&str>(row, 2)?.parse::<ItemId>().map_err(invalid)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    edges.sort_unstable();
+    for (kind, left, right) in edges {
+        let survivor = if left == deleting { right } else { left };
+        if deleted.contains(&survivor) {
+            continue;
+        }
+        let relation_kind = match kind {
+            "duplicates" if right == deleting => {
+                let mut duplicate = load(&mut mutation.c, survivor, "duplicate task")?;
+                duplicate.card.duplicate_of = None;
+                changed(mutation, &mut duplicate, false)?;
+                RelationKind::Duplicates
+            }
+            "duplicates" => RelationKind::DuplicatedBy,
+            "related" => RelationKind::Related,
+            _ => return Err(invalid("unknown stored relation kind")),
+        };
+        let removed = relation(related_item(&mut mutation.c, deleting)?, relation_kind);
+        changed_relations(
+            mutation,
+            survivor,
+            (Vec::new(), vec![removed]),
+            Why::Deleted,
+            (true, relation_kind == RelationKind::Duplicates),
+        )?;
+    }
+    Ok(())
+}
+
 fn id(row: &postgres::Row) -> Result<ItemId> {
     col::<&str>(row, 0)?.parse().map_err(invalid)
 }
