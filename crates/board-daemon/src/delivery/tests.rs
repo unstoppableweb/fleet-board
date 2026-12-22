@@ -726,10 +726,11 @@ impl super::channels::FleetRunner for FleetStatus {
 
 #[tokio::test]
 async fn fleet_status_must_succeed_before_a_session_command() {
+    use process::RunError::{MaybeStarted, Timeout};
     let agent = agent();
     let payload = DeliveryPayload::test(agent.clone(), DeliveryContent::Notice);
     let channel = registration(serde_json::json!({"kind":"fleet","session":"ses_test"}));
-    for status in [Ok(3), Ok(2), Ok(5), Err(process::RunError::Timeout)] {
+    for status in [Ok(3), Ok(2), Ok(5), Err(Timeout), Err(MaybeStarted)] {
         let fleet = FleetChannel::with_runner(Arc::new(FleetStatus(status)));
         let result = fleet
             .deliver(&channel, "test", &agent, &payload, "key")
@@ -738,6 +739,8 @@ async fn fleet_status_must_succeed_before_a_session_command() {
             assert_eq!(result, Attempt::Wait);
         } else {
             assert!(matches!(result, Attempt::Retry { .. }));
+            let reason = result.failure().unwrap().reason;
+            assert_ne!(reason, DeliveryFailureReason::MaybeStarted);
         }
     }
 }
@@ -749,7 +752,7 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
     let fleet = Arc::new(fake_fleet(home).await?);
     let (store, agent_id, _, batch) = repoint_fixture(home, Timestamp::now()).await?;
     let key = batch.key.clone();
-    let deliver = |batch| {
+    let deliver = |batch, pause| {
         deliver_batch(
             Arc::clone(&store),
             ExecChannel::default(),
@@ -758,7 +761,7 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
             batch,
             store.redaction_generation().finished,
             Disables::default().watch(agent_id, inactive_shutdown()),
-            None,
+            pause,
         )
     };
     let reclaim = || async {
@@ -779,7 +782,7 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
     }
     tokio::fs::write(home.join("state"), "idle").await?;
     tokio::fs::write(home.join("down"), "").await?;
-    assert!(deliver(batch).await.is_none());
+    assert!(deliver(batch, None).await.is_none());
     assert_eq!(
         tokio::fs::read_to_string(home.join("calls")).await?,
         "daemon status\n"
@@ -793,14 +796,25 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
     );
     tokio::fs::remove_file(home.join("down")).await?;
     tokio::fs::write(home.join("stop-after-show"), "").await?;
-    assert!(deliver(retry).await.is_none());
+    assert!(deliver(retry, None).await.is_none());
     assert!(!home.join("started").exists());
     assert!(!home.join("stdin").exists());
     let retry = reclaim().await?.ok_or("missing send retry")?;
     assert_eq!(retry.key, key);
     assert_eq!(retry.failing_ms, 0);
     tokio::fs::remove_file(home.join("down")).await?;
-    assert!(deliver(retry).await.is_none());
+    let (pause, due, resume) = SendPause::new();
+    let supersede = async {
+        due.await.unwrap();
+        finish_batch(store.as_ref(), &retry, Attempt::Wait).await;
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(deliver(retry.clone(), Some(Arc::new(pause))), supersede);
+    assert!(result.is_none());
+    assert!(!home.join("stdin").exists());
+    let next = reclaim().await?.ok_or("missing superseded claim")?;
+    assert_eq!(next.key, key);
+    assert!(deliver(next, None).await.is_none());
     assert!(home.join("stdin").exists());
     assert!(reclaim().await?.is_none());
     assert_eq!(
@@ -814,6 +828,7 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
             "--json session show ses_current",
             "daemon status",
             "--json session show ses_pending",
+            "daemon status",
             "daemon status",
             "daemon status",
             "--json session send ses_pending - --if-state idle",
@@ -2168,6 +2183,23 @@ esac
         )
         .await?;
     tokio::fs::write(dir.path().join("fail-old"), "1").await?;
+
+    let probe = store
+        .claim_channel_probes(Timestamp::now(), Some(recipient.id), 1)
+        .await?
+        .pop()
+        .ok_or("missing recovery probe")?;
+    let fleet = FleetChannel::with_runner(Arc::new(FleetStatus(Ok(2))));
+    deliver_channel_probe(
+        Arc::clone(&store),
+        transports(dir.path()).webhook,
+        Arc::new(fleet),
+        probe,
+        Disables::default().watch(recipient.id, inactive_shutdown()),
+    )
+    .await;
+    let reason = last_reason(&store, recipient.id).await?;
+    assert_eq!(reason, Some(DeliveryFailureReason::ExitStatus));
 
     let (_probe_sender, probes) = mpsc::channel(32);
     let (nudge_sender, nudges) = mpsc::channel(16);

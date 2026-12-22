@@ -253,6 +253,7 @@ async fn attempt_checked(
 /// transport takes the payload, with no await after it: in the webhook body
 /// when hyper polls it, and after a process starts, right before the write.
 pub(crate) struct SendCheck<'a> {
+    fleet_batch: Option<&'a DeliveryBatch>,
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
     generation: u64,
@@ -271,6 +272,7 @@ pub(crate) struct SendCheck<'a> {
 
 impl SendCheck<'_> {
     pub(crate) const ALWAYS: SendCheck<'static> = SendCheck {
+        fleet_batch: None,
         store: None,
         generation: 0,
         disable: None,
@@ -281,6 +283,11 @@ impl SendCheck<'_> {
 
     pub(crate) async fn current(&self) -> Result<(), Stale> {
         self.hold(PauseAt::BeforeTheCheck).await;
+        if let (Some(store), Some(batch)) = (&self.store, self.fleet_batch)
+            && !store.delivery_is_current(batch).await.unwrap_or(false)
+        {
+            return Err(Stale);
+        }
         if !self.is_current() {
             return Err(Stale);
         }
@@ -314,6 +321,7 @@ impl SendCheck<'_> {
             .disable
             .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
         let check = SendCheck {
+            fleet_batch: None,
             store: self.store.clone(),
             generation: self.generation,
             disable: None,
@@ -790,6 +798,11 @@ async fn deliver_batch(
             return None;
         }
         let check = SendCheck {
+            fleet_batch: matches!(
+                batch.channel.registration,
+                DeliveryChannelRegistration::Fleet { .. }
+            )
+            .then_some(&batch),
             store: Some(Arc::clone(&store)),
             generation,
             disable: Some((&epochs.hold, epoch)),
@@ -1176,6 +1189,7 @@ async fn deliver_probe(
     let mut overdue = None;
     let transport = if let Some(receiver) = receiver {
         let check = SendCheck {
+            fleet_batch: None,
             store: None,
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
@@ -1285,7 +1299,14 @@ async fn deliver_channel_probe(
             .await
         {
             RepointSettlement::Ready(_) => {}
-            RepointSettlement::Stale | RepointSettlement::Deferred(_) => return None,
+            RepointSettlement::Stale => return None,
+            RepointSettlement::Deferred(result) => {
+                let failure = result.failure()?.clone();
+                let _ = store
+                    .delivery_probe_failed(probe.agent.id, &channel.id, failure, Timestamp::now())
+                    .await;
+                return None;
+            }
             RepointSettlement::Unreaped(overdue) => return Some(overdue),
         }
     }
@@ -1296,6 +1317,7 @@ async fn deliver_channel_probe(
     payload.session = probe.session;
     let key = format!("probe-{}", rand::random::<u64>());
     let check = SendCheck {
+        fleet_batch: None,
         store: None,
         generation: 0,
         disable: Some((&epochs.hold, epoch)),

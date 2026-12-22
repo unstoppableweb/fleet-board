@@ -819,6 +819,9 @@ impl FleetChannel {
             None => process::run("fleet", command, input, timeout).await,
         };
         match output {
+            Err(process::RunError::MaybeStarted) if !input.can_deliver => {
+                Ok(Err(process::RunError::Spawn))
+            }
             Err(process::RunError::Stale) => Err(Stale),
             output => Ok(output),
         }
@@ -868,7 +871,7 @@ impl FleetChannel {
         let mut status = self.command(fleet_home);
         status.args(["daemon", "status"]);
         match self
-            .run_fleet(status, process::Input::plain(&[]), deadline)
+            .run_fleet(status, process::Input::PREFLIGHT, deadline)
             .await?
         {
             Ok(output) if output.code == Some(0) => {}
@@ -904,7 +907,7 @@ impl FleetChannel {
             .run_session(
                 fleet_home.as_deref(),
                 command,
-                process::Input::plain(&[]),
+                process::Input::PREFLIGHT,
                 tokio::time::Instant::now() + Self::lookup_timeout(),
                 &super::SendCheck::ALWAYS,
             )
@@ -1170,9 +1173,9 @@ impl FleetChannel {
             .run_session(
                 home,
                 command("show"),
-                process::Input::plain(&[]),
+                process::Input::PREFLIGHT,
                 attempt_deadline,
-                &super::SendCheck::ALWAYS,
+                check,
             )
             .await?
         {

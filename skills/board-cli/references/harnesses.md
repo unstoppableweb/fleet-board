@@ -157,8 +157,13 @@ pending. If profile fields are updated in the same command and
 so retrying the whole command replays both operations. The delivery worker
 shows both sessions with `fleet --json
 session show` and compares their `worktree_id` and `project_id`. Matching
-sessions switch the channel to the new session. If either lookup fails or the
-worktree/project differs, the old session stays configured and the pending
+sessions switch the channel to the new session. Before each lookup or send,
+the worker runs `fleet daemon status`. If fleetd is down, the worker waits
+without counting a delivery failure. `agent test-delivery` reports `retrying`.
+Other status errors cause a retry. A failed status check or a lookup process
+that cannot start, times out or fails before returning a result leaves the
+repoint pending. If `session show` exits nonzero, omits the scope or shows
+a different worktree or project, the old session stays configured and the pending
 request is cleared. The agent's routing view exposes `pending_session` while
 the check is pending and `repoint_refused` with `other_worktree` or
 `session_unknown` on refusal. The escalation recipient receives

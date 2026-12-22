@@ -7110,7 +7110,7 @@ pending | retrying → cancelled
   waits for every reap in the scope before it records any outcome, for at
   most `REAP_BOUND` (10 s: the child got SIGKILL before its reap started,
   so a reap takes at most one SIGCHLD or one 100 ms tick; only a process
-  stuck in uninterruptible I/O takes longer). A cut after a child was
+  stuck in uninterruptible I/O takes longer). A cut after a delivery child was
   spawned records `maybe_started`, not `timeout`; a cut before any spawn
   stays `timeout`. Past the bound the worker logs `delivery.reap_overdue`
   (the channel id only), records nothing (no retry, no failure) and leaves
@@ -7183,7 +7183,10 @@ pending | retrying → cancelled
   Before that channel's next send, the delivery worker runs
   `fleet --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
-  and `project_id`; otherwise the channel keeps its session and records
+  and `project_id`. A failed daemon check or a `show` process that cannot
+  start, times out or fails before returning a result leaves the repoint
+  pending. For a scope mismatch, nonzero `show` exit or missing scope in
+  the response, the channel keeps its session and records
   `repoint_refused { at, reason: other_worktree | session_unknown }`. Either
   outcome writes `agent_updated` and notifies the escalation target on
   `delivery_repointed` or `delivery_repoint_refused` (`ref { agent,
@@ -7200,7 +7203,9 @@ pending | retrying → cancelled
   before each `session show` or `session send`, including retries and probes.
   Only exit 0 permits the session command. Exit 3 (not running) is a wait.
   Other status failures and timeouts are retries. A failed status check
-  leaves a pending repoint unresolved. If fleetd stops between the check
+  leaves a pending repoint unresolved. Status and lookup children are reaped
+  but cannot deliver: their setup or wait errors report `spawn_failed`, not
+  `maybe_started`, for the send. If fleetd stops between the check
   and the session command, the command can still restart it.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the

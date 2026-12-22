@@ -284,14 +284,21 @@ pub(super) enum RunError {
 /// copies").
 #[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
+    pub(super) can_deliver: bool,
     bytes: &'a [u8],
     current: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 impl<'a> Input<'a> {
+    pub(super) const PREFLIGHT: Self = Self {
+        can_deliver: false,
+        ..Self::plain(&[])
+    };
+
     /// Bytes that hold no stored text: no check.
     pub(super) const fn plain(bytes: &'a [u8]) -> Self {
         Self {
+            can_deliver: true,
             bytes,
             current: None,
         }
@@ -300,6 +307,7 @@ impl<'a> Input<'a> {
     /// Bytes whose `current` check runs right before the write.
     pub(super) const fn checked(bytes: &'a [u8], current: &'a (dyn Fn() -> bool + Sync)) -> Self {
         Self {
+            can_deliver: true,
             bytes,
             current: Some(current),
         }
@@ -864,7 +872,9 @@ pub(super) async fn run_with_pipes(
         tracing::warn!(kind, error_class = ?error.kind(), "delivery.spawn_failed");
         RunError::Spawn
     })?;
-    note_spawn();
+    if input.can_deliver {
+        note_spawn();
+    }
     let mut attempt = Attempt {
         group: Some(group),
         child: OwnChild { child: Some(child) },
