@@ -1,18 +1,37 @@
-// Server-side filter controller for the board view.
-// When the manifest advertises the `query` feature, the board view sends
-// active filters to `query_items` (grouped by status, 50 per group) and
-// uses `parse_filter` to get a resolved filter for live.ts event gating.
-// Framework-agnostic: notifies via a callback when results change.
-import { queryStopRetryDelay } from "../api/client";
-import type { Cursor, EventEnvelope, ItemCard, ItemKind, Rpc, StatusId } from "../api/types";
-import type { QueryGroupsPage } from "../api/types";
-import type { ParseFilterResult } from "../api/types";
+// Server-side grouped filter controllers for the board and unified views.
+// When the manifest advertises the `query` feature, active filters go to
+// `query_items` (50 per group) and `parse_filter` supplies the resolved
+// filter for live.ts SSE event gating. Framework-agnostic.
+import { isApiError, queryStopRetryDelay } from "../api/client";
+import { redactText } from "../safeLinks";
+import type { Cursor, EventEnvelope, ItemCard, ItemKind, ParseFilterResult, QueryGroupsPage, QueryItemsParams, Rpc, StatusId } from "../api/types";
 import type { CardFilters } from "../filters";
-import { CARD_CHANGES, requeryOn, tickMs } from "../query/live";
 import type { ResolvedFilter } from "../query/filter";
+import { CARD_CHANGES, requeryOn, tickMs } from "../query/live";
 
-const LIMIT = 50;
+export const GROUP_FILTER_LIMIT = 50;
 const MAX_REFRESH_PAGES = 4;
+const FILTER_ERROR_FALLBACK = "Could not filter tasks.";
+
+/**
+ * Formats an error for controller storage and toast notices. Only an
+ * `ApiError` keeps its message: first line only (dropping stack frames),
+ * tokens stripped via `redactText`, URLs and header/credential values
+ * scrubbed. Any other failure (transport or runtime) gets the fixed generic
+ * string, never its own text.
+ */
+export function safeFilterError(err: unknown): string {
+  const raw = isApiError(err) ? err.message : "";
+  const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? "";
+  if (!firstLine) return FILTER_ERROR_FALLBACK;
+  const cleaned = redactText(firstLine)
+    .replace(/\bhttps?:\/\/[^\s"'<>]+/gi, "[url redacted]")
+    .replace(/\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+/gi, "$1 [redacted]")
+    .replace(/\b(authorization|cookie|x-api-key|token|secret|password)\s*[:=]\s*\S+/gi, "$1=[redacted]")
+    .slice(0, 200)
+    .trim();
+  return cleaned || FILTER_ERROR_FALLBACK;
+}
 
 /**
  * Converts the board view's structured filters and the `q` text field into
@@ -46,53 +65,39 @@ interface GroupState {
 }
 
 /**
- * Runs `query_items` grouped by status when filters are active, keeping the
- * results live via SSE events and a periodic tick (for time-sensitive
- * filters).
+ * Shared engine for server-side grouped filtering (`query_items` +
+ * `parse_filter`), SSE invalidation, tombstone tracking, and per-group paging.
  */
-export class BoardFilterController {
-  private groups = new Map<string, GroupState>();
-  private resolvedFilter: ResolvedFilter | null = null;
-  private currentFilter = "";
-  private epoch = 0;
-  // Incremented on every query() call. Guards against out-of-order SSE
-  // re-queries resolving in a different order than they were sent.
-  private querySeq = 0;
-  // Monotonic token incremented whenever this.groups is replaced by a query or
-  // filter change; older pagination responses with an earlier value are dropped.
-  private refreshGen = 0;
-  // Deleted item IDs observed under the current filter so in-flight responses
-  // or failed corrective refreshes never resurrect a deleted card.
-  private readonly deletedIds = new Set<string>();
-  // Set when an SSE event arrives while a query is already in flight, so a
-  // single follow-up re-query fires when the in-flight query settles.
-  private pendingRequery = false;
-  // True while a query for the current filter is in flight (not yet settled).
-  private querying = false;
-  private tickTimer: ReturnType<typeof setTimeout> | null = null;
-  // Replaced on each new main query; aborted on filter change and dispose.
-  private queryAbort: AbortController | null = null;
-  // Separate controller for paging; not aborted by SSE re-queries.
-  private pagingAbort: AbortController | null = null;
-  // Per-status paging errors; cleared on retry or new filter.
-  private groupErrors = new Map<StatusId, string>();
-  // The error from the most recent query; cleared on success.
-  private currentError: string | null = null;
-  // Status ids whose next-page load is in flight.
-  private readonly paging = new Set<StatusId>();
+export abstract class GroupedFilterController {
+  protected groups = new Map<string, GroupState>();
+  protected resolvedFilter: ResolvedFilter | null = null;
+  protected currentFilter = "";
+  protected epoch = 0;
+  protected querySeq = 0;
+  protected refreshGen = 0;
+  protected readonly deletedIds = new Set<string>();
+  protected pendingRequery = false;
+  protected querying = false;
+  protected groupsTruncated = false;
+  protected hasLoaded = false;
+  protected tickTimer: ReturnType<typeof setTimeout> | null = null;
+  protected queryAbort: AbortController | null = null;
+  protected pagingAbort: AbortController | null = null;
+  protected groupErrors = new Map<string, string>();
+  protected currentError: string | null = null;
+  protected readonly paging = new Map<string, number>();
+  private pagingSeq = 0;
 
   constructor(
-    private readonly rpc: Rpc,
-    // boardId is a getter because props.boardId is undefined on initial mount
-    // when the board is opened by slug; it resolves to the real id once the
-    // snapshot loads.  Capturing a string too early would cause SSE envelope
-    // board-id comparisons (brd_... vs slug) to miss events.
-    private readonly boardId: () => string,
-    private readonly kind: ItemKind,
-    private readonly seedCards: (cards: readonly ItemCard[], cursor: Cursor) => void,
-    private readonly onChange: () => void,
-    private readonly onNotice?: (message: string) => void,
+    protected readonly rpc: Rpc,
+    protected readonly seedCards: (cards: readonly ItemCard[], cursor: Cursor) => void,
+    protected readonly onChange: () => void,
+    protected readonly onNotice?: (message: string) => void,
   ) {}
+
+  protected abstract acceptsBoard(board: string | undefined): boolean;
+  protected abstract parseScope(): { all_boards: true } | { boards: string[] };
+  protected abstract queryParams(filter: string, extra?: { group?: string; after?: string }): QueryItemsParams;
 
   get active(): boolean {
     return this.currentFilter.trim() !== "";
@@ -103,30 +108,45 @@ export class BoardFilterController {
     return this.querying && this.groups.size === 0;
   }
 
+  /** True after the current filter has completed at least one successful query. */
+  get loaded(): boolean {
+    return this.hasLoaded && this.currentError === null;
+  }
+
+  /** True when the last result had more groups than the query returned. */
+  get truncated(): boolean {
+    return this.groupsTruncated;
+  }
+
+  /** True while a subsequent page is loading for `groupKey`. */
+  pagingGroup(groupKey: string): boolean {
+    return this.paging.has(groupKey);
+  }
+
   /** The error from the most recent query, cleared on the next successful one. */
   get error(): string | null {
     return this.currentError;
   }
 
-  idsFor(status: StatusId): readonly string[] {
-    return this.groups.get(status)?.ids ?? [];
+  idsFor(group: string): readonly string[] {
+    return this.groups.get(group)?.ids ?? [];
   }
 
-  hasMore(status: StatusId): boolean {
-    return (this.groups.get(status)?.next ?? null) !== null;
+  hasMore(group: string): boolean {
+    return (this.groups.get(group)?.next ?? null) !== null;
   }
 
-  total(status: StatusId): number | undefined {
-    return this.groups.get(status)?.total;
+  total(group: string): number | undefined {
+    return this.groups.get(group)?.total;
+  }
+
+  groupError(group: string): string | undefined {
+    return this.groupErrors.get(group);
   }
 
   applyEvent(envelope: EventEnvelope): void {
-    if (!this.active) return;
-    if (envelope.board !== this.boardId()) return;
+    if (!this.active || !this.acceptsBoard(envelope.board)) return;
 
-    // Remove deleted items from loaded groups at once. Re-query when a query
-    // or page is in flight or when the deleted item may sit in unloaded pages
-    // so totals and continuation tokens stay accurate.
     if (envelope.kind === "item_deleted") {
       const itemId =
         envelope.item ?? (envelope.data as { item_id?: string } | undefined)?.item_id;
@@ -144,11 +164,6 @@ export class BoardFilterController {
       return;
     }
 
-    // Any event that can change a card-evaluable predicate (moves, edits,
-    // claims, attachments, relations) or that live.ts says affects a
-    // server-only/catalog clause triggers a coalesced re-query. When
-    // resolvedFilter is null (parse in flight or rejected), CARD_CHANGES
-    // keeps filtered columns live rather than silently dropping updates.
     const shouldRequery =
       this.resolvedFilter === null ||
       CARD_CHANGES.includes(envelope.kind) ||
@@ -164,20 +179,74 @@ export class BoardFilterController {
     void this.queryItems(this.currentFilter, ++this.querySeq);
   }
 
-  async setFilter(filters: CardFilters, q: string): Promise<void> {
-    const text = filtersToServerText(filters, q);
-    if (text === this.currentFilter) return;
+  /** Re-runs the current filter query (called after a snapshot reload). */
+  refresh(): void {
+    if (!this.active) return;
+    if (this.resolvedFilter !== null) {
+      void this.queryItems(this.currentFilter, ++this.querySeq);
+    } else {
+      void this.queryFull(this.currentFilter, this.epoch, this.groups.size === 0);
+    }
+  }
+
+  /** Loads the next page for the given group when a server filter is active. */
+  async loadMoreFiltered(groupKey: string, force = false): Promise<void> {
+    const group = this.groups.get(groupKey);
+    if (group?.next === undefined || this.paging.has(groupKey)) return;
+    if (!force && this.groupErrors.has(groupKey)) return;
+    this.groupErrors.delete(groupKey);
+    const reqId = ++this.pagingSeq;
+    this.paging.set(groupKey, reqId);
+    this.onChange();
+    const myEpoch = this.epoch;
+    const myRefreshGen = this.refreshGen;
+    if (!this.pagingAbort) this.pagingAbort = new AbortController();
+    const signal = this.pagingAbort.signal;
+    try {
+      const page = await this.queryRpc(
+        this.queryParams(this.currentFilter, { group: groupKey, after: group.next }),
+        signal,
+      ) as unknown as { items?: ItemCard[]; next?: string; cursor: Cursor };
+      if (myEpoch !== this.epoch || myRefreshGen !== this.refreshGen || signal.aborted) return;
+      const cur = this.groups.get(groupKey);
+      if (cur === undefined) return;
+      const rawCards = page.items ?? [];
+      const cards = rawCards.filter((c) => !this.deletedIds.has(c.id));
+      const dropped = rawCards.length - cards.length;
+      const seen = new Set(cur.ids);
+      const nextIds = [...cur.ids, ...cards.map((c) => c.id).filter((id) => !seen.has(id))];
+      this.groups.set(groupKey, {
+        ids: nextIds,
+        total: Math.max(nextIds.length, cur.total - dropped),
+        next: page.next,
+      });
+      if (cards.length > 0) this.seedCards(cards, page.cursor);
+    } catch (err) {
+      if (myEpoch !== this.epoch || myRefreshGen !== this.refreshGen) return;
+      if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+      this.groupErrors.set(groupKey, safeFilterError(err));
+    } finally {
+      if (this.paging.get(groupKey) === reqId) {
+        this.paging.delete(groupKey);
+        this.onChange();
+      }
+    }
+  }
+
+  protected async resetFilter(text: string): Promise<void> {
     this.currentFilter = text;
     this.epoch++;
     this.refreshGen++;
     this.stopTick();
     this.groups = new Map();
+    this.hasLoaded = false;
     this.resolvedFilter = null;
     this.pendingRequery = false;
     this.currentError = null;
     this.paging.clear();
     this.groupErrors.clear();
     this.deletedIds.clear();
+    this.groupsTruncated = false;
     this.pagingAbort?.abort();
     this.pagingAbort = null;
 
@@ -190,69 +259,9 @@ export class BoardFilterController {
       return;
     }
 
-    // Notify before the query so columns show the loading state rather than
-    // the previous filter's cards while the new query is in flight.
     this.querying = true;
     this.onChange();
     await this.queryFull(text, this.epoch, true);
-  }
-
-  /** Re-runs the current filter query (called after a snapshot reload). */
-  refresh(): void {
-    if (!this.active) return;
-    // Reload refreshes the snapshot; re-run the full query so results are
-    // consistent with the new data, but skip parse_filter when already held.
-    if (this.resolvedFilter !== null) {
-      void this.queryItems(this.currentFilter, ++this.querySeq);
-    } else {
-      void this.queryFull(this.currentFilter, this.epoch, this.groups.size === 0);
-    }
-  }
-
-  private queryParams(filter: string, extra?: { group?: StatusId; after?: string }) {
-    return { boards: [this.boardId()], kind: this.kind, filter, order: "rank" as const, group_by: "status" as const, limit: LIMIT, ...extra };
-  }
-
-  /** Loads the next page for the given status group when a server filter is active. */
-  async loadMoreFiltered(statusId: StatusId, force = false): Promise<void> {
-    const group = this.groups.get(statusId);
-    if (group?.next === undefined || this.paging.has(statusId)) return;
-    if (!force && this.groupErrors.has(statusId)) return;
-    this.groupErrors.delete(statusId);
-    this.paging.add(statusId);
-    const myEpoch = this.epoch;
-    const myRefreshGen = this.refreshGen;
-    if (!this.pagingAbort) this.pagingAbort = new AbortController();
-    const signal = this.pagingAbort.signal;
-    try {
-      // query_items with `group` returns a flat page ({ items, next, cursor }).
-      const page = await this.queryRpc(
-        this.queryParams(this.currentFilter, { group: statusId, after: group.next }),
-        signal,
-      ) as unknown as { items?: ItemCard[]; next?: string; cursor: Cursor };
-      if (myEpoch !== this.epoch || myRefreshGen !== this.refreshGen || signal.aborted) return;
-      const cur = this.groups.get(statusId);
-      if (cur === undefined) return;
-      const rawCards = page.items ?? [];
-      const cards = rawCards.filter((c) => !this.deletedIds.has(c.id));
-      const dropped = rawCards.length - cards.length;
-      const seen = new Set(cur.ids);
-      const nextIds = [...cur.ids, ...cards.map((c) => c.id).filter((id) => !seen.has(id))];
-      this.groups.set(statusId, {
-        ids: nextIds,
-        total: Math.max(nextIds.length, cur.total - dropped),
-        next: page.next,
-      });
-      if (cards.length > 0) this.seedCards(cards, page.cursor);
-      this.onChange();
-    } catch (err) {
-      if (myEpoch !== this.epoch || myRefreshGen !== this.refreshGen) return;
-      if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-      this.groupErrors.set(statusId, err instanceof Error ? err.message : String(err));
-      this.onChange();
-    } finally {
-      this.paging.delete(statusId);
-    }
   }
 
   private removeItemLocally(itemId: string): boolean {
@@ -265,10 +274,6 @@ export class BoardFilterController {
       }
     }
     return removed;
-  }
-
-  groupError(statusId: StatusId): string | undefined {
-    return this.groupErrors.get(statusId);
   }
 
   private stopTick(): void {
@@ -295,10 +300,7 @@ export class BoardFilterController {
     }, ms);
   }
 
-  private async queryRpc(
-    params: ReturnType<BoardFilterController["queryParams"]>,
-    signal: AbortSignal,
-  ): Promise<unknown> {
+  private async queryRpc(params: QueryItemsParams, signal: AbortSignal): Promise<unknown> {
     for (let attempt = 0; ; attempt += 1) {
       try {
         return await this.rpc("query_items", params, signal);
@@ -330,21 +332,23 @@ export class BoardFilterController {
 
   private settle(mySeq: number): void {
     if (mySeq !== this.querySeq) return;
+    const wasQuerying = this.querying;
     this.querying = false;
     if (this.pendingRequery && this.active && !this.queryAbort?.signal.aborted) {
       this.pendingRequery = false;
       void this.queryItems(this.currentFilter, ++this.querySeq);
+    } else if (wasQuerying) {
+      this.onChange();
     }
   }
 
-  // Runs parse_filter and query_items in parallel (new filter text or fallback tick).
   private async queryFull(text: string, myEpoch: number, isFirst: boolean): Promise<void> {
     const mySeq = ++this.querySeq;
     this.querying = true;
     const signal = this.newAbortSignal();
     try {
       const [parsedResult, queryResult] = await Promise.allSettled([
-        this.rpc("parse_filter", { text, boards: [this.boardId()] }, signal),
+        this.rpc("parse_filter", { text, ...this.parseScope() }, signal),
         this.queryRpc(this.queryParams(text), signal),
       ]);
       if (myEpoch !== this.epoch || mySeq !== this.querySeq) return;
@@ -357,7 +361,6 @@ export class BoardFilterController {
     }
   }
 
-  // Runs only query_items (resolved filter already held; SSE re-query or tick).
   private async queryItems(text: string, mySeq: number): Promise<void> {
     const myEpoch = this.epoch;
     this.querying = true;
@@ -383,14 +386,11 @@ export class BoardFilterController {
       if (signal.aborted || (result.reason instanceof DOMException && result.reason.name === "AbortError")) {
         return;
       }
-      const message = result.reason instanceof Error
-        ? result.reason.message
-        : String(result.reason);
+      const message = safeFilterError(result.reason);
       this.currentError = message;
-      // A background re-query failure keeps the existing results on screen.
-      // An initial query failure has nothing to preserve.
       if (isFirst) this.groups = new Map();
       this.scheduleClock(text);
+      this.querying = false;
       this.onChange();
       this.onNotice?.(message);
       return;
@@ -418,8 +418,6 @@ export class BoardFilterController {
     }
     if (firstCards.length > 0) batches.push([firstCards, page.cursor]);
 
-    // Preserve loaded page depth on refresh by re-paging from the server using
-    // the fresh continuation token so membership and totals stay authoritative.
     if (!isFirst) {
       for (const [k, g] of newGroups) {
         const target = this.groups.get(k)?.ids.length ?? 0;
@@ -445,7 +443,7 @@ export class BoardFilterController {
             if (liveExtra.length > 0) batches.push([liveExtra, extra.cursor]);
           } catch (err) {
             if (signal.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
-            this.groupErrors.set(k, err instanceof Error ? err.message : String(err));
+            this.groupErrors.set(k, safeFilterError(err));
             break;
           }
         }
@@ -466,12 +464,14 @@ export class BoardFilterController {
     this.pagingAbort = null;
     this.paging.clear();
     this.groups = newGroups;
+    this.hasLoaded = true;
+    this.groupsTruncated = Boolean(page.groups_truncated);
     for (const [bCards, bCur] of batches) {
       const liveBatch = bCards.filter(keep);
       if (liveBatch.length > 0) this.seedCards(liveBatch, bCur);
     }
+    this.querying = false;
     this.onChange();
-
     this.scheduleClock(text);
   }
 
@@ -480,5 +480,47 @@ export class BoardFilterController {
     this.queryAbort?.abort();
     this.pagingAbort?.abort();
     this.stopTick();
+  }
+}
+
+/**
+ * Runs `query_items` grouped by status for one board when filters are active.
+ */
+export class BoardFilterController extends GroupedFilterController {
+  constructor(
+    rpc: Rpc,
+    private readonly boardId: () => string,
+    private readonly kind: ItemKind,
+    seedCards: (cards: readonly ItemCard[], cursor: Cursor) => void,
+    onChange: () => void,
+    onNotice?: (message: string) => void,
+  ) {
+    super(rpc, seedCards, onChange, onNotice);
+  }
+
+  protected acceptsBoard(board: string | undefined): boolean {
+    return board === this.boardId();
+  }
+
+  protected parseScope(): { boards: string[] } {
+    return { boards: [this.boardId()] };
+  }
+
+  protected queryParams(filter: string, extra?: { group?: StatusId; after?: string }): QueryItemsParams {
+    return {
+      boards: [this.boardId()],
+      kind: this.kind,
+      filter,
+      order: "rank",
+      group_by: "status",
+      limit: GROUP_FILTER_LIMIT,
+      ...extra,
+    };
+  }
+
+  async setFilter(filters: CardFilters, q: string): Promise<void> {
+    const text = filtersToServerText(filters, q);
+    if (text === this.currentFilter) return;
+    await this.resetFilter(text);
   }
 }

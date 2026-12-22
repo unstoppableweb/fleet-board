@@ -4107,7 +4107,7 @@ describe("BoardFilterController", () => {
     const failPage = ctrl.loadMoreFiltered(todo);
     fake.reject("query_items", new Error("network down"));
     await failPage;
-    expect(ctrl.groupError(todo)).toBe("network down");
+    expect(ctrl.groupError(todo)).toBe("Could not filter tasks.");
 
     // Non-forced call does not re-send while errored.
     const callsBefore = fake.calls.length;

@@ -46,7 +46,10 @@ writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
 item-reference scoping are served on PostgreSQL (with daemon hosted mode
 off). Read-message and 30-day inbox-event retention pruning are served.
-Push delivery (no outbox row is written) remains deferred.
+Push delivery (outbox, channels, probes, health, reports, hosted
+payload scoping, and fleet repoint) is served. The runtime role needs
+`INSERT`, `UPDATE`, and `DELETE` on `delivery_channels` and
+`deliveries` (see `docs/postgres.md`).
 
 Wait writes and recipient searches are store operations. The store
 serves `find_items` (also by title and for one member), `resolve_items`,
@@ -62,19 +65,20 @@ matching on every server locale. Expiry records a board event. The
 store sends the private wait notices of a write, and the feature list
 omits `wait.target_expired`.
 
-Comment threads, edits, revision reads and reactions are store
-operations with their events. An edit sends reply, mention and
-subscription inbox notices. A reaction on a comment sends a
-reaction notice to the comment's author (one per reactor, comment
-and name; a self-reaction sends none). An edit checks agent
-expiry for its mentions at the time of the write. Comment deletes
-and revision purges are deferred: they redact stored text in place,
-so they wait for the delete work. These operations need no grant
-not already listed: a resolve or an edit updates `comments`, an
+Comment threads, edits, deletes, revision reads and purges, and
+reactions are store operations with their events. An edit sends reply,
+mention and subscription inbox notices. A reaction on a comment sends a
+reaction notice to the comment's author (one per reactor, comment and
+name; a self-reaction sends none). An edit checks agent expiry for its
+mentions at the time of the write. Comment deletes and revision purges
+redact stored comment text in place across `events`, `idempotency`,
+`inbox_events` and `deliveries`, requiring column-level `UPDATE` grants
+on `events(data, redacted)`, `idempotency(result)`,
+`inbox_events(data)` and `deliveries(batch_data)` in addition to the
+table privileges below. A resolve or an edit updates `comments`, an
 edit trims `comment_revisions` and derives
-`comment_thread_participants` and `mentions` again with `DELETE`
-and `INSERT`, and a reaction inserts or deletes in
-`comment_reactions`.
+`comment_thread_participants` and `mentions` again with `DELETE` and
+`INSERT`, and a reaction inserts or deletes in `comment_reactions`.
 
 Wiki page writes, revision reads, and vault quota accounting are store
 operations with their events. `create_wiki_page`, `update_wiki_page`,
@@ -114,8 +118,10 @@ five readers as the runtime role. `boardd --store postgres` opens it
 for internal testing only; this backend is not production-ready.
 Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
-`pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
-by name: `INSERT` only on `events`;
+`pg_catalog, pg_temp`. Grant only the write privileges the store needs,
+by name: `INSERT` on `events`; column-level `UPDATE` on
+`events(data, redacted)`, `idempotency(result)`, `inbox_events(data)`
+and `deliveries(batch_data)` for comment redaction;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
 locking on the write-lock row), `messages`, `hook_cursors`,
 `inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on

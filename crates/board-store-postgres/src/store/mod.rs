@@ -3,6 +3,7 @@
 
 pub(crate) mod client;
 mod db;
+mod delivery;
 mod favorites;
 mod gaps;
 mod hosted;
@@ -13,6 +14,7 @@ mod store_impl;
 #[cfg(feature = "pg-tests")]
 #[doc(hidden)]
 pub mod testing;
+mod watches;
 
 use std::{
     collections::VecDeque,
@@ -82,6 +84,14 @@ struct Outcome {
     cursor: Cursor,
     inbox_cursor: Option<Cursor>,
     replayed: bool,
+    checkpoint: bool,
+    generation: u64,
+}
+
+impl Outcome {
+    fn seq(&self) -> Option<board_core::Seq> {
+        self.events.last().map(|event| event.seq)
+    }
 }
 
 type Work = Box<dyn FnOnce(&mut PgClient) -> Result<Outcome> + Send>;
@@ -120,6 +130,10 @@ pub struct PgStore {
     capture: Option<Arc<db::Capture>>,
     /// The private positions of hosted event scans.
     scans: Arc<ops::items::Scans>,
+    /// Live `watch_visibility` watches, fenced across write commits.
+    read_watches: Arc<tokio::sync::Mutex<watches::ReadWatches>>,
+    /// Redaction generations for buffered replay readers.
+    redaction: Arc<watches::RedactionState>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -200,6 +214,24 @@ impl PgStore {
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
         Self::open_core(config, tls, schema, expected, WriteFence::new(), 1)
+    }
+
+    /// Forces the next pre-commit watch reader query to fail inside its savepoint (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_watch_reader_query(&self) {
+        self.redaction.arm_probe(watches::PROBE_FAIL_READERS);
+    }
+
+    /// Forces the next write COMMIT to roll back definitively (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_commit_as_rollback(&self) {
+        self.redaction.arm_probe(watches::PROBE_ROLLBACK);
+    }
+
+    /// Forces the next write COMMIT to commit on PG but return an uncertain error (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_commit_as_uncertain(&self) {
+        self.redaction.arm_probe(watches::PROBE_UNCERTAIN);
     }
 
     /// Opens the writer and the readers as the runtime role; each session
@@ -287,6 +319,8 @@ impl PgStore {
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, mut receiver) = mpsc::channel::<Job>(capacity);
+        let read_watches: Arc<tokio::sync::Mutex<watches::ReadWatches>> = Arc::default();
+        let redaction: Arc<watches::RedactionState> = Arc::default();
         let publisher = feed.clone();
         let private_publisher = inbox_feed.clone();
         let reconnect = Arc::clone(&connect);
@@ -376,6 +410,8 @@ impl PgStore {
             last_pruned: Arc::new(AtomicI64::new(0)),
             capture: None,
             scans: Arc::default(),
+            read_watches,
+            redaction,
         })
     }
 
@@ -527,6 +563,8 @@ impl PgStore {
         let clock = Arc::clone(&self.test_clock);
         let lp = Arc::clone(&self.last_pruned);
         let capture = self.capture.clone();
+        let read_watches = Arc::clone(&self.read_watches);
+        let redaction = Arc::clone(&self.redaction);
         let work: Work = Box::new(move |client| {
             retried(&fence, || {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
@@ -535,7 +573,7 @@ impl PgStore {
                     client,
                     (&schema, store_id, capture.as_deref()),
                     context,
-                    (&fence, &lp),
+                    (&fence, &lp, &read_watches, &redaction),
                     || db::clock_override(&clock),
                     |c, ctx, now| gate(c, ctx, now),
                     |m| f(m, input.clone()),
@@ -559,6 +597,8 @@ impl PgStore {
         let outcome = receive
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+        let seq = outcome.seq();
+        board_store::commit_note::record_at(outcome.generation, outcome.checkpoint, seq);
         // Blob erasure is not in this backend; writes have no stored erasure.
         Ok(Written {
             erasure: None,

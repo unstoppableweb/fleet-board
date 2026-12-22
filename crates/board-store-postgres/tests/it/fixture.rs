@@ -179,6 +179,10 @@ impl Workspace {
                      {schema}.board_aliases FROM {runtime}; \
                  GRANT INSERT ON {schema}.events, {schema}.inbox_events, \
                      {schema}.instruction_revisions TO {runtime}; \
+                 GRANT UPDATE (data, redacted) ON {schema}.events TO {runtime}; \
+                 GRANT UPDATE (result) ON {schema}.idempotency TO {runtime}; \
+                 GRANT UPDATE (data) ON {schema}.inbox_events TO {runtime}; \
+                 GRANT UPDATE (batch_data) ON {schema}.deliveries TO {runtime}; \
                  GRANT DELETE ON {schema}.instruction_revisions TO {runtime}; \
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
                      {schema}.messages, {schema}.hook_cursors, {schema}.inbox_overflow_topics, \
@@ -188,8 +192,9 @@ impl Workspace {
                      {schema}.inbox_overflow_items TO {runtime}; \
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
                  GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
-                     {schema}.board_watches, {schema}.labels \
-                     TO {runtime};",
+                     {schema}.board_watches, {schema}.labels TO {runtime}; \
+                 GRANT INSERT, UPDATE, DELETE ON \
+                     {schema}.delivery_channels, {schema}.deliveries TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
             ))
