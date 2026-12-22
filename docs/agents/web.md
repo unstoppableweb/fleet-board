@@ -1665,10 +1665,9 @@ reply or resolve controls; an old comment (no `reply_to`) is a root.
   characters that is left; `markdown.test.ts`, a security boundary) with the
   answer reply kept in view (`thread-answer`); the line expands to the
   whole thread. Its text and `aria-expanded` name it (no `aria-label`).
-  Resolve, Reopen and "Resolve with this reply" show only to a viewer who
-  is not a known non-member (`ThreadEnv.mayResolve`, the panel's
-  membership, as restoring a revision is); a refusal after a membership
-  change still shows the join prompt through `write`.
+  Reply, Resolve, Reopen and "Resolve with this reply" follow the
+  panel's membership (`ThreadEnv.mayWrite`), as restoring a revision
+  does. A refusal after a membership change still shows the join notice.
 - **Focus** (docs/design/interaction.md, "The stream never steals
   focus"; PR #132 gate): busy controls use `busy` (`aria-disabled`),
   never `disabled`, so they keep the focus. A thread resolved while its
@@ -2726,9 +2725,11 @@ instructions, the controller re-pulls `get_board`.
 Membership of the signed-in agent is read after each snapshot
 (`list_members`, stopping at the page that would list it) and follows
 `member_joined`/`member_left` for that agent; each source carries a seq and
-the newest wins. A known non-member sees the instructions and a "Join
-board" button (`join_board`) and cannot drag; a `conflict/not_a_member`
-answer to a move restores the card and shows the same prompt.
+the newest wins. A known non-member can read a local board and open its
+Instructions panel from the join notice. "Join board" (`join_board`)
+becomes the primary action, and creation and drag are unavailable until
+joining. A `conflict/not_a_member` answer to a move restores the card and
+shows the same notice. Hosted access requires an administrator grant.
 
 The viewer's role is read the same way: `list_members` carries `role`, and a
 `member_role_changed` for that agent updates it (the newest seq wins). `admin`
