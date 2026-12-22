@@ -6620,11 +6620,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
   stylesheets it imports (per-chunk CSS: item-panel, activity, markdown, and
-  mentions rules load through `views/panelStyles.ts`, while board settings,
-  inbox, and create-form rules load separately through
-  `views/sidePanelStyles.ts` so they stay out of the task panel load; the
-  board empty-filter summary `NoMatches.tsx` also loads lazily). The Members list is
-  lazy while the presence dots and cache stay in the entry. Two budgets
+  mentions rules load through `views/panelStyles.ts`. Inbox and create-form
+  rules load through `views/sidePanelStyles.ts`, and board settings rules
+  load directly with `BoardSettings.tsx`. The board empty-filter summary
+  `NoMatches.tsx` also loads lazily). The Members list is lazy while the
+  presence dots and cache stay in the entry. Two budgets
   guard what a user loads: the first load (80 KB, the maintainers' cap) and a
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
