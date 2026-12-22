@@ -669,13 +669,9 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
-    PostgreSQL wait writes and recipient searches are store operations
-    only. The daemon does not serve PostgreSQL. The store records expiry
-    events and sends their private wait notices in the same write. Its
-    feature list omits `wait.target_expired`. The store itself serves
-    general `find_items`, `resolve_items` and `filter_catalog`, with
-    member scoping for hosted reads. The daemon does not route them to
-    PostgreSQL.
+    PostgreSQL supports wait writes and recipient searches. It also serves
+    `find_items`, `resolve_items` and `filter_catalog`, with member scoping
+    for hosted reads.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -687,8 +683,9 @@ that duplicate's board.
     stored card at a time. A wait whose card cannot be shown, or whose marker
     cannot be written, gets no marker and is counted in the log by class; the
     agent is still disabled. The notice rules send one `waiting_on` notice to
-    the wait's asker only. Its subject is "Wait target expired". Its
-    body names the target, the board slug and the item number only, and never
+    the wait's asker only. Both stores write the event, the inbox notice
+    and any delivery jobs in one transaction. The subject is "Wait target expired".
+    The body names the target, the board slug and the item number. It never
     includes the item title or the question text. A wait with no recorded
     asker creates no notice. Human wait targets and manual disables by an
     administrator are not covered. `set_waiting` and `reactivate_wait` also

@@ -64,9 +64,9 @@ share, with no permit of its own. The title filter matches against the
 `title_fold` column using a `LIKE` pattern and the GIN trigram index
 from migration `0012`. Both the column and the search pattern are
 lowercased by the Rust runtime, giving Unicode case-insensitive
-matching on every server locale. Expiry records a board event. The
-store sends the private wait notices of a write, and the feature list
-omits `wait.target_expired`.
+matching on every server locale. When a wait target expires, the store
+records the event, the asker's private notice and any delivery jobs in
+one transaction. The manifest includes `wait.target_expired`.
 
 Comment threads, edits, deletes, revision reads and purges, and
 reactions are store operations with their events. An edit sends reply,

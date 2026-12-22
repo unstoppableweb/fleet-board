@@ -7,7 +7,7 @@ use board_store::StoreGaps;
 #[rustfmt::skip]
 pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &["backup"],
-    features: &["wait.target_expired"],
+    features: &[],
 };
 
 #[cfg(test)]
@@ -25,11 +25,6 @@ mod tests {
 
     #[rustfmt::skip]
     const GROUPS: &[Group] = &[
-        Group { // wait expiry notifications not wired into PG item writes
-            store_fns: &[],
-            methods: &[],
-            features: &["wait.target_expired"],
-        },
         Group { // backup
             store_fns: &["backup"],
             methods: &["backup"],
@@ -70,10 +65,7 @@ mod tests {
 
     #[test]
     fn the_gap_lists_match_the_stubs_and_the_protocol() {
-        assert!(
-            GAPS.features.contains(&"wait.target_expired"),
-            "expiry notices must remain a manifest gap"
-        );
+        assert!(!GAPS.features.contains(&"wait.target_expired"));
         let own = include_str!("store_impl.rs");
         let trait_src = include_str!("../../../board-store/src/lib.rs");
         let rpc = include_str!("../../../board-protocol/src/rpc.rs");

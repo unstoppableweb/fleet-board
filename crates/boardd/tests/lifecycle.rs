@@ -2032,6 +2032,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert!(manifest.has_method(name), "{name}");
         }
         assert!(!manifest.has_method("backup"));
+        assert!(manifest.has_feature("wait.target_expired"));
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook", "inbox.delivery"] {
             assert!(manifest.has_feature(name), "{name}");
         }
