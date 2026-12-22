@@ -3,6 +3,7 @@ import { ApiError } from "../api/client";
 import type { InboxEventEnvelope, MessageSummary, MethodName, ParamsOf, Rpc } from "../api/types";
 import { InboxStore } from "./inbox";
 import { InboxController } from "./inboxController";
+import { inboxDetails } from "./inboxDetails";
 
 const store = "dbs_a";
 const cursor = (seq: number, storeId = store): string => `${storeId}.${seq}.t${seq}`;
@@ -58,6 +59,10 @@ describe("InboxStore", () => {
     expect(s.get("msg_old")).toBeUndefined();
     expect(s.seq).toBe(4);
     expect(s.cursor).toBe(cursor(4));
+    const change = { cursor: cursor(5), seq: 5, at: 5, kind: "favorites_changed", data: {} };
+    expect(s.applyEvent(change)).toBe("applied");
+    expect(s.applyEvent(change)).toBe("duplicate");
+    expect(s.unread).toBe(1);
   });
 
   it("follows messages_read, counting each id down once", () => {
@@ -195,6 +200,17 @@ describe("InboxController", () => {
     return { r, t, c, reloads };
   }
 
+  it("advances the private cursor without a message or count refresh for favorites", async () => {
+    const item = message("msg_a", 2);
+    const { c: controller, t: timers, r: wire } = await loaded([item], 7);
+    controller.applyEvent({ cursor: cursor(4), seq: 4, at: 4, kind: "favorites_changed", data: {} });
+    expect(controller.store.cursor).toBe(cursor(4));
+    expect(controller.store.list()).toEqual([item]);
+    expect(controller.store.unread).toBe(7);
+    expect(timers.pending()).toBe(0);
+    expect(wire.calls).toHaveLength(0);
+  });
+
   it("lists unread first, counts, and streams from the list's cursor", async () => {
     const { r, c, reloads } = await loaded([message("msg_a", 2), message("msg_b", 1)], 7);
     expect(reloads).toEqual([cursor(3)]);
@@ -277,7 +293,7 @@ describe("InboxController", () => {
     expect(c.message(cached.id)).toEqual(cached);
 
     const pendingOpen = c.open(cached.id);
-    const pendingLink = c.refLink(ref);
+    const pendingLink = inboxDetails(c).refLink(ref);
     await r.answer("get_item", { item: { board_id: "work", number: 4, title: "Current title" } });
     const epoch = c.accessEpoch;
     const observed: { epoch: number; body?: string }[] = [];
@@ -348,7 +364,7 @@ describe("InboxController", () => {
     await r.answer("read_messages", { messages: [cached] });
     await opening;
 
-    const link = c.refLink(ref);
+    const link = inboxDetails(c).refLink(ref);
     const item = { item: { board_id: "work", number: 4, title: "Current title" } };
     if (step === "get_board") await r.answer("get_item", item);
     const pending = c.open(late.id);
@@ -445,17 +461,22 @@ describe("InboxController", () => {
 
   it("names senders once, and system as system", async () => {
     const { r, c } = await loaded([], 0);
-    expect(c.senderName("system")).toBe("system");
-    expect(c.senderName("agt_bob")).toBeUndefined();
-    expect(c.senderName("agt_bob")).toBeUndefined();
-    // The "all" page from the short unread list, then the single lookup.
+    expect(inboxDetails(c).senderName("system")).toBe("system");
+    expect(inboxDetails(c).senderName("agt_bob")).toBeUndefined();
+    expect(inboxDetails(c).senderName("agt_bob")).toBeUndefined();
     expect(r.calls.filter((call) => call.method === "get_agent")).toHaveLength(1);
     await r.answer("get_agent", { agent: { id: "agt_bob", name: "bob" } });
-    expect(c.senderName("agt_bob")).toBe("@bob");
+    expect(inboxDetails(c).senderName("agt_bob")).toBe("@bob");
+
+    const other = await loaded([], 0);
+    expect(inboxDetails(other.c).senderName("agt_bob")).toBeUndefined();
+    await other.r.fail("get_agent", { code: "not_found" });
+    expect(inboxDetails(other.c).senderName("agt_bob")).toBe("agt_bob");
+    expect(inboxDetails(c).senderName("agt_bob")).toBe("@bob");
   });
 });
 
-describe("InboxController ref links", () => {
+describe("Inbox reference links", () => {
   const rpcFor = (items: Record<string, { number: number } | null>): Rpc =>
     (async (method: MethodName, params: unknown) => {
       if (method === "get_board") return { board: { slug: "web" } };
@@ -468,9 +489,9 @@ describe("InboxController ref links", () => {
     }) as Rpc;
 
   it("links a message about an item to that item's detail panel, in its kind's view", async () => {
-    const c = new InboxController(rpcFor({ tsk_a: { number: 4 }, prj_b: { number: 1 } }));
-    expect(await c.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/web/i/4", label: "web#4" });
-    expect(await c.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/web/projects/i/1", label: "web#1" });
+    const details = inboxDetails(new InboxController(rpcFor({ tsk_a: { number: 4 }, prj_b: { number: 1 } })));
+    expect(await details.refLink({ board: "brd_x", item: "tsk_a" })).toEqual({ href: "#/b/web/i/4", label: "web#4" });
+    expect(await details.refLink({ board: "brd_x", item: "prj_b" })).toEqual({ href: "#/b/web/projects/i/1", label: "web#1" });
   });
 
   it("links a moved task on its current board, never the message's board with the new number", async () => {
@@ -481,14 +502,14 @@ describe("InboxController ref links", () => {
       if (method === "get_item") return { item: { id: "tsk_a", board_id: "brd_web", number: 42 } };
       throw new Error(`unexpected ${method}`);
     }) as Rpc;
-    const c = new InboxController(rpc);
-    expect(await c.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/web/i/42", label: "web#42" });
+    const details = inboxDetails(new InboxController(rpc));
+    expect(await details.refLink({ board: "brd_intake", item: "tsk_a" })).toEqual({ href: "#/b/web/i/42", label: "web#42" });
   });
 
   it("falls back to the board view when the item is gone, or there is none", async () => {
-    const c = new InboxController(rpcFor({ tsk_gone: null }));
-    expect(await c.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
-    expect(await c.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
+    const details = inboxDetails(new InboxController(rpcFor({ tsk_gone: null })));
+    expect(await details.refLink({ board: "brd_x", item: "tsk_gone" })).toEqual({ href: "#/b/web", label: "web" });
+    expect(await details.refLink({ board: "brd_x" })).toEqual({ href: "#/b/web", label: "web" });
   });
 
   it.each([
@@ -501,7 +522,7 @@ describe("InboxController ref links", () => {
       if (method === "get_board") throw error;
       throw new Error(`unexpected ${method}`);
     }) as Rpc;
-    const link = await new InboxController(rpc).refLink({ item: "tsk_a" });
+    const link = await inboxDetails(new InboxController(rpc)).refLink({ item: "tsk_a" });
     expect(link?.title, "the title requires a resolved board").toBeUndefined();
     expect(link).toMatchObject({ href: "#/b/home/i/4", label: "home#4" });
   });

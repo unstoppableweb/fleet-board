@@ -1,6 +1,6 @@
 // The task page and the Space peek: one path through the surface.
 import { expect, test, type Page } from "@playwright/test";
-import { authorize, boardUrl, createBoard, createTask, getItem, joinBoard, newAgent, openFeedGroups, readState, rpc } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, getItem, joinBoard, newAgent, openFeedGroups, readState, rpc } from "../helpers";
 
 const panel = (page: Page) => page.getByTestId("item-panel");
 
@@ -267,4 +267,78 @@ test("a sub-task retried after a lost answer replays its first create: one sub-t
   }).toPass({ timeout: 15_000 });
   const kids = (await rpc(state, "list_items", { board, kind: "task", parent: ref })).items as { title: string; priority: string }[];
   expect(kids.map((kid) => [kid.title, kid.priority])).toEqual([["Exactly once", "high"]]);
+});
+
+test("two sessions share live task and project favorites across layouts", async ({ page, browser }) => {
+  test.setTimeout(90_000);
+  const state = readState();
+  const viewer = await newAgent(state, "favorites", "human");
+  const board = await createBoard(state, "favorites");
+  const task = (await createTask(state, board, "Review the draft")).item;
+  const project = (await createProjectItem(state, board, "Orchard launch")).item;
+  const second = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  try {
+    const other = await second.newPage();
+    await authorize(page, state, viewer);
+    await authorize(other, state, viewer);
+    await page.goto(`${boardUrl(state, board)}/i/${task.number}`);
+    const star = page.getByTestId("favorite-toggle");
+    await expect(star).toHaveAttribute("aria-pressed", "false");
+    await other.goto(boardUrl(state, board));
+    const link = other.getByTestId("left-nav").getByRole("link", { name: "Favorites", exact: true });
+    await link.click();
+    await expect(link).toHaveAttribute("aria-current", "page");
+    await expect(other.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live", { timeout: 15_000 });
+    const empty = other.getByText("No favorites yet.", { exact: true });
+    await expect(empty).toBeVisible({ timeout: 15_000 });
+    await star.click();
+    await expect(other.locator(`article.card[data-task="${task.id}"]`)).toBeVisible({ timeout: 15_000 });
+
+    await other.getByTestId("kind-toggle").getByRole("link", { name: "Projects" }).click();
+    await expect(other.getByTestId("unified")).toHaveAttribute("data-kind", "project");
+    await expect(empty).toBeVisible({ timeout: 15_000 });
+    await page.goto(`${boardUrl(state, board, "project")}/i/${project.number}`);
+    await expect(page.getByTestId("project-page")).toBeVisible();
+    await expect(star).toHaveAttribute("aria-pressed", "false");
+    await panel(page).focus();
+    await page.keyboard.press("Alt+f");
+    await expect(other.locator(`article.card[data-task="${project.id}"]`)).toBeVisible({ timeout: 15_000 });
+    await expect(star).toHaveAttribute("aria-pressed", "true");
+    await other.getByTestId("view-toggle").getByRole("button", { name: "List", exact: true }).click();
+    const row = other.getByTestId("grouped-row").filter({ hasText: project.title });
+    await expect(row).toBeVisible();
+    const search = other.getByTestId("board-search");
+    await search.fill("zzzzzzzzzz");
+    await expect(row).toHaveCount(0);
+    await search.fill("Orchard");
+    await row.click();
+    const address = `${state.httpUrl}/#/favorites/projects`;
+    await expect(other).toHaveURL(`${address}/b/${board}/i/${project.number}?q=Orchard`);
+    await other.getByRole("tab", { name: "Activity", exact: true }).click();
+    await expect(other).toHaveURL(`${address}/b/${board}/i/${project.number}/activity?q=Orchard`);
+    await other.getByTestId("item-close").click();
+    await expect(other).toHaveURL(`${address}?q=Orchard`);
+    await joinBoard(state, board, viewer);
+    await other.reload();
+    await expect(search).toHaveValue("Orchard");
+    await expect(row).toBeVisible({ timeout: 15_000 });
+    await row.click();
+    const otherStar = other.getByTestId("favorite-toggle");
+    await expect(otherStar).toHaveAttribute("aria-pressed", "true");
+    await other.getByRole("tab", { name: "Activity", exact: true }).click();
+    const draft = other.getByTestId("comment-text");
+    await draft.fill("Keep this draft");
+    await rpc(state, "update_board", { board, slug: `${board}-renamed` });
+    await expect(other).toHaveURL(`${address}/b/${board}-renamed/i/${project.number}/activity?q=Orchard`);
+    await expect(other.getByTestId("unsaved-sections")).toHaveCount(0);
+    await expect(draft).toContainText("Keep this draft");
+    await draft.fill("");
+    await otherStar.click();
+    await expect(star).toHaveAttribute("aria-pressed", "false", { timeout: 15_000 });
+    await expect(otherStar).toHaveAttribute("aria-pressed", "false");
+    await expect(row).toHaveCount(0);
+    await expect(panel(other)).toBeVisible();
+  } finally {
+    await second.close();
+  }
 });

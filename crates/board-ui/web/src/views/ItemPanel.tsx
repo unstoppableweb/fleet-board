@@ -6,14 +6,14 @@
 // comment editors; mentions render with the agent's current name.
 // Live from the board view's stream. Every agent-written string is text or
 // markdown built as DOM (`Markdown`), never HTML.
-import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
-import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, type Link, LINK_KINDS, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
+import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
@@ -21,22 +21,21 @@ import { FeedGroup } from "./FeedGroup";
 import { ActorTag } from "./ActorTag";
 import type { Attachment, WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
-import { accessLink, redactText, safeHref, shownTarget, tokenTableSettled, UNLINKED_TITLE } from "../safeLinks";
+import { redactText, tokenTableSettled } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
 import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, ItemController, type AttachmentTransport, type EditBase, type StealAsk, type TitleBase } from "../store/itemController";
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
 import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, type AttachmentsEnv } from "./Attachments";
-import { boardHash, itemHash, movedRoute, parseRoute, parseUnifiedRoute, taskScope, withAttachment } from "../route";
+import { boardHash, itemHash, movedRoute, parseListedRoute, parseRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
 import { ago } from "./Inbox";
 import { Markdown, MentionText, type MentionNamer } from "./Markdown";
-import { PullRequestsSection } from "./PullRequestsSection";
 import { DependenciesShell } from "./DependenciesShell";
 import { PresenceDot, presenceTitle, type PresenceUi } from "./Presence";
-import { ItemFieldsShell } from "./ItemFieldsShell";
+import { ItemFieldsShell, LinksShell, PullRequestsShell } from "./ItemFieldsShell";
 import { WaitingShell } from "./WaitingShell";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { LazyRichInput } from "./richInputLazy";
@@ -45,6 +44,7 @@ import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
 import { addForm } from "./addForm";
 import { panelItemRefs } from "../relations";
+import { Navigation } from "./Navigation";
 import { PageHeader, pageSiblings } from "./TaskPage";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
@@ -544,6 +544,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   createEffect(() => {
     track();
+    if (!reportedDeleted && location.hash.startsWith("#/favorites/") && errorCode(controller.loadError) === "not_found") {
+      reportedDeleted = true;
+      props.close();
+    }
     if (store.deleted && !reportedDeleted) {
       reportedDeleted = true;
       props.deleted(itemRef());
@@ -597,7 +601,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
-    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : taskScope(location.hash))?.item;
+    const listed = parseListedRoute(location.hash);
+    if (waiting && listed?.view !== "waiting") return;
+    const item = listed?.item;
     return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
@@ -706,6 +712,18 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
 
   // The same button in either header (the page's or the peek's), a node of its own in each.
+  const inbox = useContext(Navigation)?.favoritesInbox;
+  const refreshing = (): JSX.Element => (
+    <Show when={reloading()}>
+      <span class="muted" role="status" data-testid="item-reloading">Refreshing…</span>
+    </Show>
+  );
+  const favoriteButton = (): JSX.Element => (
+    <Show when={inbox && props.self && !blocked() && !store.deleted && card()?.id} keyed>
+      {(item) => <FavoriteButton item={item} inbox={inbox!}
+        disabled={reloading() || moving() || writing() > 0} notify={setNotice} />}
+    </Show>
+  );
   const moveButton = (): JSX.Element => (
     <Show when={!blocked() && !readOnly() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
       <Button
@@ -750,13 +768,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <span class="item-ref" data-testid="item-ref" title={itemRef()}>
             {itemRef()}
           </span>
-          <Show when={reloading()}>
-            <span class="muted" role="status" data-testid="item-reloading">
-              Refreshing…
-            </span>
-          </Show>
+          {refreshing()}
           <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
+          {favoriteButton()}
           {moveButton()}
           <Show when={props.expand}>
             {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
@@ -778,11 +793,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           close={() => props.close()}
           notify={(text, ok) => (ok ? setCopied(text) : setNotice(text))}
         >
-          <Show when={reloading()}>
-            <span class="muted" role="status" data-testid="item-reloading">
-              Refreshing…
-            </span>
-          </Show>
+          {refreshing()}
           <Show when={!blocked() && copied()}>
             {(text) => (
               <span class="muted page-copied" role="status" data-testid="page-copied">
@@ -790,6 +801,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               </span>
             )}
           </Show>
+          {favoriteButton()}
           {moveButton()}
         </PageHeader>
       </Show>
@@ -870,7 +882,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
-                  <PullRequestsSection controller={controller} track={track} write={write} frozen={writeFrozen} />
+                  <PullRequestsShell controller={controller} track={track} write={write} frozen={writeFrozen} />
                 </Show>
               );
               const titleSearch = props.titleSearch === true;
@@ -942,7 +954,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   </Show>
                 </Show>
               );
-              const links = <Links controller={controller} track={track} write={write} frozen={writeFrozen} />;
+              const links = <LinksShell controller={controller} track={track} write={write} frozen={writeFrozen} />;
               const itemFields = (
                 <Show when={props.fields}>
                   <ItemFieldsShell controller={controller} track={track} write={write} frozen={writeFrozen} />
@@ -1056,6 +1068,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 }
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
+const FavoriteButton = lazyPanel(() => import("./FavoriteButton").then((module) => module.default), "favorite");
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
 type ConfirmDialogComponent = typeof import("../ui/ConfirmDialog")["ConfirmDialog"];
 let confirmDialogLoad: Promise<ConfirmDialogComponent> | undefined;
@@ -1904,118 +1917,6 @@ function Description(p: { controller: ItemController; track: () => void; write: 
         )}
       </Show>
       <MentionNotes notes={notes()} />
-    </section>
-  );
-}
-
-function LinkTarget(props: { link: Link }): JSX.Element {
-  // An access link to this daemon, or any target holding a board-format
-  // token: its title or redacted target, marked, never a link, so the token
-  // isn't in an href either (PR #90 review run 4).
-  const unlinked = (): boolean => accessLink(props.link.target) || shownTarget(props.link.target) !== props.link.target.trim();
-  const href = (): string | null => (unlinked() ? null : safeHref(props.link.target));
-  const text = (): string => (props.link.title ? redactText(props.link.title) : shownTarget(props.link.target));
-  return (
-    <Show
-      when={href()}
-      fallback={
-        <span class="link-text" classList={{ unlinked: unlinked() }} title={unlinked() ? UNLINKED_TITLE : undefined} data-testid="link-text">
-          {text()}
-        </span>
-      }
-    >
-      {(url) => (
-        <a href={url()} rel="noopener noreferrer nofollow" target="_blank" data-testid="link-anchor">
-          {text()}
-        </a>
-      )}
-    </Show>
-  );
-}
-
-function Links(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean }): JSX.Element {
-  const store = p.controller.store;
-  const frozen = p.frozen;
-  const [busy, setBusy] = createSignal(false);
-  const [adding, setAdding] = createSignal(false);
-  const [kind, setKind] = createSignal<string>("url");
-  const [target, setTarget] = createSignal("");
-  const [title, setTitle] = createSignal("");
-  // An open link form with a target or a title typed asks before a move or a session switch drops it (`navGuard.ts`).
-  onCleanup(registerDraft("a link", () => adding() && (target().trim() !== "" || title().trim() !== "")));
-  const links = (): readonly Link[] => {
-    p.track();
-    return store.links;
-  };
-  const add = (e: SubmitEvent): void => {
-    e.preventDefault();
-    const value = target().trim();
-    if (value === "" || busy() || frozen()) return;
-    const link: Link = { kind: kind() as Link["kind"], target: value, ...(title().trim() ? { title: title().trim() } : {}) };
-    void p.write("add the link", setBusy, () => p.controller.addLink(link)).then((ok) => {
-      if (!ok) return;
-      setTarget("");
-      setTitle("");
-      setAdding(false);
-    });
-  };
-  return (
-    <section class="item-section" aria-labelledby="item-links-head">
-      <div class="section-head">
-        <h3 id="item-links-head">Links</h3>
-        <span class="spacer" />
-        <Show when={!adding()}>
-          <Button variant="secondary" size="sm" testid="link-add" disabled={frozen()} onClick={() => setAdding(true)}>
-            Add link
-          </Button>
-        </Show>
-      </div>
-      <Show when={links().length > 0}>
-        <ul class="item-links" data-testid="item-links">
-          <For each={links()}>
-            {(link) => (
-              <li data-testid="item-link" data-kind={link.kind}>
-                <span class="link-kind">{link.kind}</span>
-                <LinkTarget link={link} />
-                <span class="spacer" />
-                <button
-                  type="button"
-                  class="chip-x"
-                  aria-label={`Remove link ${link.title ? redactText(link.title) : shownTarget(link.target)}`}
-                  data-testid="link-remove"
-                  disabled={busy() || frozen()}
-                  onClick={() => void p.write("remove the link", setBusy, () => p.controller.removeLink(link))}
-                >
-                  <CloseIcon />
-                </button>
-              </li>
-            )}
-          </For>
-        </ul>
-      </Show>
-      <Show when={adding()}>
-        <form ref={countEdits} class="link-form" data-testid="link-form" onSubmit={add}>
-          <select aria-label="Link kind" value={kind()} onChange={(e) => setKind(e.currentTarget.value)}>
-            <For each={LINK_KINDS}>{(k) => <option value={k}>{k}</option>}</For>
-          </select>
-          <input
-            type="text"
-            aria-label="Link target"
-            placeholder="A URL, branch or commit"
-            data-testid="link-target"
-            maxLength={2048}
-            value={target()}
-            onInput={(e) => setTarget(e.currentTarget.value)}
-          />
-          <input type="text" aria-label="Link title" placeholder="Title (optional)" maxLength={300} value={title()} onInput={(e) => setTitle(e.currentTarget.value)} />
-          <Button size="sm" type="submit" testid="link-save" disabled={busy() || frozen() || target().trim() === ""}>
-            Add
-          </Button>
-          <Button variant="secondary" size="sm" onClick={() => setAdding(false)}>
-            Cancel
-          </Button>
-        </form>
-      </Show>
     </section>
   );
 }

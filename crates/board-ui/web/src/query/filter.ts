@@ -8,7 +8,7 @@ export type FilterField =
   | "status" | "status_category" | "owner" | "creator" | "subscriber" | "waiting_on" | "mentioned"
   | "project" | "parent" | "board" | "priority" | "estimate" | "due" | "label" | "blocked" | "has_pr" | "has_attachments"
   | "has_subtasks" | "pr" | "repo" | "field" | "title" | "created" | "updated" | "status_changed"
-  | "completed" | "stale" | "owner_state";
+  | "completed" | "stale" | "owner_state" | "favorite";
 
 export type FilterOp =
   | "is" | "is_not" | "any_of" | "none_of" | "empty" | "not_empty" | "prefix" | "at_least" | "at_most"

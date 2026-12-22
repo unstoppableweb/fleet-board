@@ -3,7 +3,7 @@
 // the visible first pages first. The Playwright case in `e2e/tests/board.spec.ts`
 // runs the same flow against a real daemon.
 import { describe, expect, it } from "vitest";
-import { ApiError } from "../api/client";
+import { ApiError, queryStopRetryDelay } from "../api/client";
 import { autoRetryDelay, MAX_PAGES_IN_FLIGHT, PageQueue, type PageJob } from "./unifiedLoad";
 
 const unavailable = (reason?: string, retryable = true): ApiError =>
@@ -26,6 +26,15 @@ describe("autoRetryDelay", () => {
     const budget = unavailable("query_budget");
     expect(autoRetryDelay(budget, 0, () => 0.5)).toBe(1000);
     expect(autoRetryDelay(budget, 1, () => 0.5)).toBeUndefined();
+  });
+  it("waits at least one second and retries rate-limited pages at most three times", () => {
+    const limited = { code: "rate_limited", retryable: true };
+    expect([0, 1, 2].map((attempt) => autoRetryDelay(limited, attempt, () => 0))).toEqual([1000, 2000, 4000]);
+    expect(autoRetryDelay(limited, 0, () => 0.5)).toBe(1250);
+    expect(autoRetryDelay(limited, 3)).toBeUndefined();
+    expect(autoRetryDelay({ ...limited, retryable: false }, 0)).toBeUndefined();
+    expect(queryStopRetryDelay(limited, 0)).toBeUndefined();
+    expect(queryStopRetryDelay({ ...limited, details: { reason: "query_busy" } }, 0)).toBeUndefined();
   });
   it("never retries other errors", () => {
     expect(autoRetryDelay(unavailable("query_busy", false), 0)).toBeUndefined();

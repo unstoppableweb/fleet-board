@@ -2,6 +2,7 @@ import { createContext, createEffect, createMemo, createSignal, on, onCleanup, S
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
+import { hasFavorites } from "../features";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -22,6 +23,7 @@ interface Account {
 }
 
 export const Navigation = createContext<{
+  favoritesInbox: InboxUi | null;
   bind(next?: Account, previous?: Account): void;
   opener(): JSX.Element;
 }>();
@@ -39,6 +41,7 @@ export function Shell(props: {
   inbox: InboxUi | null;
   waiting: WaitingUi | null;
   route: { view: string | null; board?: { id?: string }; settings: string | null; item: number | null };
+  listedItem: boolean;
   isCurrent: (hash: string) => boolean;
   alias?: string;
   onUnauthorized: () => void;
@@ -49,7 +52,7 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const pageOpen = () => account()?.pageOpen?.();
-  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (props.route.item === null || !!account()?.unavailable)), false);
+  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && ((props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
   const view = () => props.route.view;
   const taskLink = (scope: "mine" | "unified", label: string) => (
     <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{label}</a>
@@ -131,6 +134,7 @@ export function Shell(props: {
   onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
+      favoritesInbox: props.client.agent && hasFavorites(props.client.manifest) ? props.inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       opener: () => <Show when={!wide() && !pageOpen()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,

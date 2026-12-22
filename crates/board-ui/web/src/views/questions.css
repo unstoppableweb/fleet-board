@@ -1,6 +1,39 @@
 /* Structured waits: the question cards of a wait's form and
    the feed's compact asked and answered groups. Token roles only
    (docs/design/lint.md); Linear's density. */
+.waiting-block {
+  padding: var(--space-inline);
+  border-radius: var(--radius-sm);
+  border-left: 3px solid var(--status-started);
+  background: var(--bg-warning-subtle);
+}
+
+.waiting-who {
+  margin: 0 0 var(--space-tight);
+  font-size: var(--text-xs);
+}
+
+.waiting-text {
+  margin: 0;
+  font-size: var(--text-xs);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.waiting-form,
+.waiting-reply {
+  display: grid;
+  gap: var(--space-tight);
+}
+
+.waiting-reply {
+  margin-top: var(--space-inline);
+}
+
+.waiting-form .picker-select {
+  justify-self: start;
+}
+
 .qg {
   display: flex;
   flex-direction: column;

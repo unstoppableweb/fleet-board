@@ -1,12 +1,13 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createRoot, createSignal } from "solid-js";
 import type { ApiClient } from "../api/client";
-import type { Board, BoardInfo, BoardSummary } from "../api/types";
+import type { Board, BoardInfo, BoardSummary, ItemCard, Status } from "../api/types";
+import { BoardStore } from "../store/board";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { filterBoardScope, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
+import { favoriteBoardGroup, favoritePanel, favoritesLoading, filterBoardScope, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -259,6 +260,50 @@ it.each(["grant", "denial", "dispose", "inventory"] as const)("settles a transie
     else if (outcome !== "inventory") expect(collect).not.toHaveBeenCalled();
   } finally {
     stream.dispose();
+  }
+});
+
+it("keeps the board heading neutral and uses each favorite's own status glyph", () => {
+  const store = new BoardStore();
+  vi.spyOn(store, "status").mockReturnValue({ category: "active" } as Status);
+  const group = favoriteBoardGroup({ id: "brd_a", store }, "orchard", ["tsk_1", "tsk_2"], 2);
+  expect(group.category).toBe("unknown");
+  expect(group.rowCategory?.({ id: "tsk_1", status_category: "done" } as ItemCard)).toBe("done");
+  expect(group.rowCategory?.({ id: "tsk_2", status_id: "sts_a" } as ItemCard)).toBe("active");
+});
+
+it("replaces an unavailable favorite address but pushes an explicit close", async () => {
+  const close = vi.fn();
+  const replaceItem = vi.fn();
+  const missing = { code: "not_found" };
+  const request = vi.fn().mockRejectedValue(missing);
+  const ref = "brd_a#1";
+  const panel = favoritePanel(request, ref, close, replaceItem);
+  await expect(panel.rpc("get_item", { item: "tsk_related" })).rejects.toBe(missing);
+  panel.close();
+  expect(close).toHaveBeenCalledOnce();
+  expect(replaceItem).not.toHaveBeenCalled();
+  await expect(panel.rpc("get_item", { item: ref })).rejects.toBe(missing);
+  panel.close();
+  expect(replaceItem).toHaveBeenCalledOnce();
+  expect(close).toHaveBeenCalledOnce();
+});
+
+it("registers a readable move destination before resolving the open favorite", async () => {
+  const board = { id: "brd_new", slug: "destination" };
+  const entries = new Map<string, BoardSummary>();
+  const open = vi.fn();
+  const dispose = createRoot((dispose) => {
+    watchBoardAlias(() => [], () => board.id, async () => ({ board } as BoardInfo),
+      (slug, id) => open(slug, entries.get(id)), undefined,
+      (boards) => boards.forEach((entry) => entries.set(entry.id, entry)));
+    return dispose;
+  });
+  try {
+    await Promise.resolve();
+    expect(open).toHaveBeenCalledExactlyOnceWith(board.id, board);
+  } finally {
+    dispose();
   }
 });
 
@@ -597,6 +642,14 @@ it("names every ready board when the filter explicitly selects them all", () => 
   expect(pageBoardIds(ready, ready.size + 1, false)).toEqual([...ready]);
   const overLimit = new Set(Array.from({ length: 201 }, (_, i) => `brd_${i}`));
   expect(pageBoardIds(overLimit, overLimit.size, true)).toBeUndefined();
+});
+
+it("loads selected favorites while another board retries its snapshot", () => {
+  const pending = new Set(["brd_slow"]);
+  expect(favoritesLoading(pending, ["brd_ready"])).toBe(false);
+  expect(favoritesLoading(pending, ["brd_ready", "brd_slow"])).toBe(true);
+  expect(favoritesLoading(pending, [])).toBe(false);
+  expect(favoritesLoading(pending)).toBe(true);
 });
 
 it("waits for all local snapshots before paging without a board filter", () => {
