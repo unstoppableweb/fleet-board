@@ -707,7 +707,9 @@ export function App(): JSX.Element {
                   });
                 }}
               </Show>
-              <Show when={inbox}>{(i) => <Show when={i().open()}><InboxPanel inbox={i()} presence={presence} /></Show>}</Show>
+              <Show when={inbox}>{(i) => <Show when={i().open()}>
+                <InboxPanel inbox={i()} presence={presence} activeBoard={current().board && (renamed()?.split(" ")[1] ?? current().board?.slug)} />
+              </Show>}</Show>
             </Shell>
           );
         }}

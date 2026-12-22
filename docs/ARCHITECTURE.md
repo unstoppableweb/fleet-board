@@ -6438,14 +6438,6 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `query_items` grouped by status (50 items per group) and calls
   `parse_filter` to get a resolved filter for SSE event gating;
   `facet_counts` is available for per-property counts.
-  The unified view uses the same `query` feature: an active filter
-  sends `query_items` grouped by `status_category` (50 items per
-  group) with `order: "unified"` and `all_boards: true` (or
-  `boards: [...]` when the Board filter narrows the selection).
-  `UnifiedFilterController` (`src/store/unifiedFilter.ts`) shares the
-  grouped query engine with `BoardFilterController`
-  (`src/store/boardFilter.ts`): SSE event gating, tombstone tracking,
-  refresh-on-snapshot, and per-group pagination.
   The `q` field differs between modes: the client fuzzy matcher
   searches title, refs, labels and owners; the server treats bare
   words as title substring matches only. In server mode, `q` text
@@ -6616,14 +6608,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 352,650 B (about 344.4 KB)
+  and the total JS and CSS stays at or below 352,239 B (about 344.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is the measured total with unified server-side filtering
-  (352,550 B) plus 100 B of room. An earlier cap was main's CI-measured total after the description editor
+  The current cap is the measured total with Inbox UX
+  (352,139 B) plus 100 B of room (above main's 350,838 B / 350,938 B cap). An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
   B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
   measured total after the Task Activity focus change (311,450 B), plus 124 B
