@@ -1838,7 +1838,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
     }
     let row = conn
         .query_row(
-            "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=?",
+            "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
             params![
                 ctx.actor
                     .id()
@@ -1846,7 +1846,10 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
                         "local admin cannot use idempotency".into()
                     ))?
                     .to_string(),
-                idem.key.as_str()
+                idem.key.as_str(),
+                ctx.now
+                    .0
+                    .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)
             ],
             |r| {
                 Ok((

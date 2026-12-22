@@ -1695,10 +1695,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(StoreError::Unsupported("scoped board reads"))
     }
 
-    /// Resolves a board reference and reads it with membership check in
-    /// one consistent snapshot. The default implementation calls
-    /// [`Store::resolve_board_for_member`] then [`Store::get_board_for_member`]
-    /// (two snapshots); backends override this to do it in one.
+    /// Resolves a board reference and reads the board for a member.
+    /// SQLite checks membership and reads the board in one snapshot.
+    /// The default calls [`Store::resolve_board_for_member`] and then
+    /// [`Store::get_board_for_member`]. After successful resolution,
+    /// PostgreSQL returns `Unsupported` from the second call.
     async fn get_board_scoped(
         &self,
         board: &BoardRef,

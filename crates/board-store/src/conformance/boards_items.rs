@@ -4552,6 +4552,49 @@ async fn register_agent_at(
     })
 }
 
+pub async fn hosted_retained_owner_claim_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let member = context(store.as_ref(), 1).await?;
+    let owner = context_as(store.as_ref(), "retained-owner", 1).await?;
+    let board = make_board(&store, "retained-claim", 1).await?.board.id;
+    store.join_board(&owner, board).await?;
+    let item = make_item(&store, board, None, "Retained claim", 2)
+        .await?
+        .item
+        .id;
+    let claim = ClaimItem {
+        owner: id(&owner)?,
+        to_status: None,
+        message: None,
+        steal: false,
+        reopen: false,
+    };
+    store
+        .claim_item(&owner, item, claim.clone(), Precondition::default())
+        .await?;
+    store.set_admin_grants_only(true);
+    store
+        .remove_member(&local_admin(3), board, AgentLookup::Id(claim.owner), false)
+        .await?;
+    let retained = store.get_item(item).await?.value.card.owner;
+    assert_eq!(retained.map(|agent| agent.id), Some(claim.owner));
+    let result = run(
+        id(&member)?,
+        "claim_item",
+        Target::Item(ItemRef::Id(item), None),
+        store.claim_item(&member, item, claim, Precondition::default()),
+    )
+    .await;
+    store.set_admin_grants_only(false);
+    assert!(matches!(
+        result,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::ProposedOwnerNotMember { board: denied }))
+            if denied == board
+    ));
+    Ok(())
+}
+
 /// A hosted keyed create that is sent again resolves the key's item for
 /// the member and replays it in the write transaction: the same
 /// fingerprint answers the item, another one conflicts, and a grant lost

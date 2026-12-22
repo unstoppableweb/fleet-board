@@ -16,7 +16,7 @@ pub(crate) struct HostedGate<'a> {
     member: AgentId,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Default, Deserialize, Serialize)]
 pub(crate) struct Proof {
     boards: Vec<(BoardId, bool)>,
     named: Vec<BoardId>,
@@ -213,6 +213,19 @@ impl<'a> HostedGate<'a> {
             return Ok(None);
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
+        let raw_value: Value = serde_json::from_str(&raw).map_err(db::json_error)?;
+        let (saved, created_item_id) = if is_ledger(&raw_value) {
+            let saved: Ledger = serde_json::from_value(raw_value).map_err(|_| invalid_reply())?;
+            let created = keyed_create_ids(&method, &saved.payload).map(|(_, item)| item);
+            (saved, created)
+        } else {
+            let (board, item) = keyed_create_ids(&method, &raw_value).ok_or_else(item_missing)?;
+            let saved = Ledger {
+                hosted_scope: legacy_create_proof(scope, board, item)?,
+                payload: raw_value,
+            };
+            (saved, None)
+        };
         // A matched retry of a write that removes its own target (a deleted
         // comment, item, attachment or board, a released alias) checks the
         // saved proof and does not resolve the target again.
@@ -226,24 +239,6 @@ impl<'a> HostedGate<'a> {
         );
         let current = if !matched || !removed_target {
             Some(self.authorize(scope)?)
-        } else {
-            None
-        };
-        let raw_value: Value = serde_json::from_str(&raw).map_err(db::json_error)?;
-        let saved: Ledger = if is_ledger(&raw_value) {
-            serde_json::from_value(raw_value).map_err(|_| invalid_reply())?
-        } else {
-            // Legacy row: plain JSON payload without a hosted_scope wrapper.
-            // Reconstruct the proof from the live authorization; refuse if
-            // the target was already removed (current is None for deletes).
-            let proof = current.as_ref().ok_or_else(item_missing)?.clone();
-            Ledger {
-                hosted_scope: proof,
-                payload: raw_value,
-            }
-        };
-        let created_item_id = if method == "create_item" {
-            keyed_create_id(&saved.payload)
         } else {
             None
         };
@@ -674,10 +669,41 @@ impl<'a> HostedGate<'a> {
     }
 }
 
-fn keyed_create_id(payload: &Value) -> Option<ItemId> {
-    serde_json::from_value::<board_store::ItemCreated>(payload.clone())
-        .ok()
-        .map(|created| created.item.id)
+fn keyed_create_ids(method: &str, payload: &Value) -> Option<(BoardId, ItemId)> {
+    if method != "create_item" {
+        return None;
+    }
+    let result = board_store::ItemCreated::deserialize(payload).ok()?;
+    result
+        .created
+        .then_some((result.item.board_id, result.item.id))
+}
+
+fn legacy_create_proof(scope: &Scope, board: BoardId, item: ItemId) -> Result<Proof> {
+    if scope.method != "create_item"
+        || !matches!(scope.target, Target::Board(BoardRef::Id(id)) if id == board)
+    {
+        return Err(item_missing());
+    }
+    let refs = scope.references();
+    if refs
+        .boards
+        .iter()
+        .any(|(reference, _)| *reference != BoardRef::Id(board))
+        || refs.items.iter().any(|(reference, _)| {
+            matches!(
+                reference,
+                ItemRef::Number(BoardRef::Slug(_), _) | ItemRef::Key(BoardRef::Slug(_), _)
+            )
+        })
+    {
+        return Err(item_missing());
+    }
+    Ok(Proof {
+        boards: vec![(board, false)],
+        named: vec![board],
+        items: vec![item],
+    })
 }
 
 fn keep<T>(items: &mut Vec<T>, visible: impl Fn(&T) -> Result<bool>) -> Result<()> {

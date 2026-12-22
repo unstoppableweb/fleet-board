@@ -466,6 +466,11 @@ The access rule and the redaction cover the `delivery` summary only. The rest of
 
 ## Errors and exit codes
 
+A hosted claim for an owner who is not a board member exits 7.
+The error is `forbidden`. Its `details.reason` is
+`proposed_owner_not_member`. Ask a board admin to add the owner
+to the board in `details.board` before you retry the claim.
+
 ```json
 {"error":{"code":"conflict","message":"agent is not a member; run `board board join web`","details":{"reason":"not_a_member","board":"brd_00000000000000000000000001"},"retryable":false}}
 ```

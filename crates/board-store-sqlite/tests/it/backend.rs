@@ -23681,11 +23681,17 @@ async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
     Ok(())
 }
 
-/// An idempotency row whose `created_at` falls outside the retention window is
-/// removed before the INSERT, so the same `(agent, key)` pair can be reused
-/// with different parameters after the window expires.
 #[tokio::test]
 async fn expired_idempotency_key_can_be_reused() -> TestResult {
+    reuse_expired_key(true).await
+}
+
+#[tokio::test]
+async fn local_expired_idempotency_key_can_be_reused() -> TestResult {
+    reuse_expired_key(false).await
+}
+
+async fn reuse_expired_key(hosted: bool) -> TestResult {
     use board_core::{AgentLookup, BoardRef};
     use board_store::write_scope::{Target, run};
 
@@ -23705,6 +23711,7 @@ async fn expired_idempotency_key_can_be_reused() -> TestResult {
         .add_member(&admin_ctx, board, AgentLookup::Id(agent_id), None)
         .await?;
 
+    store.set_admin_grants_only(hosted);
     let key = board_core::IdempotencyKey::parse("expire-reuse-key")?;
     let fp_a = board_core::Fingerprint::from_bytes([50; 32]);
     let retention = board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS;
@@ -23732,12 +23739,23 @@ async fn expired_idempotency_key_can_be_reused() -> TestResult {
     .item
     .id;
 
-    // Second use at time 100 + retention + 1: row is expired, so a different
-    // fingerprint must succeed (db::remember deletes it before the INSERT).
+    let prune_ctx = WriteCtx {
+        now: Timestamp(retention + 50),
+        idempotency: None,
+        ..first_ctx.clone()
+    };
+    run(
+        agent_id,
+        "create_item",
+        Target::Board(BoardRef::Id(board)),
+        store.create_item(&prune_ctx, task_input(board, "Before expiry")?, None),
+    )
+    .await?;
+
     let fp_b = board_core::Fingerprint::from_bytes([51; 32]);
     let second_ctx = WriteCtx {
         actor: agent.clone(),
-        now: Timestamp(100 + retention + 1),
+        now: Timestamp(retention + 101),
         idempotency: Some(Idempotency {
             key: key.clone(),
             method: "create_item".into(),
@@ -23903,154 +23921,235 @@ async fn hosted_claim_next_task_refuses_non_member_proposed_owner() -> TestResul
     Ok(())
 }
 
-/// A hosted idempotency row written before `hosted_scope` was introduced
-/// (plain JSON payload, no wrapper) is replayed successfully by rebuilding
-/// the proof from the live authorization scope.
+fn replay_context(actor: ActorRef, method: &str, key: &str) -> TestResult<WriteCtx> {
+    Ok(WriteCtx {
+        actor,
+        now: Timestamp(100),
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse(key)?,
+            method: method.into(),
+            fingerprint: board_core::Fingerprint::from_bytes([56; 32]),
+        }),
+        surface: None,
+        client_session: None,
+    })
+}
+
 #[tokio::test]
 async fn hosted_legacy_ledger_row_replays_successfully() -> TestResult {
     use board_core::{AgentLookup, BoardRef};
     use board_store::write_scope::{Target, run};
 
-    let dir = tempfile::tempdir()?;
-    let path = dir.path().join("board.db");
-    let store = SqliteStore::open(&path)?;
-    let admin_ctx = WriteCtx {
-        actor: test_actor(&store).await?,
-        now: Timestamp(10),
-        idempotency: None,
-        surface: None,
-        client_session: None,
-    };
-    let agent = named_actor(&store, "legacy-replay-agent", 56).await?;
-    let agent_id = agent.id().ok_or("agent id")?;
-    let board = scoped_fixture_board(&store, &admin_ctx, "legacy-replay-board").await?;
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "legacy-create").await?;
+    let agent = named_actor(&store, "legacy-member", 56).await?;
+    let member = agent.id().ok_or("member id")?;
     store
-        .add_member(&admin_ctx, board, AgentLookup::Id(agent_id), None)
+        .add_member(&admin, board, AgentLookup::Id(member), None)
         .await?;
+    let ctx = replay_context(agent, "create_item", "legacy-row")?;
+    let input = task_input(board, "Legacy replay item")?;
+    let created = store.create_item(&ctx, input.clone(), None).await?;
     store.set_admin_grants_only(true);
-
-    let key = board_core::IdempotencyKey::parse("legacy-row-key")?;
-    let fp = board_core::Fingerprint::from_bytes([56; 32]);
-    let idem_ctx = WriteCtx {
-        actor: agent.clone(),
-        now: Timestamp(100),
-        idempotency: Some(Idempotency {
-            key: key.clone(),
-            method: "create_item".into(),
-            fingerprint: fp,
-        }),
-        surface: None,
-        client_session: None,
+    let retry = || {
+        run(
+            member,
+            "create_item",
+            Target::Board(BoardRef::Id(board)),
+            store.create_item(&ctx, input.clone(), None),
+        )
     };
-
-    // First call: create item with an idempotency key in hosted mode.
-    let created_id = run(
-        agent_id,
-        "create_item",
-        Target::Board(BoardRef::Id(board)),
-        store.create_item(&idem_ctx, task_input(board, "Legacy replay item")?, None),
-    )
-    .await?
-    .value
-    .item
-    .id;
-
-    // Strip the hosted_scope wrapper from the stored result, leaving just the
-    // plain payload (simulating a row written before activation).
+    let replay = retry().await?;
+    assert!(replay.replayed && replay.value.created);
+    assert_eq!(replay.value.item.id, created.value.item.id);
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        ..admin
+    };
+    store
+        .remove_member(&local, board, AgentLookup::Id(member), false)
+        .await?;
+    assert!(matches!(retry().await, Err(StoreError::NotFound { .. })));
     store.close().await?;
-    Connection::open(&path)?.execute(
-        "UPDATE idempotency SET result=json_extract(result,'$.payload') WHERE key=?1",
-        [key.as_str()],
-    )?;
-
-    // Reopen the store and replay: should succeed using the live auth scope.
-    let store2 = SqliteStore::open(&path)?;
-    store2.set_admin_grants_only(true);
-    let replayed_id = run(
-        agent_id,
-        "create_item",
-        Target::Board(BoardRef::Id(board)),
-        store2.create_item(&idem_ctx, task_input(board, "Legacy replay item")?, None),
-    )
-    .await?
-    .value
-    .item
-    .id;
-
-    assert_eq!(replayed_id, created_id, "legacy row replays the same item");
-    store2.close().await?;
     Ok(())
 }
 
-/// On a matched `create_item` replay, `current.items` may contain the newly
-/// created item (via scope reference tracking). The replay succeeds because
-/// the item ID is extracted from the saved payload and allowed through.
 #[tokio::test]
-async fn hosted_create_item_replay_allows_created_item_in_scope() -> TestResult {
-    use board_core::{AgentLookup, BoardRef, ItemRef};
-    use board_store::write_scope::{self, Target, run};
+async fn hosted_legacy_add_member_is_refused() -> TestResult {
+    use board_core::{AgentLookup, BoardRef};
+    use board_store::write_scope::{Target, run};
 
-    let dir = tempfile::tempdir()?;
-    let store = SqliteStore::open(&dir.path().join("board.db"))?;
-    let admin_ctx = WriteCtx {
-        actor: test_actor(&store).await?,
-        now: Timestamp(10),
-        idempotency: None,
-        surface: None,
-        client_session: None,
-    };
-    let agent = named_actor(&store, "create-replay-scope", 57).await?;
-    let agent_id = agent.id().ok_or("agent id")?;
-    let board = scoped_fixture_board(&store, &admin_ctx, "create-replay-scope-board").await?;
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "legacy-member").await?;
+    let agent = named_actor(&store, "legacy-target", 56).await?;
+    let lookup = AgentLookup::Id(agent.id().ok_or("member id")?);
+    let ctx = replay_context(admin.actor, "add_member", "legacy-add")?;
+    store.add_member(&ctx, board, lookup.clone(), None).await?;
+    store.set_admin_grants_only(true);
+    let result = run(
+        ctx.actor.id().ok_or("admin id")?,
+        "add_member",
+        Target::AdminBoard(BoardRef::Id(board)),
+        store.add_member(&ctx, board, lookup, None),
+    )
+    .await;
+    assert!(matches!(result, Err(StoreError::NotFound { what: "item" })));
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_legacy_create_refuses_reused_slug() -> TestResult {
+    use board_core::{BoardPatch, BoardRef, ItemRef};
+    use board_store::write_scope::{Target, run};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let slug = BoardSlug::parse("legacy-slug")?;
+    let board = scoped_fixture_board(&store, &admin, slug.as_str()).await?;
+    let ctx = replay_context(admin.actor.clone(), "create_item", "legacy-slug")?;
+    let original = store
+        .create_item(&ctx, task_input(board, "Original")?, None)
+        .await?
+        .value
+        .item;
     store
-        .add_member(&admin_ctx, board, AgentLookup::Id(agent_id), None)
+        .update_board(
+            &admin,
+            board,
+            BoardPatch {
+                slug: Some(BoardSlug::parse("renamed")?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    store
+        .release_board_alias(&admin, board, slug.clone())
+        .await?;
+    let other = scoped_fixture_board(&store, &admin, slug.as_str()).await?;
+    let alias = BoardSlug::parse("renamed")?;
+    store
+        .update_board(
+            &admin,
+            board,
+            BoardPatch {
+                slug: Some(BoardSlug::parse("current")?),
+                ..BoardPatch::default()
+            },
+        )
         .await?;
     store.set_admin_grants_only(true);
+    for (reference, expected) in [
+        (BoardRef::Slug(slug), other),
+        (BoardRef::Slug(alias.clone()), board),
+    ] {
+        let input = task_input(expected, "Original")?;
+        let result = run(
+            ctx.actor.id().ok_or("admin id")?,
+            "create_item",
+            Target::Board(reference.clone()),
+            async {
+                assert_eq!(store.resolve_board(&reference).await?, expected);
+                store.create_item(&ctx, input, None).await
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(StoreError::NotFound { what: "item" })));
+    }
+    let named = BoardRef::Slug(alias);
+    for by_item in [true, false] {
+        let result = run(
+            ctx.actor.id().ok_or("admin id")?,
+            "create_item",
+            Target::Board(BoardRef::Id(board)),
+            async {
+                if by_item {
+                    let item = ItemRef::Number(named.clone(), original.number);
+                    assert_eq!(store.resolve_item(&item).await?, original.id);
+                } else {
+                    assert_eq!(store.resolve_board(&named).await?, board);
+                }
+                store.lookup_scoped_idempotency(&ctx).await
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(StoreError::NotFound { what: "item" })));
+    }
+    store.close().await?;
+    Ok(())
+}
 
-    let key = board_core::IdempotencyKey::parse("create-scope-replay-key")?;
-    let fp = board_core::Fingerprint::from_bytes([57; 32]);
-    let idem_ctx = WriteCtx {
-        actor: agent.clone(),
-        now: Timestamp(100),
-        idempotency: Some(Idempotency {
-            key: key.clone(),
-            method: "create_item".into(),
-            fingerprint: fp,
-        }),
-        surface: None,
-        client_session: None,
+#[tokio::test]
+async fn hosted_create_item_replay_allows_created_item_in_scope() -> TestResult {
+    use board_core::{AgentLookup, BoardRef, Fingerprint, ItemRef};
+    use board_store::write_scope::{Target, run};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "keyed-create").await?;
+    let member = named_actor(&store, "other-member", 57).await?;
+    let lookup = AgentLookup::Id(member.id().ok_or("agent id")?);
+    store.add_member(&admin, board, lookup, None).await?;
+    let other_agent = replay_context(member, "create_item", "first")?;
+    store.set_admin_grants_only(true);
+    let key = ItemKey::parse("real-key")?;
+    let input = task_input(board, "Scope replay item")?;
+    let create = async |ctx: &WriteCtx, item_key: &ItemKey, resolve: bool| {
+        let mut input = input.clone();
+        input.key = Some(item_key.clone());
+        run(
+            ctx.actor.id().ok_or(StoreError::Unauthorized)?,
+            "create_item",
+            Target::Board(BoardRef::Id(board)),
+            async {
+                if resolve {
+                    let reference = ItemRef::Key(BoardRef::Id(board), item_key.clone());
+                    store.resolve_item(&reference).await?;
+                }
+                store
+                    .create_item(ctx, input, Some(Fingerprint::from_bytes([57; 32])))
+                    .await
+            },
+        )
+        .await
     };
-
-    // First call: create item X.
-    let created_id = run(
-        agent_id,
-        "create_item",
-        Target::Board(BoardRef::Id(board)),
-        store.create_item(&idem_ctx, task_input(board, "Scope replay item")?, None),
-    )
-    .await?
-    .value
-    .item
-    .id;
-
-    // Second call (replay): pre-register X in the scope's reference bindings
-    // so that `current.items` contains X on the replay path.
-    let replay_input = task_input(board, "Scope replay item")?;
-    let replayed_id = run(
-        agent_id,
-        "create_item",
-        Target::Board(BoardRef::Id(board)),
-        async {
-            write_scope::record_item(ItemRef::Id(created_id), created_id);
-            store.create_item(&idem_ctx, replay_input, None).await
-        },
-    )
-    .await?
-    .value
-    .item
-    .id;
-
-    assert_eq!(replayed_id, created_id, "replay returns the same item");
+    let first = replay_context(admin.actor.clone(), "create_item", "first")?;
+    let other_key = replay_context(admin.actor.clone(), "create_item", "second")?;
+    let created = create(&first, &key, false).await?;
+    assert!(created.value.created && !created.replayed);
+    let retry = create(&first, &key, true).await?;
+    assert!(retry.replayed && retry.value.created && retry.events.is_empty());
+    assert_eq!(retry.value.item.id, created.value.item.id);
+    let different = ItemKey::parse("other-key")?;
+    let second = create(&admin, &different, false).await?;
+    assert_ne!(second.value.item.id, created.value.item.id);
+    assert!(matches!(
+        create(&first, &different, true).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    for ctx in [&other_key, &other_agent] {
+        let existing = create(ctx, &key, false).await?;
+        assert!(!existing.value.created);
+        assert_eq!(existing.value.item.id, created.value.item.id);
+        assert!(matches!(
+            create(ctx, &key, true).await,
+            Err(StoreError::NotFound { what: "item" })
+        ));
+    }
     store.close().await?;
     Ok(())
 }
