@@ -314,6 +314,7 @@
   flex-direction: column;
   gap: var(--space-item);
   min-width: 0;
+  container-type: inline-size;
 }
 
 .settings-member-identity,
@@ -329,9 +330,29 @@
   min-width: 0;
 }
 
+.settings-member-identity .member-name {
+  flex: none;
+  max-width: 50%;
+}
+
+.settings-member-identity .member-status {
+  flex: 0 1 auto;
+  overflow-wrap: anywhere;
+}
+
 .settings-section .settings-role {
   flex: none;
   min-width: 6rem;
+}
+
+@container (width < 28rem) {
+  .board-settings .member-row {
+    flex-wrap: wrap;
+  }
+
+  .settings-member-identity {
+    flex-basis: 100%;
+  }
 }
 
 @media (width < 600px) {
@@ -366,12 +387,10 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
-  .board-settings .member-row:has(.settings-role),
   .settings-member-add {
     flex-wrap: wrap;
   }
 
-  .member-row:has(.settings-role) .settings-member-identity,
   .settings-member-add .settings-add-agent {
     flex-basis: 100%;
   }

@@ -23,6 +23,7 @@ import { StatusSets } from "../store/statuses";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
 import { uid } from "../ui/ids";
+import { FOCUSABLE } from "../ui/layers";
 import { InstructionsText } from "./BoardView";
 import type { TaskRefScope } from "./ItemPanel";
 import { TokenNote } from "./TokenNote";
@@ -1024,6 +1025,25 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   onCleanup(() => smallScreen.removeEventListener("change", resize));
 
   const [tabStrip, setTabStrip] = createSignal<HTMLDivElement>();
+  const [panel, setPanel] = createSignal<HTMLDivElement>();
+  const [panelTabStop, setPanelTabStop] = createSignal(false);
+  createEffect(() => {
+    const content = panel();
+    if (!mobile() || !content) return;
+    const updateTabStop = (): void => {
+      const controls = [...content.querySelectorAll<HTMLElement>(FOCUSABLE)];
+      setPanelTabStop(!controls.some((el) => el.tabIndex >= 0 && el.getClientRects().length > 0 && !el.closest("[inert]")));
+    };
+    updateTabStop();
+    const observer = new MutationObserver(updateTabStop);
+    observer.observe(content, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["disabled", "hidden", "href", "inert", "tabindex"],
+    });
+    onCleanup(() => observer.disconnect());
+  });
   let tabMove: { from: Element | null; to: HTMLAnchorElement } | undefined;
   createEffect(() => {
     const active = section();
@@ -1071,7 +1091,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     if (next < 0) return;
     e.preventDefault();
     const tab = tabs[next];
-    if (tab) activateTab(tab);
+    if (tab?.getAttribute("aria-selected") === "true") tab.focus({ preventScroll: true });
+    else if (tab) activateTab(tab);
   };
 
   const clickedTab = (e: MouseEvent): HTMLAnchorElement | null => {
@@ -1147,7 +1168,14 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
                 </p>
               </Match>
             </Switch>
-            <div id="settings-panel" role={mobile() ? "tabpanel" : undefined} aria-labelledby={mobile() ? `settings-tab-${section()}` : undefined} hidden={!selfJoinAllowed && (access() === "checking" || access() === "failed")}>
+            <div
+              ref={setPanel}
+              id="settings-panel"
+              role={mobile() ? "tabpanel" : undefined}
+              aria-labelledby={mobile() ? `settings-tab-${section()}` : undefined}
+              tabindex={mobile() && panelTabStop() ? 0 : undefined}
+              hidden={!selfJoinAllowed && (access() === "checking" || access() === "failed")}
+            >
               <Switch>
                 <Match when={section() === "general"}>
                   <General ctx={ctx} board={b} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
