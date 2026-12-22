@@ -6030,6 +6030,8 @@ and requests replay on both feeds before the reply and the next write.
 It returns the original error without retrying the write. A confirmed
 rollback sends nothing.
 
+The store opens with one recovery generation pending. Reads wait while
+an unresolved write holds the workspace write lock.
 Before a reader takes a snapshot, it checks for pending generations.
 It takes `FOR SHARE` on the workspace write lock row in a separate
 `READ COMMITTED` transaction and checks the store ID and schema version.

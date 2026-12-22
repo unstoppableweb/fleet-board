@@ -42,6 +42,8 @@ cases! {
     slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
+    first_read_waits_for_the_workspace_lock,
+    recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,

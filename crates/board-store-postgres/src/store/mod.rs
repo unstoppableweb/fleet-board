@@ -108,7 +108,6 @@ impl From<StoreError> for JobError {
 
 type Work = Box<dyn FnOnce(&mut PgClient, &Recovery) -> Result<Outcome, JobError> + Send>;
 
-#[derive(Default)]
 struct Recovery {
     issued: AtomicU64,
     settled: AtomicU64,
@@ -369,7 +368,10 @@ impl PgStore {
         let redaction: Arc<watches::RedactionState> = Arc::default();
         let publisher = feed.clone();
         let private_publisher = inbox_feed.clone();
-        let recovery = Arc::new(Recovery::default());
+        let recovery = Arc::new(Recovery {
+            issued: AtomicU64::new(1),
+            settled: AtomicU64::new(0),
+        });
         let generations = Arc::clone(&recovery);
         let reconnect = Arc::clone(&connect);
         let fenced = fence.clone();
