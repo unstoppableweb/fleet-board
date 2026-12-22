@@ -89,6 +89,10 @@
   padding: 0;
 }
 
+.item-panel[data-layout="page"] .item-missing {
+  padding-inline: var(--space-group);
+}
+
 .item-page .page-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr) 300px;
