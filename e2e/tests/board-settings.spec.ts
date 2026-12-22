@@ -582,6 +582,50 @@ test("a refused Back or Forward keeps the history: after Keep editing and a save
   await expect(page).toHaveURL(new RegExp(`#/b/${board}$`));
 });
 
+async function openEmptyBoardPicker(page: Page, state: E2EState): Promise<void> {
+  const viewer = await newAgent(state, "empty-picker", "human");
+  // The shared daemon has seed boards. Give this page an empty list.
+  await page.route("**/api/v1/rpc", async (route) => {
+    const body = route.request().postDataJSON() as { method?: string } | null;
+    if (body?.method === "list_boards") {
+      const response = await route.fetch();
+      const json = await response.json();
+      if (json.ok) json.result = { ...json.result, items: [], next: null };
+      await route.fulfill({ response, json });
+    } else {
+      await route.continue();
+    }
+  });
+  await authorize(page, state, viewer);
+  await page.goto(`${state.httpUrl}/#/`);
+}
+
+test("local board picker and navigation show an empty board list", async ({ page }) => {
+  const state = readState();
+  await openEmptyBoardPicker(page, state);
+
+  await expect(page.getByRole("main")).toHaveText("No boards yet. Create one with board board create <slug>.");
+  const boards = page.locator("#nav-boards");
+  await expect(boards).toHaveText("No boards yet. Board list");
+  await expect(boards.getByRole("link", { name: "Board list" })).toBeVisible();
+});
+
+test("hosted board picker and navigation show an empty board list", async ({ page }) => {
+  const state = readState();
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { features: string[] } };
+    welcome.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json: welcome });
+  });
+  await openEmptyBoardPicker(page, state);
+
+  await expect(page.getByRole("main")).toHaveText("You don’t have access to any boards. Ask a board administrator for access.");
+  const boards = page.locator("#nav-boards");
+  await expect(boards).toHaveText("No readable boards. Board list");
+  await expect(boards.getByRole("link", { name: "Board list" })).toBeVisible();
+});
+
 test("manifest gaps: hides delete_board, find-pr, and waiting controls on picker, board, and settings", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "set-manifest-gaps");
