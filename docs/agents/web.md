@@ -359,16 +359,16 @@ across two shared style modules so each surface loads only its own CSS:
 `views/panelStyles.ts` carries `activity.css`, `attachments.css`,
 `markdown.css`, `mentions.css`, `item-prs.css`, and `item-detail.css` for
 the item panel, board activity, markdown, and mention editors;
-`views/sidePanelStyles.ts` carries `board-settings-page.css`,
-`inbox-panel.css`, and `create-form.css` for `BoardSettings.tsx`,
-`InboxPanel.tsx`, and `CreateItemForm.tsx`, keeping those rules out of the
-task panel load. Vite's preload fetches a chunk's CSS with its JS and waits
+`views/sidePanelStyles.ts` carries `inbox-panel.css` and `create-form.css`
+for `InboxPanel.tsx` and `CreateItemForm.tsx`. `BoardSettings.tsx` imports
+`board-settings-page.css` directly. These styles stay out of the task
+panel load. Vite's preload fetches a chunk's CSS with its JS and waits
 for it, so a panel never renders unstyled; the CSS is a same-origin `<link>`
 under `default-src 'self'`. The Find PR menu's rules load with it
 (`find-pr-menu.css`, imported by `FindPrMenu.tsx`), and the board empty-filter
 summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
-draws these surfaces must import `./panelStyles` or `./sidePanelStyles` (the
-"lazy panels" smoke in `board.spec.ts` checks that a rule from each arrives).
+draws these surfaces imports the styles it uses (the "lazy panels" smoke
+in `board.spec.ts` checks that the styles arrive).
 Vite's preload skips a stylesheet that is already linked, a failed link
 included, so every dynamic import goes through `withStyles`
 (`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
