@@ -1018,9 +1018,11 @@ pub(crate) enum Item {
     )]
     Ask {
         item: String,
+        /// Replace your open question even if the recipient changes.
+        #[arg(long, requires = "agent", conflicts_with_all = ["clear", "reactivate", "wait"])]
+        replace: bool,
         /// Clear as the recipient without answering, or withdraw as the asker.
-        /// Others, including administrators, need force. This command does
-        /// not offer force.
+        /// Other members and administrators must specify `--wait WAIT_ID`.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
         /// Reactivate a wait after a recipient clear, a comment or reopening
@@ -1029,7 +1031,7 @@ pub(crate) enum Item {
         #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
         reactivate: bool,
         /// With `--clear`: clear only this wait (the card's `wait_id`);
-        /// another wait or no wait is a conflict (`wait_cleared`). With
+        /// any member can do this. Another wait or no wait is a conflict (`wait_cleared`). With
         /// `--reactivate`: re-activate only this wait.
         #[arg(
             long,

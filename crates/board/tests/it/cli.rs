@@ -2732,6 +2732,37 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     assert!(waiting["item"]["waiting_since"].is_number());
     board.json(&["agent", "register", "wait-member"])?;
     board.json_as("wait-member", &["board", "join", "web"])?;
+    let blocked = board.output(&["--json", "task", "ask", tid, "wait-member", "Ready?"], 4)?;
+    let blocked: Value = serde_json::from_slice(&blocked.stderr)?;
+    let message = blocked["error"]["message"]
+        .as_str()
+        .context("ask refusal")?;
+    assert!(message.contains("--replace"));
+    assert!(message.contains(&format!(
+        "board task ask {tid} --clear --wait {}",
+        waiting["item"]["wait_id"].as_str().context("wait id")?
+    )));
+    let other = board.output_as(
+        "wait-member",
+        &[
+            "--json",
+            "task",
+            "ask",
+            tid,
+            "wait-owner",
+            "Ready?",
+            "--replace",
+        ],
+        4,
+    )?;
+    let other: Value = serde_json::from_slice(&other.stderr)?;
+    assert_eq!(other["error"]["details"]["reason"], "wait_exists");
+    assert!(
+        !other["error"]["message"]
+            .as_str()
+            .context("other asker")?
+            .contains("--replace")
+    );
     let project_wait = board.json(&[
         "-b",
         "web",
@@ -2745,9 +2776,7 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         let wait = active["item"]["wait_id"].as_str().context("wait id")?;
         let output = board.output_as(
             "wait-member",
-            &[
-                "--json", "-b", "web", noun, "ask", item, "--clear", "--wait", wait,
-            ],
+            &["--json", "-b", "web", noun, "ask", item, "--clear"],
             7,
         )?;
         let refusal: Value = serde_json::from_slice(&output.stderr)?;
@@ -2756,6 +2785,19 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
             refusal["error"]["details"]["reason"],
             "wait_clear_requires_force"
         );
+        assert!(
+            refusal["error"]["message"]
+                .as_str()
+                .context("clear refusal")?
+                .contains(&format!("board {noun} ask {item} --clear --wait {wait}"))
+        );
+        if noun == "project" {
+            let cleared = board.json_as(
+                "wait-member",
+                &[noun, "ask", item, "--clear", "--wait", wait],
+            )?;
+            assert!(cleared["item"].get("wait_id").is_none());
+        }
     }
     board.json(&["-b", "web", "project", "ask", pid, "--clear"])?;
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
@@ -2859,6 +2901,9 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         &wait_version.to_string(),
     ])?;
     assert!(guarded_clear["item"].get("waiting_on").is_none());
+    board.json(&["task", "ask", tid, "wait-owner", "One more question"])?;
+    let changed = board.json(&["task", "ask", tid, "wait-member", "Ready?", "--replace"])?;
+    assert_eq!(changed["item"]["waiting_on"]["name"], "wait-member");
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;

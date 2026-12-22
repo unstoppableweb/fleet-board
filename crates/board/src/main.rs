@@ -2958,6 +2958,7 @@ async fn item_command(
         }
         Item::Ask {
             item,
+            replace,
             clear,
             reactivate,
             wait,
@@ -3033,6 +3034,7 @@ async fn item_command(
                             agent,
                             question,
                             questions,
+                            replace,
                             replace_wait: None,
                             if_version: None,
                             if_owner: None,
