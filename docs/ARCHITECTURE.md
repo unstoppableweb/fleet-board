@@ -591,6 +591,10 @@ that duplicate's board.
     wait in the write transaction. Omitted and false have the same request
     fingerprint. True changes it. Older daemons ignore the field and can
     replace the asker's wait on another recipient even without the flag.
+    No capability check is needed: an older daemon ignores `replace`
+    (`SetWaitingParams` has no `deny_unknown_fields`) and still replaces
+    the wait as `--replace` requests, unlike an ignored `wait` on
+    `clear_waiting`, which could clear the wrong wait.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store

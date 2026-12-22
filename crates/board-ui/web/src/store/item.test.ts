@@ -1263,13 +1263,17 @@ describe("ItemController", () => {
     });
     const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await controller.load();
-    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_new" }));
-    await controller.setWaiting("agt_other", "Ready?", 7);
+    controller.store.applyWritten(card(8, { ...asked, wait_id: "wqt_current" }));
+    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
     expect(fake.calls.find((call) => call.method === "set_waiting")?.params).toEqual({
-      item: itemId, agent: "agt_other", question: "Ready?", replace: true, if_version: 7,
+      item: itemId, agent: "agt_other", question: "Ready?", replace: true, if_version: 8,
     });
-    await controller.setWaiting("agt_other", "Ready?");
-    expect(fake.calls.filter((call) => call.method === "set_waiting")[1]?.params).toMatchObject({ replace: false });
+    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_new" }));
+    expect(await controller.setWaiting("agt_other", "Ready?", "wqt_current")).toBe("wqt_new");
+    expect(fake.calls.filter((call) => call.method === "set_waiting")).toHaveLength(1);
+    controller.store.applyWritten(card(10));
+    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
+    expect(fake.calls.filter((call) => call.method === "set_waiting")[1]?.params).toMatchObject({ replace: false, if_version: 10 });
   });
 
   it("guards Clear with the loaded version", async () => {

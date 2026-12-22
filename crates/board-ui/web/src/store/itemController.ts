@@ -1343,14 +1343,17 @@ export class ItemController {
 
   /**
    * Asks `agent` a question about the item (`set_waiting`; manifest
-   * `item.waiting`): only replace the wait that opened the form. The daemon refuses asking
+   * `item.waiting`): return a different active wait for confirmation. The daemon refuses asking
    * oneself or an inactive agent (`invalid_request`, rejected for the panel
    * to show).
    */
-  async setWaiting(agent: string, question: string, replaceVersion?: number): Promise<void> {
+  async setWaiting(agent: string, question: string, expected?: string): Promise<string | undefined> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    this.written((await this.call("set_waiting", { item: id, agent, question, replace: replaceVersion !== undefined, if_version: replaceVersion })).item, timeline);
+    const card = this.store.card;
+    const wait = card?.wait_id;
+    if (wait && wait !== expected) return wait;
+    this.written((await this.call("set_waiting", { item: id, agent, question, replace: !!wait, if_version: card?.version })).item, timeline);
   }
 
   /**
