@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use board_core::{
     AgentId, BoardId, Cursor, EventTag, InboxEvent, InboxEventBody, ItemId, Message, MessageId,
-    MessageKind, Seq, Settings, TaskId, Timestamp, Topic,
+    MessageKind, Seq, Settings, TaskId, Timestamp, Topic, inbox::clip_notification_subject,
 };
 use board_store::{InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage, StoreError};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -1211,10 +1211,7 @@ pub(crate) fn notify_event(
                         event.actor_name, board.slug, item.number, item.title
                     )
                 };
-                let subject = subject
-                    .chars()
-                    .take(board_core::limits::MAX_MESSAGE_SUBJECT_CHARS)
-                    .collect::<String>();
+                let subject = clip_notification_subject(&subject);
                 let body = if mention_comment.is_some() {
                     "You were mentioned in a comment."
                 } else {
@@ -1486,10 +1483,7 @@ fn board_watch_notifications(
         Topic::Status => "Moved into a done status",
         _ => return Err(StoreError::Internal("invalid board-watch topic".into())),
     };
-    let subject: String = format!("{}#{} {}: {suffix}", board.slug, item.number, item.title)
-        .chars()
-        .take(board_core::limits::MAX_MESSAGE_SUBJECT_CHARS)
-        .collect();
+    let subject = format!("{}#{} {}: {suffix}", board.slug, item.number, item.title);
     let body = if topic == Topic::ItemCreated
         && matches!(
             event.body,
@@ -1523,7 +1517,7 @@ fn board_watch_notifications(
         seq: Some(event.seq),
         ..MessageRef::default()
     };
-    let subject = MessageSubject::parse(&subject).map_err(StoreError::from)?;
+    let subject = MessageSubject::parse(&clip_notification_subject(&subject))?;
     let body = MessageBody::parse(&body).map_err(StoreError::from)?;
     Ok(recipients
         .into_iter()

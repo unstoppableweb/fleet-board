@@ -1,6 +1,9 @@
 //! Inbox messages, private stream events, settings, and notification rules.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -2234,16 +2237,33 @@ fn notification(
     }
 }
 
-fn generated_subject(raw: &str) -> MessageSubject {
-    let trimmed = raw.trim();
-    let mut output: String = trimmed
-        .chars()
-        .take(limits::MAX_MESSAGE_SUBJECT_CHARS)
-        .collect();
-    if output.is_empty() {
-        output.push_str("Board notification");
+/// Clips a generated notification subject, marking any omitted text.
+pub fn clip_notification_subject(raw: &str) -> Cow<'_, str> {
+    clip_subject_text(raw.trim(), limits::MAX_MESSAGE_SUBJECT_CHARS, usize::MAX)
+}
+
+fn clip_subject_text(text: &str, max_chars: usize, max_bytes: usize) -> Cow<'_, str> {
+    let end = text.char_indices().nth(max_chars);
+    if end.is_none() && text.len() <= max_bytes {
+        return Cow::Borrowed(text);
     }
-    MessageSubject(output)
+    if max_chars == 0 || max_bytes < '…'.len_utf8() {
+        return Cow::Borrowed("");
+    }
+    let end = text
+        .char_indices()
+        .nth(max_chars - 1)
+        .map_or(text.len(), |(end, _)| end);
+    let end = text.floor_char_boundary(end.min(max_bytes - '…'.len_utf8()));
+    Cow::Owned(format!("{}…", text[..end].trim_end()))
+}
+
+fn generated_subject(raw: &str) -> MessageSubject {
+    let subject = clip_notification_subject(raw);
+    if subject.is_empty() {
+        return MessageSubject("Board notification".to_owned());
+    }
+    MessageSubject(subject.into_owned())
 }
 
 fn generated_body(raw: &str) -> MessageBody {
@@ -2276,16 +2296,14 @@ fn item_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
 
 fn bounded_wait_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
     let prefix = format!("{board}#{} ", item.number);
-    let reserved = prefix.len() + ": ".len() + suffix.len();
-    let title_chars = limits::MAX_MESSAGE_SUBJECT_CHARS - reserved;
-    let title_bytes = crate::delivery::SUMMARY_SUBJECT_MAX_BYTES - reserved;
-    let title = item.title.as_str();
-    let end = title
-        .char_indices()
-        .nth(title_chars)
-        .map_or(title.len(), |(end, _)| end);
-    let title = title[..title.floor_char_boundary(end.min(title_bytes))].trim_end();
-    format!("{prefix}{title}: {suffix}")
+    let separator = ": ";
+    let reserved = prefix.len() + separator.len();
+    let title_chars =
+        limits::MAX_MESSAGE_SUBJECT_CHARS.saturating_sub(reserved + suffix.chars().count());
+    let title_bytes =
+        crate::delivery::SUMMARY_SUBJECT_MAX_BYTES.saturating_sub(reserved + suffix.len());
+    let title = clip_subject_text(item.title.as_str(), title_chars, title_bytes);
+    format!("{prefix}{title}{separator}{suffix}")
 }
 
 fn item_reference(
@@ -2915,6 +2933,17 @@ mod tests {
     }
 
     #[test]
+    fn clipped_notification_subject_survives_storage_trimming() {
+        let start = "界".repeat(198);
+        let subject = generated_subject(&format!("{start}  rest"));
+        assert_eq!(subject.as_str(), format!("{start}…"));
+        assert_eq!(MessageSubject::parse(subject.as_str()).unwrap(), subject);
+
+        let exact = "界".repeat(limits::MAX_MESSAGE_SUBJECT_CHARS);
+        assert_eq!(generated_subject(&exact).as_str(), exact);
+    }
+
+    #[test]
     fn long_wait_subjects_keep_the_full_answerer_handle() {
         let board = board();
         let target = agent("answerer");
@@ -2922,10 +2951,10 @@ mod tests {
         let handle = format!("@{}", target.name);
         let mut active = [target.id, observer.id];
         active.sort_unstable();
-        for character in ["x", "界"] {
+        for title in ["x".repeat(250), "界".repeat(250), "x ".repeat(125)] {
             let mut item_state = state(Some(observer.clone()), vec![], "Queued");
             item_state.item.board_id = board.id;
-            item_state.item.title = ItemTitle::parse(&character.repeat(250)).unwrap();
+            item_state.item.title = ItemTitle::parse(&title).unwrap();
             let event = EventBody::ItemUpdated {
                 item: item_state.item.clone(),
                 fields: vec!["waiting_on".to_owned()],
@@ -2970,9 +2999,10 @@ mod tests {
                 assert!(subject.chars().count() <= limits::MAX_MESSAGE_SUBJECT_CHARS);
                 assert!(subject.len() <= crate::delivery::SUMMARY_SUBJECT_MAX_BYTES);
                 assert!(
-                    subject.ends_with(&suffix),
-                    "wait subject omits the full suffix"
+                    subject.ends_with(&format!("…{suffix}")),
+                    "wait subject must mark the clipped title before the full suffix"
                 );
+                assert!(!subject.ends_with(&format!(" …{suffix}")));
             }
         }
     }

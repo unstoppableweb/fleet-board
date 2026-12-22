@@ -76,6 +76,14 @@ edit trims `comment_revisions` and derives
 and `INSERT`, and a reaction inserts or deletes in
 `comment_reactions`.
 
+Wiki page writes, revision reads, and vault quota accounting are store
+operations with their events. `create_wiki_page`, `update_wiki_page`,
+`append_wiki_page`, `read_wiki_page`, `list_wiki_pages`, and
+`list_wiki_revisions` are served. Hosted `read_wiki_page`,
+`list_wiki_pages`, and `list_wiki_revisions` check board membership.
+Revision trimming and vault quota accounting run inside the write
+transaction. Page and board deletes remain deferred.
+
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
 defend against a hostile owner. Rules, policies, table access method, and

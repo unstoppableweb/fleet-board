@@ -498,6 +498,23 @@ impl PgStore {
         I: Clone + Send + 'static,
         T: Serialize + DeserializeOwned + Send + 'static,
     {
+        self.write_gated(ctx, input, |_, _, _| Ok(()), f).await
+    }
+
+    /// Runs one write transaction with a pre-replay authorization gate.
+    async fn write_gated<I, T>(
+        &self,
+        ctx: &WriteCtx,
+        input: I,
+        gate: impl Fn(&mut Conn<'_, '_>, &WriteCtx, board_core::Timestamp) -> Result<()>
+        + Send
+        + 'static,
+        f: impl Fn(&mut Mutation<'_, '_>, I) -> Result<T> + Send + 'static,
+    ) -> Result<Written<T>>
+    where
+        I: Clone + Send + 'static,
+        T: Serialize + DeserializeOwned + Send + 'static,
+    {
         let ctx = ctx.clone();
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
@@ -518,9 +535,9 @@ impl PgStore {
                     client,
                     (&schema, store_id, capture.as_deref()),
                     context,
-                    &fence,
-                    &lp,
+                    (&fence, &lp),
                     || db::clock_override(&clock),
+                    |c, ctx, now| gate(c, ctx, now),
                     |m| f(m, input.clone()),
                 )
             })

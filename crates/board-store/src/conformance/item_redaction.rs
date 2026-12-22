@@ -1513,9 +1513,9 @@ pub async fn item_delete_quote_subject_contract(store: Arc<dyn Store>) -> CaseRe
             .items,
     );
     assert!(
-        subjects
-            .iter()
-            .any(|subject| subject.chars().count() == 200 && subject.contains("quote-limit#1 Ab ")),
+        subjects.iter().any(|subject| subject.chars().count() == 200
+            && subject.ends_with('…')
+            && subject.contains("quote-limit#1 Ab ")),
         "a notice subject at the limit quotes the task: {subjects:?}"
     );
     store
