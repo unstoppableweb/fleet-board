@@ -26,6 +26,8 @@
 }
 
 .csv-table {
+  --csv-columns: 1;
+  --csv-tools: 0px;
   table-layout: fixed;
   width: max(100%, calc(var(--csv-columns) * 12rem));
   border-spacing: 0;
@@ -43,6 +45,10 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.csv-table [aria-hidden] {
+  --csv-space: 0px;
 }
 
 .csv-table [aria-hidden] td {
