@@ -212,6 +212,12 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
     const read = value.whole ? value.text : withheldTail(value.text, kind);
     return redactShown(kind === "json" && !mode() ? prettyJson(read, value.whole) : read, value.whole);
   };
+  const csv = () => {
+    const value = loaded();
+    if (value.state !== "text" || !value.csv) return;
+    const shown = text();
+    return { text: shown, masked: shown !== value.text };
+  };
   const cut = (): boolean => {
     const value = loaded();
     return value.state === "text" && !value.whole;
@@ -270,14 +276,14 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
             </Show>
           </p>
         </Show>
-        <Show when={(() => { const value = loaded(); return value.state === "text" && value.csv; })()} fallback={
+        <Show when={csv()} fallback={
           <Show when={kind === "markdown" && !mode()} fallback={<pre class="preview-text" data-testid="preview-text">{text()}</pre>}>
             <div ref={markdown}>
               <Markdown text={text()} class="preview-markdown" testid="preview-markdown" />
             </div>
           </Show>
         }>
-          <CsvPreview text={text()} tab={tab} panel={body} />
+          {file => <CsvPreview text={file().text} masked={file().masked} tab={tab} panel={body} dismiss={p.env.dismissPreview} />}
         </Show>
       </Show>
     </div>

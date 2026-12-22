@@ -1,7 +1,8 @@
-import { mayRedact, redactParts } from "../safeLinks";
+import { mayRedact, redactEdits } from "../safeLinks";
 import { redactShown } from "./previewCut";
 
 type CsvResult = { rows: string[][]; header: boolean } | { error: string };
+export const hiddenCsv = { error: "Shown as source, because this file contains a hidden value." };
 
 function dataField(value: string): boolean {
   const field = value.trim();
@@ -39,7 +40,8 @@ export function parseCsv(text: string): CsvResult {
           }
           field = text.slice(start, offset);
         }
-        row.push(mayRedact(field) ? redactShown(field, true) : field);
+        if (mayRedact(field) && redactShown(field, true) !== field) return hiddenCsv;
+        row.push(field);
         cells++;
         if (text[offset] !== ",") break;
         offset++;
@@ -54,11 +56,13 @@ export function parseCsv(text: string): CsvResult {
   }
   if (!rows[0]) return { error: "No CSV rows found. Showing source." };
   if (mayRedact(text)) {
-    const safe = redactParts(rows.flat());
-    let index = 0;
-    for (const row of rows) {
-      for (let column = 0; column < row.length; column++) row[column] = safe[index++]!;
+    const edges = new Set<number>();
+    let joined = "";
+    for (const row of rows) for (const field of row) {
+      edges.add(joined.length);
+      joined += field.trim();
     }
+    if (redactEdits(joined, edges, true, false).length) return hiddenCsv;
   }
   const header = rows[0].some(field => /[a-z]/i.test(field)) && rows.some((row, index) => index > 0 && row.some(dataField));
   return { rows, header };

@@ -6603,9 +6603,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     `.csv` files with no browser type or a plain text, generic binary or
     Excel type. Explicit upload metadata takes precedence. The daemon still
     checks the bytes. Only a complete read with both stored and response
-    types `text/csv` can open a table. The client parses the redacted text
-    and checks each decoded field for tokens again. It shows fields as text
-    only, in file order. Limits include the header: 10,000 nonblank rows,
+    types `text/csv` can open a table. Before it shows any row, the client
+    checks the source and each decoded field for hidden values. It also
+    checks the joined fields for board tokens, not URL values. A hidden
+    value or an incomplete check leaves only redacted source. Find excerpts
+    get a separate check after clipping. Fields stay in file order as text
+    only. Limits include the header: 10,000 nonblank rows,
     100,000 cells and 256 columns. Empty, malformed, oversized or partial
     input stays in the redacted source view. Only Show all can extend the
     initial 256 KiB read plus 1 KiB lookahead, up to 2 MiB.

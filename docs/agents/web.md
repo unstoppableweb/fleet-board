@@ -1939,10 +1939,15 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   keeps its view and scroll position. Switching views resets the position.
   With focus in Table, Ctrl+F or Cmd+F focuses Find in CSV. Two characters
   start a case-insensitive search of all cells. Enter and Shift+Enter move
-  forward and back, with wrap. Escape clears the query first.
-  Parse only redacted text. Redact decoded fields again and show only text
-  nodes. Native copy keeps literal formulas. A spreadsheet can evaluate
-  them on paste.
+  forward and back, with wrap. Escape clears the query first. With an empty
+  field it closes the preview and returns focus to the opener.
+  Check the whole file before showing any row. Repeat the check when
+  redaction refreshes. If it changes the source or a decoded field, disable
+  Table and show the reason and redacted Source. Do the same for board
+  tokens across trimmed cell and row boundaries. Do not apply URL rules
+  across fields. If the check fails, show Source. Redact Find excerpts
+  after clipping. Show text nodes only. Native copy keeps literal formulas.
+  A spreadsheet can evaluate them on paste.
 - **Section** (`AttachmentsSection`, below Links; `attachments-section`,
   `data-count`): all files on the item and its comments, in upload order
   within each folder (`list_attachments`, 100 a page, "More attachments"): the name

@@ -376,6 +376,12 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await expect(table.locator('[aria-rowindex="4502"] td').last()).toBeInViewport();
   await find.press("Enter");
   await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 480 });
+  await expect(panel(page)).toHaveAttribute("data-split", "stack");
+  await expect.poll(() => body.evaluate(element => {
+    const cell = element.querySelector("td.found")?.getBoundingClientRect();
+    return !!cell && cell.top >= element.querySelector("thead")!.getBoundingClientRect().bottom && cell.bottom <= element.getBoundingClientRect().bottom;
+  })).toBe(true);
   await page.setViewportSize({ width: 1200, height: 720 });
   await expect(table.getByRole("columnheader", { name: "Notes" })).toBeInViewport();
   for (const name of ["Previous", "Next"]) {
@@ -399,6 +405,11 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await expect.poll(position).toEqual([0, 0]);
   await body.getByRole("button", { name: "Table" }).click();
   await expect(table).toBeVisible();
+  await find.press("Escape");
+  await expect(body).toHaveCount(0);
+  await expect(panel(page).getByTestId("attachment-chip")).toBeFocused();
+  await file.getByTestId("attachment-open").click();
+  await expect(body.getByTestId("preview-cut")).toBeVisible();
   await page.reload();
   await body.getByTestId("preview-show-all").click();
   await expect(table).toBeVisible();

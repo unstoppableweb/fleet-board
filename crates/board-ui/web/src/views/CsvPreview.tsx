@@ -2,32 +2,44 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, 
 import { Button } from "../ui/Button";
 import { SearchField } from "../ui/SearchField";
 import { OVERSCAN } from "./context";
-import { parseCsv } from "./csv";
+import { hiddenCsv, parseCsv } from "./csv";
+import { redactShown } from "./previewCut";
 import type { PreviewTab } from "./previewTabs";
 import "../styles/csv-preview.css";
 
 interface CsvProps {
   text: string;
+  masked: boolean;
+  dismiss: () => void;
   tab: PreviewTab;
   panel: HTMLElement;
 }
 
 export default function CsvPreview(props: CsvProps): JSX.Element {
   const parsed = createMemo(() => {
-    const result = parseCsv(props.text);
-    return "error" in result ? { error: result.error } : { table: result };
+    try {
+      const result = props.masked ? hiddenCsv : parseCsv(props.text);
+      return "error" in result ? { error: result.error } : { table: result };
+    } catch {
+      return { error: "Could not check the CSV. Showing source." };
+    }
   });
   const [source, setSource] = props.tab.mode;
   const raw = () => <pre class="preview-text" data-testid="preview-text">{props.text}</pre>;
   onMount(() => props.panel.scrollTo(props.tab.left, props.tab.top));
   return (
-    <Show when={parsed().table} fallback={<><p class="preview-cut" role="status">{parsed().error}</p>{raw()}</>}>
+    <Show when={parsed().table} fallback={<>
+      <Show when={parsed().error === hiddenCsv.error}>
+        <Button size="sm" disabled ref={button => { button.title = hiddenCsv.error; }}>Table</Button>
+      </Show>
+      <p class="preview-cut" role="status">{parsed().error}</p>{raw()}
+    </>}>
       {result => {
         const rows = () => result().rows;
         const columns = () => rows()[0]!.length;
         const first = () => result().header ? 1 : 0;
         const [query, setQuery] = createSignal("");
-        const [position, setPosition] = createSignal(0, { equals: false });
+        const [index, setIndex] = createSignal(0, { equals: false });
         const needle = createMemo(() => new RegExp(query().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
         const matches = createMemo(() => {
           const found: number[] = [];
@@ -38,7 +50,6 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           }));
           return found;
         });
-        const index = createMemo(() => Math.max(0, matches().indexOf(position())), 0, { equals: false });
         const current = () => matches()[index()];
         const excerpt = () => {
           const cell = current();
@@ -46,11 +57,11 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           const field = rows()[Math.floor(cell / columns())]![cell % columns()]!;
           const start = field.search(needle());
           const end = start + query().length + 12;
-          return (start > 12 ? "…" : "") + field.slice(Math.max(0, start - 12), end) + (end < field.length ? "…" : "");
+          return redactShown((start > 12 ? "…" : "") + field.slice(Math.max(0, start - 12), end) + (end < field.length ? "…" : ""), true);
         };
         const step = (by: number) => {
           const count = matches().length;
-          if (count) setPosition(matches()[(index() + by + count) % count]!);
+          if (count) setIndex((index() + by + count) % count);
         };
         let input!: HTMLInputElement;
         let tools!: HTMLDivElement;
@@ -63,7 +74,8 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           } else if (event.key === "Escape" && query()) {
             input.focus({ preventScroll: true });
             setQuery("");
-          } else if (event.target === input && event.key === "Enter") step(event.shiftKey ? -1 : 1);
+          } else if (event.target === input && event.key === "Escape" && !event.repeat) props.dismiss();
+          else if (event.target === input && event.key === "Enter") step(event.shiftKey ? -1 : 1);
           else return;
           event.preventDefault();
           event.stopPropagation();
@@ -108,7 +120,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
             const line = Math.floor(cell / columns());
             const columnWidth = table.offsetWidth / columns();
             panel.scrollTo((cell % columns() + 0.5) * columnWidth - width() / 2,
-              line * height() - (viewport() - toolbar() - height()) / 2);
+              line * height() - (viewport() - toolbar() - (1 - first()) * height()) / 2);
             scroll();
           });
           const spacer = (count: number) => (
@@ -151,7 +163,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
               {toggle(false)}{toggle(true)}
               <Show when={!source()}>
                 <SearchField label="Find in CSV" placeholder="Find in CSV" ref={element => { input = element; }}
-                  value={query()} onInput={value => { setQuery(value); setPosition(matches()[0] ?? 0); }} />
+                  value={query()} onInput={value => { setIndex(0); setQuery(value); }} />
                 <Show when={query().length >= 2}>
                   <span role="status">{matches().length ? `${index() + 1} of ${matches().length}` : "No matches"}</span>
                   <Button size="sm" disabled={!matches().length} onClick={() => step(-1)}>Previous</Button>

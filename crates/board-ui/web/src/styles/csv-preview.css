@@ -5,6 +5,8 @@
 
 .csv-tools {
   position: sticky;
+  max-height: 50%;
+  overflow-y: auto;
   top: 0;
   left: 0;
   z-index: var(--z-index-sticky);
