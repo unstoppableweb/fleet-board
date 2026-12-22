@@ -2858,11 +2858,12 @@ many rows and no per-row history is needed.
 - Events are rows of an `events` table written **in the same transaction**
   as the change they describe. `seq` is assigned in commit order and is
   strictly increasing with no gaps visible to readers.
-- A backend publishes committed events, in `seq` order, to the store's
-  `EventFeed` (a `tokio::sync::broadcast` of `Arc<Event>`, capacity 4,096)
-  **after** the commit. The SQLite backend does this from its single writer
-  thread, which is what makes the order trivially right; any future backend
-  must provide the same guarantee (§6).
+- The writer publishes events in `seq` order **after** commit confirmation.
+  Each feed uses a bounded broadcast with capacity 4,096. A replay request
+  takes one slot in the same queue as the events. It carries no data.
+  `Lagged(0)` requests replay from the last cursor. A positive count reports
+  overflow. In both cases, subscribe again before reading the durable log.
+  Private replay uses only the authenticated recipient's log and cursor.
 - The daemon's `EventHub` never invents events; it relays what the store
   committed. A request handler cannot forget to emit one, because the store
   method that changes state is the one that writes it.
@@ -6022,6 +6023,21 @@ attempts rollback within 250 ms and aborts the driver if rollback fails.
 A writer session that fails its health check closes before the reply.
 The next write opens a new session. The feed carries only the events of the
 same handle until `LISTEN/NOTIFY` is added.
+
+For each unconfirmed commit, the writer advances the recovery generation
+before it releases watches and redaction readers. It closes the session
+and requests replay on both feeds before the reply and the next write.
+It returns the original error without retrying the write. A confirmed
+rollback sends nothing.
+
+Before a reader takes a snapshot, it checks for pending generations.
+It takes `FOR SHARE` on the workspace write lock row in a separate
+`READ COMMITTED` transaction and checks the store ID and schema version.
+The writer holds this row `FOR UPDATE` until its transaction ends. The
+reader commits, marks only the observed generation as settled and checks
+again. The barrier uses the query deadline or a five-second limit.
+Only a successful barrier permits replay in a fresh `REPEATABLE READ`
+snapshot. A stream that cannot read the log ends before any later event.
 
 Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and

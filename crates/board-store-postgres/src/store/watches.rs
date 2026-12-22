@@ -24,6 +24,8 @@ pub(super) const PROBE_FAIL_READERS: u8 = 1;
 pub(super) const PROBE_ROLLBACK: u8 = 2;
 #[cfg(feature = "pg-tests")]
 pub(super) const PROBE_UNCERTAIN: u8 = 3;
+#[cfg(feature = "pg-tests")]
+pub(super) const PROBE_UNCERTAIN_ROLLBACK: u8 = 4;
 
 /// Tracks comment/item/board redactions across commits so buffered readers
 /// (SSE replay pages, delivery batches) reload once a redaction settles.

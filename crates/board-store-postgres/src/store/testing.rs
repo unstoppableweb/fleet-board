@@ -1270,6 +1270,94 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
     })
 }
 
+pub fn recovery_publishes_only_durable_rows(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async {
+        let owner = agent(&store, "owner").await?;
+        let start = store.head().await?;
+        let mut shared = store.feed();
+        let mut private = store.inbox_feed();
+        let create = || async { store.create_board(&owner, board("durable")?).await };
+        store.fail_next_commit_as_rollback();
+        assert!(create().await.is_err());
+        assert_eq!(shared.drain_ready(1), board_store::DrainStatus::Idle);
+        assert_eq!(private.drain_ready(1), board_store::DrainStatus::Idle);
+        store
+            .redaction
+            .arm_probe(super::watches::PROBE_UNCERTAIN_ROLLBACK);
+        assert!(create().await.is_err());
+        let limit = Duration::from_secs(3);
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        assert_eq!(
+            tokio::time::timeout(limit, private.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        assert_eq!(store.head().await?, start);
+        let committed = create().await?;
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await??,
+            committed.events[0]
+        );
+        assert_eq!(
+            store
+                .events_after(&start, &EventFilter::default(), 100)
+                .await?,
+            committed.events
+        );
+        Ok(())
+    })
+}
+
+pub fn recovery_snapshot_follows_the_workspace_lock(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    run(async {
+        let start = store.head().await?;
+        store.fail_next_commit_as_uncertain();
+        assert!(register_typed(&*store, "first").await.is_err());
+        let mut shared = store.feed();
+        let mut private = store.inbox_feed();
+        let guard = store.test_fence().arm_barrier();
+        let writer = Arc::clone(&store);
+        store.fail_next_commit_as_uncertain();
+        let write = tokio::spawn(async move { register_typed(&*writer, "second").await });
+        let limit = Duration::from_secs(5);
+        guard.signal.recv_timeout(limit)?;
+        write.abort();
+        assert!(
+            matches!(tokio::time::timeout(limit, write).await?, Err(error) if error.is_cancelled())
+        );
+        let filter = EventFilter::default();
+        let read = store.events_after_budgeted(&start, &filter, 10).await;
+        assert!(matches!(read, Err(StoreError::QueryBudget(_))));
+        let mut head = Box::pin(store.head());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut head)
+                .await
+                .is_err()
+        );
+        guard.gate.send(())?;
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        assert_eq!(
+            tokio::time::timeout(limit, private.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        let recovered = tokio::time::timeout(limit, head).await??;
+        let rows = store.events_after(&start, &filter, 10).await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].seq, recovered.seq);
+        assert_eq!(store.recovery.issued.load(Ordering::SeqCst), 2);
+        assert_eq!(store.recovery.settled.load(Ordering::SeqCst), 2);
+        Ok(())
+    })
+}
+
 /// A session where the server can log bind values is refused. Only a role,
 /// database, session or start-up setting pins the log off, not a reloadable
 /// configuration file or a default.
@@ -3855,7 +3943,10 @@ pub fn expiry_marker_rollback_publishes_nothing(new: NewFixture<'_>) -> TestResu
     assert_eq!(marked.value, [0, 0, 1], "one marker fails, one is written");
     assert_eq!(marked.events.iter().map(|e| e.item.map(|i| i.to_string())).collect::<Vec<_>>(), [Some(items[1].clone())]);
     let mut published = 0;
-    while let Ok(event) = feed.try_recv() {
+    while let Ok(message) = feed.try_recv() {
+        let board_store::FeedMessage::Event(event) = message else {
+            return Err("expected a committed notice".into());
+        };
         published += usize::from(event.recipient == owner_id);
     }
     assert_eq!(rows(&mut db)? - before, 1, "the commit keeps one notice");

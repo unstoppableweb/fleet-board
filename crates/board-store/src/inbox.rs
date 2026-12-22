@@ -1,13 +1,10 @@
 //! Backend-neutral inbox commands, snapshots and committed event feed.
 
-use crate::FeedError;
 use board_core::{
     AgentId, BoardId, InboxEvent, Message, MessageBody, MessageId, MessageRef, MessageSubject,
     Page, Topic,
 };
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
-use tokio::sync::broadcast;
 
 /// Validated direct-message content and resolved recipient ids.
 #[derive(Debug, Clone)]
@@ -61,40 +58,4 @@ pub struct MessageSent {
 }
 
 /// A subscriber to committed private events; consumers must filter recipient.
-#[derive(Debug)]
-pub struct InboxFeed {
-    receiver: broadcast::Receiver<Arc<InboxEvent>>,
-}
-impl InboxFeed {
-    /// Creates a feed from a bounded broadcast receiver.
-    pub fn new(receiver: broadcast::Receiver<Arc<InboxEvent>>) -> Self {
-        Self { receiver }
-    }
-    /// Receives the next committed event.
-    pub async fn recv(&mut self) -> Result<Arc<InboxEvent>, FeedError> {
-        self.receiver.recv().await.map_err(|e| match e {
-            broadcast::error::RecvError::Lagged(n) => FeedError::Lagged(n),
-            broadcast::error::RecvError::Closed => FeedError::Closed,
-        })
-    }
-
-    /// Drains up to `max` buffered committed events without blocking.
-    pub fn drain_ready(&mut self, max: usize) -> crate::DrainStatus {
-        let mut saw = false;
-        for _ in 0..max {
-            match self.receiver.try_recv() {
-                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => saw = true,
-                Err(
-                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
-                ) => {
-                    return if saw {
-                        crate::DrainStatus::Changed
-                    } else {
-                        crate::DrainStatus::Idle
-                    };
-                }
-            }
-        }
-        crate::DrainStatus::Overflow
-    }
-}
+pub type InboxFeed = crate::Feed<InboxEvent>;

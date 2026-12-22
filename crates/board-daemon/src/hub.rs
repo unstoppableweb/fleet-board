@@ -468,8 +468,8 @@ mod tests {
         },
     };
     use board_store::{
-        BoardView, BoardWithStatuses, CommentAdded, EventFeed, EventFilter, ItemCreated, Snapshot,
-        Store, StoreError, StoredResult, WriteCtx, Written,
+        BoardView, BoardWithStatuses, CommentAdded, EventFeed, EventFilter, FeedMessage,
+        ItemCreated, Snapshot, Store, StoreError, StoredResult, WriteCtx, Written,
     };
     use futures::StreamExt;
     use tokio::sync::{Notify, broadcast};
@@ -508,7 +508,7 @@ mod tests {
 
     struct TestStore {
         store_id: StoreId,
-        feed: broadcast::Sender<Arc<Event>>,
+        feed: broadcast::Sender<FeedMessage<Event>>,
         events: Mutex<Vec<Arc<Event>>>,
         replay_gates: Mutex<VecDeque<Arc<ReplayGate>>>,
         head_gates: Mutex<VecDeque<Arc<HeadGate>>>,
@@ -569,6 +569,12 @@ mod tests {
         }
 
         fn append(&self, board: Option<BoardId>, item: Option<ItemId>) -> Arc<Event> {
+            let event = self.record(board, item);
+            let _ = self.feed.send(FeedMessage::Event(Arc::clone(&event)));
+            event
+        }
+
+        fn record(&self, board: Option<BoardId>, item: Option<ItemId>) -> Arc<Event> {
             let mut events = self.events.lock().expect("event log lock is not poisoned");
             let seq = Seq(u64::try_from(events.len()).expect("test event count fits u64") + 1);
             let board_id = board.unwrap_or_default();
@@ -588,8 +594,6 @@ mod tests {
                 redacted: false,
             });
             events.push(Arc::clone(&event));
-            drop(events);
-            let _ = self.feed.send(Arc::clone(&event));
             event
         }
 
@@ -881,7 +885,7 @@ mod tests {
         }
 
         fn feed(&self) -> EventFeed {
-            EventFeed::new(self.feed.subscribe())
+            EventFeed::from_messages(self.feed.subscribe())
         }
 
         async fn head(&self) -> StoreResult<Cursor> {
@@ -1749,6 +1753,39 @@ mod tests {
         assert_eq!(hub.subscribers(), 0);
     }
 
+    #[tokio::test]
+    async fn recovery_delivers_durable_rows_in_order_or_ends_the_stream() {
+        let store = Arc::new(TestStore::new());
+        let hub = EventHub::new(store.clone());
+        let mut live = Box::pin(hub.subscribe(EventFilter::default(), None));
+        assert!(futures::poll!(live.next()).is_pending());
+        let limit = std::time::Duration::from_secs(3);
+        for _ in 0..2 {
+            store.record(None, None);
+            store.feed.send(FeedMessage::Resync).unwrap();
+        }
+        for seq in 1..=2 {
+            let item = tokio::time::timeout(limit, live.next()).await.unwrap();
+            assert_eq!(event_seq(item), seq);
+        }
+        let cursor = store.current_head();
+        store.fail_replay(StoreError::Unavailable(String::new()));
+        store.record(None, None);
+        store.feed.send(FeedMessage::Resync).unwrap();
+        store.append(None, None);
+        assert!(
+            tokio::time::timeout(limit, live.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut resumed = Box::pin(hub.subscribe(EventFilter::default(), Some(cursor)));
+        for seq in 3..=4 {
+            let item = tokio::time::timeout(limit, resumed.next()).await.unwrap();
+            assert_eq!(event_seq(item), seq);
+        }
+    }
+
     // A current-thread runtime makes the lag deterministic: the subscriber
     // cannot run while this item appends synchronously, so the four appends
     // overflow the two-slot feed. On a multi-thread runtime the subscriber
@@ -1792,15 +1829,25 @@ mod tests {
             (sequences, subscription)
         });
 
-        first_pending_waiter.notified().await;
-        for _ in 0..4 {
+        let limit = std::time::Duration::from_secs(3);
+        tokio::time::timeout(limit, first_pending_waiter.notified())
+            .await
+            .unwrap();
+        store.record(None, None);
+        store.feed.send(FeedMessage::Resync).unwrap();
+        for _ in 0..3 {
             store.append(None, None);
         }
-        replay_gate.entered.notified().await;
+        tokio::time::timeout(limit, replay_gate.entered.notified())
+            .await
+            .unwrap();
         store.append(None, None);
         replay_gate.release.notify_one();
 
-        let (sequences, subscription) = subscriber.await.expect("subscription item completes");
+        let (sequences, subscription) = tokio::time::timeout(limit, subscriber)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(sequences, vec![2, 3, 4, 5, 6]);
         drop(subscription);
         assert_eq!(hub.subscribers(), 0);

@@ -29,7 +29,7 @@ use std::{
 use crate::lock::WriteFence;
 
 use board_core::{Cursor, Event, StoreId};
-use board_store::{StoreError, WriteCtx, Written};
+use board_store::{FeedMessage, StoreError, WriteCtx, Written};
 use postgres::{
     Config, IsolationLevel, Socket,
     tls::{MakeTlsConnect, TlsConnect},
@@ -95,7 +95,51 @@ impl Outcome {
     }
 }
 
-type Work = Box<dyn FnOnce(&mut PgClient) -> Result<Outcome> + Send>;
+enum JobError {
+    Known(StoreError),
+    Uncertain(StoreError),
+}
+
+impl From<StoreError> for JobError {
+    fn from(error: StoreError) -> Self {
+        Self::Known(error)
+    }
+}
+
+type Work = Box<dyn FnOnce(&mut PgClient, &Recovery) -> Result<Outcome, JobError> + Send>;
+
+#[derive(Default)]
+struct Recovery {
+    issued: AtomicU64,
+    settled: AtomicU64,
+}
+
+impl Recovery {
+    /// Each barrier covers only the generations observed before it began.
+    fn settle(
+        &self,
+        client: &mut PgClient,
+        schema: &str,
+        store_id: StoreId,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let mut issued = self.issued.load(Ordering::SeqCst);
+        if issued <= self.settled.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(5));
+        client.arm(deadline.map_or(until, |at| at + STALL_GRACE));
+        loop {
+            db::settle_writes(client, schema, store_id, until)?;
+            self.settled.fetch_max(issued, Ordering::SeqCst);
+            issued = self.issued.load(Ordering::SeqCst);
+            if issued <= self.settled.load(Ordering::SeqCst) {
+                client.ready();
+                return Ok(());
+            }
+        }
+    }
+}
 
 struct Job {
     work: Work,
@@ -114,8 +158,9 @@ pub struct PgStore {
     schema: Arc<str>,
     sender: Option<mpsc::Sender<Job>>,
     writer: Option<thread::JoinHandle<()>>,
-    feed: broadcast::Sender<Arc<Event>>,
-    inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
+    feed: broadcast::Sender<FeedMessage<Event>>,
+    inbox_feed: broadcast::Sender<FeedMessage<board_core::InboxEvent>>,
+    recovery: Arc<Recovery>,
     reconnect: Arc<Reconnect>,
     readers: Arc<Pool>,
     permits: Arc<Semaphore>,
@@ -324,6 +369,8 @@ impl PgStore {
         let redaction: Arc<watches::RedactionState> = Arc::default();
         let publisher = feed.clone();
         let private_publisher = inbox_feed.clone();
+        let recovery = Arc::new(Recovery::default());
+        let generations = Arc::clone(&recovery);
         let reconnect = Arc::clone(&connect);
         let fenced = fence.clone();
         let writer = thread::Builder::new()
@@ -366,7 +413,17 @@ impl PgStore {
                             }
                         },
                     };
-                    let result = (job.work)(&mut client);
+                    let result = match (job.work)(&mut client, &generations) {
+                        Ok(outcome) => Ok(outcome),
+                        Err(JobError::Known(error)) => Err(error),
+                        Err(JobError::Uncertain(error)) => {
+                            client.abort();
+                            let _ = publisher.send(FeedMessage::Resync);
+                            let _ = private_publisher.send(FeedMessage::Resync);
+                            let _ = job.reply.send(Err(error));
+                            continue;
+                        }
+                    };
                     // A lost session closes at once, before the reply, so it
                     // holds no server connection that the reconnect needs.
                     if lost_session(&result, &mut client) {
@@ -376,10 +433,10 @@ impl PgStore {
                     }
                     if let Ok(outcome) = &result {
                         for event in &outcome.events {
-                            let _ = publisher.send(Arc::clone(event));
+                            let _ = publisher.send(FeedMessage::Event(Arc::clone(event)));
                         }
                         for event in &outcome.inbox_events {
-                            let _ = private_publisher.send(Arc::clone(event));
+                            let _ = private_publisher.send(FeedMessage::Event(Arc::clone(event)));
                         }
                     }
                     let _ = job.reply.send(result);
@@ -393,6 +450,7 @@ impl PgStore {
             writer: Some(writer),
             feed,
             inbox_feed,
+            recovery,
             reconnect: Arc::new(Reconnect {
                 open: connect,
                 attempt,
@@ -440,6 +498,7 @@ impl PgStore {
         };
         let permit = acquire(&self.permits, deadline).await?;
         let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.reconnect));
+        let recovery = Arc::clone(&self.recovery);
         let clock = Arc::clone(&self.test_clock);
         let capture = self.capture.clone();
         let schema = Arc::clone(&self.schema);
@@ -456,6 +515,13 @@ impl PgStore {
                 return Err(StoreError::QueryBusy(String::new()));
             }
             let mut client = checkout(&readers, &connect, store_id, deadline)?;
+            if let Err(error) =
+                recovery.settle(&mut client, &schema, store_id, deadline.map(|(_, at)| at))
+            {
+                client.abort();
+                check_in(&readers, Slot::Empty)?;
+                return Err(error);
+            }
             // One absolute deadline: a read that cannot start in time is busy.
             let timeout_ms = match deadline {
                 Some((budget, at)) => {
@@ -566,7 +632,7 @@ impl PgStore {
         let capture = self.capture.clone();
         let read_watches = Arc::clone(&self.read_watches);
         let redaction = Arc::clone(&self.redaction);
-        let work: Work = Box::new(move |client| {
+        let work: Work = Box::new(move |client, recovery| {
             retried(&fence, || {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
                 let context = (&ctx, grants, scope.as_ref());
@@ -574,7 +640,7 @@ impl PgStore {
                     client,
                     (&schema, store_id, capture.as_deref()),
                     context,
-                    (&fence, &lp, &read_watches, &redaction),
+                    (&fence, &lp, &read_watches, &redaction, recovery),
                     || db::clock_override(&clock),
                     |c, ctx, now| gate(c, ctx, now),
                     |m| f(m, input.clone()),
@@ -615,12 +681,17 @@ impl PgStore {
 /// deadlock (SQLSTATE 40001 or 40P01), at most [`WRITE_ATTEMPTS`] times.
 /// A fenced store starts no attempt: the first one (the job start, also
 /// after a reconnect) and each retry check the fence.
-fn retried<T>(fence: &WriteFence, mut once: impl FnMut() -> Result<T>) -> Result<T> {
+fn retried<T>(
+    fence: &WriteFence,
+    mut once: impl FnMut() -> Result<T, JobError>,
+) -> Result<T, JobError> {
     let mut attempt = 1;
     loop {
         db::unfenced(fence)?;
         match once() {
-            Err(StoreError::Unavailable(text)) if text == RETRY && attempt < WRITE_ATTEMPTS => {
+            Err(JobError::Known(StoreError::Unavailable(text)))
+                if text == RETRY && attempt < WRITE_ATTEMPTS =>
+            {
                 attempt += 1;
             }
             result => return result,

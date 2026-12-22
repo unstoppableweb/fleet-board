@@ -1056,32 +1056,63 @@ impl EventFilter {
     }
 }
 
-/// A subscriber to the store's bounded event feed.
-#[derive(Debug)]
-pub struct EventFeed {
-    receiver: broadcast::Receiver<Arc<Event>>,
+/// Events and replay requests share one publication order.
+#[derive(Debug, Clone)]
+pub enum FeedMessage<T> {
+    /// A committed event.
+    Event(Arc<T>),
+    /// Read the durable log from the last cursor.
+    Resync,
 }
 
-impl EventFeed {
+/// A subscriber to the shared event log.
+pub type EventFeed = Feed<Event>;
+
+/// A subscriber to a bounded store feed.
+#[derive(Debug)]
+pub struct Feed<T>(FeedReceiver<T>);
+
+#[derive(Debug)]
+enum FeedReceiver<T> {
+    Events(broadcast::Receiver<Arc<T>>),
+    Messages(broadcast::Receiver<FeedMessage<T>>),
+}
+
+impl<T: Clone> Feed<T> {
     /// Creates a feed from a Tokio broadcast receiver.
-    pub fn new(receiver: broadcast::Receiver<Arc<Event>>) -> Self {
-        Self { receiver }
+    pub fn new(receiver: broadcast::Receiver<Arc<T>>) -> Self {
+        Self(FeedReceiver::Events(receiver))
+    }
+
+    /// Creates a feed that also accepts replay requests.
+    pub fn from_messages(receiver: broadcast::Receiver<FeedMessage<T>>) -> Self {
+        Self(FeedReceiver::Messages(receiver))
     }
 
     /// Receives the next committed event.
-    pub async fn recv(&mut self) -> Result<Arc<Event>, FeedError> {
-        self.receiver.recv().await.map_err(|error| match error {
-            broadcast::error::RecvError::Lagged(skipped) => FeedError::Lagged(skipped),
-            broadcast::error::RecvError::Closed => FeedError::Closed,
-        })
+    pub async fn recv(&mut self) -> Result<Arc<T>, FeedError> {
+        let message = match &mut self.0 {
+            FeedReceiver::Events(receiver) => receiver.recv().await.map(FeedMessage::Event),
+            FeedReceiver::Messages(receiver) => receiver.recv().await,
+        };
+        match message {
+            Ok(FeedMessage::Event(event)) => Ok(event),
+            Ok(FeedMessage::Resync) => Err(FeedError::Lagged(0)),
+            Err(broadcast::error::RecvError::Lagged(count)) => Err(FeedError::Lagged(count)),
+            Err(broadcast::error::RecvError::Closed) => Err(FeedError::Closed),
+        }
     }
 
-    /// Drains up to `max` buffered committed events without blocking.
+    /// Drains up to `max` events or replay requests without blocking.
     pub fn drain_ready(&mut self, max: usize) -> DrainStatus {
         let mut saw = false;
         for _ in 0..max {
-            match self.receiver.try_recv() {
-                Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => saw = true,
+            let result = match &mut self.0 {
+                FeedReceiver::Events(receiver) => receiver.try_recv().map(drop),
+                FeedReceiver::Messages(receiver) => receiver.try_recv().map(drop),
+            };
+            match result {
+                Ok(()) | Err(broadcast::error::TryRecvError::Lagged(_)) => saw = true,
                 Err(
                     broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
                 ) => {
@@ -1111,7 +1142,7 @@ pub enum DrainStatus {
 /// An event feed receive failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FeedError {
-    /// This subscriber fell behind and skipped this many buffered events.
+    /// Replay the durable log. Zero means the count is unknown.
     #[error("event feed lagged by {0} event(s)")]
     Lagged(u64),
     /// The feed's sender has been dropped.
