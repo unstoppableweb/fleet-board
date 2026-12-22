@@ -1347,13 +1347,10 @@ export class ItemController {
    * oneself or an inactive agent (`invalid_request`, rejected for the panel
    * to show).
    */
-  async setWaiting(agent: string, question: string, replaceWait?: string): Promise<void> {
+  async setWaiting(agent: string, question: string, replaceVersion?: number): Promise<void> {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const card = this.store.card;
-    if (card?.wait_id && card.wait_id !== replaceWait) throw new Error("The question changed. Read the new question first.");
-    const replace = card?.wait_id && card.waiting_on?.id !== agent;
-    this.written((await this.call("set_waiting", { item: id, agent, question, if_version: card?.version, ...(replace ? { replace: true } : {}) })).item, timeline);
+    this.written((await this.call("set_waiting", { item: id, agent, question, replace: replaceVersion !== undefined, if_version: replaceVersion })).item, timeline);
   }
 
   /**

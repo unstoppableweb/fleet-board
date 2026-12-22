@@ -1263,13 +1263,13 @@ describe("ItemController", () => {
     });
     const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await controller.load();
-    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
+    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_new" }));
+    await controller.setWaiting("agt_other", "Ready?", 7);
     expect(fake.calls.find((call) => call.method === "set_waiting")?.params).toEqual({
       item: itemId, agent: "agt_other", question: "Ready?", replace: true, if_version: 7,
     });
-    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_new" }));
-    await expect(controller.setWaiting("agt_other", "Ready?", "wqt_current")).rejects.toThrow("The question changed");
-    expect(fake.calls.filter((call) => call.method === "set_waiting")).toHaveLength(1);
+    await controller.setWaiting("agt_other", "Ready?");
+    expect(fake.calls.filter((call) => call.method === "set_waiting")[1]?.params).toMatchObject({ replace: false });
   });
 
   it("guards Clear with the loaded version", async () => {

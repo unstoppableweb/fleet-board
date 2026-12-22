@@ -81,7 +81,7 @@ export function WaitingSection(p: {
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [asking, setAsking] = createSignal(p.startAsking ?? false);
-  let replaceWait: string | undefined;
+  let replaceVersion: number | undefined;
   const [agent, setAgent] = createSignal("");
   const [question, setQuestion] = createSignal("");
   const [refused, setRefused] = createSignal<string | null>(null);
@@ -111,7 +111,7 @@ export function WaitingSection(p: {
     void p
       .write("ask the question", setBusy, async () => {
         try {
-          await p.controller.setWaiting(agent(), text, replaceWait);
+          await p.controller.setWaiting(agent(), text, replaceVersion);
         } catch (error) {
           const why = askRefusal(error);
           if (why === undefined) throw error;
@@ -225,7 +225,7 @@ export function WaitingSection(p: {
         <span class="spacer" />
         <Show when={!asking() && !readOnly()}>
           <Button variant="secondary" size="sm" testid="waiting-ask" disabled={frozen()} onClick={() => {
-            replaceWait = card()?.wait_id;
+            replaceVersion = card()?.waiting_on ? card()?.version : undefined;
             setAsking(true);
           }}>
             {card()?.waiting_on ? "Ask someone else…" : "Ask…"}
