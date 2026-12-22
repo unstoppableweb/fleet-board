@@ -9,7 +9,7 @@ use std::{
     io::{self, Read as _, Write as _},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
@@ -131,6 +131,20 @@ pub fn wiki_revision_expiry_contract(new: NewFixture<'_>) -> TestResult {
     run(async move {
         Ok(
             conformance::wiki_revision_expiry_contract(store, move |time| {
+                clock.test_clock.store(time.0, Ordering::Relaxed);
+            })
+            .await?,
+        )
+    })
+}
+
+pub fn wiki_board_delete_expiry_contract(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    let clock = Arc::clone(&store);
+    run(async move {
+        Ok(
+            conformance::wiki_board_delete_expiry_contract(store, move |time| {
                 clock.test_clock.store(time.0, Ordering::Relaxed);
             })
             .await?,
@@ -280,7 +294,10 @@ pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
         assert_eq!(resolve(ItemKind::Task, &by_id).await?, backlog.id);
         let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
-        let missing = store.delete_board(&ctx, first.board.id).await;
+        store.delete_board(&ctx, first.board.id).await?;
+        let removed = store.resolve_board(&slug).await;
+        expect!(removed, Err(StoreError::NotFound { .. }));
+        let missing = store.backup(std::path::Path::new("unused")).await;
         expect!(missing, Err(StoreError::Unsupported(_)));
         Ok(())
     })
@@ -595,6 +612,7 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     run(async {
         let ctx = agent(first.as_ref(), "writer").await?;
         let start = first.head().await?;
+        assert_eq!(second.head().await?, start);
         // The boards that the reader sees, in log order, and the numbers.
         let seen = || async {
             let events = second.events_after(&start, &filter, 500).await?;
@@ -1253,6 +1271,201 @@ pub fn budgeted_event_reads_stop_at_the_budget(new: NewFixture<'_>) -> TestResul
     })
 }
 
+async fn wait_for_lock(observer: &Arc<Mutex<postgres::Client>>, waiting: &str) -> TestResult {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !as_admin(observer, waiting.to_owned()).await? {}
+        Ok(())
+    })
+    .await?
+}
+
+pub fn first_read_waits_for_the_workspace_lock(new: NewFixture<'_>) -> TestResult {
+    let workspace = new()?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    assert!(run(as_admin(&blocker.locker, blocker.lock.clone()))?);
+    let store = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    run(async {
+        let mut read = Box::pin(store.head());
+        tokio::select! {
+            result = wait_for_lock(&blocker.observer, &blocker.waiting) => result?,
+            _ = &mut read => panic!("the first read must wait for the workspace lock"),
+        }
+        as_admin(&blocker.locker, "COMMIT".into()).await?;
+        let head = tokio::time::timeout(Duration::from_secs(3), read).await??;
+        assert_eq!(head, board_core::Cursor::start(store.store_id()));
+        Ok(())
+    })
+}
+
+pub fn recovery_reads_events_after_commit(new: NewFixture<'_>) -> TestResult {
+    recovery_waits_for_writer(new, true)
+}
+
+pub fn recovery_reads_no_events_after_rollback(new: NewFixture<'_>) -> TestResult {
+    recovery_waits_for_writer(new, false)
+}
+
+fn recovery_waits_for_writer(new: NewFixture<'_>, commit: bool) -> TestResult {
+    let workspace = new()?;
+    let writer = Arc::new(OnceLock::new());
+    let proxy = Proxy::listen(
+        &workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::CaptureWriter(Arc::clone(&writer)),
+    )?;
+    let limit = Duration::from_secs(3);
+    let config = proxy.config(&workspace, "127.0.0.1", limit);
+    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    let mut admin = workspace.admin.connect(NoTls)?;
+    let gate: i32 = admin
+        .query_one(
+            "SELECT pg_backend_pid(), pg_advisory_lock(pg_backend_pid()::bigint)",
+            &[],
+        )?
+        .try_get(0)?;
+    workspace.migrator.connect(NoTls)?.batch_execute(&format!(
+        "CREATE FUNCTION {schema}.hold_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+         PERFORM pg_catalog.pg_advisory_xact_lock({gate}::bigint); \
+         IF NOT {commit} THEN RAISE SQLSTATE '40001'; END IF; RETURN NEW; END $$; \
+         CREATE CONSTRAINT TRIGGER hold_commit AFTER INSERT ON {schema}.events \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION {schema}.hold_commit()",
+        schema = workspace.schema,
+    ))?;
+    let admin = Arc::new(Mutex::new(admin));
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let blocked = format!(
+        "SELECT 1 FROM pg_stat_activity writer WHERE writer.usename = '{role}' \
+         AND pg_backend_pid() = ANY(pg_blocking_pids(writer.pid))"
+    );
+    let writer_waits = format!("SELECT EXISTS({blocked})");
+    let reader_waits = format!(
+        "SELECT EXISTS({blocked} AND EXISTS(SELECT 1 FROM pg_stat_activity reader \
+         WHERE reader.usename = '{role}' AND writer.pid = ANY(pg_blocking_pids(reader.pid))))"
+    );
+    run(async {
+        let start = store.head().await?;
+        let mut shared = store.feed();
+        let mut write = Box::pin(register_typed(&store, "writer"));
+        tokio::select! {
+            result = wait_for_lock(&admin, &writer_waits) => result?,
+            _ = &mut write => panic!("the writer must wait at commit"),
+        }
+        writer
+            .get()
+            .ok_or("writer socket")?
+            .shutdown(std::net::Shutdown::Write)?;
+        assert!(tokio::time::timeout(limit, write).await?.is_err());
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        let filter = EventFilter::default();
+        let mut read = Box::pin(store.events_after(&start, &filter, 10));
+        tokio::select! {
+            result = wait_for_lock(&admin, &reader_waits) => result?,
+            _ = &mut read => panic!("recovery must wait for the writer"),
+        }
+        assert!(as_admin(&admin, format!("SELECT pg_advisory_unlock({gate}::bigint)")).await?);
+        let events = tokio::time::timeout(limit, read).await??;
+        assert_eq!(events.len(), usize::from(commit));
+        if commit {
+            assert!(
+                matches!(&events[0].body, EventBody::AgentRegistered { agent } if agent.name.as_str() == "writer")
+            );
+        }
+        Ok(())
+    })
+}
+
+pub fn recovery_publishes_only_durable_rows(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async {
+        let owner = agent(&store, "owner").await?;
+        let start = store.head().await?;
+        let mut shared = store.feed();
+        let mut private = store.inbox_feed();
+        let create = || async { store.create_board(&owner, board("durable")?).await };
+        store.fail_next_commit_as_rollback();
+        assert!(create().await.is_err());
+        assert_eq!(shared.drain_ready(1), board_store::DrainStatus::Idle);
+        assert_eq!(private.drain_ready(1), board_store::DrainStatus::Idle);
+        store
+            .redaction
+            .arm_probe(super::watches::PROBE_UNCERTAIN_ROLLBACK);
+        assert!(create().await.is_err());
+        let limit = Duration::from_secs(3);
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        assert_eq!(
+            tokio::time::timeout(limit, private.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        assert_eq!(store.head().await?, start);
+        let committed = create().await?;
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await??,
+            committed.events[0]
+        );
+        assert_eq!(
+            store
+                .events_after(&start, &EventFilter::default(), 100)
+                .await?,
+            committed.events
+        );
+        Ok(())
+    })
+}
+
+pub fn recovery_snapshot_follows_the_workspace_lock(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    run(async {
+        let start = store.head().await?;
+        let initial = store.recovery.settled.load(Ordering::SeqCst);
+        store.fail_next_commit_as_uncertain();
+        assert!(register_typed(&*store, "first").await.is_err());
+        let mut shared = store.feed();
+        let mut private = store.inbox_feed();
+        let guard = store.test_fence().arm_barrier();
+        let writer = Arc::clone(&store);
+        store.fail_next_commit_as_uncertain();
+        let write = tokio::spawn(async move { register_typed(&*writer, "second").await });
+        let limit = Duration::from_secs(5);
+        guard.signal.recv_timeout(limit)?;
+        write.abort();
+        assert!(
+            matches!(tokio::time::timeout(limit, write).await?, Err(error) if error.is_cancelled())
+        );
+        let filter = EventFilter::default();
+        let read = store.events_after_budgeted(&start, &filter, 10).await;
+        assert!(matches!(read, Err(StoreError::QueryBudget(_))));
+        let mut head = Box::pin(store.head());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), &mut head)
+                .await
+                .is_err()
+        );
+        guard.gate.send(())?;
+        assert_eq!(
+            tokio::time::timeout(limit, shared.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        assert_eq!(
+            tokio::time::timeout(limit, private.recv()).await?,
+            Err(board_store::FeedError::Lagged(0))
+        );
+        let recovered = tokio::time::timeout(limit, head).await??;
+        let rows = store.events_after(&start, &filter, 10).await?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].seq, recovered.seq);
+        assert_eq!(store.recovery.issued.load(Ordering::SeqCst), initial + 2);
+        assert_eq!(store.recovery.settled.load(Ordering::SeqCst), initial + 2);
+        Ok(())
+    })
+}
+
 /// A session where the server can log bind values is refused. Only a role,
 /// database, session or start-up setting pins the log off, not a reloadable
 /// configuration file or a default.
@@ -1523,9 +1736,10 @@ pub fn host_lists_follow_the_driver_rules(new: NewFixture<'_>) -> TestResult {
     Ok(())
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Startup {
     Normal,
+    CaptureWriter(Arc<OnceLock<TcpStream>>),
     Notice,
     StallSetup,
     CancelProbe,
@@ -1626,6 +1840,11 @@ fn forward(
         thread::spawn(move || -> io::Result<u64> {
             match startup {
                 Startup::Normal => {}
+                Startup::CaptureWriter(writer) => {
+                    if writer.get().is_none() {
+                        let _ = writer.set(to_client.try_clone()?);
+                    }
+                }
                 Startup::Notice => through_ready(&mut from_server, &mut to_client, Ready::Notice)?,
                 Startup::StallSetup => {
                     through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
@@ -1785,7 +2004,7 @@ impl Proxy {
                         }));
                     }
                 } else {
-                    let _ = forward(client, &server, startup, hold);
+                    let _ = forward(client, &server, startup.clone(), hold);
                 }
             }
         })?);
@@ -3838,7 +4057,10 @@ pub fn expiry_marker_rollback_publishes_nothing(new: NewFixture<'_>) -> TestResu
     assert_eq!(marked.value, [0, 0, 1], "one marker fails, one is written");
     assert_eq!(marked.events.iter().map(|e| e.item.map(|i| i.to_string())).collect::<Vec<_>>(), [Some(items[1].clone())]);
     let mut published = 0;
-    while let Ok(event) = feed.try_recv() {
+    while let Ok(message) = feed.try_recv() {
+        let board_store::FeedMessage::Event(event) = message else {
+            return Err("expected a committed notice".into());
+        };
         published += usize::from(event.recipient == owner_id);
     }
     assert_eq!(rows(&mut db)? - before, 1, "the commit keeps one notice");

@@ -13,6 +13,7 @@ interface TreeProps {
   files: readonly Attachment[];
   row: (file: Attachment) => JSX.Element;
   focus: AttachmentFocus;
+  readOnly?: boolean;
 }
 
 export default function AttachmentTree(props: TreeProps): JSX.Element {
@@ -121,6 +122,8 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   });
   createEffect(() => {
     managesFiles();
+    // Joining can restore a Remove button without replacing its row.
+    void props.readOnly;
     groups();
     exceptions();
     const lost = active && !tree.contains(active);

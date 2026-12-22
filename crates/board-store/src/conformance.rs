@@ -124,11 +124,12 @@ pub use boards_items::{
     board_move_policy_contract, board_roles_admin_operations_contract,
     board_roles_last_admin_contract, bounds_contract, claim_next_filters_contract,
     expired_item_owner_release_contract, hosted_keyed_board_delete_replay_contract,
-    hosted_keyed_create_retry_contract, hosted_retained_owner_claim_contract,
-    label_catalog_contract, label_membership_counter_races_contract, labels_contract,
-    member_item_statuses_contract, membership_ownership_contract,
-    projects_messages_instructions_contract, released_alias_keyed_retry_contract,
-    status_category_completion_contract, unresolved_mentions_contract,
+    hosted_keyed_create_retry_contract, hosted_keyed_item_delete_replay_contract,
+    hosted_retained_owner_claim_contract, label_catalog_contract,
+    label_membership_counter_races_contract, labels_contract, member_item_statuses_contract,
+    membership_ownership_contract, projects_messages_instructions_contract,
+    released_alias_keyed_retry_contract, status_category_completion_contract,
+    unresolved_mentions_contract,
 };
 mod board_watches;
 pub use board_watches::{
@@ -3301,6 +3302,43 @@ pub async fn feed_error_contract(_store: Arc<dyn Store>) -> CaseResult {
     let mut feed = EventFeed::new(receiver);
     drop(sender);
     assert_eq!(feed.recv().await, Err(FeedError::Closed));
+    message_feed_contract(test_event(1)).await?;
+    message_feed_contract(board_core::InboxEvent {
+        recipient: AgentId::new(),
+        seq: Seq(1),
+        tag: EventTag(1),
+        at: Timestamp(1),
+        redacted: false,
+        body: board_core::InboxEventBody::FavoritesChanged {},
+    })
+    .await
+}
+
+async fn message_feed_contract<T: Clone + PartialEq + std::fmt::Debug>(event: T) -> CaseResult {
+    use crate::{DrainStatus, FeedMessage};
+    let (sender, receiver) = tokio::sync::broadcast::channel(2);
+    let mut feed = crate::Feed::from_messages(receiver);
+    let send = |message| {
+        sender
+            .send(message)
+            .map_err(|_| StoreError::Internal("feed closed".into()))
+    };
+    let event = Arc::new(event);
+    send(FeedMessage::Resync)?;
+    send(FeedMessage::Event(Arc::clone(&event)))?;
+    assert_eq!(feed.recv().await, Err(FeedError::Lagged(0)));
+    assert_eq!(feed.recv().await, Ok(event));
+    send(FeedMessage::Resync)?;
+    assert_eq!(feed.drain_ready(2), DrainStatus::Changed);
+    assert_eq!(feed.drain_ready(2), DrainStatus::Idle);
+    for _ in 0..3 {
+        send(FeedMessage::Resync)?;
+    }
+    assert_eq!(feed.recv().await, Err(FeedError::Lagged(1)));
+    assert_eq!(feed.drain_ready(1), DrainStatus::Overflow);
+    assert_eq!(feed.drain_ready(2), DrainStatus::Changed);
+    drop(sender);
+    assert_eq!(feed.recv().await, Err(FeedError::Closed));
     Ok(())
 }
 
@@ -3362,6 +3400,7 @@ where
     hosted_retained_owner_claim_contract(factory().await).await?;
     hosted_keyed_create_retry_contract(factory().await).await?;
     hosted_keyed_board_delete_replay_contract(factory().await).await?;
+    hosted_keyed_item_delete_replay_contract(factory().await).await?;
     unresolved_mentions_contract(factory().await).await?;
     member_item_statuses_contract(factory().await).await?;
     board_aliases_contract(factory().await).await?;
@@ -4267,6 +4306,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_keyed_board_delete_replay_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_keyed_item_delete_replay() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_keyed_item_delete_replay_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn hosted_retained_owner_claim() -> Result<(), $crate::StoreError> {

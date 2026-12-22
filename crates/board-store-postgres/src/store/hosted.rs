@@ -43,6 +43,28 @@ fn has_envelope(value: &Value) -> bool {
     value.get("hosted_scope").is_some() && value.get("payload").is_some()
 }
 
+pub(super) fn redact_result(
+    stored: &str,
+    redact: impl FnOnce(&mut Value) -> Result<bool>,
+) -> Result<Option<String>> {
+    let raw = stored.strip_prefix(LEDGER);
+    let mut value: Value = decode(raw.unwrap_or(stored))?;
+    let payload = if has_envelope(&value) {
+        &mut value["payload"]
+    } else {
+        &mut value
+    };
+    if !redact(payload)? {
+        return Ok(None);
+    }
+    let encoded = encode(&value)?;
+    Ok(Some(if raw.is_some() {
+        format!("{LEDGER}{encoded}")
+    } else {
+        encoded
+    }))
+}
+
 fn scoped_result_required() -> StoreError {
     StoreError::Internal("stored result needs the hosted scope".into())
 }
@@ -475,6 +497,30 @@ pub(crate) fn remember(
     Ok(format!("{LEDGER}{}", encode(&ledger)?))
 }
 
+fn data_free_delete(method: &str, payload: &Value) -> bool {
+    fn placeholder(attachment: &board_core::Attachment) -> bool {
+        let mut safe = attachment.clone();
+        safe.redact_file_metadata();
+        safe == *attachment
+    }
+    match method {
+        "delete_board" | "delete_item" => payload.is_u64(),
+        "delete_attachment" => serde_json::from_value::<board_core::Attachment>(payload.clone())
+            .is_ok_and(|attachment| placeholder(&attachment)),
+        "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
+            .is_ok_and(|reply| {
+                let comment = &reply.comment;
+                comment.is_deleted()
+                    && comment.body.as_str() == board_core::DELETED_COMMENT_TEXT
+                    && comment.mentions.is_empty()
+                    && comment.structured.is_none()
+                    && comment.attachments.is_empty()
+                    && reply.removed_attachments.iter().all(placeholder)
+            }),
+        _ => false,
+    }
+}
+
 /// Replays a keyed result only while the caller still has the access that
 /// the first write proved, checked in this transaction.
 pub(crate) fn replay(
@@ -498,7 +544,11 @@ pub(crate) fn replay(
     // saved proof and does not resolve the target again.
     let removed = matches!(
         method,
-        "release_board_alias" | "delete_item" | "delete_attachment"
+        "release_board_alias"
+            | "delete_item"
+            | "delete_board"
+            | "delete_attachment"
+            | "delete_comment"
     );
     let current = if matched && removed {
         None
@@ -539,7 +589,16 @@ pub(crate) fn replay(
     {
         return Err(item_missing());
     }
+    let data_free = matched && data_free_delete(method, &saved.payload);
     for (board, admin) in &saved.hosted_scope.boards {
+        if data_free
+            && !c.flag(
+                "SELECT EXISTS(SELECT 1 FROM @.boards WHERE id=$1)",
+                &[&board.to_string()],
+            )?
+        {
+            continue;
+        }
         ops::require_member(c, *board, member).map_err(hidden)?;
         if *admin {
             ops::require_board_admin(c, *board, member)?;
@@ -550,10 +609,16 @@ pub(crate) fn replay(
     for end in &saved.hosted_scope.ends {
         endpoint_held(c, member, *end)?;
     }
-    if method != "delete_item" {
-        for item in &saved.hosted_scope.items {
-            ops::items::member_item(c, &ItemRef::Id(*item), member)?;
+    for item in &saved.hosted_scope.items {
+        if data_free
+            && !c.flag(
+                "SELECT EXISTS(SELECT 1 FROM @.items WHERE id=$1)",
+                &[&item.to_string()],
+            )?
+        {
+            continue;
         }
+        ops::items::member_item(c, &ItemRef::Id(*item), member)?;
     }
     if !matched {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
@@ -561,7 +626,13 @@ pub(crate) fn replay(
     ops::items::check_replay(method, &saved.payload)?;
     project(c, member, &mut saved.payload)?;
     Ok(Some(StoredResult {
-        erasure: None,
+        erasure: if method == "delete_item" {
+            Some(board_store::ErasureSource::Item(
+                *saved.hosted_scope.items.first().ok_or_else(item_missing)?,
+            ))
+        } else {
+            None
+        },
         value: saved.payload,
         created_at: board_core::Timestamp(col(&row, 5)?),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,

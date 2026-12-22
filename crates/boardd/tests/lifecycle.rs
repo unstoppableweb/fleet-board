@@ -2028,7 +2028,11 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in ["stats", "board.unified_column", "query", "query.due", "query.waiting_order"] {
             assert!(manifest.has_feature(name), "{name}");
         }
-        assert!(!manifest.methods.iter().any(|m| m == "delete_board"), "delete_board");
+        for name in ["delete_board", "delete_item", "favorite", "unfavorite", "list_favorites"] {
+            assert!(manifest.has_method(name), "{name}");
+        }
+        assert!(!manifest.has_method("backup"));
+        assert!(manifest.has_feature("wait.target_expired"));
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook", "inbox.delivery"] {
             assert!(manifest.has_feature(name), "{name}");
         }
@@ -2062,15 +2066,8 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert!(reaction_names.contains(&name), "reaction {name}");
         }
         assert_eq!(reaction_names.len(), 8, "reaction count");
-        assert!(!manifest.has_feature("favorites.v1"));
-        assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
-        let unfav = rpc(
-            &info.socket,
-            json!({"method":"list_favorites","params":{}}),
-        )
-        .await?;
-        assert_eq!(unfav["error"]["code"], "unsupported");
-        assert_eq!(unfav["error"]["details"]["reason"], "store_unsupported");
+        assert!(manifest.has_feature("favorites.v1"));
+        assert!(manifest.events.iter().any(|kind| kind == "favorites_changed"));
         assert!(!home.path().join("board.db").exists());
         // The daemon opens the local blob directory for attachments.
         assert!(home.path().join("attachments").exists());
@@ -2117,14 +2114,13 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         .await?;
         assert_eq!(facets["ok"], true, "{facets}");
         assert_eq!(facets["result"]["total"], json!(1), "{facets}");
-        for method in ["favorite", "unfavorite", "list_favorites"] {
-            assert!(!manifest.has_method(method), "{method}");
+        for method in ["favorite", "list_favorites", "unfavorite"] {
             let reply = send(method, json!({"item":item})).await?;
-            assert_eq!(reply["error"]["code"], "unsupported", "{method}");
-            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
+            assert_eq!(reply["ok"], true, "{method}: {reply}");
+            if method == "list_favorites" {
+                assert_eq!(reply["result"]["items"], json!([item]));
+            }
         }
-        // parse_filter and facet_counts with favorite:me succeed on PG:
-        // the store supports favorites even though the wire CRUD methods are not.
         let fav_parse = send("parse_filter", json!({"text": "favorite:me"})).await?;
         assert_eq!(fav_parse["ok"], true, "parse_filter(favorite:me): {fav_parse}");
         let fav_facets = send(
@@ -2160,9 +2156,16 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             .ok_or("comment id missing")?;
         let deleted = send("delete_comment", json!({"comment":comment_id})).await?;
         assert_eq!(deleted["ok"], json!(true), "{deleted}");
-        // A gap method answers a typed error.
-        let refused = send("delete_item", json!({"item":item})).await?;
+        let deleted = send("delete_item", json!({"item":item})).await?;
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        let deleted = send("delete_board", json!({"board":"stars"})).await?;
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        let refused = rpc(
+            &info.socket,
+            json!({"method":"backup","params":{"dir":home.path().join("backup")}}),
+        ).await?;
         assert_eq!(refused["error"]["code"], json!("unsupported"), "{refused}");
+        assert_eq!(refused["error"]["details"]["reason"], "store_unsupported");
         // 4. A second boardd, with another home, finds the lock taken.
         let command = postgres_command(other.path(), &schema, &runtime_file);
         let (code, _, stderr) = finished(command).await?;
@@ -2228,7 +2231,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     }
     for (table, expected) in [
         ("messages", 1),
-        ("inbox_events", 1),
+        ("inbox_events", 3),
         ("favorites", 0),
         ("attachments", 0),
     ] {

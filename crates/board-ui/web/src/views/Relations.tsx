@@ -31,6 +31,7 @@ export interface RelationsProps {
   controller: ItemController;
   track: () => void;
   write: Write;
+  frozen: () => boolean;
   /** The "Relate…" form's toggle (`addForm`), made by the panel: an import here would tie this chunk to the panel's. */
   adder: AddForm;
   /** This board's slug and id. */
@@ -216,10 +217,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     </Show>
   );
 
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   const relations = () => {
     p.track();
     return p.controller.store.relations;
@@ -255,7 +253,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     // What the field showed: cleared on success only if nothing was typed since (it stays editable).
     const shown = relateInput();
     const submitted = text ?? shown;
-    if (busy() || submitted.trim() === "") return;
+    if (busy() || frozen() || submitted.trim() === "") return;
     const typed = parseTask(submitted, p.slug(), p.addressBoard);
     if (typed === null) return void setRelateError("Enter a task, like #12 or board#12.");
     if (typed.board === null && typed.number === p.number) return void setRelateError("A task cannot be related to itself.");
@@ -316,7 +314,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const mark = (e?: SubmitEvent, override?: TypedTask): void => {
     e?.preventDefault();
     const loaded = picker();
-    if (!loaded || busy()) return;
+    if (!loaded || busy() || frozen()) return;
     const typed = override ?? parseTask(markPicked ?? markInput(), p.slug(), p.addressBoard);
     if (typed === null) return void setMarkError({ text: "Enter the task this one duplicates, like #12 or board#12." });
     if (override === undefined && typed.board === null && typed.number === p.number) return void setMarkError({ text: "A task cannot duplicate itself." });
@@ -389,6 +387,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
             preloadOn(el);
           }}
           aria-expanded={adder.open()}
+          disabled={frozen()}
           onClick={toggleRelate}
         >
           Relate…
@@ -470,7 +469,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
             <input type="checkbox" data-testid="mark-repoint" checked={repoint()} onChange={(e) => setRepoint(e.currentTarget.checked)} />
             Move dependents to the canonical task
           </label>
-          <Button variant="primary" size="sm" type="submit" testid="mark-submit" disabled={busy() || frozen() || markInput().trim() === ""}>
+          <Button variant={frozen() ? "secondary" : "primary"} size="sm" type="submit" testid="mark-submit" disabled={busy() || frozen() || markInput().trim() === ""}>
             {busy() ? "Marking…" : "Mark duplicate"}
           </Button>
           <Show when={card()?.owner}>

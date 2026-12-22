@@ -18,7 +18,7 @@ import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
-import { allowsBoardSelfJoin } from "../features";
+import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import { allMembers, allProjects, hasMemberBoards, isMember, moveBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
 import { formatBytes } from "../store/attachments";
 import { conflictText } from "../store/itemController";
@@ -34,6 +34,9 @@ import "../styles/move-board.css";
 
 export interface MoveBoardDialogProps {
   hidden?: boolean;
+  readOnly: boolean;
+  join?: () => void;
+  joining: boolean;
   rpc: Rpc;
   /** The daemon's manifest features: with `MEMBER_BOARDS_FEATURE` the boards come from one member-filtered read. */
   features?: readonly string[] | undefined;
@@ -59,6 +62,7 @@ export interface MoveBoardDialogProps {
   /** The move succeeded: the panel follows the task to `slug#number`. */
   onMoved: (result: MoveItemBoardResult, slug: string) => void;
   onCancel: () => void;
+  restoreFocus: () => void;
   onUnauthorized: () => void;
 }
 
@@ -97,10 +101,16 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   // One key per choice: a retry of the same move replays it; another choice is another move.
   let key = newIdempotencyKey();
   let dialog: HTMLFormElement | undefined;
-  const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let joinButton: HTMLButtonElement | undefined;
   // Focus starts on the board picker (the kit Select's trigger).
   createEffect(() => { if (!props.hidden) dialog?.querySelector<HTMLButtonElement>('[data-testid="move-board-target"]')?.focus(); });
-  onCleanup(() => opener?.focus());
+  createEffect(on(() => props.readOnly, (readOnly) => {
+    const active = document.activeElement;
+    if (props.hidden || !dialog || (dialog.contains(active) && !active?.matches(":disabled"))) return;
+    const target = readOnly && joinButton?.isConnected ? joinButton : dialog;
+    target.focus();
+  }, { defer: true }));
+  onCleanup(() => queueMicrotask(props.restoreFocus));
 
   /**
    * The boards the signed-in agent is a member of: one member-filtered read
@@ -241,7 +251,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   /** Whether the preview shows a refusal (the move cannot be sent as chosen). */
   const refused = (): boolean => children() > 0 || statusRefused() !== undefined || keyTaken() !== undefined || joins()?.overLimit === true || quota()?.over === true;
   const slug = (): string => destination()?.slug ?? "";
-  const canMove = (): boolean => !props.hidden && target() !== null && !refused() && !busy();
+  const canMove = (): boolean => !props.hidden && !props.readOnly && target() !== null && !refused() && !busy();
 
   const submit = (): void => {
     const t = target();
@@ -336,6 +346,15 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
           Move <span class="move-board-ref">{props.itemRef()}</span> to another board
         </h2>
         <div class="move-board-body">
+          <Show when={props.readOnly}>
+            <Notice actions={props.join ? (
+              <Button ref={(el) => (joinButton = el)} variant="primary" size="sm" busy={props.joining} onClick={() => props.join?.()}>
+                {props.joining ? "Joining…" : "Join board"}
+              </Button>
+            ) : undefined}>
+              {boardMembershipGuidance("Join the source board to move this task.", props.join !== undefined)}
+            </Notice>
+          </Show>
           <Show when={error()}>
             {(text) => (
               <Notice intent="danger" testid="move-board-error">
@@ -476,7 +495,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
           <Button testid="move-board-cancel" shortcut="Escape" disabled={busy()} onClick={() => props.onCancel()}>
             Cancel
           </Button>
-          <Button type="submit" variant="primary" testid="move-board-submit" shortcut="Mod+Enter" busy={busy()} disabled={!canMove() && !busy()}>
+          <Button type="submit" variant={props.readOnly ? "secondary" : "primary"} testid="move-board-submit" shortcut="Mod+Enter" busy={busy()} disabled={!canMove() && !busy()}>
             {busy() ? "Moving…" : slug() !== "" ? `Move to ${slug()}` : "Move"}
           </Button>
         </div>

@@ -218,6 +218,55 @@ fn write(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, version: bool) -> Result<
 
 type Changes = BTreeMap<ItemId, (Vec<ItemSnapshot>, Vec<ItemSnapshot>)>;
 
+pub(super) struct Removed {
+    dependents: BTreeMap<ItemId, Vec<ItemSnapshot>>,
+    dependencies: Changes,
+}
+
+impl Removed {
+    pub(super) fn collect(mutation: &mut Mutation<'_, '_>, ids: &[String]) -> Result<Self> {
+        let mut dependents = BTreeMap::<ItemId, Vec<ItemSnapshot>>::new();
+        let mut dependencies = Changes::new();
+        let rows = mutation.c.rows(
+            "SELECT task,depends_on,true FROM @.task_deps WHERE depends_on=ANY($1) AND NOT task=ANY($1) \
+             UNION ALL SELECT depends_on,task,false FROM @.task_deps WHERE task=ANY($1) AND NOT depends_on=ANY($1)",
+            &[&ids],
+        )?;
+        for row in rows {
+            let kept: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+            let deleted = col::<&str>(&row, 1)?.parse().map_err(invalid)?;
+            let item: ItemDetail = mutation.c.data("items", kept, "task")?;
+            let removed = snapshot(&mut mutation.c, deleted, item.card.board_id)?;
+            if col(&row, 2)? {
+                let changes = dependents.entry(kept).or_default();
+                if changes.is_empty() {
+                    mutation.remember_blocker_boards(task_id(kept)?)?;
+                }
+                changes.push(removed);
+            } else {
+                dependencies.entry(kept).or_default().1.push(removed);
+            }
+        }
+        Ok(Self {
+            dependents,
+            dependencies,
+        })
+    }
+
+    pub(super) fn emit(self, mutation: &mut Mutation<'_, '_>) -> Result<()> {
+        for (task, mut removed) in self.dependents {
+            removed.sort_by_key(|item| (item.number, item.id));
+            let item: ItemDetail = mutation.c.data("items", task, "task")?;
+            let before = (
+                item.card.dep_count.unwrap_or(0),
+                item.card.open_deps.unwrap_or(0),
+            );
+            recounted(mutation, (task, before), (Vec::new(), removed), Vec::new())?;
+        }
+        emit_dependents(mutation, self.dependencies)
+    }
+}
+
 /// The `dependents` change of each dependency that `dependent` gained or
 /// lost.
 pub(super) fn dependents_changed(

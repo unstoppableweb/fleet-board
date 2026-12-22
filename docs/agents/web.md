@@ -159,15 +159,16 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 353,810 B** (about 345.5 KB) covers all JS and CSS in
+- **Total at most 357,865 B** (about 349.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is the measured total with unified server filtering
-  (353,710 B) plus 100 B of room (above main's 352,139 B / 352,239 B cap). An earlier cap was main's CI-measured total after the description editor font
+  current cap is main's measured total with the board settings changes
+  (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
+  (main's cap is 356,132 B). An earlier cap was main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
   plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
@@ -358,16 +359,16 @@ across two shared style modules so each surface loads only its own CSS:
 `views/panelStyles.ts` carries `activity.css`, `attachments.css`,
 `markdown.css`, `mentions.css`, `item-prs.css`, and `item-detail.css` for
 the item panel, board activity, markdown, and mention editors;
-`views/sidePanelStyles.ts` carries `board-settings-page.css`,
-`inbox-panel.css`, and `create-form.css` for `BoardSettings.tsx`,
-`InboxPanel.tsx`, and `CreateItemForm.tsx`, keeping those rules out of the
-task panel load. Vite's preload fetches a chunk's CSS with its JS and waits
+`views/sidePanelStyles.ts` carries `inbox-panel.css` and `create-form.css`
+for `InboxPanel.tsx` and `CreateItemForm.tsx`. `BoardSettings.tsx` imports
+`board-settings-page.css` directly. These styles stay out of the task
+panel load. Vite's preload fetches a chunk's CSS with its JS and waits
 for it, so a panel never renders unstyled; the CSS is a same-origin `<link>`
 under `default-src 'self'`. The Find PR menu's rules load with it
 (`find-pr-menu.css`, imported by `FindPrMenu.tsx`), and the board empty-filter
 summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
-draws these surfaces must import `./panelStyles` or `./sidePanelStyles` (the
-"lazy panels" smoke in `board.spec.ts` checks that a rule from each arrives).
+draws these surfaces imports the styles it uses (the "lazy panels" smoke
+in `board.spec.ts` checks that the styles arrive).
 Vite's preload skips a stylesheet that is already linked, a failed link
 included, so every dynamic import goes through `withStyles`
 (`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
@@ -1664,10 +1665,9 @@ reply or resolve controls; an old comment (no `reply_to`) is a root.
   characters that is left; `markdown.test.ts`, a security boundary) with the
   answer reply kept in view (`thread-answer`); the line expands to the
   whole thread. Its text and `aria-expanded` name it (no `aria-label`).
-  Resolve, Reopen and "Resolve with this reply" show only to a viewer who
-  is not a known non-member (`ThreadEnv.mayResolve`, the panel's
-  membership, as restoring a revision is); a refusal after a membership
-  change still shows the join prompt through `write`.
+  Reply, Resolve, Reopen and "Resolve with this reply" follow the
+  panel's membership (`ThreadEnv.mayWrite`), as restoring a revision
+  does. A refusal after a membership change still shows the join notice.
 - **Focus** (docs/design/interaction.md, "The stream never steals
   focus"; PR #132 gate): busy controls use `busy` (`aria-disabled`),
   never `disabled`, so they keep the focus. A thread resolved while its
@@ -2725,9 +2725,11 @@ instructions, the controller re-pulls `get_board`.
 Membership of the signed-in agent is read after each snapshot
 (`list_members`, stopping at the page that would list it) and follows
 `member_joined`/`member_left` for that agent; each source carries a seq and
-the newest wins. A known non-member sees the instructions and a "Join
-board" button (`join_board`) and cannot drag; a `conflict/not_a_member`
-answer to a move restores the card and shows the same prompt.
+the newest wins. A known non-member can read a local board and open its
+Instructions panel from the join notice. "Join board" (`join_board`)
+becomes the primary action, and creation and drag are unavailable until
+joining. A `conflict/not_a_member` answer to a move restores the card and
+shows the same notice. Hosted access requires an administrator grant.
 
 The viewer's role is read the same way: `list_members` carries `role`, and a
 `member_role_changed` for that agent updates it (the newest seq wins). `admin`

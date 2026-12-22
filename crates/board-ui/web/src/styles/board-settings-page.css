@@ -15,59 +15,140 @@
   gap: var(--space-item) var(--space-section);
 }
 
-.settings-section {
-  padding: var(--space-item) var(--space-group);
-  background: var(--bg-secondary);
+.board-settings[hidden] {
+  display: none;
+}
+
+.settings-group {
   border: 1px solid var(--line-primary);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-lg);
+}
+
+.settings-group + .settings-group {
+  margin-top: var(--space-item);
+}
+
+.settings-group > :is(.settings-form, .settings-field, .status-box) + :is(.settings-form, .settings-field, .status-box),
+.settings-group > :is(.members, .settings-list) + .settings-form,
+.status-row + .status-row,
+.settings-row + .settings-row,
+.board-settings .member-row + .member-row {
+  border-top: 1px solid var(--line-primary);
 }
 
 .settings-section h3 {
-  margin: 0 0 var(--space-inline);
+  margin: 0 0 var(--space-item);
   font-size: var(--text-s);
 }
 
 .settings-section h4 {
   margin: 0 0 var(--space-inline);
   font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
 }
 
-.settings-form {
-  margin-top: var(--space-item);
+.settings-form,
+.settings-field {
+  margin: 0;
+  padding: var(--space-item) var(--space-group);
+}
+
+.settings-field {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-inline);
+  overflow-wrap: anywhere;
+}
+
+.settings-field-wide {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+}
+
+.settings-field .editor-actions {
+  margin: 0;
+}
+
+.settings-field .muted {
+  display: block;
+  margin: var(--space-tight) 0 0;
+}
+
+.settings-field input.editor {
+  min-width: 0;
+}
+
+.settings-field select {
+  width: 100%;
+}
+
+.settings-section label,
+.settings-label {
+  color: var(--fg-primary);
+  font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
+}
+
+.settings-section .muted {
+  color: var(--fg-tertiary);
+  font: var(--font-weight-normal) var(--text-xs) var(--font-sans);
+}
+
+.settings-section > .muted {
+  margin: 0 0 var(--space-inline);
 }
 
 .board-settings .notice {
   margin: var(--space-inline) 0;
 }
 
-.settings-form .editor-actions .editor {
-  flex: 0 1 260px;
-}
-
 .settings-section select,
 .settings-section input.editor {
-  height: 30px;
+  height: 28px;
   padding: var(--space-tight) var(--space-inline);
   font: var(--text-xs) var(--font-sans);
   color: var(--fg-primary);
   background: var(--bg-secondary);
   border: 1px solid var(--line-primary);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-row);
 }
 
-.danger-zone {
-  border-color: var(--fg-destructive);
+.danger-zone .settings-group {
+  border-color: var(--line-destructive);
 }
 
 .settings-tabs {
-  display: flex;
-  gap: var(--space-tight);
+  display: inline-flex;
   margin-bottom: var(--space-inline);
+  padding: var(--space-tight);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
+}
+
+.settings-tabs button {
+  height: 24px;
+  padding: 0 var(--space-inline);
+  border: 0;
+  border-radius: var(--radius-md);
+  background: none;
+  color: var(--segment-fg);
+  font: var(--font-weight-medium) var(--text-xs) var(--font-sans);
+  cursor: pointer;
+}
+
+.settings-tabs button:hover {
+  background: var(--segment-bg-hover);
 }
 
 .settings-tabs [aria-selected="true"] {
-  background: var(--chip-bg);
-  font-weight: var(--font-weight-bold);
+  background: var(--segment-bg);
+  color: var(--segment-fg-value);
+  box-shadow: var(--shadow-surface-xs);
+}
+
+.settings-tabs button:focus-visible {
+  outline: none;
+  box-shadow: var(--effect-ring-focus);
 }
 
 .status-list,
@@ -78,19 +159,36 @@
   padding: 0;
 }
 
-/* One status row plus its gap is STATUS_ROW (44px) in SettingsCatalog.tsx: the drag's slots are arithmetic on it. */
 .status-row,
 .settings-row {
   display: flex;
   align-items: center;
   gap: var(--space-inline);
-  height: 40px;
-  margin-bottom: var(--space-tight);
-  padding: 0 var(--space-inline);
-  background: var(--bg-secondary);
-  border: 1px solid var(--line-primary);
-  border-radius: var(--radius-sm);
   font-size: var(--text-xs);
+}
+
+.status-row,
+.settings-row,
+.board-settings .member-row {
+  padding: var(--space-tight) var(--space-group);
+}
+
+.settings-row,
+.board-settings .member-row {
+  min-height: 44px;
+}
+
+.board-settings .member-row {
+  border-bottom: 0;
+}
+
+/* The row and gap make a 44px drag slot (`STATUS_ROW` in SettingsCatalog.tsx). */
+.status-row {
+  height: 40px;
+}
+
+.status-row + .status-row {
+  margin-top: var(--space-tight);
 }
 
 .status-row[tabindex] {
@@ -115,6 +213,8 @@
   top: 0;
   z-index: var(--z-index-dropdown);
   pointer-events: none;
+  background: var(--bg-secondary);
+  border-radius: var(--radius-row);
   box-shadow: var(--shadow-surface-lg);
 }
 
@@ -149,7 +249,10 @@
   align-items: center;
   gap: var(--space-tight);
   margin: 0 0 var(--space-inline);
-  font-size: var(--text-xs);
+}
+
+.color-field .setting {
+  align-items: center;
 }
 
 .color-field input[type="color"] {
@@ -164,6 +267,10 @@
 .settings-nav {
   position: sticky;
   top: 0;
+}
+
+.settings-nav,
+.settings-nav-links {
   display: flex;
   flex-direction: column;
   gap: var(--space-tight);
@@ -172,10 +279,8 @@
 .settings-nav h2 {
   margin: var(--space-item) var(--space-inline) var(--space-tight);
   font-size: var(--text-xs);
-  font-weight: var(--font-weight-bold);
+  font-weight: var(--font-weight-medium);
   color: var(--fg-secondary);
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
 }
 
 .settings-back {
@@ -185,21 +290,23 @@
 }
 
 .settings-nav-item {
+  display: flex;
+  align-items: center;
   font-size: var(--text-xs);
+  font-weight: var(--font-weight-medium);
   color: var(--fg-primary);
   text-decoration: none;
   border-radius: var(--radius-sm);
   padding: var(--space-tight) var(--space-inline);
 }
 
-.settings-nav-item[aria-current="page"] {
+.settings-nav-item:is([aria-current="page"], [aria-selected="true"]) {
   background: var(--chip-bg);
-  font-weight: var(--font-weight-bold);
 }
 
 .settings-nav-item:focus-visible {
   outline: 2px solid var(--line-focus);
-  outline-offset: 1px;
+  outline-offset: -2px;
 }
 
 .settings-content {
@@ -207,21 +314,79 @@
   flex-direction: column;
   gap: var(--space-item);
   min-width: 0;
+  container-type: inline-size;
 }
 
-.settings-section > .muted,
-.create-field > .muted {
-  margin: 0 0 var(--space-inline);
-  font-size: var(--text-xs);
+.settings-member-identity,
+.settings-member-add {
+  display: flex;
+  align-items: center;
+  gap: var(--space-inline);
+  min-width: 0;
 }
 
-@media (max-width: 640px) {
+.settings-member-add .settings-add-agent {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.settings-member-identity .member-status {
+  flex: 1 1 0;
+  overflow-wrap: anywhere;
+}
+
+.settings-section .settings-role {
+  flex: none;
+  min-width: 6rem;
+}
+
+@container (width < 28rem) {
+  .board-settings .member-row {
+    flex-wrap: wrap;
+  }
+
+  .settings-member-identity {
+    flex-basis: 100%;
+  }
+}
+
+@media (width < 600px) {
   .board-settings {
     grid-template-columns: minmax(0, 1fr);
   }
 
   .settings-nav {
     position: static;
-    flex-flow: row wrap;
+  }
+
+  .settings-nav h2 {
+    display: none;
+  }
+
+  .settings-nav-links {
+    flex-direction: row;
+    overflow-x: auto;
+  }
+
+  .settings-nav-item {
+    flex: none;
+    min-height: 44px;
+    padding-inline: var(--space-item);
+  }
+
+  .settings-back {
+    align-self: flex-start;
+  }
+
+  .settings-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .settings-member-add {
+    flex-wrap: wrap;
+  }
+
+  .settings-member-add .settings-add-agent {
+    flex-basis: 100%;
   }
 }

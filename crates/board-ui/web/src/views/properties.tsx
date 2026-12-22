@@ -110,6 +110,7 @@ export interface PanelSurface {
   open(kind: PropertyKind): void;
   assignMe(): void;
   contains(node: Node): boolean;
+  blocked(): boolean;
 }
 
 let panelSurface: PanelSurface | null = null;
@@ -146,9 +147,9 @@ export function propertyShortcuts(picker: PropertyPicker, ctxOf: (id: ItemId) =>
   };
   const target = (): Target => {
     const active = document.activeElement;
+    if (panelSurface && active && panelSurface.contains(active)) return { panel: panelSurface };
     const focused = cardTarget(active instanceof Element ? active.closest<HTMLElement>("[data-task]") : null);
     if (focused) return focused;
-    if (panelSurface && active instanceof Node && panelSurface.contains(active)) return { panel: panelSurface };
     const under = cardTarget(hovered?.isConnected ? hovered : null);
     if (under) return under;
     return panelSurface ? { panel: panelSurface } : null;
@@ -156,6 +157,7 @@ export function propertyShortcuts(picker: PropertyPicker, ctxOf: (id: ItemId) =>
   /** The target, unless the property is not one it has (a project's project or parent): the key then does nothing. */
   const targetFor = (kind: PropertyKind | "assign"): Target => {
     const t = target();
+    if (t !== null && "panel" in t && t.panel.blocked()) return null;
     if (t !== null && "ctx" in t && (kind === "project" || kind === "parent") && t.ctx.store.card(t.id)?.kind !== "task") return null;
     return t;
   };

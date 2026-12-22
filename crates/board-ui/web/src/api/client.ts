@@ -330,8 +330,9 @@ export class ApiClient {
    * file over the manifest's `attachment_max_bytes` is refused here, before
    * a byte is sent, with the daemon's own `too_large` shape.
    */
-  async uploadAttachment(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten> {
+  async uploadAttachment(meta: UploadMeta, file: Blob, signal?: AbortSignal, beforeSend?: () => void): Promise<AttachmentWritten> {
     const { uploadRequest } = await import("./attachmentUpload");
+    beforeSend?.();
     return this.request<AttachmentWritten>(PATH_ATTACHMENTS, uploadRequest(this, meta, file, signal), true);
   }
 

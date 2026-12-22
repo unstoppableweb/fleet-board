@@ -24,6 +24,8 @@ pub(super) const PROBE_FAIL_READERS: u8 = 1;
 pub(super) const PROBE_ROLLBACK: u8 = 2;
 #[cfg(feature = "pg-tests")]
 pub(super) const PROBE_UNCERTAIN: u8 = 3;
+#[cfg(feature = "pg-tests")]
+pub(super) const PROBE_UNCERTAIN_ROLLBACK: u8 = 4;
 
 /// Tracks comment/item/board redactions across commits so buffered readers
 /// (SSE replay pages, delivery batches) reload once a redaction settles.
@@ -153,12 +155,21 @@ pub(super) enum ReadRevocation {
 }
 
 impl ReadRevocation {
-    pub(super) fn collect(events: &[Arc<Event>], revoked_agents: &[AgentId]) -> Vec<Revocation> {
+    pub(super) fn collect(
+        events: &[Arc<Event>],
+        revoked_agents: &[AgentId],
+        deleted_board_grants: &[(AgentId, BoardId)],
+    ) -> Vec<Revocation> {
         let seq = events.last().map(|event| event.seq);
         let mut out: Vec<Revocation> = revoked_agents
             .iter()
             .copied()
             .map(|id| (None, Self::Agent(id)))
+            .chain(
+                deleted_board_grants
+                    .iter()
+                    .map(|&(agent, board)| (seq, Self::Grant(agent, board))),
+            )
             .chain(events.iter().filter_map(|event| {
                 let change = match &event.body {
                     EventBody::MemberLeft {

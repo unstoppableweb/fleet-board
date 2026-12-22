@@ -27,10 +27,6 @@ function shell(kind: "fields" | "links" | "prs", title: string, buttonTestid: st
       if (kind === "prs") return store.card?.pull_requests?.length ?? 0;
       return Object.keys(store.card?.fields ?? {}).length;
     };
-    const frozen = (): boolean => {
-      props.track();
-      return props.controller.reloading;
-    };
     const full = showFull(section, {
       needed: () => adding() || count() > 0,
       item: () => {
@@ -52,7 +48,7 @@ function shell(kind: "fields" | "links" | "prs", title: string, buttonTestid: st
               variant="secondary"
               size="sm"
               testid={buttonTestid}
-              disabled={kind === "fields" && frozen()}
+              disabled={props.frozen()}
               aria-expanded={kind === "prs" ? false : undefined}
               ref={(el) => {
                 button = el;
@@ -66,7 +62,7 @@ function shell(kind: "fields" | "links" | "prs", title: string, buttonTestid: st
           </div>
         </section>
       }>
-        <Loaded controller={props.controller} track={props.track} write={props.write} startAdding={adding()} />
+        <Loaded controller={props.controller} track={props.track} write={props.write} frozen={props.frozen} startAdding={adding()} />
       </Show>
     );
   };

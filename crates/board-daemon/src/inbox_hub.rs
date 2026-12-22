@@ -276,6 +276,46 @@ mod tests {
             }
         }
         assert_eq!(sequences, (1..=513).collect::<Vec<_>>());
+        let cursor = store.inbox_head(agent.id).await?;
+        let foreign = store.inbox_after(other.id, &start, 1).await?;
+        let (sender, receiver) = tokio::sync::broadcast::channel(2);
+        let mut live = Subscription {
+            store: Arc::clone(&store),
+            agent: agent.id,
+            feed: InboxFeed::from_messages(receiver),
+            cursor: Some(cursor),
+            initialized: false,
+            replay: VecDeque::new(),
+            generation: 0,
+            done: false,
+        };
+        sender.send(board_store::FeedMessage::Event(Arc::clone(&foreign[0])))?;
+        let next = tokio::spawn(async move { live.next().await });
+        let limit = std::time::Duration::from_secs(5);
+        tokio::time::timeout(limit, async {
+            while !sender.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        store
+            .send_message(
+                &ctx,
+                SendMessage {
+                    recipients: vec![other.id, agent.id],
+                    subject: None,
+                    body: MessageBody::parse("after replay")?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        sender.send(board_store::FeedMessage::Resync)?;
+        let Some(InboxHubItem::Event(event)) = tokio::time::timeout(limit, next).await?? else {
+            return Err("expected a private event".into());
+        };
+        assert_eq!(event.recipient, agent.id);
+        assert_eq!(event.seq.0, cursor.seq.0 + 1);
         Ok(())
     }
 

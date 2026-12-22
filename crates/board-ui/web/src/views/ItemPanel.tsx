@@ -8,6 +8,7 @@
 // markdown built as DOM (`Markdown`), never HTML.
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
+import { Notice } from "../ui/Notice";
 import { CloseIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
@@ -26,7 +27,7 @@ import { canPurgeRevisions, conflictText, errorCode, errorReason, isNotMember, I
 import { DraftKey } from "../draftKey";
 import { hasOutcomeNotes, mentionLabel } from "../mentionOutcome";
 import { MentionField, type MentionDirectory } from "./MentionField";
-import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, uploadFiles, type AttachmentsEnv } from "./Attachments";
+import { addCommentFiles, AttachmentChips, AttachmentPreview, AttachmentsSection, CommentFiles, dragHasFiles, type AttachmentsEnv } from "./Attachments";
 import { boardHash, itemHash, movedRoute, parseListedRoute, parseRoute, withAttachment } from "../route";
 import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
@@ -56,11 +57,11 @@ import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGu
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
-import { HiddenDialog } from "../ui/layers";
+import { HiddenDialog, keepFocusOnChange, layerContains } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
-import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, sendOwedFiles, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
 import type { BoardController } from "../store/controller";
 
@@ -305,7 +306,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const ref = `${props.boardId}#${props.number}`;
   const boardBlocked = (): boolean => !!props.hidden || !!props.boardUnavailable;
   const hidden = (): boolean => boardBlocked() || (track(), controller.revalidating);
-  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden });
+  const readOnly = (): boolean => props.member() === false;
+  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden, readOnly });
   createEffect(() => {
     if (boardBlocked()) controller.suspendForRevalidation();
   });
@@ -424,6 +426,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     return props.boardUnavailable || (error !== null && (controller.revalidating || (requiresGrant && errorCode(error) === "not_found")));
   };
   const blocked = createMemo(() => hidden() || unavailable());
+  const writeFrozen = (): boolean => blocked() || readOnly() || reloading();
   const refs = { props, controller, blocked };
   const loadFailed = (): string | null => {
     track();
@@ -570,7 +573,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
   /** Runs a write with the busy flag and error reporting. */
   const write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>): Promise<boolean> => {
-    if (blocked()) return Promise.resolve(false);
+    if (writeFrozen()) return Promise.resolve(false);
     const mark = props.membershipMark();
     setNotice(null);
     busy(true);
@@ -672,6 +675,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
 
   let panel: HTMLElement | undefined;
+  keepFocusOnChange(readOnly, (element) => panel?.contains(element) === true, () => blocked() ? undefined : panel);
   // Focus moves into the panel, so Escape and Tab work from there.
   onMount(() => {
     props.shown?.(true);
@@ -721,7 +725,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     </Show>
   );
   const moveButton = (): JSX.Element => (
-    <Show when={!blocked() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
+    <Show when={!blocked() && !readOnly() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
       <Button
         size="sm"
         testid="item-move-board"
@@ -809,15 +813,17 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </p>
           )}
         </Show>
-        <Show when={!unavailable() && props.member() === false}>
-          <div class="notice join item-join" data-testid="item-join">
-            <span>{boardMembershipGuidance("Join this board to edit, comment on or subscribe to this item.", selfJoinAllowed())}</span>
-            <Show when={selfJoinAllowed()}>
-              <Button variant="primary" size="sm" disabled={props.joining()} onClick={() => props.join()}>
+        <Show when={!unavailable() && readOnly()}>
+          <Notice testid="item-join" actions={
+            <Show when={selfJoinAllowed() && !moving()}>
+              <Button variant="primary" size="sm" busy={props.joining()} onClick={() => props.join()}>
                 {props.joining() ? "Joining…" : "Join board"}
               </Button>
             </Show>
-          </div>
+          }>
+            You haven't joined this board.{" "}
+            {boardMembershipGuidance(card()?.waiting_on?.id === props.self ? "Join this board to answer." : "Join to edit, comment on or subscribe to this item.", selfJoinAllowed())}
+          </Notice>
         </Show>
         <Show when={!boardBlocked() && props.membershipFailed}>
           <p class="notice error" role="status" data-testid="membership-error">
@@ -846,7 +852,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Match>
           <Match when={card()}>
             {(c) => {
-              const title = <Title card={c()} controller={controller} track={track} write={write} directory={directory} namer={namer} />;
+              const title = <Title card={c()} controller={controller} track={track} write={write} frozen={writeFrozen} directory={directory} namer={namer} />;
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
               const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
@@ -860,6 +866,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     agents={props.agents}
                     self={props.self}
                     account={props.account ?? "signed-in"}
+                    readOnly={readOnly()}
                     now={now}
                     directory={directory}
                     features={props.features}
@@ -875,7 +882,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const top = [title, waiting];
               const prs = (
                 <Show when={props.pullRequests && c().kind === "task"}>
-                  <PullRequestsShell controller={controller} track={track} write={write} />
+                  <PullRequestsShell controller={controller} track={track} write={write} frozen={writeFrozen} />
                 </Show>
               );
               const titleSearch = props.titleSearch === true;
@@ -885,6 +892,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                     controller={controller}
                     track={track}
                     write={write}
+                    frozen={writeFrozen}
                     slug={props.slug}
                     addressBoard={props.addressBoard}
                     boardId={props.boardId}
@@ -900,10 +908,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const relateAdder = addForm();
               const relations = (
                 <Show when={props.relations && c().kind === "task"}>
-                  <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                  <RelationsSection controller={controller} track={track} write={write} frozen={writeFrozen} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
-              const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
+              const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
               // The task's sub-tasks, under the description (a lazy chunk of its own).
               const subTasks = (
                 <Show when={c().kind === "task"}>
@@ -915,7 +923,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                         <div class="section-head">
                           <h3 id="item-subtasks-head">Sub-tasks</h3>
                           <span class="spacer" />
-                          <Button size="sm" testid="subtasks-add" disabled={reloading()} onClick={() => setAddingSubTask(true)}>
+                          <Button size="sm" testid="subtasks-add" disabled={writeFrozen()} onClick={() => setAddingSubTask(true)}>
                             Add sub-task
                           </Button>
                         </div>
@@ -939,22 +947,22 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       tap={props.tap}
                       onReload={props.onReload}
                       href={(number) => itemHash(addressBoard(), "task", number)}
-                      frozen={() => blocked() || reloading()}
+                      frozen={writeFrozen}
                       blocked={blocked}
                       notify={setNotice}
                     />
                   </Show>
                 </Show>
               );
-              const links = <LinksShell controller={controller} track={track} write={write} />;
+              const links = <LinksShell controller={controller} track={track} write={write} frozen={writeFrozen} />;
               const itemFields = (
                 <Show when={props.fields}>
-                  <ItemFieldsShell controller={controller} track={track} write={write} />
+                  <ItemFieldsShell controller={controller} track={track} write={write} frozen={writeFrozen} />
                 </Show>
               );
               const attachments = (
                 <Show when={controller.attachmentsEnabled}>
-                  <AttachmentsSection env={attachEnv} frozen={reloading} />
+                  <AttachmentsSection env={attachEnv} frozen={reloading} readOnly={readOnly()} />
                 </Show>
               );
               const activity = <Activity controller={controller} track={track} blocked={blocked} write={write} now={now} props={props} directory={directory} namer={namer} refs={refs} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
@@ -1011,6 +1019,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Portal>
             <LazyMoveBoardDialog
               hidden={blocked()}
+              readOnly={readOnly()}
+              join={selfJoinAllowed() ? props.join : undefined}
+              joining={props.joining()}
               rpc={props.rpc}
               features={props.features}
               card={c}
@@ -1040,6 +1051,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               }}
               onMoved={() => setMoving(false)}
               onCancel={() => setMoving(false)}
+              restoreFocus={() => {
+                if (!panel?.isConnected || blocked()) return;
+                (panel.querySelector<HTMLElement>('[data-testid="item-move-board"]') ?? panel).focus();
+              }}
               onUnauthorized={props.onUnauthorized}
             />
           </Portal>
@@ -1102,12 +1117,9 @@ const DUE_KEY = "Shift+d";
 /** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
 
-function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
+function Title(p: { card: ItemCard; controller: ItemController; track: () => void; write: Write; frozen: () => boolean; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
   const store = p.controller.store;
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   const title = (): string => {
     p.track();
     return store.card?.title ?? p.card.title;
@@ -1185,10 +1197,11 @@ const PANEL_WHAT: Record<PropertyKind, string> = {
 function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
-  /** A reload's read is in flight: nothing may start a page or a write. */
+  const writeBlocked = (): boolean => p.blocked() || props.member() === false;
+  /** The property pickers require membership and a current item read. */
   const frozen = (): boolean => {
     p.track();
-    return p.blocked() || p.controller.reloading;
+    return writeBlocked() || p.controller.reloading;
   };
   const card = (): ItemCard => {
     p.track();
@@ -1222,7 +1235,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   const answerSteal = (yes: boolean): void => {
     const open = steal();
     setSteal(null);
-    open?.resolve(yes);
+    open?.resolve(yes && !writeBlocked());
   };
   let disposed = false;
   let releaseWait!: () => void;
@@ -1240,15 +1253,15 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   const confirmSteal =
     (to: string | null) =>
     async (ask: StealAsk): Promise<boolean> => {
-      if (disposed || p.blocked()) return false;
+      if (disposed || writeBlocked()) return false;
       if (picker) picker.value = card().owner?.id ?? "";
       try {
         await Promise.race([withStyles(loadConfirmDialog), gone]);
       } catch (error) {
-        if (!disposed) p.report(PANEL_WHAT.owner, error);
+        if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
         return false;
       }
-      if (disposed || p.blocked()) return false;
+      if (disposed || writeBlocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   // The selects, `I` and the menus all pick through the pickers' write queue (`queuePick`, below).
@@ -1435,7 +1448,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   });
   /** A queued write, with the busy flag (the selects wait while it is in flight). */
   const busyWhile = async <T,>(run: () => Promise<T>): Promise<T> => {
-    if (p.blocked()) throw new Error("This item is unavailable.");
+    if (writeBlocked()) throw new Error("This item is unavailable.");
     setBusy(true);
     try {
       return await run();
@@ -1449,11 +1462,11 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     busyWhile(() => props.rpc("update_item", { item: card().id, ...params, if_version: version }, undefined, { idempotency_key: newIdempotencyKey() })).then((result) => result.item);
   /** A select's or `I`'s pick, through the pickers' queue (its chunk loads on first use). */
   const queuePick = (prop: "priority" | "owner", value: string | null): void => {
-    if (p.blocked()) return;
+    if (writeBlocked()) return;
     const sync = prop === "priority" ? syncPriority : syncOwner;
     void loadPropertyMenu().then(
       (mod) => {
-        if (p.blocked()) return;
+        if (writeBlocked()) return;
         if (value === mod.shown(target, prop)) return sync();
         const send = target.write[prop] as (value: string | null, version: number, fresh?: ItemCard) => Promise<ItemCard | void>;
         void mod.pick(target, prop, (version, fresh) => send(value, version, fresh), value);
@@ -1485,7 +1498,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
-    unavailable: p.blocked,
+    unavailable: writeBlocked,
     // Through the item's notice (`itemNotice`): a "moved to another board" one shows in the panel that follows the task.
     notify: (text) => itemNotice(card().id, redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
@@ -1504,21 +1517,28 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  createEffect(on(p.blocked, (blocked) => {
+  keepFocusOnChange(writeBlocked, (element) => {
+    const kind = menu()?.kind;
+    return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
+      || (steal() !== null && element.closest('[data-testid="steal-confirm"]') !== null)
+      || (dueOpen() && element.closest('[data-testid="due-popover"]') !== null);
+  }, () => p.blocked() ? undefined : fields?.closest("aside") ?? undefined);
+  createEffect(on(writeBlocked, (blocked) => {
     if (blocked) {
       opening += 1;
       setMenu(null);
       setDueOpen(false);
       answerSteal(false);
-      return;
     }
-    onCleanup(setPanelSurface({
-      open: openMenu,
-      assignMe: () => {
-        if (props.self !== null && !frozen()) setOwner(props.self);
-      },
-      contains: (node) => fields?.closest("aside")?.contains(node) === true,
-    }));
+  }));
+  // A focused read-only panel still owns its shortcuts.
+  onCleanup(setPanelSurface({
+    open: openMenu,
+    assignMe: () => {
+      if (props.self !== null && !frozen()) setOwner(props.self);
+    },
+    contains: (node) => fields?.closest("aside")?.contains(node) === true,
+    blocked: writeBlocked,
   }));
   const statusInfo = (): { category: StatusCategory } | undefined => {
     p.track();
@@ -1534,7 +1554,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       aria-haspopup="menu"
       aria-expanded={menu()?.kind === b.kind}
       aria-label={b.label}
-      // Only a reload disables it: disabling it for every write would drop its focus.
+      // A write in flight leaves the button focused.
       disabled={frozen()}
       onClick={() => openMenu(b.kind)}
     >
@@ -1824,13 +1844,9 @@ function RelatedLink(p: { id: string; controller: ItemController; props: ItemPan
 /** The description editor, loaded the first time Edit is used. */
 const LazyDescriptionEditor = lazyPanel(() => Promise.all([import("./DescriptionEditor"), tokenTableSettled()]).then(([m]) => m.default), "the description editor");
 
-function Description(p: { controller: ItemController; track: () => void; write: Write; setNotice: (text: string | null) => void; directory: MentionDirectory | undefined; namer: MentionNamer; refs?: TaskRefScope }): JSX.Element {
+function Description(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; setNotice: (text: string | null) => void; directory: MentionDirectory | undefined; namer: MentionNamer; refs?: TaskRefScope }): JSX.Element {
   const store = p.controller.store;
-  /** A reload's read is in flight: nothing may start a page or a write. */
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   // The text, version and timeline an open edit started from; null when not editing.
   const [editing, setEditing] = createSignal<EditBase | null>(null);
   const text = (): string => {
@@ -1850,7 +1866,7 @@ function Description(p: { controller: ItemController; track: () => void; write: 
   // The editor starts from the held text and that text's own version, never
   // the card's (which may be newer): a stale text is re-pulled first.
   const start = (): void => {
-    if (opening()) return;
+    if (opening() || frozen()) return;
     setOpening(true);
     p.controller.beginEdit().then((from) => {
       setOpening(false);
@@ -2013,6 +2029,8 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     }
     return held;
   };
+  // The top-level composer keeps its upload queue even if no thread rows render.
+  const commentUploads = (): ThreadUi => uiOf("");
   const me = (): AgentRef => {
     const id = p.props.self ?? "";
     return { id, name: p.props.agents()?.find((agent) => agent.id === id)?.name ?? "you" };
@@ -2022,10 +2040,8 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     track: p.track,
     write: p.write,
     now: p.now,
-    frozen,
-    // Resolve and reopen are member writes: hidden from a known non-member, as the panel's other member-only
-    // controls (restore a revision) are; the join notice says why.
-    mayResolve: () => p.props.member() !== false,
+    frozen: () => frozen() || p.props.member() === false,
+    mayWrite: () => p.props.member() !== false,
     presence: p.props.presence ?? null,
     directory: p.directory,
     waitingOn,
@@ -2036,7 +2052,11 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     namer: p.namer,
     agent: p.agent,
   };
-  createEffect(() => resumeReplies(threadEnv, threadUis.values()));
+  createEffect(() => {
+    if (threadEnv.frozen() || store.id === null) return;
+    commentUploads();
+    resumeReplies(threadEnv, threadUis.values());
+  });
   let section: HTMLElement | undefined;
   /** The thread of the comment (or control) with focus in this feed, if any. */
   const focusedRoot = (): string | undefined => {
@@ -2053,7 +2073,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
       key: REPLY_KEY,
       scope: "panel",
       label: "Reply to comment",
-      when: () => focusedRoot() !== undefined,
+      when: () => threadEnv.mayWrite() && focusedRoot() !== undefined,
       run: () => {
         const root = focusedRoot();
         if (root === undefined) return;
@@ -2147,25 +2167,28 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     const text = body();
     // A reload's read is in flight (`frozen`): nothing may start a write, Ctrl/Cmd+Enter included
     // (`requestSubmit` ignores the disabled Post button).
-    if (text.trim() === "" || busy() || frozen() || commentBytes(text) > MAX_COMMENT_BYTES) return;
-    const env = p.attach;
-    const chosen = env === undefined ? [] : files();
+    if (text.trim() === "" || busy() || frozen() || !threadEnv.mayWrite() || commentBytes(text) > MAX_COMMENT_BYTES) return;
+    const chosen = p.attach === undefined ? [] : files();
+    const uploads = chosen.length === 0 ? undefined : commentUploads();
     let written: Awaited<ReturnType<ItemController["addComment"]>> | undefined;
     setNotes([]);
     // One idempotency key per draft: a retry of the same text after a lost answer replays the first
     // comment instead of posting it twice (as the quick reply does).
     const key = commentKeys.for(text);
     void p
-      .write("add the comment", setBusy, async () => {
+      .write("add the comment", (value) => {
+        setBusy(value);
+        uploads?.setSending(value);
+      }, async () => {
         // Comments only: the wire's `kind` stays for older clients, always `comment` from here.
         const result = await p.controller.addComment(text, "comment", key);
         commentKeys.settle();
         written = result;
         setBody("");
         setFiles([]);
-        if (chosen.length === 0 || env === undefined) return;
-        // The comment first, then each file on it; the notice names what did not attach.
-        await uploadFiles(env, chosen, result.comment.id);
+        if (uploads === undefined) return;
+        uploads.owed.push({ reply: result.comment.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        await sendOwedFiles(threadEnv, uploads);
       })
       .then((ok) => {
         // The notes' code loads only when there is something to say.
@@ -2196,10 +2219,11 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     });
   /** Restoring is a description edit: anyone who may edit (not a known non-member). */
   const restoreAllowed = (): boolean => p.props.member() !== false;
-  /** The item's owner (a member or not) or any board member may purge revisions; with board roles, a board admin. */
+  /** Purging is a board write and also follows the daemon's role checks. */
   const purgeAllowed = (): boolean => {
     p.track();
-    return canPurgeRevisions(p.props.self, store.card?.owner?.id, p.props.member(), p.props.admin?.() ?? null);
+    const member = p.props.member();
+    return member !== false && canPurgeRevisions(p.props.self, store.card?.owner?.id, member, p.props.admin?.() ?? null);
   };
   const eventRow = (event: EventEnvelope): JSX.Element => (
     <HistoryEntry event={event} context={describeContext} parts={parts} now={p.now} controller={p.controller} openRevision={openRevision} close={() => setOpenRevision(null)} purge={purge} canPurge={purgeAllowed()} restore={restoreAllowed() ? restore : undefined} current={() => {
@@ -2320,7 +2344,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
       </Show>
     </>
   );
-  const composer = (
+  const composer = () => (
     <form class="comment-form" data-testid="comment-form" onSubmit={post} ref={(el) => countEdits((form = el))}>
       {/* The rich input: `@` picks a member as a chip, stored as `@handle`. */}
       <LazyRichInput
@@ -2369,7 +2393,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         </h3>
       </div>
       {feed}
-      {composer}
+      <Show when={threadEnv.mayWrite()}>{composer()}</Show>
     </section>
   );
 }

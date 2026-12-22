@@ -34,7 +34,7 @@ export function addForm(): AddForm {
   const show = (on: boolean, politely = false): void => {
     setOpen(on);
     queueMicrotask(() => {
-      if (!on) return button?.focus();
+      if (!on) return (button?.disabled ? button.closest<HTMLElement>(".item-panel") : button)?.focus();
       const at = document.activeElement;
       if (politely && at !== null && at !== document.body && at.isConnected) return;
       form?.querySelector<HTMLInputElement>("input")?.focus();

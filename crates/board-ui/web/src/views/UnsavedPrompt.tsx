@@ -25,6 +25,9 @@ export function UnsavedPrompt(props: {
 }): JSX.Element {
   let box: HTMLDivElement | undefined;
   const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  let restoreFocus: (() => void) | undefined = () => {
+    if (opener?.isConnected) opener.focus();
+  };
   const [drafts, setDrafts] = createSignal(0);
   onCleanup(onDraftsChanged(() => setDrafts((n) => n + 1)));
   const places = createMemo((): string[] => {
@@ -36,9 +39,14 @@ export function UnsavedPrompt(props: {
     if (proceed !== undefined) proceed();
     else navigateAnyway(to);
   };
+  const close = (pending: Leave, keepEditing: boolean): void => {
+    if (pending.focusOnCancel) restoreFocus = keepEditing ? pending.focusOnCancel : undefined;
+    props.close();
+  };
+  const keepEditing = (): void => close(props.leave, true);
   const discard = (): void => {
     const pending = props.leave;
-    props.close();
+    close(pending, false);
     go(pending);
   };
   // Nothing left unsaved: the leave goes, once this update has settled (a
@@ -47,13 +55,11 @@ export function UnsavedPrompt(props: {
   createEffect(() => {
     if (places().length > 0) return;
     const pending = props.leave;
-    props.close();
+    close(pending, false);
     queueMicrotask(() => go(pending));
   });
   onMount(() => box?.querySelector<HTMLElement>("[data-testid=confirm-cancel]")?.focus());
-  onCleanup(() => {
-    if (opener?.isConnected) opener.focus();
-  });
+  onCleanup(() => restoreFocus?.());
   // While it is open no key reaches what is under it: Escape keeps editing,
   // Tab keeps focus inside, and single-key shortcuts stop here (Enter and
   // Space still press the focused button).
@@ -65,7 +71,7 @@ export function UnsavedPrompt(props: {
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopImmediatePropagation();
-      props.close();
+      keepEditing();
     } else if (e.key === "Tab" && box) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -87,7 +93,7 @@ export function UnsavedPrompt(props: {
           <p data-testid="unsaved-sections">You have unsaved changes in {places().join(", ")}. Leaving discards them.</p>
           <div class="editor-actions">
             <span class="spacer" />
-            <button type="button" class="tool" data-testid="confirm-cancel" onClick={() => props.close()}>
+            <button type="button" class="tool" data-testid="confirm-cancel" onClick={keepEditing}>
               Keep editing
             </button>
             <button type="button" class="primary danger" data-testid="confirm-ok" onClick={discard}>

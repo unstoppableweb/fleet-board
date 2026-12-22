@@ -70,6 +70,7 @@ export function WaitingSection(p: {
   agents: Accessor<Agent[] | undefined>;
   self: string | null;
   account: Identity;
+  readOnly?: boolean;
   now: Accessor<number>;
   directory?: MentionDirectory;
   /** Opens one of the item's attachments in the panel's preview (a question's context); false when not found. */
@@ -133,7 +134,7 @@ export function WaitingSection(p: {
     const target = { ...(wait !== undefined && p.features?.includes("wait.identity") ? { wait } : {}), version: card()?.version };
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
-  const readOnly = (): boolean => p.account !== "signed-in" || p.self === null;
+  const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
   const questions = (): WaitQuestion[] | undefined => {
     const q = card()?.waiting_questions;
     return q !== undefined && q.length > 0 ? q : undefined;
@@ -266,9 +267,11 @@ export function WaitingSection(p: {
             <Show
               when={!readOnly()}
               fallback={
-                <p class="muted" data-testid="waiting-sign-in">
-                  {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on().name}, it can answer here.` : `Sign in as @${on().name} to answer.`)}
-                </p>
+                <Show when={p.account !== "signed-in"}>
+                  <p class="muted" data-testid="waiting-sign-in">
+                    {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on().name}, it can answer here.` : `Sign in as @${on().name} to answer.`)}
+                  </p>
+                </Show>
               }
             >
               <div class="editor-actions">

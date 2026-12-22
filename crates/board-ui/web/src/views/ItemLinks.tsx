@@ -10,13 +10,9 @@ export { PullRequestsSection } from "./PullRequestsSection";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
-export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; startAdding?: boolean }): JSX.Element {
+export default function ItemLinks(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; startAdding?: boolean }): JSX.Element {
   const store = p.controller.store;
-  /** A reload's read is in flight: nothing may start a page or a write. */
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   const [busy, setBusy] = createSignal(false);
   const [adding, setAdding] = createSignal(p.startAdding === true);
   const [kind, setKind] = createSignal<string>("url");
@@ -31,7 +27,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
   const add = (e: SubmitEvent): void => {
     e.preventDefault();
     const value = target().trim();
-    if (value === "" || busy()) return;
+    if (value === "" || busy() || frozen()) return;
     const name = title().trim();
     const link: Link = { kind: kind() as Link["kind"], target: value, ...(name ? { title: name } : {}) };
     void p.write("add the link", setBusy, () => p.controller.addLink(link)).then((ok) => {
@@ -47,7 +43,7 @@ export default function ItemLinks(p: { controller: ItemController; track: () => 
         <h3 id="item-links-head">Links</h3>
         <span class="spacer" />
         <Show when={!adding()}>
-          <Button variant="secondary" size="sm" testid="link-add" onClick={() => setAdding(true)}>
+          <Button variant="secondary" size="sm" testid="link-add" disabled={frozen()} onClick={() => setAdding(true)}>
             Add link
           </Button>
         </Show>

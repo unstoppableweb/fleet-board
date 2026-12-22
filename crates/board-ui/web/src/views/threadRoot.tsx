@@ -133,12 +133,8 @@ export interface ThreadEnv {
   write: Write;
   now: Accessor<number>;
   frozen: () => boolean;
-  /**
-   * The viewer may resolve and reopen threads: not a known non-member (the
-   * server lets any board member). A known non-member sees no Resolve or
-   * Reopen; a refusal after a membership change still goes through `write`.
-   */
-  mayResolve: () => boolean;
+  /** Thread writes require board membership. */
+  mayWrite: () => boolean;
   presence: PresenceUi | null;
   directory: MentionDirectory | undefined;
   waitingOn: () => string | undefined;
@@ -184,10 +180,23 @@ let loadedCard: CardComponent | undefined;
 let pendingCard: Promise<CardComponent> | undefined;
 let drain: typeof import("./Threads").payOwed | undefined;
 
+export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi): Promise<void> {
+  if (env.frozen()) return;
+  if (drain === undefined) {
+    try {
+      await loadCard();
+    } catch {
+      env.attach?.setNotice("Could not load the attachment uploader. The files are kept.");
+      return;
+    }
+  }
+  await drain?.(env, ui);
+}
+
 export function resumeReplies(env: ThreadEnv, threads: Iterable<ThreadUi>): void {
   if (env.frozen()) return;
   for (const ui of threads) {
-    if (!ui.sending() && ui.owed.length) void drain?.(env, ui);
+    if (!ui.sending() && ui.owed.length) void sendOwedFiles(env, ui);
   }
 }
 
@@ -224,7 +233,7 @@ export function ThreadEntry(p: { env: ThreadEnv; root: Comment; seq: () => numbe
   // also for a light row, since a reply found there makes the thread a card.
   createEffect(() => {
     env.track();
-    if (!env.frozen()) env.controller.wantThread(id);
+    env.controller.wantThread(id);
   });
   const needed = createMemo((): boolean => {
     env.track();
@@ -286,18 +295,16 @@ function LightRoot(p: { env: ThreadEnv; root: Comment; ui: ThreadUi; failed: boo
           at={p.root.created_at}
           surface={p.root.surface}
           actions={
-            <>
+            <Show when={env.mayWrite()}>
               <Button variant="ghost" size="sm" testid="thread-reply-open" shortcut={REPLY_KEY} onClick={() => openComposer(p.ui)}>
                 Reply
               </Button>
               {/* Busy blocks a second write (the kit Button) without `disabled`, which would drop the focus
                   that moves to the resolved line once the card shows the resolution. */}
-              <Show when={env.mayResolve()}>
-                <Button variant="ghost" size="sm" testid="thread-resolve" disabled={env.frozen()} busy={busy()} onClick={() => resolveThread(env, p.root.id, setBusy)}>
-                  {busy() ? "Resolving…" : "Resolve thread"}
-                </Button>
-              </Show>
-            </>
+              <Button variant="ghost" size="sm" testid="thread-resolve" disabled={env.frozen()} busy={busy()} onClick={() => resolveThread(env, p.root.id, setBusy)}>
+                {busy() ? "Resolving…" : "Resolve thread"}
+              </Button>
+            </Show>
           }
         />
         {env.body(p.root)}

@@ -669,13 +669,9 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
-    PostgreSQL wait writes and recipient searches are store operations
-    only. The daemon does not serve PostgreSQL. The store records expiry
-    events and sends their private wait notices in the same write. Its
-    feature list omits `wait.target_expired`. The store itself serves
-    general `find_items`, `resolve_items` and `filter_catalog`, with
-    member scoping for hosted reads. The daemon does not route them to
-    PostgreSQL.
+    PostgreSQL supports wait writes and recipient searches. It also serves
+    `find_items`, `resolve_items` and `filter_catalog`, with member scoping
+    for hosted reads.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -687,8 +683,9 @@ that duplicate's board.
     stored card at a time. A wait whose card cannot be shown, or whose marker
     cannot be written, gets no marker and is counted in the log by class; the
     agent is still disabled. The notice rules send one `waiting_on` notice to
-    the wait's asker only. Its subject is "Wait target expired". Its
-    body names the target, the board slug and the item number only, and never
+    the wait's asker only. Both stores write the event, the inbox notice
+    and any delivery jobs in one transaction. The subject is "Wait target expired".
+    The body names the target, the board slug and the item number. It never
     includes the item title or the question text. A wait with no recorded
     asker creates no notice. Human wait targets and manual disables by an
     administrator are not covered. `set_waiting` and `reactivate_wait` also
@@ -1969,9 +1966,8 @@ before replying (§9). The method is a read and writes no event.
 `favorites.v1` announces all three methods, `favorite:me` and the private
 `favorites_changed` event. A store without `supports_favorites()` omits the
 feature, methods and event kind. Direct calls and filters using the field
-return `unsupported` on that store. PostgreSQL implements favorites at the
-store layer only. The daemon omits the feature, methods and event kind
-while PostgreSQL lacks filter queries.
+return `unsupported` on that store. SQLite and PostgreSQL serve the
+methods, the filter and the private event.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
@@ -2862,11 +2858,12 @@ many rows and no per-row history is needed.
 - Events are rows of an `events` table written **in the same transaction**
   as the change they describe. `seq` is assigned in commit order and is
   strictly increasing with no gaps visible to readers.
-- A backend publishes committed events, in `seq` order, to the store's
-  `EventFeed` (a `tokio::sync::broadcast` of `Arc<Event>`, capacity 4,096)
-  **after** the commit. The SQLite backend does this from its single writer
-  thread, which is what makes the order trivially right; any future backend
-  must provide the same guarantee (§6).
+- The writer publishes events in `seq` order **after** commit confirmation.
+  Each feed uses a bounded broadcast with capacity 4,096. A replay request
+  takes one slot in the same queue as the events. It carries no data.
+  `Lagged(0)` requests replay from the last cursor. A positive count reports
+  overflow. In both cases, subscribe again before reading the durable log.
+  Private replay uses only the authenticated recipient's log and cursor.
 - The daemon's `EventHub` never invents events; it relays what the store
   committed. A request handler cannot forget to emit one, because the store
   method that changes state is the one that writes it.
@@ -4109,10 +4106,10 @@ normal scoped filter for pages, group totals and facets. A mandatory
 range. A term inside an OR group cannot drive the page. Both paths use
 the same ordering, page tokens and deadline.
 
-PostgreSQL item and board deletes are off. Before enabling them, the writer
-must record one `favorites_changed` per owner with current read access in
-the delete transaction. The cascade must remove hidden favorites without
-notifying their owners.
+Both stores record one `favorites_changed` per owner with current read
+access in the delete transaction. The writer checks access before the
+cascade removes the grants. The cascade also removes hidden favorites
+without notifying their owners.
 
 `StoreError::Unsupported(&'static str)` is the answer of a store that never
 serves an operation: the daemon maps it to `unsupported` with
@@ -6027,6 +6024,23 @@ A writer session that fails its health check closes before the reply.
 The next write opens a new session. The feed carries only the events of the
 same handle until `LISTEN/NOTIFY` is added.
 
+For each unconfirmed commit, the writer advances the recovery generation
+before it releases watches and redaction readers. It closes the session
+and requests replay on both feeds before the reply and the next write.
+It returns the original error without retrying the write. A confirmed
+rollback sends nothing.
+
+The store opens with one recovery generation pending. Reads wait while
+an unresolved write holds the workspace write lock.
+Before a reader takes a snapshot, it checks for pending generations.
+It takes `FOR SHARE` on the workspace write lock row in a separate
+`READ COMMITTED` transaction and checks the store ID and schema version.
+The writer holds this row `FOR UPDATE` until its transaction ends. The
+reader commits, marks only the observed generation as settled and checks
+again. The barrier uses the query deadline or a five-second limit.
+Only a successful barrier permits replay in a fresh `REPEATABLE READ`
+snapshot. A stream that cannot read the log ends before any later event.
+
 Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and
 measure (1) 50 concurrent writers, each creating boards with idempotency keys
@@ -6606,23 +6620,24 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
   stylesheets it imports (per-chunk CSS: item-panel, activity, markdown, and
-  mentions rules load through `views/panelStyles.ts`, while board settings,
-  inbox, and create-form rules load separately through
-  `views/sidePanelStyles.ts` so they stay out of the task panel load; the
-  board empty-filter summary `NoMatches.tsx` also loads lazily). The Members list is
-  lazy while the presence dots and cache stay in the entry. Two budgets
+  mentions rules load through `views/panelStyles.ts`. Inbox and create-form
+  rules load through `views/sidePanelStyles.ts`, and board settings rules
+  load directly with `BoardSettings.tsx`. The board empty-filter summary
+  `NoMatches.tsx` also loads lazily). The Members list is lazy while the
+  presence dots and cache stay in the entry. Two budgets
   guard what a user loads: the first load (80 KB, the maintainers' cap) and a
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 353,810 B (about 345.5 KB)
+  and the total JS and CSS stays at or below 357,865 B (about 349.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is the measured total with unified server filtering
-  (353,710 B) plus 100 B of room (above main's 352,139 B / 352,239 B cap). An earlier cap was main's CI-measured total after the description editor
+  The current cap is main's measured total with the board settings changes
+  (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
+  (main's cap is 356,132 B). An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
   B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
   measured total after the Task Activity focus change (311,450 B), plus 124 B

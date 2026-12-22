@@ -991,6 +991,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   };
 
   const move = (entry: Entry, task: string, category: StatusCategory): void => {
+    if (entry.store.member === false) return;
     const card = entry.store.card(task);
     if (card === undefined) return;
     const label = `${entry.ctx.slug()}#${card.number}`;
@@ -1011,6 +1012,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     send(entry, task, target.id, label);
   };
   const send = (entry: Entry, task: string, status: string, label: string, message?: string): void => {
+    if (entry.store.member === false) return;
     void entry.controller.move(task, status, "bottom", message).then((result) => {
       if (result.ok || entry.controller.isDisposed) return;
       if (result.notMember) notify(boardMembershipGuidance(`Join board ${entry.ctx.slug()} to move ${label}.`, selfJoinAllowed, result.error));
@@ -1652,6 +1654,15 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         {(pending) => (
           <DropMessage
             drop={pending().drop}
+            readOnly={(pending().entry.view.board(), pending().entry.store.member === false)}
+            join={selfJoinAllowed ? async () => {
+              try {
+                await pending().entry.controller.join();
+              } catch (error) {
+                if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
+                else if (!(isApiError(error) && error.code === "forbidden")) notify("Could not join the board.");
+              }
+            } : undefined}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {
               const { entry, drop } = pending();

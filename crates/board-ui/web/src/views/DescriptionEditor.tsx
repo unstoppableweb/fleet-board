@@ -45,7 +45,7 @@ export function DescriptionEditor(p: DescriptionEditorProps): JSX.Element {
   /** The current text a save stopped on (a newer change, or a reload since the edit began); the draft is kept. */
   const [conflict, setConflict] = createSignal<(EditBase & { reason: "changed" | "reloaded" }) | null>(null);
   const save = (): void => {
-    if (busy()) return;
+    if (busy() || p.frozen()) return;
     let outcome: Awaited<ReturnType<ItemController["saveDescription"]>> | undefined;
     void p
       .write("save the description", setBusy, async () => {
@@ -102,7 +102,7 @@ export function DescriptionEditor(p: DescriptionEditorProps): JSX.Element {
         <Button variant="secondary" size="sm" testid="description-cancel" disabled={busy()} onClick={() => p.onCancel()}>
           Cancel
         </Button>
-        <Button variant="primary" size="sm" testid="description-save" disabled={busy() || p.frozen()} onClick={save}>
+        <Button variant={p.frozen() ? "secondary" : "primary"} size="sm" testid="description-save" disabled={busy() || p.frozen()} onClick={save}>
           {busy() ? "Saving…" : "Save"}
         </Button>
       </div>
