@@ -214,9 +214,10 @@ mod items {
         creator_subscription_contract, mentions_caps_changes_and_mentioners_contract,
         mentions_concurrent_subscriber_limit_contract,
         mentions_pair_rate_limit_and_replay_contract, mentions_resolution_bounds_contract,
-        // Comment threads, edits, revisions and reactions: the slices
-        // of these contracts that need no comment delete.
-        comment_edit_without_delete_contract, comment_reactions_contract,
+        // Comment threads, edits, revisions and reactions; full delete contract.
+        comment_delete_contract, wait_answered_comment_delete_contract,
+        comment_edit_contract, comment_edit_participants_contract,
+        commit_generation_contract, comment_reactions_contract,
         comment_thread_races_contract, comment_threads_without_inbox_contract,
         // Item queries, the unified column and stats. Not here: the
         // deletes of the paging race case (needs `delete_item`).
@@ -4374,6 +4375,226 @@ mod prune {
         })?;
         Ok(())
     }
+
+    #[test]
+    fn watch_visibility_and_redaction_generation_contract() -> TestResult {
+        use std::sync::Arc;
+
+        use board_core::{AgentRef, BoardRole, CommentBody, ItemKind, TokenDigest};
+        use board_store::{ItemVisibility, Store, VisibilityScope};
+        use board_store_postgres::PgStore;
+        use postgres::NoTls;
+
+        let workspace = super::items::workspace()?;
+        let store = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = super::items::runtime()?;
+        rt.block_on(async {
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                idempotency: None,
+                now: Timestamp(100),
+                surface: None,
+                client_session: None,
+            };
+            let register = |name: &str, seed: u8| {
+                let store = Arc::clone(&store);
+                let admin = admin.clone();
+                let name = name.to_owned();
+                async move {
+                    let digest = TokenDigest::new([seed; 32]);
+                    let agent = store
+                        .register_agent(
+                            &admin,
+                            serde_json::from_value(serde_json::json!({
+                                "name": name,
+                                "kind": "agent"
+                            }))?,
+                            digest,
+                        )
+                        .await?
+                        .value;
+                    Ok::<_, Box<dyn Error>>((AgentRef::from(&agent), digest))
+                }
+            };
+            let (alice, alice_tok) = register("wv-alice", 21).await?;
+            let (bob, _bob_tok) = register("wv-bob", 22).await?;
+            let alice_ctx = WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: alice.clone(),
+                    token_digest: alice_tok,
+                },
+                ..admin.clone()
+            };
+            let board_a = store
+                .create_board(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({"slug":"wv-a","name":"WV A"}))?,
+                )
+                .await?
+                .value
+                .board
+                .id;
+            let board_b = store
+                .create_board(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({"slug":"wv-b","name":"WV B"}))?,
+                )
+                .await?
+                .value
+                .board
+                .id;
+            store
+                .add_member(
+                    &admin,
+                    board_a,
+                    board_core::AgentLookup::Id(bob.id),
+                    Some(BoardRole::Member),
+                )
+                .await?;
+            let item = store
+                .create_item(
+                    &alice_ctx,
+                    serde_json::from_value(serde_json::json!({
+                        "board": board_a,
+                        "kind": "task",
+                        "title": "Watch target",
+                        "creator_level": "none"
+                    }))?,
+                    None,
+                )
+                .await?
+                .value
+                .item
+                .id;
+
+            // 1. Scoped board/member/status reads.
+            let mems = store.board_memberships(bob.id, &[board_a, board_b]).await?;
+            assert!(mems.contains(&board_a) && !mems.contains(&board_b));
+            assert!(store.get_board_for_member(board_a, bob.id).await.is_ok());
+            assert!(store.get_board_for_member(board_b, bob.id).await.is_err());
+            assert!(
+                store
+                    .list_statuses_for_member(board_a, ItemKind::Task, bob.id)
+                    .await
+                    .is_ok()
+            );
+            assert!(
+                store
+                    .list_statuses_for_member(board_b, ItemKind::Task, bob.id)
+                    .await
+                    .is_err()
+            );
+
+            // 2. PeerLeftSharedBoard watch ends when bob leaves shared board_a.
+            let peer_watch = store
+                .watch_visibility(VisibilityScope::hosted(
+                    alice.id,
+                    vec![],
+                    ItemVisibility::PeerLeftSharedBoard,
+                ))
+                .await?;
+            assert!(peer_watch.is_open());
+            store
+                .remove_member(&admin, board_a, board_core::AgentLookup::Id(bob.id), false)
+                .await?;
+            assert!(
+                !peer_watch.is_open(),
+                "PeerLeftSharedBoard watch must end when peer leaves shared board"
+            );
+
+            // 3. AllItemMoves watch ends when item moves off board_a.
+            let move_watch = store
+                .watch_visibility(VisibilityScope::hosted(
+                    alice.id,
+                    vec![],
+                    ItemVisibility::AllItemMoves,
+                ))
+                .await?;
+            let b_statuses = store.list_statuses(board_b, ItemKind::Task).await?.value;
+            store
+                .move_item_board(
+                    &alice_ctx,
+                    item,
+                    board_b,
+                    Some(board_core::StatusRef::Id(b_statuses[0].id)),
+                    None,
+                    None,
+                    board_core::Precondition::default(),
+                    100,
+                )
+                .await?;
+            assert!(
+                !move_watch.is_open(),
+                "AllItemMoves watch must end on item move"
+            );
+
+            // 4. Token rotation revokes agent watch with no own-seq bypass.
+            let cred_watch = store
+                .watch_visibility(VisibilityScope::grants(alice.id, &[board_b]))
+                .await?;
+            let rotated = TokenDigest::new([99; 32]);
+            let rot_out = store.rotate_agent_token(&admin, alice.id, rotated).await?;
+            assert!(
+                !cred_watch.is_open(),
+                "token rotation must revoke agent watch"
+            );
+            assert!(
+                !cred_watch.is_open_for(rot_out.events.last().map(|e| e.seq)),
+                "credential revocation must not be bypassed by own seq"
+            );
+
+            // 5. redaction_generation advances on purge_comment_revisions and delete_comment.
+            let alice_ctx2 = WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: alice.clone(),
+                    token_digest: rotated,
+                },
+                ..admin.clone()
+            };
+            let g0 = store.redaction_generation();
+            let cmt = store
+                .add_comment(
+                    &alice_ctx2,
+                    item,
+                    CommentBody::parse("initial secret body")?,
+                    board_core::CommentKind::Comment,
+                    None,
+                    board_core::Precondition::default(),
+                )
+                .await?
+                .value
+                .comment
+                .id;
+            store
+                .edit_comment(&alice_ctx2, cmt, CommentBody::parse("edited body")?, None)
+                .await?;
+            store.purge_comment_revisions(&alice_ctx2, cmt).await?;
+            let g1 = store.redaction_generation();
+            assert!(
+                g1.started > g0.started
+                    && g1.finished == g1.started
+                    && g1.committed == g1.started
+                    && g1.committed_except_item_deletes == g1.started,
+                "purge_comment_revisions must advance redaction_generation: {g0:?} -> {g1:?}"
+            );
+            store.delete_comment(&alice_ctx2, cmt).await?;
+            let g2 = store.redaction_generation();
+            assert!(
+                g2.started > g1.started
+                    && g2.finished == g2.started
+                    && g2.committed == g2.started
+                    && g2.committed_except_item_deletes == g2.started,
+                "delete_comment must advance redaction_generation: {g1:?} -> {g2:?}"
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
 }
 
 /// Regression tests for `query_groups` (board, status) sub-group pair cap.
@@ -4736,6 +4957,340 @@ mod query_groups_sub_pair_cap {
                 Err(ScopedQueryError::Store(StoreError::Invalid(_)))
             ),
             "cross-member favorite query_items must be rejected: {cross_query:?}"
+        );
+
+        Ok(())
+    }
+
+    /// Covers the three PostgreSQL watch-fencing failure paths:
+    /// 1. A SQL error inside `read_readers`'s savepoint leaves the enclosing
+    ///    write transaction usable and conservatively ends the watch.
+    /// 2. A confirmed COMMIT rollback reopens pending watches and leaves
+    ///    `redaction.committed` unchanged while settling `finished`.
+    /// 3. An uncertain COMMIT outcome conservatively ends pending watches and
+    ///    advances `redaction.committed` so buffered readers reload.
+    #[test]
+    fn watch_fencing_savepoint_rollback_and_uncertain_commit() -> TestResult {
+        use board_store::{ItemVisibility, Store, VisibilityScope, WriteCtx};
+
+        let workspace = Workspace::new()?;
+        let schema = &workspace.schema;
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        workspace.grant_store_access()?;
+        let store =
+            board_store_postgres::PgStore::open(&workspace.runtime_config(), NoTls, schema, None)?;
+        let rt = runtime()?;
+
+        let admin_ctx = WriteCtx {
+            actor: board_core::ActorRef::LocalAdmin,
+            idempotency: None,
+            now: Timestamp(100),
+            surface: None,
+            client_session: None,
+        };
+        let register =
+            |name: &str, seed: u8| -> Result<board_core::AgentRef, Box<dyn std::error::Error>> {
+                let digest = board_core::TokenDigest::new([seed; 32]);
+                Ok(board_core::AgentRef::from(
+                    &rt.block_on(store.register_agent(
+                        &admin_ctx,
+                        serde_json::from_value(serde_json::json!({
+                            "name": name,
+                            "kind": "agent"
+                        }))?,
+                        digest,
+                    ))?
+                    .value,
+                ))
+            };
+        let alice = register("wf-alice", 21)?;
+        let bob = register("wf-bob", 22)?;
+        let carol = register("wf-carol", 23)?;
+        let alice_ctx = WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: alice.clone(),
+                token_digest: board_core::TokenDigest::new([21; 32]),
+            },
+            ..admin_ctx.clone()
+        };
+        let board = rt
+            .block_on(store.create_board(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "slug": "wf-board",
+                    "name": "Watch Fence"
+                }))?,
+            ))?
+            .value
+            .board
+            .id;
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+        let item = rt
+            .block_on(store.create_item(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "board": board,
+                    "kind": "task",
+                    "title": "Comment host",
+                    "creator_level": "none"
+                }))?,
+                None,
+            ))?
+            .value
+            .item
+            .id;
+        let c1 = rt
+            .block_on(store.add_comment(
+                &alice_ctx,
+                item,
+                board_core::CommentBody::parse("first comment")?,
+                board_core::CommentKind::Comment,
+                None,
+                board_core::input::Precondition::default(),
+            ))?
+            .value
+            .comment
+            .id;
+        let c2 = rt
+            .block_on(store.add_comment(
+                &alice_ctx,
+                item,
+                board_core::CommentBody::parse("second comment")?,
+                board_core::CommentKind::Comment,
+                None,
+                board_core::input::Precondition::default(),
+            ))?
+            .value
+            .comment
+            .id;
+
+        // 1. Savepoint recovery in read_readers: SQL error (1/0) inside
+        //    Conn::guarded_rows rolls back only the reader read so
+        //    remove_member actually commits to PostgreSQL AND falls back
+        //    conservatively to None — ending even outsider `carol`'s
+        //    PeerLeftSharedBoard watch (which stays open with real readers).
+        let carol_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            carol.id,
+            vec![],
+            ItemVisibility::PeerLeftSharedBoard,
+        )))?;
+        store.fail_next_watch_reader_query();
+        rt.block_on(store.remove_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            false,
+        ))?;
+        assert!(
+            !carol_watch.is_open(),
+            "savepoint fallback to None must conservatively end outsider peer watch"
+        );
+        assert!(
+            rt.block_on(carol_watch.revoked()),
+            "savepoint fallback watch must resolve revoked"
+        );
+        // Verify the write actually persisted (did not silently roll back).
+        let bob_memberships = rt.block_on(store.board_memberships(bob.id, &[board]))?;
+        assert!(
+            bob_memberships.is_empty(),
+            "remove_member must persist after savepoint recovery: {bob_memberships:?}"
+        );
+
+        // Re-add bob for rollback, uncertain-commit, and watch-kind checks.
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+
+        // 2. Confirmed COMMIT rollback: watch reopens and redaction.committed
+        //    stays unchanged while redaction.finished settles.
+        let grant_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::Items(vec![]),
+        )))?;
+        store.fail_next_commit_as_rollback();
+        assert!(
+            rt.block_on(store.remove_member(
+                &alice_ctx,
+                board,
+                board_core::AgentLookup::Id(bob.id),
+                false,
+            ))
+            .is_err()
+        );
+        assert!(
+            grant_watch.is_open(),
+            "confirmed rollback must reopen pending grant watch"
+        );
+
+        let before_rb = store.redaction_generation();
+        store.fail_next_commit_as_rollback();
+        assert!(rt.block_on(store.delete_comment(&alice_ctx, c1)).is_err());
+        let after_rb = store.redaction_generation();
+        assert!(
+            after_rb.started > before_rb.started && after_rb.settled(),
+            "rollback must settle redaction counters: {before_rb:?} -> {after_rb:?}"
+        );
+        assert_eq!(
+            after_rb.committed, before_rb.committed,
+            "confirmed rollback must not advance redaction.committed"
+        );
+
+        // 3. Uncertain COMMIT outcome: watch ends conservatively AND
+        //    redaction.committed advances so buffered readers reload.
+        let uncertain_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::Items(vec![]),
+        )))?;
+        store.fail_next_commit_as_uncertain();
+        assert!(
+            rt.block_on(store.remove_member(
+                &alice_ctx,
+                board,
+                board_core::AgentLookup::Id(bob.id),
+                false,
+            ))
+            .is_err()
+        );
+        assert!(
+            !uncertain_watch.is_open(),
+            "uncertain commit must conservatively end grant watch"
+        );
+        assert!(
+            rt.block_on(uncertain_watch.revoked()),
+            "uncertain commit watch must resolve revoked"
+        );
+
+        let before_unc = store.redaction_generation();
+        store.fail_next_commit_as_uncertain();
+        assert!(rt.block_on(store.delete_comment(&alice_ctx, c2)).is_err());
+        let after_unc = store.redaction_generation();
+        assert!(
+            after_unc.settled() && after_unc.committed > before_unc.committed,
+            "uncertain commit must advance redaction.committed: {before_unc:?} -> {after_unc:?}"
+        );
+
+        // 4. WriteReply dependency, Item watch, and Attachment watch coverage.
+        //    Re-add bob to `board` (Part 3's uncertain commit persisted remove_member).
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+        let board2 = rt
+            .block_on(store.create_board(
+                &alice_ctx,
+                serde_json::from_value(serde_json::json!({
+                    "slug": "wf-board-2",
+                    "name": "Watch Fence 2"
+                }))?,
+            ))?
+            .value
+            .board
+            .id;
+        rt.block_on(store.add_member(
+            &alice_ctx,
+            board2,
+            board_core::AgentLookup::Id(bob.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+        let digest_hex = board_core::Sha256Hex::parse(
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+        )?;
+        let att_id = rt
+            .block_on(store.add_attachment(
+                &alice_ctx,
+                board_store::NewAttachment {
+                    item,
+                    comment: Some(c1),
+                    blob: board_core::BlobDigest {
+                        key: format!("sha256/{digest_hex}"),
+                        size: 4,
+                        sha256: digest_hex,
+                    },
+                    name: board_core::AttachmentName::sanitize("proof.txt"),
+                    content_type: board_core::ContentType::parse("text/plain")?,
+                    quota_bytes: 1_000_000,
+                    total_quota_bytes: 10_000_000,
+                    if_owner: None,
+                },
+            ))?
+            .value
+            .id;
+
+        let write_reply = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::WriteReply,
+        )))?;
+        let item_dep = write_reply.dependency(board_store::WriteDependency::Item(item));
+        let outsider_write_reply = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            carol.id,
+            vec![],
+            ItemVisibility::WriteReply,
+        )))?;
+        let outsider_item_dep =
+            outsider_write_reply.dependency(board_store::WriteDependency::Item(item));
+        let item_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![board],
+            ItemVisibility::Items(vec![item]),
+        )))?;
+        let att_watch = rt.block_on(store.watch_visibility(VisibilityScope::Attachment {
+            agent: bob.id,
+            board,
+            item: Some(item),
+            attachment: att_id,
+        }))?;
+        assert!(
+            item_dep.is_open()
+                && outsider_item_dep.is_open()
+                && item_watch.is_open()
+                && att_watch.is_open()
+        );
+
+        // Deleting c1 deletes its attachment and ends the attachment watch,
+        // without ending the item-move watches.
+        rt.block_on(store.delete_comment(&alice_ctx, c1))?;
+        assert!(
+            !att_watch.is_open() && rt.block_on(att_watch.revoked()),
+            "comment delete must end attachment watch"
+        );
+        assert!(item_watch.is_open() && item_dep.is_open());
+
+        // Moving `item` to `board2` ends member bob's Item watch and WriteReply
+        // item dependency, while outsider carol's WriteReply dependency stays open.
+        rt.block_on(store.move_item_board(
+            &alice_ctx,
+            item,
+            board2,
+            None,
+            None,
+            None,
+            board_core::input::Precondition::default(),
+            1_000_000,
+        ))?;
+        assert!(
+            !item_watch.is_open() && rt.block_on(item_watch.revoked()),
+            "item board move must end Item watch"
+        );
+        assert!(
+            !item_dep.is_open() && rt.block_on(item_dep.revoked()),
+            "item board move must end WriteReply item dependency"
+        );
+        assert!(
+            outsider_item_dep.is_open(),
+            "outsider WriteReply item dependency must stay open"
         );
 
         Ok(())

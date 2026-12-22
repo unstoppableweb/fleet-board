@@ -153,6 +153,7 @@ fn disable(m: &mut Mutation<'_, '_>, id: AgentId, detail: Option<ReleaseDetail>)
     agent.state = AgentState::Disabled;
     save_agent(&mut m.c, &agent)?;
     super::super::delivery::cancel_agent(&mut m.c, id, m.ctx.now)?;
+    m.revoked_agents.push(id);
     items::release_owned_items(m, (id, None), HandOffReason::AgentDisabled, detail)?;
     members::promote_admins(m, id)?;
     m.emit(

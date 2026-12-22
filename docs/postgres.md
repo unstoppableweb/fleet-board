@@ -99,6 +99,10 @@ GRANT SELECT ON SCHEMA.agents, SCHEMA.board_aliases, SCHEMA.board_members,
     SCHEMA.messages, SCHEMA.meta, SCHEMA.settings, SCHEMA.statuses TO RUNTIME;
 GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
     SCHEMA.instruction_revisions TO RUNTIME;
+GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
+GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
+GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
+GRANT UPDATE (batch_data) ON SCHEMA.deliveries TO RUNTIME;
 GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
     SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items TO RUNTIME;
@@ -137,7 +141,15 @@ above, which adds `DELETE` on `SCHEMA.inbox_events` and
 `SCHEMA.instruction_revisions`. On a workspace that predates push
 delivery, re-apply the full grant block above, which adds `INSERT`,
 `UPDATE`, and `DELETE` on `SCHEMA.delivery_channels` and
-`SCHEMA.deliveries`.
+`SCHEMA.deliveries`. When upgrading an existing workspace for comment
+deletes and revision purges, connect as the owner and add:
+
+```sql
+GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
+GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
+GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
+GRANT UPDATE (batch_data) ON SCHEMA.deliveries TO RUNTIME;
+```
 
 ## Run `boardd migrate`
 
@@ -394,25 +406,30 @@ wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
 pruning, push delivery (outbox, probes, reports, hosted payload
 scoping, and fleet repoint) are served on PostgreSQL. The store has
-other gaps: favorites, comment deletes, `delete_item`, `delete_board`,
-and `backup`. The manifest does not list them, and a call answers
-`unsupported` and writes nothing. Hosted mode is off. Use `pg_dump`
-for the database, and back up `$BOARD_HOME/attachments` from the same
-recovery point. The first agent registers as on SQLite, over the socket
-with no token, and without delivery channels.
+other gaps: favorites, `delete_item`, `delete_board`, and `backup`.
+The manifest does not list them, and a call answers `unsupported` and
+writes nothing. Hosted mode is off in `boardd`, while the store serves
+hosted scoped reads (`get_board_for_member`, `board_memberships`,
+`list_statuses_for_member`, `watch_visibility`). Use `pg_dump` for the
+database, and back up `$BOARD_HOME/attachments` from the same recovery
+point. The first agent registers as on SQLite, over the socket with no
+token, and without delivery channels.
 
 Attachment rows, the per-digest blob state and the erasure ledger are
 in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes
 in the `attachments` directory of its data root, on local disk.
 Object storage is not wired into `boardd`. A `pg_dump` does not
-include those bytes. Attachment deletes record the freed digest;
-comment, item and board deletes are gaps and do not record erasures.
+include those bytes. Attachment and comment deletes record the freed
+digest; item and board deletes are gaps and do not record erasures.
 The `backup` method is a gap too.
 
-Comment threads, edits, revision reads and reactions are served and
-write their events; comment deletes and revision purges stay deferred
-with in-place redaction. The runtime role needs no new grant for these
-operations.
+Comment threads, edits, revision reads, reactions, comment deletes and
+revision purges are served; deleted and purged content is redacted in
+place across events, keyed results, inbox notices and deliveries. The
+runtime role needs column `UPDATE` grants on `events(data, redacted)`,
+`idempotency(result)`, `inbox_events(data)` and
+`deliveries(batch_data)` for comment redaction (see the grant block
+above).
 
 | Exit | Meaning |
 |---|---|

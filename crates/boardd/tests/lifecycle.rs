@@ -2028,16 +2028,10 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in ["stats", "board.unified_column", "query", "query.due", "query.waiting_order"] {
             assert!(manifest.has_feature(name), "{name}");
         }
-        for name in ["delete_board", "delete_comment"] {
-            assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
-        }
+        assert!(!manifest.methods.iter().any(|m| m == "delete_board"), "delete_board");
         for name in ["inbox", "inbox.stream", "inbox.more", "inbox.hook", "inbox.delivery"] {
             assert!(manifest.has_feature(name), "{name}");
         }
-        assert!(
-            !manifest.features.iter().any(|f| f == "comment.delete"),
-            "comment.delete"
-        );
         for name in ["attachments", "attachment.paths"] {
             assert!(manifest.has_feature(name), "{name}");
         }
@@ -2046,15 +2040,21 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             "resolve_thread",
             "reopen_thread",
             "edit_comment",
+            "delete_comment",
             "list_comment_revisions",
+            "purge_comment_revisions",
             "react",
             "unreact",
             "list_reactions",
         ] {
             assert!(manifest.methods.iter().any(|m| m == name), "{name}");
         }
-        assert!(!manifest.methods.iter().any(|m| m == "purge_comment_revisions"), "purge_comment_revisions");
-        for name in ["comment.threads", "comment.edit", "comment.reactions"] {
+        for name in [
+            "comment.threads",
+            "comment.edit",
+            "comment.delete",
+            "comment.reactions",
+        ] {
             assert!(manifest.features.iter().any(|f| f == name), "{name}");
         }
         let reaction_names: Vec<&str> = manifest.reactions.iter().map(String::as_str).collect();
@@ -2149,9 +2149,17 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let listed = send("list_attachments", json!({"item":item})).await?;
         assert_eq!(listed["ok"], json!(true), "{listed}");
         assert_eq!(listed["result"]["items"], json!([]), "{listed}");
-        // Reaction listings succeed over PostgreSQL.
+        // Reaction listings and comment deletes succeed over PostgreSQL
+        // using the runbook's column-level redaction UPDATE grants.
         let reactions = send("list_reactions", json!({"item":item})).await?;
         assert_eq!(reactions["ok"], json!(true), "{reactions}");
+        let added = send("add_comment", json!({"item":item,"body":"ephemeral"})).await?;
+        assert_eq!(added["ok"], json!(true), "{added}");
+        let comment_id = added["result"]["comment"]["id"]
+            .as_str()
+            .ok_or("comment id missing")?;
+        let deleted = send("delete_comment", json!({"comment":comment_id})).await?;
+        assert_eq!(deleted["ok"], json!(true), "{deleted}");
         // A gap method answers a typed error.
         let refused = send("delete_item", json!({"item":item})).await?;
         assert_eq!(refused["error"]["code"], json!("unsupported"), "{refused}");

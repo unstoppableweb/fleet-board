@@ -9,11 +9,11 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &[
         "delete_item", "delete_board",
         "favorite", "unfavorite", "list_favorites",
-        "backup", "delete_comment", "purge_comment_revisions",
+        "backup",
     ],
     features: &[
         "favorites.v1",
-        "comment.delete", "wait.target_expired",
+        "wait.target_expired",
     ],
 };
 
@@ -50,19 +50,6 @@ mod tests {
         Group { // backup
             store_fns: &["backup"],
             methods: &["backup"],
-            features: &[],
-        },
-        Group { // comment deletes
-            store_fns: &["delete_comment", "purge_comment_revisions"],
-            methods: &["delete_comment", "purge_comment_revisions"],
-            features: &["comment.delete"],
-        },
-        Group { // hosted scoped reads
-            store_fns: &[
-                "watch_visibility", "get_board_for_member", "board_memberships",
-                "list_statuses_for_member",
-            ],
-            methods: &[],
             features: &[],
         },
     ];
