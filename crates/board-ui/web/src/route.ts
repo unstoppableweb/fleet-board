@@ -121,29 +121,38 @@ export function routeKey(route: BoardRoute | null): string | null {
 
 /** The unified view (every readable board's tasks), with an item panel open on one of them. */
 export interface UnifiedRoute {
-  item?: { slug: string; number: number; attachment?: string };
+  item?: { slug: string; number: number; tab?: ProjectTab; attachment?: string };
 }
 
 /** The unified view's address: `#/unified`. */
 export const UNIFIED_HASH = "#/unified";
 
-export function taskScope(hash: string): "mine" | "unified" {
-  return hash.startsWith("#/mine") ? "mine" : "unified";
-}
+export type ListedView = "unified" | "mine" | "waiting" | "favorites" | "favorites/projects";
 
-export function parseUnifiedRoute(rawHash: string, view: "unified" | "mine" | "waiting" = "unified"): UnifiedRoute | null {
-  const match = /^#\/(unified|mine|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(pathOf(rawHash));
-  if (!match || match[1] !== view) return null;
+export function parseListedRoute(rawHash: string): (UnifiedRoute & { view: ListedView }) | null {
+  const hash = pathOf(rawHash);
+  const match = /^#\/(unified|mine|waiting|favorites(?:\/projects)?)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/(activity|tasks))?(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
+  if (!match || (match[4] && match[1] !== "favorites/projects")) return null;
+  const view = match[1] as ListedView;
   const number = Number(match[3]);
-  if (!match[2] || !Number.isSafeInteger(number)) return {};
+  if (!match[2] || !Number.isSafeInteger(number)) return { view };
   try {
-    return { item: { slug: redactText(decodeURIComponent(match[2])), number, attachment: match[4] } };
+    const item: NonNullable<UnifiedRoute["item"]> = { slug: redactText(decodeURIComponent(match[2])), number };
+    if (match[4]) item.tab = match[4] as ProjectTab;
+    if (match[5]) item.attachment = match[5];
+    return { view, item };
   } catch {
-    return {};
+    return { view };
   }
 }
 
-const ITEM_SUFFIX = /(\/i\/[1-9][0-9]{0,15}|\/projects\/i\/[1-9][0-9]{0,15}\/(?:activity|tasks))(?:\/a\/(att_[0-9A-Za-z]{1,64}))?\/?$/;
+export function parseUnifiedRoute(rawHash: string, view: ListedView = "unified"): UnifiedRoute | null {
+  const route = parseListedRoute(rawHash);
+  if (route?.view !== view) return null;
+  return route.item ? { item: route.item } : {};
+}
+
+const ITEM_SUFFIX = /(\/i\/[1-9][0-9]{0,15}|(?:\/projects|#\/favorites\/projects\/b\/[^/?&#]+)\/i\/[1-9][0-9]{0,15}\/(?:activity|tasks))(?:\/a\/(att_[0-9A-Za-z]{1,64}))?\/?$/;
 
 /** The attachment a board or unified item address previews, or null. */
 export function attachmentInHash(rawHash: string): string | null {

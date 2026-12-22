@@ -59,3 +59,12 @@ export const QUERY_FEATURE = "query";
 export function hasQueryFeature(manifest: Manifest | null): boolean {
   return manifest?.features.includes(QUERY_FEATURE) ?? false;
 }
+
+export function hasFavorites(manifest: Manifest | null): boolean {
+  return !!manifest?.features.includes("favorites.v1") &&
+    ["list_favorites", "favorite", "unfavorite"].every((method) => manifest.methods.includes(method));
+}
+
+export function hasFavoritesView(manifest: Manifest | null): boolean {
+  return hasFavorites(manifest) && !!manifest?.features.includes(QUERY_FEATURE) && manifest.methods.includes("query_items");
+}

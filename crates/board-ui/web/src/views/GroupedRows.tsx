@@ -18,6 +18,7 @@ export interface RowGroup<Row = ItemCard> {
   id: string;
   name: string;
   category: StatusCategory | string;
+  rowCategory?: (card: ItemCard) => StatusCategory | undefined;
   color?: string | undefined;
   rows: readonly Row[];
   count?: string | number;
@@ -164,7 +165,7 @@ export function GroupedRows<Row>(props: {
                 <span>#{card().number}</span>
               </span>
               {" "}
-              <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={fields().statusLabel} />
+              <StatusGlyph category={group.rowCategory?.(card()) ?? group.category} color={status()?.color ?? group.color} label={fields().statusLabel} />
               {" "}
               <span class="grouped-title">{fields().title}</span>
               {" "}
@@ -241,6 +242,7 @@ export function GroupedRows<Row>(props: {
                 id: statusId,
                 get name() { return current().name; },
                 get category() { return current().category; },
+                get rowCategory() { return current().rowCategory; },
                 get color() { return current().color; },
                 get rows() { return current().rows; },
                 get count() { return current().count; },

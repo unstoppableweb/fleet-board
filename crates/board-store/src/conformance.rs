@@ -2643,12 +2643,15 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         "{:?}",
         onto[1]
     );
-    let mut keyed = member.clone();
-    keyed.idempotency = Some(Idempotency {
+    let identity = Idempotency {
         key: IdempotencyKey::parse("hosted-replay")?,
         method: "update_board".into(),
         fingerprint: Fingerprint::from_bytes([3; 32]),
-    });
+    };
+    let keyed = WriteCtx {
+        idempotency: Some(identity.clone()),
+        ..member.clone()
+    };
     let update = || store.update_board(&keyed, id, BoardPatch::default());
     run(member_id, "update_board", target(), update()).await?;
     assert!(
@@ -2657,6 +2660,35 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
             .replayed
     );
     let lookup = || store.lookup_scoped_idempotency(&keyed);
+    let fresh = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("hosted-fresh")?,
+            ..identity.clone()
+        }),
+        ..member.clone()
+    };
+    let miss = || store.lookup_scoped_idempotency(&fresh);
+    assert_eq!(
+        run(member_id, "update_board", target(), miss()).await?,
+        None
+    );
+    let changed = WriteCtx {
+        idempotency: Some(Idempotency {
+            fingerprint: Fingerprint::from_bytes([4; 32]),
+            ..identity
+        }),
+        ..member.clone()
+    };
+    let changed_lookup = || store.lookup_scoped_idempotency(&changed);
+    let changed_update = || store.update_board(&changed, id, BoardPatch::default());
+    assert!(matches!(
+        run(member_id, "update_board", target(), changed_lookup()).await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    assert!(matches!(
+        run(member_id, "update_board", target(), changed_update()).await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
     assert!(
         run(member_id, "update_board", target(), lookup())
             .await?
@@ -2700,12 +2732,29 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     store.set_admin_grants_only(false);
     store.leave_board(&member, id).await?;
     store.set_admin_grants_only(true);
+    assert_eq!(
+        run(member_id, "update_board", target(), miss()).await?,
+        None
+    );
+    let write = store.update_board(&fresh, id, BoardPatch::default());
+    assert!(matches!(
+        run(member_id, "update_board", target(), write).await,
+        Err(StoreError::NotFound { .. })
+    ));
     let replay = run(member_id, "update_board", target(), update()).await;
     assert!(
         matches!(replay, Err(StoreError::NotFound { .. })),
         "{replay:?}"
     );
     // With no board in the request, the stored proof alone refuses it.
+    assert!(matches!(
+        run(member_id, "update_board", Target::Global, changed_lookup()).await,
+        Err(StoreError::NotFound { .. })
+    ));
+    assert!(matches!(
+        run(member_id, "update_board", Target::Global, changed_update()).await,
+        Err(StoreError::NotFound { .. })
+    ));
     let replay = run(member_id, "update_board", Target::Global, update()).await;
     assert!(
         matches!(replay, Err(StoreError::NotFound { .. })),

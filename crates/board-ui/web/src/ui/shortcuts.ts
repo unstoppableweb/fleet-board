@@ -74,6 +74,7 @@ export function matches(event: KeyboardEvent, chord: Chord): boolean {
   const other = isApple() ? event.ctrlKey : event.metaKey;
   if (mod !== chord.mod || other || event.altKey !== chord.alt) return false;
   const key = event.key.toLowerCase();
+  if (isApple() && chord.alt && !chord.mod && !chord.shift && chord.key === "f" && event.code === "KeyF") return !event.shiftKey;
   if (key !== chord.key) return false;
   // A symbol typed with Shift (`?`) is its own key; letters, digits, Space and named
   // keys (Enter, the arrows) keep the exact Shift state: Shift+Space is not Space.

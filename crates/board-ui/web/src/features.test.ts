@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hasDeleteBoard, hasFindItems, hasTitleSearch } from "./features";
+import { hasDeleteBoard, hasFavorites, hasFavoritesView, hasFindItems, hasTitleSearch } from "./features";
 import type { Manifest } from "./api/types";
 
 function manifest(methods: string[], features: string[] = []): Manifest {
@@ -31,6 +31,30 @@ describe("hasFindItems", () => {
 
   it("is false for a null manifest", () => {
     expect(hasFindItems(null)).toBe(false);
+  });
+});
+
+describe("Favorites manifest gates", () => {
+  const methods = ["favorite", "unfavorite", "list_favorites"];
+  const features = ["favorites.v1", "query"];
+
+  it("requires the feature and every private method before loading a star", () => {
+    expect(hasFavorites(null)).toBe(false);
+    expect(hasFavorites(manifest(methods, ["query"]))).toBe(false);
+    for (const missing of methods) {
+      const partial = manifest([...methods.filter((method) => method !== missing), "query_items"], features);
+      expect(hasFavorites(partial)).toBe(false);
+      expect(hasFavoritesView(partial)).toBe(false);
+    }
+    expect(hasFavorites(manifest(methods, ["favorites.v1"]))).toBe(true);
+  });
+
+  it("also requires the query feature and method for the view", () => {
+    const all = [...methods, "query_items"];
+    expect(hasFavoritesView(manifest(methods, features))).toBe(false);
+    expect(hasFavoritesView(manifest(all, ["favorites.v1"]))).toBe(false);
+    expect(hasFavoritesView(manifest(all, ["query"]))).toBe(false);
+    expect(hasFavoritesView(manifest(all, features))).toBe(true);
   });
 });
 

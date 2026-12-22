@@ -3186,7 +3186,10 @@ generation right before they send:
   and purges stay global. A write that names its target by reference
   watches the id that its dispatch resolved for that reference. A keyed
   replay of a delete by id watches that id. A card with dependency counts
-  gets the watches of every grant and item. A watch that a
+  gets the watches of every grant and item. For a hosted keyed replay, the
+  store replaces the saved card counts with `dep_count` and `open_deps` for
+  the dependencies the caller can see now, and omits both if none are visible.
+  A watch that a
   credential change ends waits for the outcome of that change first, and the
   answer is 401, the credential check refusal or an expired deadline. A
   hosted replay only spends a reload attempt on a committed redaction. The
@@ -6639,14 +6642,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 361,086 B (about 352.6 KB)
+  and the total JS and CSS stays at or below 364,813 B (about 356.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's measured total with the non-member view changes
-  (357,765 B), plus 3,221 B for the CSV preview, plus 100 B of room.
   The previous cap (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor

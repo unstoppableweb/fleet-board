@@ -1,56 +1,55 @@
-// The item panel's light "Fields" section (the ItemPanel headroom):
-// in the panel's chunk, the heading and "Add field" of an
-// item with no free-form field, which is what most opens show. The full
-// section (`ItemFields.tsx`: the rows, their editors, the add form) is a lazy
-// chunk, loaded when the item has a field or when the viewer chooses "Add
-// field" (which then opens the form). The markup and test ids are the full
-// section's, so nothing moves when it takes over (`lazySection.ts`).
-import { createSignal, Show, type ComponentProps, type JSX } from "solid-js";
+import { createSignal, Show, type Component, type ComponentProps, type JSX } from "solid-js";
 import { tokenTableSettled } from "../safeLinks";
 import { Button } from "../ui/Button";
 import { lazySection, showFull } from "./lazySection";
 import type { ItemFieldsSection as Full } from "./ItemFields";
 
-type Props = Omit<ComponentProps<typeof Full>, "startAdding">;
+type SectionProps = ComponentProps<typeof Full>;
+type Props = Omit<SectionProps, "startAdding">;
 
-const section = lazySection<ComponentProps<typeof Full>>(() => Promise.all([import("./ItemFields"), tokenTableSettled()]).then(([m]) => m.default), "the fields");
-const LazyItemFields = section.Full;
+export const ItemFieldsShell = shell("fields", "Fields", "field-add", "Add field",
+  () => Promise.all([import("./ItemFields"), tokenTableSettled()]).then(([module]) => module.default));
+export const LinksShell = shell("links", "Links", "link-add", "Add link", () => import("./ItemLinks").then((module) => module.default));
+export const PullRequestsShell = shell("prs", "Pull requests", "pr-open", "Add PR", () => import("./ItemLinks").then((module) => module.PullRequestsSection));
 
-export function ItemFieldsShell(p: Props): JSX.Element {
-  const [adding, setAdding] = createSignal(false);
-  let button: HTMLButtonElement | undefined;
-  const count = (): number => {
-    p.track();
-    return Object.keys(p.controller.store.card?.fields ?? {}).length;
-  };
-  const full = showFull(
-    section,
-    {
+function shell(kind: "fields" | "links" | "prs", title: string, buttonTestid: string, action: string, load: () => Promise<Component<SectionProps>>): Component<Props> {
+  const section = lazySection(load, `the ${title.toLowerCase()}`);
+  const Loaded = section.Full;
+  const heading = `item-${kind}-head`;
+  const prefix = kind === "prs" ? "pr" : kind;
+  return (props): JSX.Element => {
+    const [adding, setAdding] = createSignal(false);
+    let button: HTMLButtonElement | undefined;
+    const count = (): number => {
+      props.track();
+      const store = props.controller.store;
+      if (kind === "links") return store.links.length;
+      if (kind === "prs") return store.card?.pull_requests?.length ?? 0;
+      return Object.keys(store.card?.fields ?? {}).length;
+    };
+    const full = showFull(section, {
       needed: () => adding() || count() > 0,
       item: () => {
-        p.track();
-        return p.controller.store.card?.id ?? null;
+        props.track();
+        return props.controller.store.card?.id ?? null;
       },
       button: () => button,
-      buttonTestid: "field-add",
-    },
-    adding,
-  );
-  return (
-    <Show
-      when={full()}
-      fallback={
-        <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section">
+      buttonTestid,
+    }, adding);
+    return (
+      <Show when={full()} fallback={
+        <section class="item-section" aria-labelledby={heading} data-testid={kind === "links" ? undefined : `${prefix}-section`}>
           <div class="section-head">
-            <h3 id="item-fields-head">
-              Fields <span class="muted" data-testid="fields-count">{count()}</span>
+            <h3 id={heading}>
+              {title}{kind !== "links" && <> <span class="muted" data-testid={`${prefix}-count`}>{count()}</span></>}
             </h3>
             <span class="spacer" />
             <Button
               variant="secondary"
               size="sm"
-              testid="field-add"
-              disabled={p.frozen()}
+              testid={buttonTestid}
+              disabled={props.frozen()}
+              aria-expanded={kind === "prs" ? false : undefined}
               ref={(el) => {
                 button = el;
                 el.addEventListener("pointerenter", section.preload);
@@ -58,14 +57,13 @@ export function ItemFieldsShell(p: Props): JSX.Element {
               }}
               onClick={() => setAdding(true)}
             >
-              Add field
+              {action}
             </Button>
           </div>
         </section>
-      }
-    >
-      {/* Props one by one: a spread would pull Solid's mergeProps into the entry. */}
-      <LazyItemFields controller={p.controller} track={p.track} write={p.write} frozen={p.frozen} startAdding={adding()} />
-    </Show>
-  );
+      }>
+        <Loaded controller={props.controller} track={props.track} write={props.write} frozen={props.frozen} startAdding={adding()} />
+      </Show>
+    );
+  };
 }

@@ -3,6 +3,7 @@
 // lazy panel that draws these surfaces imports this module; the bundler puts
 // it in one shared chunk, so its CSS loads once, and Vite's preload waits for
 // it before the panel renders (no unstyled flash).
+import "../styles/rich-input.css";
 import "../styles/activity.css";
 import "../styles/attachments.css";
 import "../styles/markdown.css";

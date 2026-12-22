@@ -299,6 +299,22 @@
   }
 }
 
+.waiting-chip {
+  /* Shrinks after the labels and the activity text, never below "waiting on …". */
+  flex: 0 1 auto;
+  min-width: 82px;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: var(--text-2xs);
+  font-weight: var(--font-weight-bold);
+  line-height: var(--text-3xs--line-height);
+  padding: 0 var(--space-tight);
+  border-radius: var(--radius-sm);
+  color: var(--status-started);
+  background: var(--bg-warning-subtle);
+}
 @media (max-width: 600px) {
   .board {
     scroll-snap-type: x mandatory;

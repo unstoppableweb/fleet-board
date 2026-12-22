@@ -36,6 +36,16 @@ describe("re-query trigger rules", () => {
     expect(requeryOn(filter, "item_updated")).toBe(false);
     expect(tickMs(filter)).toBeNull();
   });
+  it("only filters with a favorite condition re-query on private star changes", () => {
+    const filter: ResolvedFilter = { all: [{ any: [condition("favorite", "server"), condition("owner", "card")] }] };
+    expect(cardDecides(filter)).toBe(false);
+    expect(requeryOn(filter, "favorites_changed")).toBe(true);
+    expect(requeryOn(filter, "messages_read")).toBe(false);
+    expect(requeryOn(filter, "message_received")).toBe(false);
+    expect(requeryOn({ all: [condition("mentioned", "server")] }, "favorites_changed")).toBe(false);
+    expect(requeryOn({ all: [condition("owner", "card")] }, "favorites_changed")).toBe(false);
+    expect(tickMs(filter)).toBeNull();
+  });
   it("title and mentions re-query on item writes, not on owner activity", () => {
     const filter: ResolvedFilter = { all: [condition("title", "server"), condition("mentioned", "server")] };
     expect(cardDecides(filter)).toBe(false);

@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, hasFindItems } from "../features";
+import { allowsBoardSelfJoin, hasFavoritesView, hasFindItems } from "../features";
 import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
@@ -97,6 +97,9 @@ export default function LeftNav(props: {
     <>
       <Show when={hasPullRequests(client.manifest) && hasFindItems(client.manifest) && searchScope()} keyed>
         {(_scope) => <FindPr rpc={client.rpc} remember={!hosted} onUnauthorized={props.onUnauthorized} />}
+      </Show>
+      <Show when={client.agent && props.inbox && hasFavoritesView(client.manifest)}>
+        <a class="nav-row" href="#/favorites" aria-current={props.view === "favorites" || props.view === "favorites/projects" ? "page" : undefined}>Favorites</a>
       </Show>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}

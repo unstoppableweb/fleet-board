@@ -3,7 +3,8 @@ import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type Link
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
-import { parseRoute, parseUnifiedRoute, routeKey, taskScope, type BoardRoute } from "./route";
+import { hasFavoritesView } from "./features";
+import { parseListedRoute, parseRoute, routeKey, type BoardRoute, type ListedView } from "./route";
 import { Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
@@ -16,7 +17,9 @@ import { pushAddress, replaceAddress } from "./egress";
 /** The inbox panel (`views/InboxPanel.tsx`), loaded the first time the inbox opens; the button and its badge stay here. */
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
-const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
+const loadLists = () => import("./views/UnifiedView");
+const UnifiedView = lazyPanel(() => loadLists().then((module) => module.default), "the unified view");
+const FavoritesView = lazyPanel(() => loadLists().then((module) => module.loadFavoritesView()), "favorites");
 const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");
@@ -49,9 +52,8 @@ function route(hash: string, boardId?: string): {
   settings: string | null;
   unifiedItem: { slug: string; number: number } | null;
 } {
-  const view = hash.startsWith("#/waiting") ? "waiting" : taskScope(hash);
-  const listed = parseUnifiedRoute(hash, view);
-  if (listed !== null) return { view, item: null, settings: null, unifiedItem: listed.item ?? null };
+  const listed = parseListedRoute(hash);
+  if (listed !== null) return { view: listed.view, item: null, settings: null, unifiedItem: listed.item ?? null };
   const parsed = parseRoute(hash);
   const board = parsed ? { slug: parsed.slug, kind: parsed.kind, id: boardId } : undefined;
   return { view: routeKey(parsed), board, item: parsed?.item ?? null, settings: parsed?.settings ?? null, unifiedItem: null };
@@ -682,11 +684,14 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
+          const canList = (view: string | null): view is Exclude<ListedView, "waiting"> =>
+            view === "unified" || !!c.agent && (view === "mine" ||
+              (view === "favorites" || view === "favorites/projects") && !!inbox && hasFavoritesView(c.manifest));
           const shared = { client: c, identity, item: unifiedItem, inbox, presence, waiting, onUnauthorized: unauthorized };
           const picker = () => BoardPicker(shared);
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()}
-              isCurrent={isCurrent} onUnauthorized={unauthorized}>
+              listedItem={!!unifiedItem() && canList(current().view)} isCurrent={isCurrent} onUnauthorized={unauthorized}>
               <Show when={current().board ?? current().view} keyed fallback={picker()}>
                 {(view) => {
                   if (typeof view !== "string") {
@@ -696,10 +701,10 @@ export function App(): JSX.Element {
                     });
                   }
                   if (view === "waiting") return waiting?.ordered ? WaitingView({ ...shared, waiting }) : picker();
-                  const mine = view === "mine";
-                  if (mine && !c.agent) return picker();
-                  return UnifiedView({
-                    ...shared, mine,
+                  if (!canList(view)) return picker();
+                  const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
+                  return View({
+                    ...shared, scope: view,
                     replaceItem(hash) {
                       replaceAddress(history.state, location.search + hash);
                       setCurrent(route(hash));

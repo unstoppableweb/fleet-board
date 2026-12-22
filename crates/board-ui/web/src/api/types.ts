@@ -964,6 +964,16 @@ export interface MutationAck {
   inbox_cursor?: Cursor;
 }
 
+export type ItemQuery = ({ all_boards: true; boards?: never } | { boards: string[]; all_boards?: never }) & {
+  kind: ItemKind;
+  filter: string;
+  order: string;
+  limit?: number;
+  after?: PageToken;
+  group_by?: "status_category" | "board";
+  group?: string;
+};
+
 export interface Paged<T> {
   items: T[];
   next?: PageToken;
@@ -979,13 +989,19 @@ export interface QueryGroup {
   next?: PageToken;
 }
 
-/** A grouped `query_items` response (when `group_by` is given). */
-export interface QueryGroupsPage {
-  items: ItemCard[];
-  groups: QueryGroup[];
+export interface ItemGroup extends QueryGroup {
+  sub_groups?: ItemGroup[];
+}
+
+export interface QueryItemsPage extends Paged<ItemCard> {
+  groups?: ItemGroup[];
   groups_truncated?: boolean;
-  cursor: Cursor;
-  next?: PageToken;
+  today?: string;
+}
+
+/** A grouped `query_items` response (when `group_by` is given). */
+export interface QueryGroupsPage extends QueryItemsPage {
+  groups: ItemGroup[];
 }
 
 /** One value in a `facet_counts` response. */
@@ -1014,6 +1030,7 @@ export interface ParseFilterResult {
 }
 
 export type QueryItemsParams =
+  | ItemQuery
   | { all_boards: true; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status" | "status_category"; group?: string }
   | { boards: string[]; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status" | "status_category"; group?: string; today?: string };
 
@@ -1461,8 +1478,13 @@ export interface Methods {
   list_items: { params: ListItemsParams; result: Paged<ItemCard> };
   /** Items across every board, ordered by `(board_id, number)`. */
   find_items: { params: FindItemsParams; result: Paged<ItemCard> };
-  /** Cards matching a filter, in one order (manifest feature `query`). With `group_by: "status"` returns `QueryGroupsPage`. */
-  query_items: { params: QueryItemsParams; result: Paged<ItemCard> | QueryGroupsPage };
+  favorite: { params: { item: string }; result: MutationAck };
+  unfavorite: { params: { item: string }; result: MutationAck };
+  list_favorites: {
+    params: { item: ItemId; after?: never; limit?: never } | { item?: never; after?: PageToken; limit?: number };
+    result: { items: ItemId[]; next?: PageToken; inbox_cursor: Cursor };
+  };
+  query_items: { params: QueryItemsParams; result: QueryItemsPage };
   /** Per-property counts under the other active filters (manifest feature `query`). */
   facet_counts: { params: { boards?: string[]; all_boards?: boolean; kind: ItemKind; filter?: string; property: string }; result: FacetResult };
   /** Parses and resolves a filter expression; returns its canonical form and resolved structure. */
