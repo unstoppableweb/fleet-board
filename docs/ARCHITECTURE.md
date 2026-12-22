@@ -3186,7 +3186,10 @@ generation right before they send:
   and purges stay global. A write that names its target by reference
   watches the id that its dispatch resolved for that reference. A keyed
   replay of a delete by id watches that id. A card with dependency counts
-  gets the watches of every grant and item. A watch that a
+  gets the watches of every grant and item. For a hosted keyed replay, the
+  store replaces the saved card counts with `dep_count` and `open_deps` for
+  the dependencies the caller can see now, and omits both if none are visible.
+  A watch that a
   credential change ends waits for the outcome of that change first, and the
   answer is 401, the credential check refusal or an expired deadline. A
   hosted replay only spends a reload attempt on a committed redaction. The
