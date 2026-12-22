@@ -60,7 +60,7 @@ export default function LeftNav(props: {
   createEffect(on(() => props.pageOpen && current(), (id) => {
     if (!props.pageOpen) return;
     setOpen(true);
-    if (id && !active(id)) setExpanded(new Set(expanded()).add(id));
+    if (id && !expanded()?.has(id)) setExpanded(new Set(expanded()).add(id));
   }));
   let refresh: ReturnType<typeof setTimeout>;
   const reload = (): void => {

@@ -389,8 +389,9 @@ summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
 draws these surfaces imports the styles it uses (the "lazy panels" smoke
 in `board.spec.ts` checks that the styles arrive).
 Vite's preload skips a stylesheet that is already linked, a failed link
-included, so every dynamic import goes through `withStyles`
-(`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
+included, so every dynamic import except the first navigation load goes
+through `withStyles` (`src/lazyStyles.ts`). The rail must load even when an
+item stylesheet fails. Rail retries also use `withStyles`, which links each failed
 stylesheet again, once for all callers, and waits for it; otherwise a retried
 chunk would render unstyled. Only lint-clean rules move between stylesheets
 (the ratchet counts per file). `dist/index.html` references only the entry

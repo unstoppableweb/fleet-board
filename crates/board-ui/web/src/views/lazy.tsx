@@ -19,11 +19,11 @@ import { withStyles } from "../lazyStyles";
  * and the error ("Loading the board activity…"). `preload()` starts the load
  * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void): ((props: P) => JSX.Element) & { preload: () => void } {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void, independentFirstLoad = false): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
-    pending ??= withStyles(load).then(
+    pending ??= (independentFirstLoad ? load() : withStyles(load)).then(
       (component) => {
         loaded = component;
         return component;
@@ -31,6 +31,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
       (error: unknown) => {
         // Forget the failure: the next attempt imports again.
         pending = undefined;
+        independentFirstLoad = false;
         throw error;
       },
     );

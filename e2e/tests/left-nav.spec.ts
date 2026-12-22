@@ -44,16 +44,41 @@ test("the task appears before the rail and the rail causes zero layout shift", a
   expect(await finish.evaluate((read) => read())).toBe(0);
 });
 
-test("the desktop rail works when the item code fails to load", async ({ page }) => {
+for (const [asset, pattern] of [
+  ["code", /\/assets\/ItemPanel-[\w-]+\.js$/],
+  ["stylesheet", /\/assets\/panelStyles-[\w-]+\.css$/],
+] as const) {
+  test(`the desktop rail works when the item ${asset} fails to load`, async ({ page }) => {
+    const state = readState();
+    const board = await createBoard(state, "nav-load-error");
+    const { item } = await createTask(state, board, "Unavailable panel");
+    await authorize(page, state);
+    await page.route(pattern, (route) => route.abort());
+    await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+    await expect(page.getByTestId("lazy-error")).toContainText("Could not load the item");
+    await page.getByTestId("left-nav").getByRole("link", { name: "Projects", exact: true }).click();
+    await expect(page).toHaveURL(boardUrl(state, board, "project"));
+  });
+}
+
+test("Next task in All tasks keeps both board sections open", async ({ page }) => {
   const state = readState();
-  const board = await createBoard(state, "nav-load-error");
-  const { item } = await createTask(state, board, "Unavailable panel");
+  const first = await createBoard(state, "nav-next-first");
+  const second = await createBoard(state, "nav-next-second");
+  const { item: source } = await createTask(state, first, "First task", { priority: "urgent" });
+  const { item: target } = await createTask(state, second, "Second task");
   await authorize(page, state);
-  await page.route(/\/assets\/ItemPanel-[\w-]+\.js$/, (route) => route.abort());
-  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
-  await expect(page.getByTestId("lazy-error")).toContainText("Could not load the item");
-  await page.getByTestId("left-nav").getByRole("link", { name: "Projects", exact: true }).click();
-  await expect(page).toHaveURL(boardUrl(state, board, "project"));
+  await page.addInitScript((boards) => {
+    localStorage.setItem("board.unified.boards", JSON.stringify(boards));
+  }, [source.board_id, target.board_id]);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  await page.locator(`article.card[data-ref="${first}#${source.number}"] .card-title`).click();
+  const section = (slug: string) => page.getByTestId("left-nav").locator(`[data-slug="${slug}"]`);
+  await expect(section(first)).toHaveAttribute("aria-expanded", "true");
+  await page.getByTestId("page-next").click();
+  await expect(section(second)).toHaveAttribute("data-current", "");
+  await expect(section(second)).toHaveAttribute("aria-expanded", "true");
+  await expect(section(first)).toHaveAttribute("aria-expanded", "true");
 });
 
 test("a cross-board item link keeps the default board section open", async ({ page }) => {
@@ -285,6 +310,10 @@ test("a direct task page takes focus from a drawer opened during loading", async
   await page.setViewportSize({ width: 390, height: 844 });
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("nav-open").focus();
+  await page.setViewportSize({ width: 900, height: 844 });
+  await expect(page.locator(".nav-content")).toBeFocused();
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("nav-open").click();
   const nav = page.getByTestId("left-nav");
   await expect(nav.locator(":focus")).toHaveCount(1);

@@ -14,7 +14,7 @@ import { WaitingEntry, type WaitingUi } from "./Waiting";
 import { lazyPanel } from "./lazy";
 import { navWidth, WIDTH_KEY } from "./navWidth";
 
-const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation");
+const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation", undefined, true);
 
 interface Account {
   pageOpen?: () => boolean;
@@ -82,6 +82,7 @@ export function Shell(props: {
     }
     queueMicrotask(() => {
       if (!wide() && !drawer()) return;
+      if (!nav.getClientRects().length) return content.focus();
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current][aria-expanded="false"]');
       (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
