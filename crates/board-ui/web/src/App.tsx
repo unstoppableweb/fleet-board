@@ -150,10 +150,10 @@ export function App(): JSX.Element {
    * before the queued action runs (typed while the undo was in flight) asks
    * again first (PR #93 gate re-check 2).
    */
-  const whenSettledAsking = (to: string, run: () => void): void => {
+  const whenSettledAsking = (to: string, run: () => void, focusOnCancel?: Leave["focusOnCancel"]): void => {
     const consent = guardMark();
     whenSettled(() => {
-      if (consent !== guardMark() && unsavedPlaces().length > 0) askLeave({ to, proceed: run });
+      if (consent !== guardMark() && unsavedPlaces().length > 0) askLeave({ to, proceed: run, focusOnCancel });
       else run();
     });
   };
@@ -604,7 +604,7 @@ export function App(): JSX.Element {
     UnsavedPrompt.preload();
     // Discard goes on only once an undo in flight has landed (above).
     const proceed = leave.proceed ?? ((): void => navigateAnyway(leave.to));
-    setLeaving({ to: leave.to, proceed: () => whenSettledAsking(leave.to, proceed) });
+    setLeaving({ ...leave, proceed: () => whenSettledAsking(leave.to, proceed, leave.focusOnCancel) });
   };
   onCleanup(setLeavePrompt(askLeave));
   /**

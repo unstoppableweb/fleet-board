@@ -138,6 +138,20 @@ pub fn wiki_revision_expiry_contract(new: NewFixture<'_>) -> TestResult {
     })
 }
 
+pub fn wiki_board_delete_expiry_contract(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let store = Arc::new(store);
+    let clock = Arc::clone(&store);
+    run(async move {
+        Ok(
+            conformance::wiki_board_delete_expiry_contract(store, move |time| {
+                clock.test_clock.store(time.0, Ordering::Relaxed);
+            })
+            .await?,
+        )
+    })
+}
+
 pub fn wiki_revision_rollback_contract(new: NewFixture<'_>) -> TestResult {
     let (workspace, store) = workspace(new)?;
     let schema = workspace.schema.clone();
@@ -280,7 +294,10 @@ pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
         assert_eq!(resolve(ItemKind::Task, &by_id).await?, backlog.id);
         let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
-        let missing = store.delete_board(&ctx, first.board.id).await;
+        store.delete_board(&ctx, first.board.id).await?;
+        let removed = store.resolve_board(&slug).await;
+        expect!(removed, Err(StoreError::NotFound { .. }));
+        let missing = store.backup(std::path::Path::new("unused")).await;
         expect!(missing, Err(StoreError::Unsupported(_)));
         Ok(())
     })

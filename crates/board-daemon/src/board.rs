@@ -3035,17 +3035,17 @@ impl Board {
                 )
             }
             RequestBody::GetBoard(params) => {
-                let board = self
-                    .store
-                    .resolve_board(&params.board)
-                    .await
-                    .map_err(map_store_error)?;
                 let snapshot = if let Some(member) = self.hosted_read_member(&ctx.actor) {
                     self.store
-                        .get_board_for_member(board, member)
+                        .get_board_scoped(&params.board, member)
                         .await
                         .map_err(|error| map_hosted_read_error(error, "board"))?
                 } else {
+                    let board = self
+                        .store
+                        .resolve_board(&params.board)
+                        .await
+                        .map_err(map_store_error)?;
                     self.store.get_board(board).await.map_err(map_store_error)?
                 };
                 value(&rpc::BoardInfo {

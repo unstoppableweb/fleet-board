@@ -280,7 +280,11 @@ fn record(c: &mut Conn<'_, '_>, key: &str, now: Timestamp) -> Result<()> {
 
 /// Records the keys that no attachment uses. Each deleted object in
 /// `sources` (an attachment, its comment or item) owns the record.
-fn record_unused(m: &mut Mutation<'_, '_>, keys: &[String], sources: &[String]) -> Result<()> {
+pub(super) fn record_unused(
+    m: &mut Mutation<'_, '_>,
+    keys: &[String],
+    sources: &[String],
+) -> Result<()> {
     let now = m.ctx.now;
     // Lock the state rows in key order before any check, so that a
     // caller with several keys never takes the locks in another order.

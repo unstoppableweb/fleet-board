@@ -9,7 +9,7 @@ use board_core::{
     SubscriptionRef,
     input::{ClaimItem, ClaimNext, MoveTo, Position, Precondition, ReleaseItem, SetOwner},
 };
-use board_store::{ItemTransition, StoreError};
+use board_store::{ForbiddenReason, ItemTransition, StoreError};
 
 use super::{
     Query, active_agent, changed, emit, enter, is_open, load, member, move_policy, precondition,
@@ -161,6 +161,16 @@ pub(in crate::store) fn claim_item(
     }
     let owner = active_agent(&mut m.c, claim.owner)?;
     if !was_done && t.card.owner.as_ref().map(|o| o.id) == Some(claim.owner) {
+        if m.admin_grants_only {
+            require_member(&mut m.c, t.card.board_id, claim.owner).map_err(|err| match err {
+                StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                    StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                        board: t.card.board_id,
+                    })
+                }
+                other => other,
+            })?;
+        }
         return Ok(done(t.card));
     }
     if let Some(current) = &t.card.owner
@@ -173,7 +183,14 @@ pub(in crate::store) fn claim_item(
     let cleared = enter(m, &mut t, claim.to_status, StatusCategory::Active, None)?;
     // A hosted claim does not enroll the owner: it must be a member.
     if m.admin_grants_only {
-        require_member(&mut m.c, t.card.board_id, owner.id)?;
+        require_member(&mut m.c, t.card.board_id, owner.id).map_err(|err| match err {
+            StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                    board: t.card.board_id,
+                })
+            }
+            other => other,
+        })?;
     } else {
         join(m, t.card.board_id, owner.id, true)?;
     }
@@ -287,6 +304,16 @@ pub(in crate::store) fn claim_next_task(
         },
     };
     active_agent(&mut m.c, owner)?;
+    if !mine && m.admin_grants_only {
+        require_member(&mut m.c, claim.board, owner).map_err(|err| match err {
+            StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                    board: claim.board,
+                })
+            }
+            other => other,
+        })?;
+    }
     project_check(&mut m.c, claim.board, claim.project)?;
     let (board, task) = (claim.board, ItemKind::Task);
     let all = statuses(&mut m.c, board, task)?;

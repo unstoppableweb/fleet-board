@@ -411,6 +411,7 @@ fn error_exit_code(
                 matches!(
                     reason,
                     "admin_required"
+                        | "proposed_owner_not_member"
                         | "attachment_removal"
                         | "move_board_source"
                         | "author_required"
@@ -547,6 +548,16 @@ fn membership_hint_respects_hosted_grants_without_changing_the_exit_code() {
             8
         );
     }
+    let refused = ApiError::with_details(
+        ErrorCode::Forbidden,
+        "the proposed owner is not a board member",
+        Some(json!({"reason":"proposed_owner_not_member","board":board})),
+        false,
+    );
+    assert_eq!(
+        error_exit_code(&refused.clone().into(), &refused, "task", false) as u8,
+        7
+    );
 }
 
 fn normalize_owner_conflict(error: &mut ApiError) {

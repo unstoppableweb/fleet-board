@@ -183,7 +183,7 @@ function sixDigit(color: string): string {
   return hex.length <= 4 ? `#${[...hex.slice(0, 3)].map((c) => c + c).join("")}` : `#${hex.slice(0, 6)}`;
 }
 
-/** A colour or none: a checkbox and a colour picker (the daemon takes CSS hex). */
+/** A custom color or none: a checkbox and a color picker (the daemon takes CSS hex). */
 export function ColorField(props: { value: string | null; set: (value: string | null) => void; disabled: boolean; testid: string }): JSX.Element {
   const shown = (): string => (props.value !== null && HEX.test(props.value) ? sixDigit(props.value) : "#8a919c");
   return (
@@ -196,11 +196,11 @@ export function ColorField(props: { value: string | null; set: (value: string | 
           checked={props.value !== null}
           onChange={(e) => props.set(e.currentTarget.checked ? shown() : null)}
         />
-        <span>Colour</span>
+        <span>Custom color</span>
       </label>
       <input
         type="color"
-        aria-label="Colour"
+        aria-label="Color swatch"
         data-testid={props.testid}
         disabled={props.disabled || props.value === null}
         value={shown()}

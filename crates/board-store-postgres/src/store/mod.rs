@@ -78,6 +78,7 @@ const CLOSE_TIMEOUT: &str = "PostgreSQL store did not close in time";
 
 /// A committed write: its value as JSON and its events.
 struct Outcome {
+    erasure: Option<board_store::ErasureSource>,
     value: serde_json::Value,
     events: Vec<Arc<Event>>,
     inbox_events: Vec<Arc<board_core::InboxEvent>>,
@@ -599,9 +600,8 @@ impl PgStore {
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
         let seq = outcome.seq();
         board_store::commit_note::record_at(outcome.generation, outcome.checkpoint, seq);
-        // Blob erasure is not in this backend; writes have no stored erasure.
         Ok(Written {
-            erasure: None,
+            erasure: outcome.erasure,
             value: serde_json::from_value(outcome.value).map_err(db::json_error)?,
             events: outcome.events,
             cursor: outcome.cursor,

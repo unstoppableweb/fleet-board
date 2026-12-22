@@ -37,10 +37,13 @@ and existing rows.
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
 private event in its transaction and publishes it in commit order.
-PostgreSQL item and board deletes are off. Before enabling them, the writer
-must record one `favorites_changed` per owner with current read access in
-the delete transaction. Hosted stores check current board membership.
-The cascade must remove hidden favorites without notifying their owners.
+`delete_item` and `delete_board` record one `favorites_changed` per owner
+with current read access. Hosted stores check membership before the
+cascade removes the grants and favorites. The same transaction records
+unused attachment digests and removes deleted text from events, keyed
+results, messages, inbox events, frozen deliveries and linked records.
+The writer marks affected read watches before commit.
+
 Direct messaging, the notices of board, item, comment, member and wait
 writes, overflow digest folding, inbox reads, marks, counts, private
 inbox streams, inbox hooks, and store-level hosted inbox filtering and
@@ -61,9 +64,9 @@ share, with no permit of its own. The title filter matches against the
 `title_fold` column using a `LIKE` pattern and the GIN trigram index
 from migration `0012`. Both the column and the search pattern are
 lowercased by the Rust runtime, giving Unicode case-insensitive
-matching on every server locale. Expiry records a board event. The
-store sends the private wait notices of a write, and the feature list
-omits `wait.target_expired`.
+matching on every server locale. When a wait target expires, the store
+records the event, the asker's private notice and any delivery jobs in
+one transaction. The manifest includes `wait.target_expired`.
 
 Comment threads, edits, deletes, revision reads and purges, and
 reactions are store operations with their events. An edit sends reply,
@@ -86,7 +89,7 @@ operations with their events. `create_wiki_page`, `update_wiki_page`,
 `list_wiki_revisions` are served. Hosted `read_wiki_page`,
 `list_wiki_pages`, and `list_wiki_revisions` check board membership.
 Revision trimming and vault quota accounting run inside the write
-transaction. Page and board deletes remain deferred.
+transaction. `delete_board` refuses a board with a nonempty wiki vault.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
@@ -121,7 +124,7 @@ passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the write privileges the store needs,
 by name: `INSERT` on `events`; column-level `UPDATE` on
 `events(data, redacted)`, `idempotency(result)`, `inbox_events(data)`
-and `deliveries(batch_data)` for comment redaction;
+and `deliveries(batch_data)` for redaction; `DELETE` on `boards`;
 `INSERT` and `UPDATE` on `agents`, `boards`, `settings` (including row
 locking on the write-lock row), `messages`, `hook_cursors`,
 `inbox_overflow_topics` and `inbox_overflow_items`; `DELETE` on

@@ -34,7 +34,7 @@ import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/short
 import { PresenceDot, type PresenceUi } from "./Presence";
 import { rowHeight, type BoardCtx } from "./context";
 import type { BoardFilterController } from "../store/boardFilter";
-import { redactText, tokenTableSettled } from "../safeLinks";
+import { redactText } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
 
 const BoardPalette = lazyPanel(() => import("../search/Palette").then((m) => m.BoardPalette), "quick open");
@@ -42,7 +42,7 @@ const ListView = lazyPanel(() => import("./ListView").then((m) => m.default), "t
 const MembersPanel = lazyPanel(() => import("./Members").then((m) => m.MembersPanel), "the members");
 const InstructionsPanel = lazyPanel(() => import("./InstructionsPanel").then((m) => m.default), "the instructions");
 /** The board settings page (`#/b/<slug>/settings`), loaded the first time it opens. */
-const BoardSettings = lazyPanel(() => Promise.all([import("./BoardSettings"), tokenTableSettled()]).then(([m]) => m.default), "the board settings");
+const BoardSettings = lazyPanel(() => import("./BoardSettings").then((m) => m.default()), "the board settings");
 /** The "New task" / "New project" form, loaded the first time it opens. */
 const CreateItemForm = lazyPanel(() => import("./CreateItemForm").then((m) => m.default), "the form");
 /**
@@ -1171,14 +1171,12 @@ export function BoardView(props: {
       <Show when={settingsOpen() && loaded() && !deleted()}>
         <BoardSettings
           refs={refs}
-          section={() => section() ?? ""}
+          section={section}
           hidden={unavailable()}
           client={props.client}
           controller={controller}
           view={view}
           presence={presence}
-          member={member}
-          admin={admin}
           tap={tap}
           onReload={onReload}
           notify={notify}

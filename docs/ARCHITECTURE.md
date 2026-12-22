@@ -250,6 +250,8 @@ messages and enforces ownership.
   version, so it starts with the process it must follow. Hosted read scoping
   announces `board.join_requires_grant` and disables agent `create_board`,
   `join_board`, and `leave_board` with `forbidden` before resolving the target.
+  `Board::with_hosted_read_scope(true)` turns on hosted read scoping at
+  the library level; `boardd` has no configuration switch for it yet.
   A local administrator provisions a hosted board on behalf of an active
   creator. A board or local administrator uses `add_member`, `remove_member`,
   and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,
@@ -667,13 +669,9 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
-    PostgreSQL wait writes and recipient searches are store operations
-    only. The daemon does not serve PostgreSQL. The store records expiry
-    events and sends their private wait notices in the same write. Its
-    feature list omits `wait.target_expired`. The store itself serves
-    general `find_items`, `resolve_items` and `filter_catalog`, with
-    member scoping for hosted reads. The daemon does not route them to
-    PostgreSQL.
+    PostgreSQL supports wait writes and recipient searches. It also serves
+    `find_items`, `resolve_items` and `filter_catalog`, with member scoping
+    for hosted reads.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -685,8 +683,9 @@ that duplicate's board.
     stored card at a time. A wait whose card cannot be shown, or whose marker
     cannot be written, gets no marker and is counted in the log by class; the
     agent is still disabled. The notice rules send one `waiting_on` notice to
-    the wait's asker only. Its subject is "Wait target expired". Its
-    body names the target, the board slug and the item number only, and never
+    the wait's asker only. Both stores write the event, the inbox notice
+    and any delivery jobs in one transaction. The subject is "Wait target expired".
+    The body names the target, the board slug and the item number. It never
     includes the item title or the question text. A wait with no recorded
     asker creates no notice. Human wait targets and manual disables by an
     administrator are not covered. `set_waiting` and `reactivate_wait` also
@@ -1821,6 +1820,9 @@ unauthenticated local-administrator Unix socket.
 - A member who is not an admin receives `forbidden` with
   `details: {"reason":"admin_required","board":"brd_…"}` for an
   admin-only board operation. A non-member receives `not_a_member` first.
+- A hosted claim for an owner outside the board returns `forbidden`
+  with `details: {"reason":"proposed_owner_not_member","board":...}`.
+  This replaces `conflict/not_a_member` for that claim.
 - A `query_items` or `get_unified_column` page that used all of its time
   budget receives `unavailable` (retryable) with
   `details: {"reason":"query_budget"}`. A page that waited for a free read
@@ -1964,9 +1966,8 @@ before replying (§9). The method is a read and writes no event.
 `favorites.v1` announces all three methods, `favorite:me` and the private
 `favorites_changed` event. A store without `supports_favorites()` omits the
 feature, methods and event kind. Direct calls and filters using the field
-return `unsupported` on that store. PostgreSQL implements favorites at the
-store layer only. The daemon omits the feature, methods and event kind
-while PostgreSQL lacks filter queries.
+return `unsupported` on that store. SQLite and PostgreSQL serve the
+methods, the filter and the private event.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
@@ -4104,10 +4105,10 @@ normal scoped filter for pages, group totals and facets. A mandatory
 range. A term inside an OR group cannot drive the page. Both paths use
 the same ordering, page tokens and deadline.
 
-PostgreSQL item and board deletes are off. Before enabling them, the writer
-must record one `favorites_changed` per owner with current read access in
-the delete transaction. The cascade must remove hidden favorites without
-notifying their owners.
+Both stores record one `favorites_changed` per owner with current read
+access in the delete transaction. The writer checks access before the
+cascade removes the grants. The cascade also removes hidden favorites
+without notifying their owners.
 
 `StoreError::Unsupported(&'static str)` is the answer of a store that never
 serves an operation: the daemon maps it to `unsupported` with
@@ -5986,7 +5987,8 @@ another board can hold. PostgreSQL writes hosted results in `idempotency.result`
 as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
 Scoped replay also accepts bare ledgers with a valid proof and rechecks access
 for either format. The top-level envelope is reserved for hosted results.
-SQLite writes the bare JSON form. In both stores a result written in hosted
+SQLite writes the bare JSON form. In hosted mode, both stores refuse
+to replay a row without `hosted_scope`. A result written in hosted
 mode requires scoped replay for its retention period. Turning off hosted
 mode still leaves those results subject to that contract. Plain lookup and
 plain keyed retries return an internal error for such rows.
@@ -6346,7 +6348,8 @@ on the owner event; message options accept `-` to read stdin.
     `last_admin`), `5` not found, `6` nothing to claim, `7` not registered or not authenticated, or
     `forbidden` (`admin_required`, `attachment_removal`, `move_board_source`,
     `author_required`, `structured_answer`, `comment_delete_required`,
-    `wait_clear_requires_force`,
+    `wait_clear_requires_force`, `proposed_owner_not_member`
+    (a hosted claim for a non-member now exits 7 instead of 8),
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an
@@ -6608,14 +6611,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 354,949 B (about 346.6 KB)
+  and the total JS and CSS stays at or below 356,132 B (about 347.8 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
   The current cap is main's measured total with unified server filtering
-  (353,710 B), plus 1,139 B for the non-member view changes, plus 100 B of room
+  (353,710 B), plus 2,322 B for the board settings changes, plus 100 B of room
   (main's cap is 353,810 B). An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
   B), plus 100 B of room. The cap before it (311,674 B) was main's CI-

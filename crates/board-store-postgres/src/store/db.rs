@@ -535,6 +535,7 @@ pub(super) fn write_once<T: Serialize>(
     let replayed = match hosted {
         Some((member, scope)) => {
             hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
+                erasure: stored.erasure,
                 value: stored.value,
                 events: Vec::new(),
                 inbox_events: Vec::new(),
@@ -570,6 +571,7 @@ pub(super) fn write_once<T: Serialize>(
             notices: Vec::new(),
             checkpoint: false,
             revoked_agents: Vec::new(),
+            deleted_board_grants: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -627,8 +629,13 @@ pub(super) fn write_once<T: Serialize>(
             hosted::project(&mut m.c, member, &mut value)?;
         }
         redacting = m.checkpoint;
-        revocations = super::watches::ReadRevocation::collect(&m.events, &m.revoked_agents);
+        revocations = super::watches::ReadRevocation::collect(
+            &m.events,
+            &m.revoked_agents,
+            &m.deleted_board_grants,
+        );
         Outcome {
+            erasure: None,
             value,
             events: m.events,
             inbox_events: m.inbox_events,
@@ -897,6 +904,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     let value = hosted::plain(col(&row, 2)?)?;
     super::ops::items::check_replay(&idem.method, &value)?;
     Ok(Some(Outcome {
+        erasure: None,
         value,
         events: Vec::new(),
         inbox_events: Vec::new(),
@@ -936,6 +944,7 @@ pub(crate) struct Mutation<'a, 'c> {
     pub(crate) checkpoint: bool,
     /// Agents whose credentials or active state were revoked by this write.
     pub(crate) revoked_agents: Vec<AgentId>,
+    pub(crate) deleted_board_grants: Vec<(AgentId, BoardId)>,
 }
 
 /// The lengths of the staged event vectors of a write at one point.
@@ -1264,7 +1273,7 @@ mod tests {
                 );
             }
         }
-        assert_eq!(seen, 4, "found {seen} labels");
+        assert_eq!(seen, 2, "found {seen} labels");
     }
 
     #[test]

@@ -228,14 +228,18 @@ test("statuses: create, edit with the category warning, reorder by keyboard and 
   await page.locator('[data-testid="status-create"]').click();
   await expect(page.locator('[data-testid="statuses-error"]')).toContainText("32");
 
-  // The projects' set is its own tab.
-  await page.locator('[data-testid="status-tab"][data-kind="project"]').click();
-  await expect(page.locator('[data-testid="status-tab"][data-kind="project"]')).toHaveAttribute("aria-selected", "true");
+  // Changing status sets with a draft requires confirmation.
+  await page.locator('[data-testid="status-tab"][data-kind="task"]').press("ArrowRight");
+  await page.getByRole("dialog", { name: "Discard unsaved changes?" }).getByRole("button", { name: "Discard changes" }).click();
+  const projectTab = page.locator('[data-testid="status-tab"][data-kind="project"]');
+  await expect(projectTab).toBeFocused();
+  await expect(projectTab).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByTestId("status-new-name")).toHaveValue("");
   const projectNames = (await rpc(state, "get_board", { board })).project_statuses.map((s: { name: string }) => s.name);
   await expect.poll(() => names(page)).toEqual(projectNames);
 });
 
-test("labels: create in a group with applies-to and a colour, rename and ungroup, delete with the warning", async ({ page }) => {
+test("labels: create in a group with applies-to and a custom color, rename and ungroup, delete with the warning", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "set-labels");
   await openSettings(page, state, board, "labels");
@@ -247,8 +251,10 @@ test("labels: create in a group with applies-to and a colour, rename and ungroup
   await page.locator('[data-testid="label-new-name"]').fill("P1");
   await page.locator('[data-testid="label-new-group"]').selectOption({ label: "Priority" });
   await page.locator('[data-testid="label-new-applies"]').selectOption("task");
-  await page.locator('[data-testid="label-new-color-on"]').check();
-  await page.locator('[data-testid="label-new-color"]').fill("#d64545");
+  const color = page.getByLabel("Color swatch", { exact: true });
+  await expect(color).toBeDisabled();
+  await page.getByRole("checkbox", { name: "Custom color", exact: true }).check();
+  await color.fill("#d64545");
   await page.locator('[data-testid="label-create"]').click();
   await expect(label("P1")).toHaveAttribute("data-group", "Priority");
   await expect(label("P1")).toHaveAttribute("data-applies", "task");

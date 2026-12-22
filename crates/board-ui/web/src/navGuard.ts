@@ -13,6 +13,7 @@ import { setHash } from "./egress";
 export interface Leave {
   to: string;
   proceed?: () => void;
+  focusOnCancel?: () => void;
 }
 
 interface Draft {
@@ -91,12 +92,12 @@ export function countEdits(el: HTMLElement): void {
 }
 
 /** Whether a hash change to `to` must not route: unsaved drafts ask first (`proceed` then runs on Discard). */
-export function navigationBlocked(to: string, proceed?: () => void): boolean {
+export function navigationBlocked(to: string, proceed?: () => void, focusOnCancel?: () => void): boolean {
   // A confirmed leave is used up by the next move App routes, wherever it went.
   const confirmed = passing !== null && passing === to;
   passing = null;
   if (confirmed || prompt === null || unsavedPlaces().length === 0) return false;
-  prompt({ to, proceed });
+  prompt({ to, proceed, focusOnCancel });
   return true;
 }
 
