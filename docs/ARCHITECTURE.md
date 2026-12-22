@@ -255,11 +255,22 @@ messages and enforces ownership.
   A local administrator provisions a hosted board on behalf of an active
   creator. A board or local administrator uses `add_member`, `remove_member`,
   and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,
-  and `board_leave` in this mode. Enable hosted mode only on a freshly
-  provisioned database or after explicitly auditing and reconciling all existing
-  `board_members` rows. Never enable it on an unaudited local database. Existing
-  rows are grants, and removed rows stay removed. Leaving or being removed
-  does not release claims, change item ownership or remove item subscriptions;
+  and `board_leave` in this mode.
+
+  Before you enable hosted mode:
+
+  - On an existing database, audit and reconcile all `board_members` rows.
+    Each existing row is a grant. Removed rows stay removed.
+  - Stop keyed writes. Resolve any keyed write with an uncertain outcome.
+
+  A keyed write from local mode can return `not_found` when the client retries
+  it in hosted mode. The original write can already be committed. Check the
+  current state before you repeat the operation.
+  This window lasts up to seven days from the original write.
+  A new database has no such window.
+
+  Leaving or being removed does not release claims, change item ownership or
+  remove item subscriptions.
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
@@ -4181,8 +4192,9 @@ fn feed(&self) -> EventFeed;
   4. `claim_next_task` never hands the same task to two callers, under any
      concurrency;
   5. idempotency: the same key + same fingerprint returns the stored result
-     with `replayed = true` and emits nothing; same key + different
-     fingerprint is `Conflict(IdempotencyKeyReused)`;
+     with `replayed = true` and emits nothing. The same key + different
+     fingerprint is `Conflict(IdempotencyKeyReused)`. Hosted replays also
+     require stored proof of access.
   6. ordering: lists sort by the documented keys; ties break by id;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
@@ -5988,9 +6000,11 @@ another board can hold. PostgreSQL writes hosted results in `idempotency.result`
 as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
 Scoped replay also accepts bare ledgers with a valid proof and rechecks access
 for either format. The top-level envelope is reserved for hosted results.
-SQLite writes the bare JSON form. In hosted mode, both stores refuse
-to replay a row without `hosted_scope`. A result written in hosted
-mode requires scoped replay for its retention period. Turning off hosted
+SQLite writes the bare JSON form. In hosted mode, both stores return
+`not_found` if the retained row has no `hosted_scope` proof. Neither store
+runs the write again. The retention period (`IDEMPOTENCY_KEY_RETENTION_MS`)
+is seven days from the original write. A result written in hosted mode
+requires scoped replay for its retention period. Turning off hosted
 mode still leaves those results subject to that contract. Plain lookup and
 plain keyed retries return an internal error for such rows.
 Both backends check write-time eligibility at the later of the request

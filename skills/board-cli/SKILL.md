@@ -641,6 +641,10 @@ A client-side request timeout exits **9** with error code `timeout`, `retryable:
 
 Set the key with the global `--idempotency-key` or with `BOARD_IDEMPOTENCY_KEY`. Key every `task next`, `task claim` and `task create` with a key derived from the work item, such as `orch-<run>-<item>-claim`, so a retry after exit 9 replays instead of acting twice. Keys are kept for seven days.
 
+After the switch to hosted mode, `not_found` on a retry of a keyed write
+from local mode does not prove that the write failed. Read the current state
+first. Do not send the write again with a new key.
+
 ```bash
 board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" --message "Starting"
 ```

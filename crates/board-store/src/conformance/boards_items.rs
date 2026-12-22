@@ -5088,3 +5088,122 @@ pub async fn hosted_keyed_board_delete_replay_contract(store: Arc<dyn Store>) ->
     }
     Ok(())
 }
+
+/// Hosted retries refuse retained local results, even when the slug names
+/// another board. The refusal does not disclose whether that board exists.
+pub async fn hosted_retry_of_local_write_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS;
+
+    let slug = "local-delete";
+    let original = make_board(&store, slug, 1).await?.board.id;
+    let mut member = super::context_with_idempotency(
+        store.as_ref(),
+        2,
+        "local-delete",
+        "delete_board",
+        Fingerprint::from_bytes([63; 32]),
+    )
+    .await?;
+    let member_id = id(&member)?;
+    let reference = BoardRef::Slug(slug.parse()?);
+    let deleted = store.delete_board(&member, original).await?;
+    assert!(!deleted.replayed);
+    assert!(matches!(
+        store.resolve_board(&reference).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+
+    member.now.0 += IDEMPOTENCY_KEY_RETENTION_MS;
+    store.set_admin_grants_only(true);
+    let retry = |board, stage| {
+        let target = || Target::AdminBoard(reference.clone());
+        let lookup = run(
+            member_id,
+            "delete_board",
+            target(),
+            store.lookup_scoped_idempotency(&member),
+        );
+        let write = run(
+            member_id,
+            "delete_board",
+            target(),
+            store.delete_board(&member, board),
+        );
+        let store = &store;
+        async move {
+            let before = store.head().await?;
+            let lookup = lookup.await;
+            let write = write.await;
+            let Err(StoreError::NotFound { what }) = lookup else {
+                panic!("{stage}: lookup returned {lookup:?}");
+            };
+            // SQLite says "item" and PostgreSQL says "board". Each store
+            // must give the same error for all three states of the slug.
+            assert!(matches!(what, "item" | "board"), "{stage}: {what}");
+            assert!(
+                matches!(write, Err(StoreError::NotFound { what: found }) if found == what),
+                "{stage}: write returned {write:?}"
+            );
+            assert_eq!(store.head().await?, before, "{stage}: retry wrote events");
+            Ok::<_, StoreError>(what)
+        }
+    };
+
+    let missing = retry(original, "missing slug").await?;
+    let admin = local_admin(3);
+    let owner = context_as(store.as_ref(), "replacement-owner", 3).await?;
+    let provision = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: owner
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+        ..admin.clone()
+    };
+    let replacement = store
+        .create_board(&provision, super::board_input(slug, None)?)
+        .await?
+        .value
+        .board
+        .id;
+    assert_ne!(replacement, original);
+    store
+        .add_member(
+            &admin,
+            replacement,
+            AgentLookup::Id(member_id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    assert_eq!(
+        store
+            .resolve_board_for_member(&reference, member_id)
+            .await?,
+        replacement
+    );
+    assert_eq!(retry(replacement, "reused slug").await?, missing);
+    store
+        .remove_member(&admin, replacement, AgentLookup::Id(member_id), false)
+        .await?;
+    assert!(matches!(
+        store.resolve_board_for_member(&reference, member_id).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert_eq!(retry(replacement, "removed grant").await?, missing);
+    assert_eq!(store.resolve_board(&reference).await?, replacement);
+
+    member.now.0 += 1;
+    let expired = run(
+        member_id,
+        "delete_board",
+        Target::AdminBoard(reference),
+        store.lookup_scoped_idempotency(&member),
+    )
+    .await?;
+    assert!(expired.is_none());
+    store.set_admin_grants_only(false);
+    Ok(())
+}
