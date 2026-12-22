@@ -318,6 +318,23 @@ impl<'a, 'c> Conn<'a, 'c> {
             Err(refused) => savepoint.rollback().map(|()| Err(refused)).map_err(error),
         }
     }
+    /// One query in a savepoint: a refused statement rolls back to the
+    /// savepoint and leaves the enclosing transaction usable; savepoint
+    /// setup, commit, or rollback failures propagate as store errors.
+    pub(crate) fn guarded_rows(
+        &mut self,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<std::result::Result<Vec<Row>, postgres::Error>> {
+        let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
+        let result = Conn::new(&mut savepoint, self.schema)
+            .with_capture(self.capture)
+            .call(sql, params, |tx, sql, p| tx.query(sql, p));
+        match result {
+            Ok(rows) => savepoint.commit().map(|()| Ok(rows)).map_err(error),
+            Err(refused) => savepoint.rollback().map(|()| Err(refused)).map_err(error),
+        }
+    }
     pub(crate) fn flag(&mut self, sql: &str, params: Params<'_>) -> Result<bool> {
         col(&self.row(sql, params)?, 0)
     }
@@ -474,7 +491,12 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    (fence, last_pruned): (&WriteFence, &AtomicI64),
+    (fence, last_pruned, read_watches, redaction): (
+        &WriteFence,
+        &AtomicI64,
+        &tokio::sync::Mutex<super::watches::ReadWatches>,
+        &super::watches::RedactionState,
+    ),
     test_clock: impl FnOnce() -> Option<Timestamp>,
     gate: impl FnOnce(&mut Conn<'_, '_>, &WriteCtx, Timestamp) -> Result<()>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
@@ -519,12 +541,16 @@ pub(super) fn write_once<T: Serialize>(
                 cursor: stored.cursor,
                 inbox_cursor: stored.inbox_cursor,
                 replayed: true,
+                checkpoint: false,
+                generation: 0,
             })
         }
         None => replay(&mut c, ctx)?,
     };
     let mut pruned_at: Option<i64> = None;
-    let outcome = if let Some(outcome) = replayed {
+    let mut redacting = false;
+    let mut revocations = Vec::new();
+    let mut outcome = if let Some(outcome) = replayed {
         outcome
     } else {
         let proof = hosted
@@ -542,6 +568,8 @@ pub(super) fn write_once<T: Serialize>(
             mention_notices: Vec::new(),
             blocker_boards: BTreeMap::new(),
             notices: Vec::new(),
+            checkpoint: false,
+            revoked_agents: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -598,6 +626,8 @@ pub(super) fn write_once<T: Serialize>(
         if let Some((member, _)) = hosted {
             hosted::project(&mut m.c, member, &mut value)?;
         }
+        redacting = m.checkpoint;
+        revocations = super::watches::ReadRevocation::collect(&m.events, &m.revoked_agents);
         Outcome {
             value,
             events: m.events,
@@ -605,13 +635,161 @@ pub(super) fn write_once<T: Serialize>(
             cursor,
             inbox_cursor,
             replayed: false,
+            checkpoint: m.checkpoint,
+            generation: 0,
         }
     };
-    commit(tx, fence)?;
+    let mut readers_read = false;
+    let mut peer_changes = revocations
+        .iter()
+        .any(|(_, change)| matches!(change, super::watches::ReadRevocation::Grant(..)));
+    let mut peers = Vec::new();
+    let watch_fence = loop {
+        if revocations.is_empty() {
+            break None;
+        }
+        let watches = read_watches.blocking_lock();
+        if peer_changes && watches.reads_peers() {
+            drop(watches);
+            peers = super::watches::ReadRevocation::peer_boards(&revocations);
+            let mut c = Conn::new(&mut tx, schema).with_capture(capture);
+            super::watches::ReadRevocation::read_readers(&mut peers, &mut c, redaction)?;
+            peer_changes = false;
+            continue;
+        }
+        if readers_read || !watches.reads_item_moves() {
+            break Some(watches);
+        }
+        drop(watches);
+        let mut c = Conn::new(&mut tx, schema).with_capture(capture);
+        super::watches::ReadRevocation::read_readers(&mut revocations, &mut c, redaction)?;
+        readers_read = true;
+    };
+    if redacting {
+        redaction.started.fetch_add(1, Ordering::SeqCst);
+    }
+    let pending = watch_fence
+        .as_ref()
+        .map(|watches| super::watches::begin_pending(watches, &revocations, &peers))
+        .unwrap_or_default();
+    let commit_outcome = commit_with_outcome(tx, fence, redaction);
+    let may_have_committed = matches!(
+        commit_outcome,
+        CommitOutcome::Committed | CommitOutcome::Uncertain(_)
+    );
+    if redacting {
+        let started = redaction.started.load(Ordering::SeqCst);
+        if may_have_committed {
+            let item_delete = outcome
+                .events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::ItemDeleted { .. }));
+            if !item_delete
+                || revocations
+                    .iter()
+                    .any(|(_, change)| matches!(change, super::watches::ReadRevocation::Board(_)))
+            {
+                redaction
+                    .committed_except_item_deletes
+                    .store(started, Ordering::SeqCst);
+            }
+            redaction.committed.store(started, Ordering::SeqCst);
+        }
+        redaction.finished.store(started, Ordering::SeqCst);
+        redaction.settled.notify_waiters();
+    }
+    for (watch, marked, seqs) in pending {
+        watch.finish_end(marked, may_have_committed, &seqs);
+    }
+    drop(watch_fence);
+    match commit_outcome {
+        CommitOutcome::Committed => {}
+        CommitOutcome::RolledBack(err) | CommitOutcome::Uncertain(err) => return Err(err),
+    }
+    // Exact for this write: only the single writer thread raises `started`.
+    outcome.generation = redaction.started.load(Ordering::SeqCst);
     if let Some(ts) = pruned_at {
         last_pruned.store(ts, Ordering::Relaxed);
     }
     Ok(outcome)
+}
+
+/// Outcome of the write transaction's COMMIT step, separating confirmed
+/// rollbacks from uncertain commits (lost acknowledgement after COMMIT).
+pub(super) enum CommitOutcome {
+    Committed,
+    RolledBack(StoreError),
+    Uncertain(StoreError),
+}
+
+fn commit_with_outcome(
+    mut tx: super::client::Tx<'_>,
+    fence: &WriteFence,
+    redaction: &super::watches::RedactionState,
+) -> CommitOutcome {
+    #[cfg(not(feature = "pg-tests"))]
+    let _ = redaction;
+    if let Err(err) = unfenced(fence) {
+        return CommitOutcome::RolledBack(err);
+    }
+    #[cfg(feature = "pg-tests")]
+    fence.pause_at_barrier();
+    if let Err(err) = check_workspace_lock(&mut tx, fence) {
+        return CommitOutcome::RolledBack(err);
+    }
+    #[cfg(feature = "pg-tests")]
+    fence.pause_post_probe();
+    if let Err(err) = unfenced(fence) {
+        return CommitOutcome::RolledBack(err);
+    }
+    #[cfg(feature = "pg-tests")]
+    if redaction.take_probe(super::watches::PROBE_ROLLBACK) {
+        drop(tx);
+        return CommitOutcome::RolledBack(StoreError::Unavailable(
+            "PostgreSQL transaction rolled back".into(),
+        ));
+    }
+    #[cfg(feature = "pg-tests")]
+    if redaction.take_probe(super::watches::PROBE_UNCERTAIN) {
+        let _ = tx.commit();
+        return CommitOutcome::Uncertain(StoreError::Unavailable(
+            "PostgreSQL connection closed".into(),
+        ));
+    }
+    match tx.commit() {
+        Ok(()) => CommitOutcome::Committed,
+        Err(pg_err) => {
+            let confirmed = is_confirmed_rollback_sqlstate(
+                pg_err.code(),
+                pg_err.as_db_error().map(postgres::error::DbError::severity),
+            );
+            if confirmed {
+                CommitOutcome::RolledBack(error(pg_err))
+            } else {
+                CommitOutcome::Uncertain(error(pg_err))
+            }
+        }
+    }
+}
+
+/// Returns `true` only when a PostgreSQL `COMMIT` error carries a non-FATAL
+/// server SQLSTATE that guarantees transaction rollback (serialization
+/// failure, deadlock, integrity constraint violation, aborted-tx state,
+/// lock timeout, or query cancel). Connection-class (`08xxx`), shutdown
+/// (`57P0x`), `FATAL`/`PANIC`, internal, unknown, and codeless I/O errors
+/// return `false` so callers treat the outcome as uncertain (fail-closed).
+pub(super) fn is_confirmed_rollback_sqlstate(
+    code: Option<&postgres::error::SqlState>,
+    severity: Option<&str>,
+) -> bool {
+    let Some(code) = code else {
+        return false;
+    };
+    if matches!(severity, Some("FATAL" | "PANIC")) {
+        return false;
+    }
+    let s = code.code();
+    matches!(s, "40001" | "40P01" | "25P02" | "25P03" | "55P03" | "57014") || s.starts_with("23")
 }
 
 /// The one COMMIT of every writer job. A fenced store sends none: the
@@ -727,6 +905,8 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
             .map(|cursor| cursor.parse().map_err(invalid))
             .transpose()?,
         replayed: true,
+        checkpoint: false,
+        generation: 0,
     }))
 }
 
@@ -752,6 +932,10 @@ pub(crate) struct Mutation<'a, 'c> {
     /// What the notices of the next events of an item read besides the
     /// event, by item and kind (see [`super::notify::Notice`]).
     pub(crate) notices: Vec<(ItemId, EventKind, super::notify::Notice)>,
+    /// True when this write redacts stored comment/item/board text.
+    pub(crate) checkpoint: bool,
+    /// Agents whose credentials or active state were revoked by this write.
+    pub(crate) revoked_agents: Vec<AgentId>,
 }
 
 /// The lengths of the staged event vectors of a write at one point.
@@ -1081,5 +1265,55 @@ mod tests {
             }
         }
         assert!(seen >= 21, "found {seen} labels");
+    }
+
+    #[test]
+    fn commit_error_classifier_treats_only_definite_rollbacks_as_rolled_back() {
+        use super::is_confirmed_rollback_sqlstate;
+        use postgres::error::SqlState;
+
+        // Definite server-side rollbacks (non-FATAL).
+        for code in [
+            SqlState::T_R_SERIALIZATION_FAILURE,
+            SqlState::T_R_DEADLOCK_DETECTED,
+            SqlState::UNIQUE_VIOLATION,
+            SqlState::FOREIGN_KEY_VIOLATION,
+            SqlState::CHECK_VIOLATION,
+            SqlState::IN_FAILED_SQL_TRANSACTION,
+            SqlState::LOCK_NOT_AVAILABLE,
+            SqlState::QUERY_CANCELED,
+        ] {
+            assert!(
+                is_confirmed_rollback_sqlstate(Some(&code), Some("ERROR")),
+                "{code:?} must classify as confirmed rollback"
+            );
+        }
+
+        // Uncertain / connection / shutdown / FATAL / codeless failures.
+        assert!(!is_confirmed_rollback_sqlstate(None, None));
+        for code in [
+            SqlState::CONNECTION_FAILURE,
+            SqlState::CONNECTION_DOES_NOT_EXIST,
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+            SqlState::INTERNAL_ERROR,
+        ] {
+            assert!(
+                !is_confirmed_rollback_sqlstate(Some(&code), Some("ERROR")),
+                "{code:?} must classify as uncertain"
+            );
+        }
+        assert!(
+            !is_confirmed_rollback_sqlstate(
+                Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+                Some("FATAL")
+            ),
+            "FATAL severity must classify as uncertain"
+        );
+        assert!(
+            !is_confirmed_rollback_sqlstate(Some(&SqlState::UNIQUE_VIOLATION), Some("PANIC")),
+            "PANIC severity must classify as uncertain"
+        );
     }
 }
