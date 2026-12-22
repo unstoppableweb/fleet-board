@@ -3896,6 +3896,55 @@ async fn a_replay_read_again_runs_no_erasure_pass() -> TestResult {
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_delete_replay_requires_a_grant_to_finish_pending_erasure() -> TestResult {
+    const CONTENT: &[u8] = b"pending attachment";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let (_home, board, _, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let board = Arc::into_inner(board)
+        .ok_or("shared fixture board")?
+        .with_hosted_read_scope(true);
+    let admin = ActorRef::LocalAdmin;
+    let register = json!({"method":"register_agent","params":{"name":"file-author"}});
+    let registration = dispatch(&board, &admin, register).await?;
+    let token = registration["token"].as_str().ok_or("missing token")?;
+    let author = board.authenticate(token).await?.actor();
+    let membership = |method: &str| {
+        let params = json!({"board":"attachments-race","agent":"file-author"});
+        dispatch(&board, &admin, json!({"method":method,"params":params}))
+    };
+    membership("add_member").await?;
+    let comment = erase_case_comment(&board, &author, item).await?;
+    erase_case_upload(&board, &author, item, &comment, CONTENT).await?;
+    let delete = json!({"method":"delete_comment","params":{"comment":comment},
+        "meta":{"idempotency_key":"erase-comment"}});
+    let retry = || {
+        timeout(
+            Duration::from_secs(10),
+            dispatch(&board, &author, delete.clone()),
+        )
+    };
+    failing.store(1, Ordering::Release);
+    assert_eq!(retry().await?.unwrap_err().code, ErrorCode::Unavailable);
+    let pending = board.store().pending_blob_erasures().await?;
+    assert_eq!(pending.len(), 1);
+    membership("remove_member").await?;
+    assert_eq!(retry().await?.unwrap_err().code, ErrorCode::NotFound);
+    assert_eq!(board.store().pending_blob_erasures().await?, pending);
+    assert!(holds_file(&local, CONTENT).await?);
+    membership("add_member").await?;
+    assert_eq!(retry().await??["replayed"], true);
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    assert!(!holds_file(&local, CONTENT).await?);
+    Ok(())
+}
+
 /// R2-D04: a keyed mutation's ledger row expires, and another request with
 /// the same key replaces it, while the first request's replay is read
 /// again. The read again answers the read-first `unavailable`

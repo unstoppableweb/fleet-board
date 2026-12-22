@@ -7086,7 +7086,12 @@ async fn hosted_item_detail_hides_relations_after_grant_removal() -> TestResult 
     let item_id = &visible["result"]["item"]["id"];
     let update = json!({"method":"update_item","params":{"item":"visible#1","title":"Edited"},"meta":{"idempotency_key":"edit-visible"}});
     let before = ok(update.clone()).await?;
-    assert_eq!(before["result"]["item"]["dep_count"], 1);
+    let replay = ok(update.clone()).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    for field in ["dep_count", "open_deps"] {
+        assert_eq!(before["result"]["item"][field], 1);
+        assert_eq!(replay["result"]["item"][field], 1);
+    }
     membership("remove_member", "restricted").await?;
     let (status, filtered) = run(get("visible#1")).await?;
     assert_eq!(status, StatusCode::OK);
@@ -7111,7 +7116,11 @@ async fn hosted_item_detail_hides_relations_after_grant_removal() -> TestResult 
     assert!(!filtered.to_string().contains("restricted"));
     let replay = ok(update).await?;
     assert_eq!(replay["result"]["replayed"], true);
-    assert!(replay["result"]["item"]["dep_count"].is_null());
+    assert_eq!(replay["result"]["item"]["id"], *item_id);
+    assert_eq!(replay["result"]["cursor"], before["result"]["cursor"]);
+    for field in ["dep_count", "open_deps"] {
+        assert!(replay["result"]["item"].get(field).is_none(), "{field}");
+    }
     let retry = json!({"method":"create_item","params":{"board":"visible","kind":"task","title":"Visible duplicate","key":"task-1"}});
     let (status, replay) = run(retry).await?;
     assert_eq!(status, StatusCode::OK);
@@ -11300,10 +11309,15 @@ async fn hosted_writes_across_item_moves_and_deletes() -> TestResult {
         }
     }
     assert_eq!(gate.first_run_withheld_count(), 0);
+    let candidate = create("granted").await?;
     let remove = reader_grant("remove_member");
-    let ((status, _), changed) = at_guard(&h, &gate, send(claim), remove).await?;
+    let ((status, reply), changed) = at_guard(&h, &gate, send(claim), remove).await?;
     assert_eq!(changed, StatusCode::OK);
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    assert!(reply.get("result").is_none());
+    let claimed = h.fixture_rpc("get_item", json!({"item":candidate})).await?;
+    assert_eq!(claimed["result"]["item"]["owner"]["name"], "event-reader");
     h.fixture_admin(reader_grant("add_member")).await?;
     let move_item =
         json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"other"}});
