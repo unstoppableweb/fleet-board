@@ -128,6 +128,16 @@ The Rust build never needs Node: without `web/dist/index.html` the binary
 embeds a fallback page that says to run `scripts/build-ui.sh`.
 `BOARD_UI_DIST=<dir>` makes `build.rs` embed another directory (tests).
 
+## Left navigation
+
+`Navigation.tsx` renders the rail and phone drawer. It loads `LeftNav.tsx`
+when the board list is needed. The [local icons](../design/icons.md#left-navigation)
+use the same drawing in both layouts.
+
+The Boards heading toggles the list. Each board row toggles its own links.
+Click anywhere on either row, or press Enter or Space when it has focus.
+The chevron sits at the right edge. The indented Tasks link opens the board.
+
 ## Bundle budget
 
 `scripts/check-ui-budget.sh` (run by `build-ui.sh` and CI) measures every

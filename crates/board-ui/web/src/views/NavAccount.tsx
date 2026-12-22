@@ -1,6 +1,7 @@
 import { Show, type JSX } from "solid-js";
 import { askForDropMessage, setDropMessage } from "../settings";
 import { navigationMenu } from "../ui/dismiss";
+import { PreferencesIcon, SignInIcon } from "../ui/icons";
 import { lazyPanel } from "./lazy";
 
 const SignInHelp = lazyPanel(() => import("./SignInHelp").then((module) => module.default), "how to sign in");
@@ -17,7 +18,7 @@ export function SettingsMenu(): JSX.Element {
         aria-controls="settings-menu"
         onClick={menu.toggle}
       >
-        Preferences
+        <PreferencesIcon />Preferences
       </button>
       <Show when={menu.open()}>
         <div class="settings-menu" id="settings-menu" role="group" aria-label="Preferences" data-testid="settings-menu">
@@ -59,7 +60,7 @@ function NotSignedIn(): JSX.Element {
         aria-controls="sign-in-panel"
         onClick={menu.toggle}
       >
-        Not signed in
+        <SignInIcon />Not signed in
       </button>
       <Show when={menu.open()}>
         <div

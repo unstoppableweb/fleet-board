@@ -5,7 +5,7 @@ import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
-import { ChevronDownIcon } from "../ui/icons";
+import { ChevronDownIcon, GearIcon, ProjectsIcon, StarIcon, TasksIcon } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
@@ -99,7 +99,7 @@ export default function LeftNav(props: {
         {(_scope) => <FindPr rpc={client.rpc} remember={!hosted} onUnauthorized={props.onUnauthorized} />}
       </Show>
       <Show when={client.agent && props.inbox && hasFavoritesView(client.manifest)}>
-        <a class="nav-row" href="#/favorites" aria-current={props.view === "favorites" || props.view === "favorites/projects" ? "page" : undefined}>Favorites</a>
+        <a class="nav-row" href="#/favorites" aria-current={props.view === "favorites" || props.view === "favorites/projects" ? "page" : undefined}>{StarIcon(false)}Favorites</a>
       </Show>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}
@@ -120,14 +120,14 @@ export default function LeftNav(props: {
                       <button type="button" class="nav-row" aria-expanded={active(id)} aria-controls={`nav-${id}`}
                         data-current={current() === id && !active(id) ? "" : undefined} aria-label={label()}
                         data-testid="nav-board" data-slug={slug()} onClick={() => toggle(id)}>
-                        <ChevronDownIcon /><span title={label()}>{name()}</span>
+                        <span title={label()}>{name()}</span><ChevronDownIcon />
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>
                         <For each={active(id) ? destinations : []}>{(target) => (
                           <li><a class="nav-row" data-nav-board={id} href={target === "settings" ? settingsHash(slug()) : boardHash(slug(), target)}
                             data-testid={target === "settings" && current() === id ? "board-settings-open" : undefined}
                             aria-current={id === current() && kind() === target ? "page" : undefined}>
-                            {target === "task" ? "Tasks" : target === "project" ? "Projects" : "Settings"}
+                            {target === "task" ? <><TasksIcon />Tasks</> : target === "project" ? <><ProjectsIcon />Projects</> : <><GearIcon />Settings</>}
                           </a></li>
                         )}</For>
                       </ul>

@@ -19,7 +19,16 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await divider.press("Enter");
   await expect(nav).toHaveCSS("width", "240px");
   const board = nav.locator(`[data-testid="nav-board"][data-slug="${second}"]`);
+  await expect(board).toHaveAttribute("aria-expanded", "false");
+  await board.getByText("E2E nav-second", { exact: true }).click();
+  await expect(board).toHaveAttribute("aria-expanded", "true");
+  await expect(page).toHaveURL(boardUrl(state, first));
+  await expect(board.locator("span + svg")).toBeVisible();
   await board.click();
+  await expect(board).toHaveAttribute("aria-expanded", "false");
+  await board.press("Space");
+  await expect(board).toHaveAttribute("aria-expanded", "true");
+  await expect(board).toBeFocused();
   await board.locator("..").getByRole("link", { name: "Projects" }).click();
   await expect(page).toHaveURL(new RegExp(`#/b/${second}/projects$`));
   await expect(current).toHaveText("Projects");

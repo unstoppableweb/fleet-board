@@ -4,7 +4,7 @@ import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
 import { hasFavorites } from "../features";
 import { IconButton } from "../ui/Button";
-import { BoardsIcon, CloseIcon } from "../ui/icons";
+import { AllTasksIcon, BoardsIcon, CloseIcon, MyTasksIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
 import { registerShortcut } from "../ui/shortcuts";
 import { InboxButton, type InboxUi } from "./Inbox";
@@ -54,8 +54,8 @@ export function Shell(props: {
   const pageOpen = () => account()?.pageOpen?.();
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && ((props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
   const view = () => props.route.view;
-  const taskLink = (scope: "mine" | "unified", label: string) => (
-    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{label}</a>
+  const taskLink = (scope: "mine" | "unified", label: string, icon: () => JSX.Element) => (
+    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{icon()}{label}</a>
   );
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
@@ -155,9 +155,9 @@ export function Shell(props: {
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
             <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-            {props.client.agent && taskLink("mine", "My tasks")}
+            {props.client.agent && taskLink("mine", "My tasks", MyTasksIcon)}
             <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
-            {taskLink("unified", "All tasks")}
+            {taskLink("unified", "All tasks", AllTasksIcon)}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={loaded()}>
               <LeftNav client={props.client} inbox={props.inbox} view={props.alias ?? view()} route={props.route} wide={wide()} pageOpen={pageOpen()}

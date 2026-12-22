@@ -57,6 +57,7 @@
   text-decoration: none;
 }
 
+.brand svg,
 .nav-row svg {
   flex: none;
   color: var(--fg-secondary);
