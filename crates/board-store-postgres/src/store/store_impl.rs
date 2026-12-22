@@ -314,8 +314,16 @@ impl Store for PgStore {
         board: BoardId,
         member: AgentId,
     ) -> Result<Snapshot<BoardWithStatuses>> {
+        self.get_board_scoped(&BoardRef::Id(board), member).await
+    }
+    async fn get_board_scoped(
+        &self,
+        board: &BoardRef,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>> {
+        let board = board.clone();
         self.read(move |c, store| {
-            hosted::board(c, &BoardRef::Id(board), member)?;
+            let board = hosted::board(c, &board, member)?;
             Ok(Snapshot {
                 value: ops::board_with_statuses(c, board)?,
                 cursor: db::head(c, store)?,

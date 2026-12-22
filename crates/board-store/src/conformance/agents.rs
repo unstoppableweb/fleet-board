@@ -960,9 +960,8 @@ pub async fn write_time_expiry_contract(fixture: impl Into<WriteTimeExpiryCase>)
     Ok(())
 }
 
-/// A member resolves a board by id, slug or alias and lists the agents of
-/// the board, and each read checks the membership in its own snapshot. For
-/// a caller with no membership the board is not found.
+/// A member resolves and reads a board by ID, slug, or alias. A member can
+/// also list the board's agents. Each read checks membership in its snapshot.
 pub async fn member_board_reads_contract(store: Arc<dyn Store>) -> CaseResult {
     use board_core::{BoardPatch, BoardRef};
 
@@ -1004,6 +1003,7 @@ pub async fn member_board_reads_contract(store: Arc<dyn Store>) -> CaseResult {
         "reads-board".parse()?,
         "reads-first".parse()?,
     ];
+    let expected = store.get_board(board).await?;
     for reference in &references {
         assert_eq!(
             store.resolve_board_for_member(reference, member_id).await?,
@@ -1013,11 +1013,22 @@ pub async fn member_board_reads_contract(store: Arc<dyn Store>) -> CaseResult {
             store.resolve_board_for_member(reference, outsider_id).await,
             Err(StoreError::NotFound { what: "board" })
         ));
+        assert_eq!(
+            store.get_board_scoped(reference, member_id).await?,
+            expected
+        );
+        assert!(matches!(
+            store.get_board_scoped(reference, outsider_id).await,
+            Err(StoreError::NotFound { what: "board" })
+        ));
     }
+    let unknown = "reads-unknown".parse()?;
     assert!(matches!(
-        store
-            .resolve_board_for_member(&"reads-unknown".parse()?, member_id)
-            .await,
+        store.resolve_board_for_member(&unknown, member_id).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert!(matches!(
+        store.get_board_scoped(&unknown, member_id).await,
         Err(StoreError::NotFound { what: "board" })
     ));
 
