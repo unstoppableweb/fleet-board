@@ -8277,8 +8277,15 @@ impl Store for SqliteStore {
     ) -> Result<Snapshot<Vec<board_store::WikiRevision>>> {
         let actor = actor.clone();
         let clock = self.writer_clock.clone();
+        let require_member = self.admin_grants_only();
         self.read(move |conn, store| {
-            crate::wiki::authorize_read(conn, &actor, board, now.max(clock.now()))?;
+            crate::wiki::authorize_page_read(
+                conn,
+                &actor,
+                board,
+                now.max(clock.now()),
+                require_member,
+            )?;
             Ok(Snapshot {
                 value: crate::wiki::history(conn, board, page)?,
                 cursor: db::head(conn, store)?,

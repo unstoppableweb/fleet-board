@@ -1,7 +1,7 @@
 // Drives an InboxStore: the first `list_inbox` page and `inbox_counts`, the
 // private stream's events, paging (unread messages first, then the rest),
 // reads, "mark all read", count corrections. Framework-agnostic and unit-tested.
-import { errorCode } from "../api/client";
+import { errorCode, isApiError } from "../api/client";
 import {
   cursorStoreId,
   type Cursor,
@@ -12,7 +12,7 @@ import {
   type ResultOf,
   type Rpc,
 } from "../api/types";
-import { InboxStore, ids } from "./inbox";
+import { InboxStore, ids, inboxEventMessage } from "./inbox";
 
 export interface InboxOptions {
   pageSize?: number;
@@ -40,8 +40,10 @@ export class InboxController {
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private epoch = 0;
+  private accessGeneration = 0;
   private disposed = false;
   private readonly abort = new AbortController();
+  readonly signal = this.abort.signal;
   private phase: Phase = "unread";
   private next: string | undefined;
   private paging = false;
@@ -68,6 +70,10 @@ export class InboxController {
 
   get isDisposed(): boolean {
     return this.disposed;
+  }
+
+  get accessEpoch(): number {
+    return this.accessGeneration;
   }
 
   /** Whether older messages remain to be paged in. */
@@ -115,12 +121,12 @@ export class InboxController {
       this.clearTimer(this.reloadTimer);
       this.reloadTimer = null;
     }
+    // A gap in the stream can hide a change in board access.
+    this.invalidateAccess();
+    this.store.changed();
     try {
       const page = await this.call("list_inbox", { unread_only: true, limit: this.pageSize });
       if (epoch !== this.epoch) return;
-      // Message bodies never change, so the cache survives a reset: an open
-      // message keeps showing instead of waiting for a re-read. Removed
-      // messages leave it through their `messages_removed` events.
       this.phase = page.next ? "unread" : "all";
       this.next = page.next;
       this.pageError = false;
@@ -145,15 +151,28 @@ export class InboxController {
     }
   }
 
+  private invalidateAccess(): void {
+    this.accessGeneration += 1;
+    this.bodies.clear();
+  }
+
   /** Applies one private stream event; an event from another store re-lists. */
   applyEvent(event: InboxEventEnvelope): void {
-    if (this.disposed || this.loading) return;
+    if (this.disposed) return;
+    const storeId = this.store.storeId;
+    const currentStore = storeId === cursorStoreId(event.cursor);
+    if (currentStore && event.seq > this.store.seq && event.kind === "message_received" &&
+        inboxEventMessage(event.data)?.topic === "member_removed") {
+      // An item can have moved since its message was recorded.
+      this.invalidateAccess();
+      if (this.loading) this.store.changed();
+    }
+    if (this.loading) return;
     if (event.kind === "reset") {
       void this.load().catch(() => undefined);
       return;
     }
-    const storeId = this.store.storeId;
-    if (storeId !== null && cursorStoreId(event.cursor) !== storeId) {
+    if (storeId !== null && !currentStore) {
       void this.load().catch(() => undefined);
       return;
     }
@@ -215,24 +234,21 @@ export class InboxController {
 
   /** The full message, once `open` has read it. */
   message(id: MessageId): Message | undefined {
-    return this.bodies.get(id);
+    if (!this.store.isRemoved(id)) return this.bodies.get(id);
   }
 
   /** Opens a message: `read_messages` returns it whole and marks it read. */
   async open(id: MessageId): Promise<Message | undefined> {
     if (this.disposed) return undefined;
-    const epoch = this.epoch;
-    const result = await this.call("read_messages", { ids: [id] });
-    if (this.disposed) return undefined;
-    // A body never changes, so it is kept even when a reset started while the
-    // read was in flight (the open message would otherwise wait forever). Only
-    // the unread accounting belongs to the epoch; the reset re-reads the count.
+    const accessEpoch = this.accessEpoch;
+    const result = await this.call("read_messages", { ids: [id] }).catch((error: unknown) => {
+      if (accessEpoch === this.accessEpoch && isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
+      throw error;
+    });
+    if (this.disposed || accessEpoch !== this.accessEpoch) return undefined;
     const message = result.messages.find((m) => m.id === id);
     if (message && !this.store.isRemoved(id)) this.bodies.set(id, message);
-    if (epoch !== this.epoch) {
-      this.store.changed();
-      return message;
-    }
+    else this.bodies.delete(id);
     // `inbox_cursor` is present only when the read changed something: an
     // already read message is not counted down again.
     if (result.inbox_cursor !== undefined) {
@@ -252,9 +268,9 @@ export class InboxController {
     this.store.markRead(result.ids, this.now());
   }
 
-  call<M extends InboxMethod>(method: M, params: ParamsOf<M>): Promise<ResultOf<M>> {
+  call<M extends InboxMethod>(method: M, params: ParamsOf<M>, signal = this.signal): Promise<ResultOf<M>> {
     this.ownSent += 1;
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, signal);
   }
 
   private scheduleConfirm(): void {
@@ -280,4 +296,8 @@ export class InboxController {
       // The next event or response header corrects the count.
     }
   }
+}
+
+function isMissingOrDenied(error: unknown): boolean {
+  return isApiError(error) && (error.code === "forbidden" || error.code === "not_found" || error.code === "unauthorized");
 }

@@ -1,9 +1,8 @@
 // The inbox panel (list, open/read, mark all read): its own chunk, loaded
 // the first time the inbox opens (`App.tsx`); the button, its badge and the
 // inbox's state stay in the first load (`Inbox.tsx`).
-import { createEffect, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
-import { isApiError } from "../api/client";
 import type { Message, MessageSummary, Topic } from "../api/types";
 import { inboxDetails } from "../store/inboxDetails";
 import { PresenceDot, type PresenceUi } from "./Presence";
@@ -12,6 +11,7 @@ import type { InboxUi } from "./Inbox";
 import "./panelStyles";
 import "./sidePanelStyles";
 import { redactText } from "../safeLinks";
+import { inboxHeading, inboxSubject } from "./inboxSubject";
 
 const TOPIC: Record<Topic, string> = {
   comment: "Comment",
@@ -35,8 +35,23 @@ function topicName(message: MessageSummary): string {
   return message.kind === "direct" ? "Message" : TOPIC.unknown;
 }
 
+function InboxSubject(props: { message: MessageSummary; activeBoard?: string }): JSX.Element {
+  const split = createMemo(() => inboxSubject(props.message));
+  return (
+    <span class="inbox-subject" title={split().subject}>
+      <Show when={split().ref}>{(ref) =>
+        <span class="inbox-subject-ref">
+          <Show when={ref().slug !== props.activeBoard}><span>{ref().slug}</span></Show>
+          {ref().number}
+        </span>
+      }</Show>
+      <span class="inbox-subject-text">{split().text}</span>
+    </span>
+  );
+}
+
 /** The inbox panel; same placement as the board's instructions panel. */
-export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null }): JSX.Element {
+export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
   const { senderName } = inboxDetails(controller);
   const store = controller.store;
@@ -91,16 +106,6 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
     return controller.isPaging;
   };
 
-  const [opened] = createResource(selected, async (id): Promise<Message | null> => {
-    setFailure(null);
-    try {
-      return (await controller.open(id)) ?? null;
-    } catch (error) {
-      if (!(isApiError(error) && error.code === "forbidden")) setFailure("Could not open this message.");
-      return null;
-    }
-  });
-
   const markAll = (): void => {
     if (busy()) return;
     setBusy(true);
@@ -148,6 +153,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
         </Show>
         <div class="panel-body inbox-body">
           <Show
+            keyed
             when={selected()}
             fallback={
               <>
@@ -170,10 +176,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                             onClick={() => setSelected(message.id)}
                           >
                             <span class="inbox-line">
-                              <span class="inbox-dot" aria-hidden="true" />
-                              <Show when={message.read_at === undefined}>
-                                <span class="sr-only">Unread:</span>
-                              </Show>
+                              <span class="inbox-dot ui-dot" data-tone="info" role="img" aria-label="Unread" />
                               {senderDot(message)}
                               <span class="inbox-from">{sender(message)}</span>
                               <span class="inbox-topic">{topicName(message)}</span>
@@ -182,7 +185,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
                                 {ago(message.created_at, now())}
                               </time>
                             </span>
-                            <span class="inbox-subject">{redactText(message.subject || "(no subject)")}</span>
+                            <InboxSubject message={message} activeBoard={props.activeBoard} />
                           </button>
                         </li>
                       )}
@@ -203,7 +206,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
               </>
             }
           >
-            {(id) => <MessageView id={id()} inbox={props.inbox} opened={opened} now={now()} sender={sender} senderDot={senderDot} back={() => setSelected(null)} />}
+            {(id) => <MessageView id={id} inbox={props.inbox} now={now()} sender={sender} senderDot={senderDot} back={() => setSelected(null)} />}
           </Show>
         </div>
       </aside>
@@ -214,26 +217,49 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
 function MessageView(props: {
   id: string;
   inbox: InboxUi;
-  opened: () => Message | null | undefined;
   now: number;
   sender: (message: MessageSummary) => string;
   senderDot: (message: MessageSummary) => JSX.Element;
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
-  const summary = (): MessageSummary | undefined => {
+  const accessEpoch = createMemo(() => {
     props.inbox.tick();
-    return controller.message(props.id) ?? controller.store.get(props.id);
-  };
+    return controller.accessEpoch;
+  });
+  const [opened, { refetch }] = createResource(accessEpoch, async (epoch) => {
+    try {
+      return await controller.open(props.id) ? epoch : false;
+    } catch {
+      return false;
+    }
+  });
   const full = (): Message | undefined => {
     props.inbox.tick();
-    props.opened();
     return controller.message(props.id);
   };
-  const [link] = createResource(
-    () => full()?.ref ?? summary()?.ref,
-    inboxDetails(controller).refLink,
-  );
+  const summary = () => full() ?? controller.store.get(props.id);
+  const request = new AbortController();
+  onCleanup(() => request.abort());
+  const ref = createMemo(() => !opened.loading && opened() === accessEpoch() ? full()?.ref : undefined);
+  const linkSource = createMemo(() => {
+    const value = ref();
+    return value && { ref: value, epoch: accessEpoch() };
+  });
+  const [link] = createResource(linkSource, async (source) => ({
+    source,
+    target: await inboxDetails(controller).refLink(source.ref, request.signal),
+  }));
+  const target = () => {
+    const source = linkSource();
+    if (!source || source.epoch !== accessEpoch() || link.state !== "ready") return;
+    const resolved = link();
+    if (resolved.source === source) return resolved.target;
+  };
+  const heading = createMemo(() => {
+    const message = summary();
+    return message && inboxHeading(message, target()?.title);
+  });
   return (
     <article class="inbox-message" data-testid="inbox-message" data-id={props.id}>
       <Button variant="secondary" size="sm" testid="inbox-back" onClick={() => props.back()}>
@@ -242,23 +268,32 @@ function MessageView(props: {
       <Show when={summary()} fallback={<p class="muted">This message is no longer in the inbox.</p>}>
         {(message) => (
           <>
-            <h3 class="inbox-message-subject">{redactText(message().subject || "(no subject)")}</h3>
+            <h3 class="inbox-message-subject" title={heading()?.subject}>{heading()?.subject}</h3>
+            <Show when={heading()?.itemTitle}>
+              {(title) => <p class="inbox-item-title">{title()}</p>}
+            </Show>
             <p class="inbox-meta muted">
               {props.senderDot(message())}
               <span class="inbox-from">{props.sender(message())}</span> · {topicName(message())} ·{" "}
               <time dateTime={new Date(message().created_at).toISOString()}>{ago(message().created_at, props.now)}</time>
             </p>
-            <Show when={link()}>
+            <Show when={target()}>
               {(target) => (
                 <p class="inbox-ref">
                   <a href={target().href} data-testid="inbox-ref">
                     {/* A mention in a comment opens its item's panel, where the comment is. */}
-                    Open {redactText(message().topic === "mentioned" && (full()?.ref ?? summary()?.ref)?.comment ? `the comment on ${target().label}` : target().label)}
+                    Open {redactText(message().topic === "mentioned" && ref()?.comment ? `the comment on ${target().label}` : target().label)}
                   </a>
                 </p>
               )}
             </Show>
-            <Show when={full()} fallback={<p class="muted">Loading…</p>}>
+            <Show when={opened.latest === false}>
+              <p class="notice error" role="alert">{full() ? "Could not refresh this message." : "Could not open this message."}</p>
+              <Button size="sm" busy={opened.loading} onClick={() => void refetch()}>Retry</Button>
+            </Show>
+            <Show when={full()} fallback={
+              <Show when={opened.loading && opened.latest !== false}><p class="muted" role="status">Loading…</p></Show>
+            }>
               {(whole) => (
                 <>
                   {/* Written by another agent: untrusted, shown as text, never as HTML, and a
