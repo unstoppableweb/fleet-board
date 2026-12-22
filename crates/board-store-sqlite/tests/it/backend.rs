@@ -23627,7 +23627,7 @@ async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
             agent: board_core::AgentRef::from(&agent),
             token_digest: digest,
         },
-        ..admin
+        ..admin.clone()
     };
     let board = store
         .create_board(
@@ -23677,6 +23677,42 @@ async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
         !stored_json.contains("viewer_role"),
         "boards.data must never persist viewer_role: {stored_json}"
     );
+
+    // Inject viewer_role into boards.data as if a future daemon wrote it, then
+    // update the board through the normal API and verify save_board strips it.
+    let injected: String = raw.query_row(
+        "SELECT data FROM boards WHERE id = ?1",
+        [board.to_string()],
+        |row| row.get::<_, String>(0),
+    )?;
+    let mut data: serde_json::Value = serde_json::from_str(&injected)?;
+    data["viewer_role"] = serde_json::json!("admin");
+    let patched = serde_json::to_string(&data)?;
+    raw.execute(
+        "UPDATE boards SET data = ?1 WHERE id = ?2",
+        rusqlite::params![patched, board.to_string()],
+    )?;
+    // The injected JSON now has viewer_role; update the board to trigger save_board.
+    store
+        .update_board(
+            &admin,
+            board,
+            board_core::input::BoardPatch {
+                name: Some("Role Unk Renamed".into()),
+                ..board_core::input::BoardPatch::default()
+            },
+        )
+        .await?;
+    let after_update: String = raw.query_row(
+        "SELECT data FROM boards WHERE id = ?1",
+        [board.to_string()],
+        |row| row.get(0),
+    )?;
+    assert!(
+        !after_update.contains("viewer_role"),
+        "save_board must strip viewer_role even when boards.data contained it: {after_update}"
+    );
+
     store.close().await?;
     Ok(())
 }
