@@ -250,6 +250,8 @@ messages and enforces ownership.
   version, so it starts with the process it must follow. Hosted read scoping
   announces `board.join_requires_grant` and disables agent `create_board`,
   `join_board`, and `leave_board` with `forbidden` before resolving the target.
+  `Board::with_hosted_read_scope(true)` turns on hosted read scoping at
+  the library level; `boardd` has no configuration switch for it yet.
   A local administrator provisions a hosted board on behalf of an active
   creator. A board or local administrator uses `add_member`, `remove_member`,
   and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,
@@ -1821,6 +1823,9 @@ unauthenticated local-administrator Unix socket.
 - A member who is not an admin receives `forbidden` with
   `details: {"reason":"admin_required","board":"brd_…"}` for an
   admin-only board operation. A non-member receives `not_a_member` first.
+- A hosted claim for an owner outside the board returns `forbidden`
+  with `details: {"reason":"proposed_owner_not_member","board":...}`.
+  This replaces `conflict/not_a_member` for that claim.
 - A `query_items` or `get_unified_column` page that used all of its time
   budget receives `unavailable` (retryable) with
   `details: {"reason":"query_budget"}`. A page that waited for a free read
@@ -5986,7 +5991,8 @@ another board can hold. PostgreSQL writes hosted results in `idempotency.result`
 as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
 Scoped replay also accepts bare ledgers with a valid proof and rechecks access
 for either format. The top-level envelope is reserved for hosted results.
-SQLite writes the bare JSON form. In both stores a result written in hosted
+SQLite writes the bare JSON form. In hosted mode, both stores refuse
+to replay a row without `hosted_scope`. A result written in hosted
 mode requires scoped replay for its retention period. Turning off hosted
 mode still leaves those results subject to that contract. Plain lookup and
 plain keyed retries return an internal error for such rows.
@@ -6346,7 +6352,8 @@ on the owner event; message options accept `-` to read stdin.
     `last_admin`), `5` not found, `6` nothing to claim, `7` not registered or not authenticated, or
     `forbidden` (`admin_required`, `attachment_removal`, `move_board_source`,
     `author_required`, `structured_answer`, `comment_delete_required`,
-    `wait_clear_requires_force`,
+    `wait_clear_requires_force`, `proposed_owner_not_member`
+    (a hosted claim for a non-member now exits 7 instead of 8),
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an

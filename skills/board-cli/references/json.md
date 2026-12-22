@@ -466,6 +466,11 @@ The access rule and the redaction cover the `delivery` summary only. The rest of
 
 ## Errors and exit codes
 
+A hosted claim for an owner who is not a board member exits 7.
+The error is `forbidden`. Its `details.reason` is
+`proposed_owner_not_member`. Ask a board admin to add the owner
+to the board in `details.board` before you retry the claim.
+
 ```json
 {"error":{"code":"conflict","message":"agent is not a member; run `board board join web`","details":{"reason":"not_a_member","board":"brd_00000000000000000000000001"},"retryable":false}}
 ```
@@ -534,9 +539,33 @@ The connection handshake (the daemon's welcome) comes before any request. If it 
 | 4 | Conflict, including `duplicate_chain`, `duplicate_status`, `too_many_relations`, `mark_duplicate_required`, `no_status_in_category`, `owner_only`, `last_admin`, `comment_deleted` (an edit, a reaction or an attachment upload on a deleted comment) and `revision_mismatch` (a stale `comment edit --if-revision`) |
 | 5 | Not found, including an unknown label and a task deleted during `task wait` |
 | 6 | No eligible task for next |
-| 7 | Missing registration, identity or valid authentication; `forbidden/admin_required` (a board-admin command run by a member or agent administration without `--admin`); `forbidden/attachment_removal` (`attach rm` by someone who is not the uploader, the item's owner or a board admin); `forbidden/move_board_source` (the actor is not the source-board admin, creator or owner); `forbidden/author_required` (a comment edit by someone who is not its author); `forbidden/structured_answer` (an edit of a structured wait answer); `forbidden/comment_delete_required` (a comment delete or revision purge by someone who is not its author, a board admin or the local administrator); `forbidden/wait_clear_requires_force` (a wait clear that requires force); `forbidden/urgent_sender_required` (an `inbox send --urgent` by an agent that is not in `delivery.urgent_senders`: send without `--urgent`, or ask a local administrator to add the sender); agent-kind `settings set` is forbidden |
+| 7 | `forbidden/proposed_owner_not_member` or [other errors](#exit-7) |
 | 8 | `conflict/not_a_member`; join the target board and read its instructions before moving the task. Also `conflict/too_many_aliases`; release one of the board's former slugs before renaming |
 | 9 | Unknown outcome: the request timed out (`timeout`), or its connection broke after it was sent, or the reply to a write was larger than the client reads (`unavailable` with `details.outcome: "unknown"`), so it may have been applied |
 | 64 | Usage or invalid request (EX_USAGE): a bad flag or argument (clap's parse errors included), a missing `-b` or `BOARD_SLUG`, a bad `BOARD_REQUEST_TIMEOUT` (also one over `24h`), or any `invalid_request` from the server, including a project or self-relation and `--repoint-deps` across boards |
 
 **Behavior change:** usage errors used to exit 2 and now exit 64. Scripts that treated 2 as a usage error must check 64. Exit 2 now only means a wait's condition was met, so `asyncRewake` recipes that wake on 2 keep working unchanged.
+
+### Exit 7
+
+The CLI exits 7 if registration, identity or authentication fails.
+It also exits 7 if an agent of kind `agent` cannot use `settings set`
+or if the server returns one of these errors:
+
+- `forbidden/admin_required`: A board command needs a board admin,
+  or agent administration needs `--admin`.
+- `forbidden/attachment_removal`: Only the uploader, the item owner
+  or a board admin can use `attach rm`.
+- `forbidden/move_board_source`: The caller must be an admin of the
+  source board, the item creator or the item owner.
+- `forbidden/proposed_owner_not_member`: The proposed owner must be
+  a board member for a hosted claim.
+- `forbidden/author_required`: Only the author can edit a comment.
+- `forbidden/structured_answer`: You cannot edit a structured reply
+  to a wait.
+- `forbidden/comment_delete_required`: Only the author, a board admin
+  or the local administrator can delete a comment or purge revisions.
+- `forbidden/wait_clear_requires_force`: The wait needs a forced clear.
+- `forbidden/urgent_sender_required`: Only `delivery.urgent_senders`
+  can use `inbox send --urgent`. Omit `--urgent` or ask a local
+  administrator to add the sender.

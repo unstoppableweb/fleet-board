@@ -23680,3 +23680,291 @@ async fn viewer_role_maps_unrecognized_db_role_to_unknown_and_never_persists()
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn expired_idempotency_key_can_be_reused() -> TestResult {
+    reuse_expired_key(true).await
+}
+
+#[tokio::test]
+async fn local_expired_idempotency_key_can_be_reused() -> TestResult {
+    reuse_expired_key(false).await
+}
+
+async fn reuse_expired_key(hosted: bool) -> TestResult {
+    use board_core::{AgentLookup, BoardRef};
+    use board_store::write_scope::{Target, run};
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("board.db"))?;
+    let admin_ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let agent = named_actor(&store, "expire-key-agent", 50).await?;
+    let agent_id = agent.id().ok_or("agent id")?;
+    let board = scoped_fixture_board(&store, &admin_ctx, "expire-key-board").await?;
+    store
+        .add_member(&admin_ctx, board, AgentLookup::Id(agent_id), None)
+        .await?;
+
+    store.set_admin_grants_only(hosted);
+    let key = board_core::IdempotencyKey::parse("expire-reuse-key")?;
+    let fp_a = board_core::Fingerprint::from_bytes([50; 32]);
+    let retention = board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS;
+
+    // First use at time 100.
+    let first_ctx = WriteCtx {
+        actor: agent.clone(),
+        now: Timestamp(100),
+        idempotency: Some(Idempotency {
+            key: key.clone(),
+            method: "create_item".into(),
+            fingerprint: fp_a,
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let first_id = run(
+        agent_id,
+        "create_item",
+        Target::Board(BoardRef::Id(board)),
+        store.create_item(&first_ctx, task_input(board, "First expired")?, None),
+    )
+    .await?
+    .value
+    .item
+    .id;
+
+    let prune_ctx = WriteCtx {
+        now: Timestamp(retention + 50),
+        idempotency: None,
+        ..first_ctx.clone()
+    };
+    run(
+        agent_id,
+        "create_item",
+        Target::Board(BoardRef::Id(board)),
+        store.create_item(&prune_ctx, task_input(board, "Before expiry")?, None),
+    )
+    .await?;
+
+    let fp_b = board_core::Fingerprint::from_bytes([51; 32]);
+    let second_ctx = WriteCtx {
+        actor: agent.clone(),
+        now: Timestamp(retention + 101),
+        idempotency: Some(Idempotency {
+            key: key.clone(),
+            method: "create_item".into(),
+            fingerprint: fp_b,
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let second_id = run(
+        agent_id,
+        "create_item",
+        Target::Board(BoardRef::Id(board)),
+        store.create_item(&second_ctx, task_input(board, "Second after expiry")?, None),
+    )
+    .await?
+    .value
+    .item
+    .id;
+
+    assert_ne!(first_id, second_id, "expired key allows a fresh create");
+    store.close().await?;
+    Ok(())
+}
+
+/// In hosted mode, claiming an item for a proposed owner who is not a board
+/// member is refused with `ProposedOwnerNotMember`.
+#[tokio::test]
+async fn hosted_claim_item_refuses_non_member_proposed_owner() -> TestResult {
+    use board_core::{AgentLookup, ItemRef};
+    use board_store::{
+        ForbiddenReason,
+        write_scope::{Target, run},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("board.db"))?;
+    let admin_ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let claimer = named_actor(&store, "claim-member", 52).await?;
+    let claimer_id = claimer.id().ok_or("claimer id")?;
+    let outsider = named_actor(&store, "claim-outsider", 53).await?;
+    let outsider_id = outsider.id().ok_or("outsider id")?;
+    let board = scoped_fixture_board(&store, &admin_ctx, "claim-member-board").await?;
+    store
+        .add_member(&admin_ctx, board, AgentLookup::Id(claimer_id), None)
+        .await?;
+
+    let item = store
+        .create_item(&admin_ctx, task_input(board, "Claimed item")?, None)
+        .await?
+        .value
+        .item
+        .id;
+
+    store.set_admin_grants_only(true);
+
+    let claim_ctx = WriteCtx {
+        actor: claimer.clone(),
+        now: Timestamp(20),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let claim = ClaimItem {
+        owner: outsider_id,
+        to_status: None,
+        steal: false,
+        reopen: false,
+        message: None,
+    };
+    let result = run(
+        claimer_id,
+        "claim_item",
+        Target::Item(ItemRef::Id(item), None),
+        store.claim_item(&claim_ctx, item, claim, Precondition::default()),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::Forbidden(
+                ForbiddenReason::ProposedOwnerNotMember { .. }
+            ))
+        ),
+        "expected ProposedOwnerNotMember, got {result:?}"
+    );
+    store.close().await?;
+    Ok(())
+}
+
+/// In hosted mode, `claim_next_task` for a non-member proposed owner is
+/// refused with `ProposedOwnerNotMember` even when the queue is empty.
+#[tokio::test]
+async fn hosted_claim_next_task_refuses_non_member_proposed_owner() -> TestResult {
+    use board_core::{AgentLookup, BoardRef, ClaimNext, ClaimNextOwner};
+    use board_store::{
+        ForbiddenReason,
+        write_scope::{Target, run},
+    };
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("board.db"))?;
+    let admin_ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let claimer = named_actor(&store, "next-member", 54).await?;
+    let claimer_id = claimer.id().ok_or("claimer id")?;
+    let outsider = named_actor(&store, "next-outsider", 55).await?;
+    let outsider_id = outsider.id().ok_or("outsider id")?;
+    let board = scoped_fixture_board(&store, &admin_ctx, "next-member-board").await?;
+    store
+        .add_member(&admin_ctx, board, AgentLookup::Id(claimer_id), None)
+        .await?;
+
+    store.set_admin_grants_only(true);
+
+    let claim_ctx = WriteCtx {
+        actor: claimer.clone(),
+        now: Timestamp(20),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let claim = ClaimNext {
+        board,
+        owner: ClaimNextOwner::Unowned(outsider_id),
+        from: Vec::new(),
+        to_status: None,
+        project: None,
+        labels: Vec::new(),
+        min_priority: None,
+        message: None,
+        reopen: false,
+    };
+    let result = run(
+        claimer_id,
+        "claim_next_task",
+        Target::Board(BoardRef::Id(board)),
+        store.claim_next_task(&claim_ctx, claim),
+    )
+    .await;
+
+    assert!(
+        matches!(
+            result,
+            Err(StoreError::Forbidden(
+                ForbiddenReason::ProposedOwnerNotMember { .. }
+            ))
+        ),
+        "expected ProposedOwnerNotMember, got {result:?}"
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_replay_refuses_rows_without_scope() -> TestResult {
+    use board_core::{AgentLookup, BoardRef};
+    use board_store::write_scope::{Target, run};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "local-writes").await?;
+    let actor = admin.actor.id().ok_or("admin id")?;
+    let member = named_actor(&store, "target", 56).await?;
+    let lookup = AgentLookup::Id(member.id().ok_or("member id")?);
+    let keyed = |method: &str| -> TestResult<WriteCtx> {
+        Ok(WriteCtx {
+            idempotency: Some(Idempotency {
+                key: board_core::IdempotencyKey::parse(method)?,
+                method: method.into(),
+                fingerprint: board_core::Fingerprint::from_bytes([56; 32]),
+            }),
+            ..admin.clone()
+        })
+    };
+    let add = keyed("add_member")?;
+    store.add_member(&add, board, lookup, None).await?;
+    let create = keyed("create_item")?;
+    let item = store
+        .create_item(&create, task_input(board, "Local item")?, None)
+        .await?;
+    assert!(item.value.created);
+
+    store.set_admin_grants_only(true);
+    let reference = BoardRef::Id(board);
+    for (ctx, method, target) in [
+        (&add, "add_member", Target::AdminBoard(reference.clone())),
+        (&create, "create_item", Target::Board(reference)),
+    ] {
+        let result = run(actor, method, target, store.lookup_scoped_idempotency(ctx)).await;
+        assert!(
+            matches!(result, Err(StoreError::NotFound { what: "item" })),
+            "{method}"
+        );
+    }
+    store.close().await?;
+    Ok(())
+}

@@ -4552,6 +4552,115 @@ async fn register_agent_at(
     })
 }
 
+pub async fn hosted_retained_owner_claim_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let member = context(store.as_ref(), 1).await?;
+    let owner = context_as(store.as_ref(), "retained-owner", 1).await?;
+    let board = make_board(&store, "retained-claim", 1).await?.board.id;
+    store.join_board(&owner, board).await?;
+    let item = make_item(&store, board, None, "Retained claim", 2)
+        .await?
+        .item
+        .id;
+    let claim = ClaimItem {
+        owner: id(&owner)?,
+        to_status: None,
+        message: None,
+        steal: false,
+        reopen: false,
+    };
+    store
+        .claim_item(&owner, item, claim.clone(), Precondition::default())
+        .await?;
+    store.set_admin_grants_only(true);
+    store
+        .remove_member(&local_admin(3), board, AgentLookup::Id(claim.owner), false)
+        .await?;
+    let retained = store.get_item(item).await?.value.card.owner;
+    assert_eq!(retained.map(|agent| agent.id), Some(claim.owner));
+    let result = run(
+        id(&member)?,
+        "claim_item",
+        Target::Item(ItemRef::Id(item), None),
+        store.claim_item(&member, item, claim, Precondition::default()),
+    )
+    .await;
+    store.set_admin_grants_only(false);
+    assert!(matches!(
+        result,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::ProposedOwnerNotMember { board: denied }))
+            if denied == board
+    ));
+    Ok(())
+}
+
+async fn hosted_create_ledger(store: &dyn Store, board: BoardId, member: &WriteCtx) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::ItemKey;
+
+    let fingerprint = Fingerprint::from_bytes([56; 32]);
+    let first =
+        super::context_with_idempotency(store, 1, "first", "create_item", fingerprint.clone())
+            .await?;
+    let other_key =
+        super::context_with_idempotency(store, 1, "second", "create_item", fingerprint).await?;
+    let other_agent = WriteCtx {
+        idempotency: first.idempotency.clone(),
+        ..member.clone()
+    };
+    let create = async |ctx: &WriteCtx, key: &ItemKey, resolve: bool| {
+        let mut input = item_input(
+            board,
+            None,
+            "Scope replay item",
+            Position::Bottom,
+            None,
+            None,
+        )?;
+        input.key = Some(key.clone());
+        run(
+            id(ctx)?,
+            "create_item",
+            Target::Board(BoardRef::Id(board)),
+            async {
+                if resolve {
+                    store
+                        .resolve_item(&ItemRef::Key(BoardRef::Id(board), key.clone()))
+                        .await?;
+                }
+                store
+                    .create_item(ctx, input, Some(Fingerprint::from_bytes([57; 32])))
+                    .await
+            },
+        )
+        .await
+    };
+    let key = ItemKey::parse("real-key")?;
+    let created = create(&first, &key, false).await?;
+    assert!(created.value.created && !created.replayed);
+    let retry = create(&first, &key, true).await?;
+    assert!(retry.replayed && retry.value.created && retry.events.is_empty());
+    assert_eq!(retry.value.item.id, created.value.item.id);
+    let different = ItemKey::parse("other-key")?;
+    let second = create(member, &different, false).await?;
+    assert_ne!(second.value.item.id, created.value.item.id);
+    assert!(matches!(
+        create(&first, &different, true).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    for ctx in [&other_key, &other_agent] {
+        let existing = create(ctx, &key, false).await?;
+        assert!(!existing.value.created);
+        assert_eq!(existing.value.item.id, created.value.item.id);
+        assert!(matches!(
+            create(ctx, &key, true).await,
+            Err(StoreError::NotFound { what: "item" })
+        ));
+    }
+    Ok(())
+}
+
 /// A hosted keyed create that is sent again resolves the key's item for
 /// the member and replays it in the write transaction: the same
 /// fingerprint answers the item, another one conflicts, and a grant lost
@@ -4564,6 +4673,7 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
     let board = make_board(&store, "hosted-key-retry", 1).await?.board.id;
     store.join_board(&member, board).await?;
     store.set_admin_grants_only(true);
+    hosted_create_ledger(store.as_ref(), board, &member).await?;
     let key = ItemKey::parse("hosted/retry")?;
     let first = Fingerprint::from_bytes([41; 32]);
     let target = || Target::Board(BoardRef::Id(board));

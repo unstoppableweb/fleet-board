@@ -121,7 +121,8 @@ mod items {
         board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
         expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
-        heartbeat_steal_race_contract, hosted_keyed_create_retry_contract, idempotency_contract,
+        heartbeat_steal_race_contract, hosted_keyed_create_retry_contract,
+        hosted_retained_owner_claim_contract, idempotency_contract,
         label_membership_counter_races_contract, member_item_statuses_contract,
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
         stale_credential_writes_contract, unresolved_mentions_contract, viewer_role_contract,
@@ -1058,7 +1059,9 @@ mod hosted {
             let refused = run(eid, "set_owner", at(item), store.set_owner(&editor, item, assign(oid), none)).await;
             assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { board: b })) if b == board), "{refused:?}");
             let refused = run(eid, "claim_item", at(item), store.claim_item(&editor, item, claim(oid), none)).await;
-            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::NotAMember { board: b })) if b == board), "{refused:?}");
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember { board: b })) if b == board), "{refused:?}");
+            let refused = run(eid, "claim_next_task", on(board), store.claim_next_task(&editor, next_for(oid, None)?)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember { board: b })) if b == board), "{refused:?}");
             // A member claims, heartbeats, moves and releases.
             let ctx = keyed(&editor, "hosted-claim", "claim_item", 1)?;
             let claimed = run(eid, "claim_item", at(item), store.claim_item(&ctx, item, claim(eid), none)).await?;
