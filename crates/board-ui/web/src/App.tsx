@@ -703,7 +703,13 @@ export function App(): JSX.Element {
                   if (view === "waiting") return waiting?.ordered ? WaitingView({ ...shared, waiting }) : picker();
                   if (!canList(view)) return picker();
                   const View = view === "mine" || view === "unified" ? UnifiedView : FavoritesView;
-                  return View({ ...shared, scope: view, replaceItem: relocateTo });
+                  return View({
+                    ...shared, scope: view,
+                    replaceItem(hash) {
+                      replaceAddress(history.state, location.search + hash);
+                      setCurrent(route(hash));
+                    },
+                  });
                 }}
               </Show>
               <Show when={inbox}>{(i) => <Show when={i().open()}>

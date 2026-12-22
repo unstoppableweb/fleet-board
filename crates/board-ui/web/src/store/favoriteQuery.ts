@@ -29,6 +29,7 @@ export class FavoriteQuery {
   #events?: Map<ItemId, number>;
   #dirty = false;
   #recheck = false;
+  #settle?: ReturnType<typeof setTimeout>;
   #abort?: AbortController;
   #discovery?: AbortSignal;
   #ready = true;
@@ -76,6 +77,8 @@ export class FavoriteQuery {
   }
 
   #start(clear: boolean, restarts = 0): void {
+    clearTimeout(this.#settle);
+    this.#settle = undefined;
     this.#dirty = this.#recheck = false;
     this.#abort?.abort();
     this.#abort = undefined;
@@ -123,12 +126,17 @@ export class FavoriteQuery {
     return false;
   }
 
+  #afterBurst(): void {
+    clearTimeout(this.#settle);
+    this.#settle = setTimeout(() => this.invalidate(), 250);
+  }
+
   #touch({ cursor, seq = Infinity }: EventEnvelope, item = ""): void {
     const store = cursor && cursorStoreId(cursor);
     if (this.#events) {
       this.#store ??= store;
       this.#events.set(item, store && store === this.#store ? Math.max(this.#events.get(item) ?? 0, seq) : Infinity);
-    } else if (seq > snapshotSeq(this.#cursor, store) && this.#affected(item)) this.invalidate();
+    } else if (seq > snapshotSeq(this.#cursor, store) && this.#affected(item)) return this.#settle ? this.#afterBurst() : this.invalidate();
   }
 
   applyBoardEvent(event: EventEnvelope): void {
@@ -210,7 +218,9 @@ export class FavoriteQuery {
             this.truncated = !!page.groups_truncated;
             this.loading = false;
             this.#cursor = page.cursor;
-            this.#dirty = this.#recheck || (restart && this.#stale(page.cursor));
+            const stale = this.#stale(page.cursor);
+            this.#dirty = this.#recheck || (restart && stale);
+            if (stale && !this.#dirty) this.#afterBurst();
           }
         } catch (error) {
           if (signal.aborted) return;

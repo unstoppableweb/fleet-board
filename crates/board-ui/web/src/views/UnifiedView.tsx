@@ -1068,7 +1068,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const to = untrack(itemExit);
     if (to !== undefined) navigate(to);
   };
-  const unavailable = (): void => closeItem(props.replaceItem);
+  const unavailable = (): void => closeItem(relocate);
   const pageOpen = (): boolean => opener.pageOpen();
   const pageRequested = (): boolean => pageOpen() || ((open() !== null || aliasPending()) && opener.layout() === "page");
   const layoutAvailable = (): boolean => canList && !pageRequested() && pendingDrop() === null && !modalOpen() && dragging() === null;

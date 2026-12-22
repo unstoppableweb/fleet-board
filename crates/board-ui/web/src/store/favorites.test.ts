@@ -328,23 +328,31 @@ describe("favorite pages", () => {
     view.pages.dispose();
   });
 
-  it("publishes the last interrupted refill and rechecks private changes once", async () => {
+  it.each(["private change", "status move"])("publishes the last interrupted refill and rechecks a %s", async (change) => {
     const view = listing();
     await view.answer(page([item, "tsk_kept"], "old"));
     view.pages.invalidate();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      await view.answer(page([item], "tail"));
-      view.pages.applyBoardEvent(update("tsk_other"));
-      if (attempt === 2) { view.pages.invalidate(true); view.pages.invalidate(); }
-      await view.answer({ cursor: "board.10", items: [card("obsolete")] });
-    }
-    expect(view.ids()).toEqual([item]);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await view.answer(page([item], "tail"));
+        if (attempt === 2 && change === "status move") view.pages.applyBoardEvent({ ...update(item), kind: "item_moved" });
+        else view.pages.applyBoardEvent(update("tsk_other"));
+        if (attempt === 2 && change === "private change") { view.pages.invalidate(true); view.pages.invalidate(); }
+        await view.answer({ cursor: "board.10", items: [card("obsolete")] });
+      }
+      expect(view.ids()).toEqual([item]);
+      await vi.advanceTimersByTimeAsync(250);
+    } finally { vi.useRealTimers(); }
     const fresh = await view.next();
     expect(fresh.params).toEqual(query);
     view.pages.applyBoardEvent(update(item));
-    fresh.reply.resolve(page(["tsk_kept"], "fresh"));
+    const result = { ...page(["tsk_kept"], "fresh"), cursor: change === "status move" ? "board.10" : "board.9" };
+    if (change === "status move") result.groups.push({ key: "done", items: [card(item)], total: 1, next: undefined });
+    fresh.reply.resolve(result);
     await fresh.reply.promise;
     expect(view.ids()).toEqual(["tsk_kept"]);
+    if (change === "status move") expect(view.pages.groups.get("done")?.rows).toEqual([item]);
     view.pages.more("active");
     expect((await view.next()).params).toMatchObject({ after: "fresh" });
     view.pages.dispose();
