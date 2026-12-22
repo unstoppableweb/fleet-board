@@ -3302,6 +3302,43 @@ pub async fn feed_error_contract(_store: Arc<dyn Store>) -> CaseResult {
     let mut feed = EventFeed::new(receiver);
     drop(sender);
     assert_eq!(feed.recv().await, Err(FeedError::Closed));
+    message_feed_contract(test_event(1)).await?;
+    message_feed_contract(board_core::InboxEvent {
+        recipient: AgentId::new(),
+        seq: Seq(1),
+        tag: EventTag(1),
+        at: Timestamp(1),
+        redacted: false,
+        body: board_core::InboxEventBody::FavoritesChanged {},
+    })
+    .await
+}
+
+async fn message_feed_contract<T: Clone + PartialEq + std::fmt::Debug>(event: T) -> CaseResult {
+    use crate::{DrainStatus, FeedMessage};
+    let (sender, receiver) = tokio::sync::broadcast::channel(2);
+    let mut feed = crate::Feed::from_messages(receiver);
+    let send = |message| {
+        sender
+            .send(message)
+            .map_err(|_| StoreError::Internal("feed closed".into()))
+    };
+    let event = Arc::new(event);
+    send(FeedMessage::Resync)?;
+    send(FeedMessage::Event(Arc::clone(&event)))?;
+    assert_eq!(feed.recv().await, Err(FeedError::Lagged(0)));
+    assert_eq!(feed.recv().await, Ok(event));
+    send(FeedMessage::Resync)?;
+    assert_eq!(feed.drain_ready(2), DrainStatus::Changed);
+    assert_eq!(feed.drain_ready(2), DrainStatus::Idle);
+    for _ in 0..3 {
+        send(FeedMessage::Resync)?;
+    }
+    assert_eq!(feed.recv().await, Err(FeedError::Lagged(1)));
+    assert_eq!(feed.drain_ready(1), DrainStatus::Overflow);
+    assert_eq!(feed.drain_ready(2), DrainStatus::Changed);
+    drop(sender);
+    assert_eq!(feed.recv().await, Err(FeedError::Closed));
     Ok(())
 }
 

@@ -7,6 +7,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicI64, Ordering},
     },
+    time::Instant,
 };
 
 use crate::lock::WriteFence;
@@ -27,7 +28,7 @@ use postgres::{
 use serde::{Serialize, de::DeserializeOwned};
 
 use super::{
-    CANCELED, Outcome, RETRY, Result,
+    CANCELED, JobError, Outcome, RETRY, Recovery, Result,
     client::{PgClient, Tx},
     hosted,
 };
@@ -390,6 +391,30 @@ pub(crate) fn same_workspace(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<
     }
 }
 
+/// Release the shared lock before the reader takes its own snapshot.
+pub(super) fn settle_writes(
+    client: &mut PgClient,
+    schema: &str,
+    store_id: StoreId,
+    deadline: Instant,
+) -> Result<()> {
+    let mut tx = client
+        .transaction(IsolationLevel::ReadCommitted, false)
+        .map_err(error)?;
+    let left = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| StoreError::Unavailable(CANCELED.into()))?;
+    let millis = left.as_millis().clamp(1, super::MAX_STATEMENT_MS);
+    tx.batch_execute(&format!("SET LOCAL statement_timeout = {millis}"))
+        .map_err(error)?;
+    let mut conn = Conn::new(&mut tx, schema);
+    let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR SHARE");
+    conn.opt(&lock, &[])?
+        .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
+    check_meta(&mut conn, store_id)?;
+    tx.commit().map_err(error)
+}
+
 /// One SQL statement for workspace identity and schema version, used
 /// under the write lock. `store_id` is checked before schema version so
 /// the error priority is deterministic regardless of SQL row order.
@@ -491,16 +516,17 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
-    (fence, last_pruned, read_watches, redaction): (
+    (fence, last_pruned, read_watches, redaction, recovery): (
         &WriteFence,
         &AtomicI64,
         &tokio::sync::Mutex<super::watches::ReadWatches>,
         &super::watches::RedactionState,
+        &Recovery,
     ),
     test_clock: impl FnOnce() -> Option<Timestamp>,
     gate: impl FnOnce(&mut Conn<'_, '_>, &WriteCtx, Timestamp) -> Result<()>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
-) -> Result<Outcome> {
+) -> Result<Outcome, JobError> {
     let mut tx = client
         .transaction(IsolationLevel::ReadCommitted, false)
         .map_err(error)?;
@@ -527,10 +553,10 @@ pub(super) fn write_once<T: Serialize>(
         _ => None,
     };
     if let Err(err) = gate(&mut c, ctx, now_at_write) {
-        return Err(match hosted {
+        return Err(JobError::Known(match hosted {
             Some((member, _)) => hosted::error(&mut c, member, err),
             None => err,
-        });
+        }));
     }
     let replayed = match hosted {
         Some((member, scope)) => {
@@ -679,11 +705,8 @@ pub(super) fn write_once<T: Serialize>(
         .as_ref()
         .map(|watches| super::watches::begin_pending(watches, &revocations, &peers))
         .unwrap_or_default();
-    let commit_outcome = commit_with_outcome(tx, fence, redaction);
-    let may_have_committed = matches!(
-        commit_outcome,
-        CommitOutcome::Committed | CommitOutcome::Uncertain(_)
-    );
+    let result = commit(tx, fence, redaction, recovery);
+    let may_have_committed = !matches!(result, Err(JobError::Known(_)));
     if redacting {
         let started = redaction.started.load(Ordering::SeqCst);
         if may_have_committed {
@@ -709,10 +732,7 @@ pub(super) fn write_once<T: Serialize>(
         watch.finish_end(marked, may_have_committed, &seqs);
     }
     drop(watch_fence);
-    match commit_outcome {
-        CommitOutcome::Committed => {}
-        CommitOutcome::RolledBack(err) | CommitOutcome::Uncertain(err) => return Err(err),
-    }
+    result?;
     // Exact for this write: only the single writer thread raises `started`.
     outcome.generation = redaction.started.load(Ordering::SeqCst);
     if let Some(ts) = pruned_at {
@@ -721,62 +741,58 @@ pub(super) fn write_once<T: Serialize>(
     Ok(outcome)
 }
 
-/// Outcome of the write transaction's COMMIT step, separating confirmed
-/// rollbacks from uncertain commits (lost acknowledgement after COMMIT).
-pub(super) enum CommitOutcome {
-    Committed,
-    RolledBack(StoreError),
-    Uncertain(StoreError),
-}
-
-fn commit_with_outcome(
+/// Each writer job checks its fence and records any replay requirement
+/// before it releases visibility watches and redaction readers.
+pub(super) fn commit(
     mut tx: super::client::Tx<'_>,
     fence: &WriteFence,
     redaction: &super::watches::RedactionState,
-) -> CommitOutcome {
+    recovery: &Recovery,
+) -> Result<(), JobError> {
     #[cfg(not(feature = "pg-tests"))]
     let _ = redaction;
-    if let Err(err) = unfenced(fence) {
-        return CommitOutcome::RolledBack(err);
-    }
+    unfenced(fence)?;
     #[cfg(feature = "pg-tests")]
     fence.pause_at_barrier();
-    if let Err(err) = check_workspace_lock(&mut tx, fence) {
-        return CommitOutcome::RolledBack(err);
-    }
+    check_workspace_lock(&mut tx, fence)?;
     #[cfg(feature = "pg-tests")]
     fence.pause_post_probe();
-    if let Err(err) = unfenced(fence) {
-        return CommitOutcome::RolledBack(err);
-    }
+    unfenced(fence)?;
+    let uncertain = |error| {
+        recovery.issued.fetch_add(1, Ordering::SeqCst);
+        JobError::Uncertain(error)
+    };
     #[cfg(feature = "pg-tests")]
     if redaction.take_probe(super::watches::PROBE_ROLLBACK) {
         drop(tx);
-        return CommitOutcome::RolledBack(StoreError::Unavailable(
+        return Err(JobError::Known(StoreError::Unavailable(
             "PostgreSQL transaction rolled back".into(),
-        ));
+        )));
+    }
+    #[cfg(feature = "pg-tests")]
+    if redaction.take_probe(super::watches::PROBE_UNCERTAIN_ROLLBACK) {
+        tx.rollback().map_err(error)?;
+        return Err(uncertain(StoreError::Unavailable(
+            "PostgreSQL connection closed".into(),
+        )));
     }
     #[cfg(feature = "pg-tests")]
     if redaction.take_probe(super::watches::PROBE_UNCERTAIN) {
-        let _ = tx.commit();
-        return CommitOutcome::Uncertain(StoreError::Unavailable(
+        tx.commit().map_err(error)?;
+        return Err(uncertain(StoreError::Unavailable(
             "PostgreSQL connection closed".into(),
-        ));
+        )));
     }
-    match tx.commit() {
-        Ok(()) => CommitOutcome::Committed,
-        Err(pg_err) => {
-            let confirmed = is_confirmed_rollback_sqlstate(
-                pg_err.code(),
-                pg_err.as_db_error().map(postgres::error::DbError::severity),
-            );
-            if confirmed {
-                CommitOutcome::RolledBack(error(pg_err))
-            } else {
-                CommitOutcome::Uncertain(error(pg_err))
-            }
+    tx.commit().map_err(|pg_err| {
+        if is_confirmed_rollback_sqlstate(
+            pg_err.code(),
+            pg_err.as_db_error().map(postgres::error::DbError::severity),
+        ) {
+            JobError::Known(error(pg_err))
+        } else {
+            uncertain(error(pg_err))
         }
-    }
+    })
 }
 
 /// Returns `true` only when a PostgreSQL `COMMIT` error carries a non-FATAL
@@ -797,21 +813,6 @@ pub(super) fn is_confirmed_rollback_sqlstate(
     }
     let s = code.code();
     matches!(s, "40001" | "40P01" | "25P02" | "25P03" | "55P03" | "57014") || s.starts_with("23")
-}
-
-/// The one COMMIT of every writer job. A fenced store sends none: the
-/// drop of `tx` rolls the transaction back. The fence is checked, then
-/// the workspace lock row in `pg_locks` on the write's own connection,
-/// then the fence again right before COMMIT.
-pub(super) fn commit(mut tx: super::client::Tx<'_>, fence: &WriteFence) -> Result<()> {
-    unfenced(fence)?;
-    #[cfg(feature = "pg-tests")]
-    fence.pause_at_barrier();
-    check_workspace_lock(&mut tx, fence)?;
-    #[cfg(feature = "pg-tests")]
-    fence.pause_post_probe();
-    unfenced(fence)?;
-    tx.commit().map_err(error)
 }
 
 /// Checks the write fence. A fenced store returns the fixed text and
@@ -1218,7 +1219,7 @@ mod tests {
 
         use board_store::StoreError;
 
-        let fenced = |result: super::Result<()>| matches!(result, Err(StoreError::Unavailable(text)) if text == super::super::FENCED);
+        let fenced = |result: super::Result<(), super::JobError>| matches!(result, Err(super::JobError::Known(StoreError::Unavailable(text))) if text == super::super::FENCED);
         let (fence, mut runs) = (WriteFence::new(), 0);
         fence.trip();
         let result = super::super::retried(&fence, || {
@@ -1230,9 +1231,17 @@ mod tests {
         let result = super::super::retried(&fence, || {
             runs += 1;
             fence.trip();
-            Err(StoreError::Unavailable(super::super::RETRY.into()))
+            Err(StoreError::Unavailable(super::super::RETRY.into()).into())
         });
         assert!(fenced(result) && runs == 1);
+        let (fence, mut runs) = (WriteFence::new(), 0);
+        let result = super::super::retried::<()>(&fence, || {
+            runs += 1;
+            Err(super::JobError::Uncertain(StoreError::Unavailable(
+                super::super::RETRY.into(),
+            )))
+        });
+        assert!(matches!(result, Err(super::JobError::Uncertain(_))) && runs == 1);
     }
 
     /// Every label passed to `deferred` is a public name: words and spaces,

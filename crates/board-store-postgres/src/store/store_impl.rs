@@ -56,8 +56,8 @@ impl Store for PgStore {
     #[rustfmt::skip]
     fn supports_resolve_items(&self) -> bool { true }
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
-    #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
-    #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::new(self.inbox_feed.subscribe()) }
+    #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::from_messages(self.feed.subscribe()) }
+    #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::from_messages(self.inbox_feed.subscribe()) }
     #[rustfmt::skip]    async fn head(&self) -> Result<Cursor> { self.read(db::head).await }
     async fn check_cursor(&self, cursor: &Cursor) -> Result<()> {
         let cursor = *cursor;
@@ -362,9 +362,17 @@ impl Store for PgStore {
         let (schema, store_id, fence) =
             (Arc::clone(&self.schema), self.store_id, self.fence.clone());
         let fence_wait = fence.clone();
-        let work: super::Work = Box::new(move |client| {
+        let redaction = Arc::clone(&self.redaction);
+        let work: super::Work = Box::new(move |client, recovery| {
             super::retried(&fence, || {
-                touch_once(client, (&schema, store_id, &fence), agent, now)
+                touch_once(
+                    client,
+                    (&schema, store_id, &fence),
+                    &redaction,
+                    recovery,
+                    agent,
+                    now,
+                )
             })
         });
         let (reply, receive) = tokio::sync::oneshot::channel();
@@ -1380,9 +1388,11 @@ fn bookkeeping_at(now: Timestamp) -> WriteCtx {
 fn touch_once(
     client: &mut super::client::PgClient,
     (schema, store_id, fence): (&str, StoreId, &crate::lock::WriteFence),
+    redaction: &super::watches::RedactionState,
+    recovery: &super::Recovery,
     agent: AgentId,
     now: Timestamp,
-) -> Result<super::Outcome> {
+) -> Result<super::Outcome, super::JobError> {
     use crate::open::Sql;
     let mut tx = client
         .transaction(postgres::IsolationLevel::ReadCommitted, false)
@@ -1400,7 +1410,7 @@ fn touch_once(
     db::check_meta(&mut c, store_id)?;
     agents::touch_agent(&mut c, agent, now)?;
     let cursor = db::head(&mut c, store_id)?;
-    db::commit(tx, fence)?;
+    db::commit(tx, fence, redaction, recovery)?;
     Ok(super::Outcome {
         erasure: None,
         value: serde_json::Value::Null,

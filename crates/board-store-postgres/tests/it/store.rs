@@ -42,6 +42,9 @@ cases! {
     slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
+    first_read_waits_for_the_workspace_lock,
+    recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
+    recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
     hosted_board_scope_contract, event_scope_index_contract, hosted_inbox_board_filter_contract,
@@ -2424,15 +2427,80 @@ mod graph {
         })
     }
 
-    #[test]
-    fn delete_survives_a_lost_commit_acknowledgement() -> TestResult {
+    fn recovery_store() -> Res<(super::Workspace, Arc<board_store_postgres::PgStore>)> {
         let workspace = workspace()?;
-        let postgres = Arc::new(board_store_postgres::PgStore::open(
+        let postgres = board_store_postgres::PgStore::open(
             &workspace.runtime_config(),
             postgres::NoTls,
             &workspace.schema,
             None,
-        )?);
+        )?;
+        Ok((workspace, Arc::new(postgres)))
+    }
+
+    #[test]
+    fn recovery_reads_consecutive_shared_commits_in_order() -> TestResult {
+        let (_workspace, postgres) = recovery_store()?;
+        let store: Arc<dyn Store> = postgres.clone();
+        runtime()?.block_on(async {
+            let owner = agent(&store, "reader", 41).await?;
+            let source = board(&store, &owner, "replay").await?;
+            let mut cursor = store.head().await?;
+            let mut shared = store.feed();
+            let limit = Duration::from_secs(3);
+            for title in ["first", "second"] {
+                postgres.fail_next_commit_as_uncertain();
+                assert!(task(&store, &owner, source, title).await.is_err());
+                assert_eq!(
+                    tokio::time::timeout(limit, shared.recv()).await?,
+                    Err(board_store::FeedError::Lagged(0))
+                );
+                let rows = store
+                    .events_after(&cursor, &board_store::EventFilter::default(), 10)
+                    .await?;
+                assert_eq!(rows.len(), 1);
+                assert!(rows[0].item.is_some());
+                cursor = store.head().await?;
+                assert_eq!(cursor.seq, rows[0].seq);
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn recovery_reads_the_private_log_on_a_favorite_change() -> TestResult {
+        let (_workspace, postgres) = recovery_store()?;
+        let store: Arc<dyn Store> = postgres.clone();
+        runtime()?.block_on(async {
+            let owner = agent(&store, "reader", 41).await?;
+            let recipient = id(&owner)?;
+            let source = board(&store, &owner, "private").await?;
+            let item = task(&store, &owner, source, "task").await?;
+            let cursor = store.head().await?;
+            let mut private = store.inbox_feed();
+            let limit = Duration::from_secs(3);
+            let before = store.inbox_head(recipient).await?;
+            postgres.fail_next_commit_as_uncertain();
+            assert!(store.favorite(&owner, ItemRef::Id(item)).await.is_err());
+            assert_eq!(
+                tokio::time::timeout(limit, private.recv()).await?,
+                Err(board_store::FeedError::Lagged(0))
+            );
+            let rows = store.inbox_after(recipient, &before, 10).await?;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].recipient, recipient);
+            assert!(matches!(
+                rows[0].body,
+                board_core::InboxEventBody::FavoritesChanged {}
+            ));
+            assert_eq!(store.head().await?, cursor);
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn recovery_preserves_both_logs_and_keyed_replay() -> TestResult {
+        let (_workspace, postgres) = recovery_store()?;
         let store: Arc<dyn Store> = postgres.clone();
         runtime()?.block_on(async {
             let owner = agent(&store, "delete-owner", 42).await?;
@@ -2441,10 +2509,29 @@ mod graph {
             let new =
                 input(json!({ "board": board, "kind": "task", "title": "child", "parent": root }))?;
             let child = store.create_item(&owner, new, None).await?;
+            store.favorite(&owner, ItemRef::Id(root)).await?;
+            let recipient = id(&owner)?;
+            let before = store.inbox_head(recipient).await?;
+            let mut shared = store.feed();
+            let mut private = store.inbox_feed();
             let ctx = keyed(&owner, "delete-tree", "delete_item", 43)?;
             let delete = || store.delete_item(&ctx, root, true, false, Precondition::default());
             postgres.fail_next_commit_as_uncertain();
             assert!(delete().await.is_err());
+            let limit = Duration::from_secs(3);
+            assert_eq!(
+                tokio::time::timeout(limit, shared.recv()).await?,
+                Err(board_store::FeedError::Lagged(0))
+            );
+            assert_eq!(
+                tokio::time::timeout(limit, private.recv()).await?,
+                Err(board_store::FeedError::Lagged(0))
+            );
+            let notices = store.inbox_after(recipient, &before, 10).await?;
+            assert!(notices.iter().any(|event| matches!(
+                event.body,
+                board_core::InboxEventBody::FavoritesChanged {}
+            )));
             let ids = [child.value.item.id, root];
             for item in ids {
                 assert!(matches!(
@@ -2466,6 +2553,8 @@ mod graph {
             let replay = delete().await?;
             assert!(replay.replayed && replay.events.is_empty());
             assert_eq!(replay.value, 2);
+            assert_eq!(shared.drain_ready(1), board_store::DrainStatus::Idle);
+            assert_eq!(private.drain_ready(1), board_store::DrainStatus::Idle);
             Ok(())
         })
     }
