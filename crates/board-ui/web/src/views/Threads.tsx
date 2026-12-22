@@ -16,7 +16,7 @@ import { isMentionAt } from "../mentions";
 import { countEdits } from "../navGuard";
 import { newIdempotencyKey } from "../api/client";
 import { redactText } from "../safeLinks";
-import type { UploadOutcome } from "../store/itemController";
+import { isNotMember, type UploadOutcome } from "../store/itemController";
 import { collapseReplies, type PendingReply, type Resolution } from "../store/threads";
 import { resolvedExcerpt } from "./threadExcerpt";
 import { ago } from "../time";
@@ -332,8 +332,8 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
         if (chosen.length === 0 || env.attach === undefined) return;
-        const left = await attachFiles(env, written.id, chosen.map((file) => ({ file, key: newIdempotencyKey() })));
-        if (left.length > 0) ui.owed.push({ reply: written.id, files: left });
+        ui.owed.push({ reply: written.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        await payOwed(env, ui);
       })
       .then((ok) => {
         if (ok) return;
@@ -419,15 +419,12 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
  * owed to the reply (`ThreadUi.owed`), so the next panel sends them again or reports them, and a close
  * never loses a file with no word.
  */
-async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[]): Promise<OwedFile[]> {
+async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[]): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
   const controller = env.controller;
   const outcome: UploadOutcome = { attached: [], failed: [] };
   const missed: OwedFile[] = [];
-  for (const owed of files) {
-    if (controller.isDisposed || env.frozen()) {
-      missed.push(owed);
-      continue;
-    }
+  for (const [index, owed] of files.entries()) {
+    if (controller.isDisposed || env.frozen()) return { left: [...missed, ...files.slice(index)] };
     const file = owed.file;
     let one: UploadOutcome;
     try {
@@ -435,13 +432,17 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
     } catch (error) {
       one = { attached: [], failed: [{ name: file.name, error }] };
     }
-    if (one.failed.length > 0) missed.push(owed);
+    const failure = one.failed[0];
+    if (failure !== undefined) {
+      if (isNotMember(failure.error)) return { left: [...missed, ...files.slice(index)], refusal: failure };
+      missed.push(owed);
+    }
     outcome.attached.push(...one.attached);
     outcome.failed.push(...one.failed);
   }
-  if (controller.isDisposed || env.frozen()) return missed;
+  if (controller.isDisposed || env.frozen()) return { left: missed };
   if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the comment. ");
-  return [];
+  return { left: [] };
 }
 
 /**
@@ -457,7 +458,13 @@ export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
     if (owed.busy === true) continue;
     owed.busy = true;
     while (owed.files.length > 0 && !env.frozen() && !env.controller.isDisposed) {
-      owed.files = await attachFiles(env, owed.reply, owed.files);
+      const result = await attachFiles(env, owed.reply, owed.files);
+      owed.files = result.left;
+      if (result.refusal !== undefined) {
+        owed.busy = false;
+        if (!env.controller.isDisposed) env.attach.handled(result.refusal.error);
+        return;
+      }
     }
     owed.busy = false;
     if (owed.files.length === 0) ui.owed.splice(ui.owed.indexOf(owed), 1);

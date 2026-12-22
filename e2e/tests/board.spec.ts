@@ -835,6 +835,66 @@ test("files for an in-flight comment wait for rejoin", async ({ page }) => {
   await expect(panel.getByTestId("attachment-open")).toHaveText("notes.txt");
 });
 
+test("a sub-task picker returns focus to the item after membership loss", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "subtask-picker");
+  const viewer = await newAgent(state, "subtask-viewer", "human");
+  await joinBoard(state, board, viewer);
+  const { item: parent } = await createTask(state, board, "Parent");
+  await rpc(state, "create_item", { board, kind: "task", title: "Child", parent: parent.id });
+  await openBoard(page, state, board, viewer);
+  await card(page, `${board}#${parent.number}`).press("Space");
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toHaveAttribute("data-layout", "peek");
+  await panel.getByTestId("subtask-priority").click();
+  const menu = page.getByTestId("priority-menu");
+  await expect(menu).toBeVisible();
+  await expect(menu.locator(":focus")).toHaveCount(1);
+
+  await rpc(state, "leave_board", { board }, viewer);
+  await expect(panel.getByTestId("item-join")).toBeVisible();
+  await expect(menu).toHaveCount(0);
+  await expect(panel.getByTestId("subtasks-toggle"), "Focus returns from the sub-task picker to the item").toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+});
+
+test("a membership refusal keeps comment files and their upload keys", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "attachment-refusal");
+  const viewer = await newAgent(state, "attachment-viewer", "human");
+  await joinBoard(state, board, viewer);
+  const { item } = await createTask(state, board, "Task with files");
+  const uploads: { name: string; key: string }[] = [];
+  await page.route("**/api/v1/attachments", async (route) => {
+    if (route.request().method() !== "PUT") return route.continue();
+    const headers = route.request().headers();
+    uploads.push({ name: headers["x-board-attachment-name"], key: headers["x-board-idempotency-key"] });
+    if (uploads.length !== 1) return route.continue();
+    // The daemon's refusal can arrive before the membership event.
+    await route.fulfill({ status: 409, json: {
+      ok: false,
+      error: { code: "conflict", message: "Join the board", retryable: false, details: { reason: "not_a_member" } },
+    } });
+  });
+  await openBoard(page, state, board, viewer);
+  await card(page, `${board}#${item.number}`).click();
+  const panel = page.getByTestId("item-panel");
+  await panel.getByTestId("comment-text").fill("Comment with two files");
+  await panel.getByTestId("comment-attach-input").setInputFiles(["first.txt", "second.txt"].map((name) => ({
+    name, mimeType: "text/plain", buffer: Buffer.from(name),
+  })));
+  await panel.getByTestId("comment-post").click();
+  const join = panel.getByTestId("item-join").getByRole("button", { name: "Join board" });
+  await expect(join, "An upload membership refusal stops the queue and offers to join").toBeVisible();
+  expect(uploads.map(({ name }) => name)).toEqual(["first.txt"]);
+  await join.click();
+  await expect(panel.getByTestId("attachment-open")).toHaveText(["first.txt", "second.txt"]);
+  expect(uploads.map(({ name }) => name)).toEqual(["first.txt", "first.txt", "second.txt"]);
+  expect(uploads[0].key).toBeTruthy();
+  expect(uploads[1].key).toBe(uploads[0].key);
+});
+
 test("a queued label creation is dropped when the open item loses membership", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "queued-membership");

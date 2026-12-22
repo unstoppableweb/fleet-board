@@ -233,7 +233,7 @@ export function ThreadEntry(p: { env: ThreadEnv; root: Comment; seq: () => numbe
   // also for a light row, since a reply found there makes the thread a card.
   createEffect(() => {
     env.track();
-    if (!env.frozen()) env.controller.wantThread(id);
+    env.controller.wantThread(id);
   });
   const needed = createMemo((): boolean => {
     env.track();
