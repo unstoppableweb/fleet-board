@@ -4936,6 +4936,91 @@ pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseR
     Ok(())
 }
 
+/// Only the member who deleted the tree can replay the count and erasure source.
+/// Both replay paths require the current board grant.
+pub async fn hosted_keyed_item_delete_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let board = make_board(&store, "hosted-item-delete", 1).await?.board.id;
+    let root = make_item(&store, board, None, "root", 2).await?.item.id;
+    let ItemId::Task(parent) = root else {
+        return Err(StoreError::Invalid("task fixture expected".into()));
+    };
+    let child = item_input(
+        board,
+        None,
+        "child",
+        Position::default(),
+        Some(parent),
+        None,
+    )?;
+    store
+        .create_item(&context(store.as_ref(), 3).await?, child, None)
+        .await?;
+    let mut member = context_as(store.as_ref(), "delete-member", 4).await?;
+    let mut other = context_as(store.as_ref(), "delete-other", 4).await?;
+    store.join_board(&member, board).await?;
+    store.join_board(&other, board).await?;
+    let member_id = id(&member)?;
+    let local = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..context(store.as_ref(), 5).await?
+    };
+    member.idempotency = Some(crate::Idempotency {
+        key: "hosted-item-delete".parse()?,
+        method: "delete_item".into(),
+        fingerprint: Fingerprint::from_bytes([62; 32]),
+    });
+    other.idempotency.clone_from(&member.idempotency);
+    store.set_admin_grants_only(true);
+    let target = || Target::Item(ItemRef::Id(root), None);
+    let delete = || {
+        run(
+            member_id,
+            "delete_item",
+            target(),
+            store.delete_item(&member, root, true, false, Precondition::default()),
+        )
+    };
+    let lookup = || {
+        run(
+            member_id,
+            "delete_item",
+            target(),
+            store.lookup_scoped_idempotency(&member),
+        )
+    };
+    let deleted = delete().await?;
+    assert!(!deleted.replayed);
+    assert_eq!(deleted.value, 2);
+    let source = Some(crate::ErasureSource::Item(root));
+    let saved = lookup()
+        .await?
+        .ok_or(StoreError::NotFound { what: "replay" })?;
+    assert_eq!(saved.value, serde_json::json!(2));
+    assert_eq!(saved.erasure, source);
+    assert_eq!(saved.cursor, deleted.cursor);
+    let replay = delete().await?;
+    assert!(replay.replayed && replay.events.is_empty());
+    assert_eq!(replay.value, 2);
+    assert_eq!(replay.erasure, source);
+    assert_eq!(replay.cursor, deleted.cursor);
+    let foreign = run(
+        id(&other)?,
+        "delete_item",
+        target(),
+        store.lookup_scoped_idempotency(&other),
+    );
+    assert_eq!(foreign.await?, None);
+    store
+        .remove_member(&local, board, AgentLookup::Id(member_id), false)
+        .await?;
+    assert!(matches!(lookup().await, Err(StoreError::NotFound { .. })));
+    assert!(matches!(delete().await, Err(StoreError::NotFound { .. })));
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
 /// A member's keyed board delete replays from the saved proof of its own
 /// request after the board is gone, by id and by slug. Another agent with
 /// the same key reads no answer.

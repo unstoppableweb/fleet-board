@@ -12,13 +12,14 @@
 //! hold no text (ARCHITECTURE §5, "What an item or board delete
 //! clears").
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use board_core::{
     BoardId, DELETED_COMMENT_TEXT, DeliverySummary, EventBody, InboxEvent, ItemId, Message,
     inbox::{DELETED_BOARD_TEXT, DELETED_ITEM_TEXT},
 };
+use postgres::Row;
 use serde_json::{Map, Value};
 
 use super::comment_edits::{clear_event_answers, redact_attachment, redact_comment};
@@ -80,10 +81,28 @@ fn is_slug(text: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-struct Found {
-    own: bool,
-    item: Option<String>,
-    data: String,
+const BATCH: i64 = if cfg!(feature = "pg-tests") { 4 } else { 128 };
+
+/// Each query returns at most `BATCH` rows in unique key order. The key
+/// must not change during redaction. Its default precedes the first row.
+fn batched<Key: Default>(
+    fetch: impl Fn(&mut Conn<'_, '_>, &Key) -> Result<Vec<Row>>,
+    key: impl Fn(&Row) -> Result<Key>,
+) -> impl FnMut(&mut Conn<'_, '_>) -> Result<Option<Row>> {
+    let mut after = Some(Key::default());
+    let mut rows = Vec::new().into_iter();
+    move |conn| {
+        if rows.len() == 0
+            && let Some(cursor) = after.take()
+        {
+            let page = fetch(conn, &cursor)?;
+            if i64::try_from(page.len()).map_err(invalid)? == BATCH {
+                after = page.last().map(&key).transpose()?;
+            }
+            rows = page.into_iter();
+        }
+        Ok(rows.next())
+    }
 }
 
 /// What a delete reads before it writes anything: the newest event
@@ -205,7 +224,6 @@ impl Removal {
         self.redact_messages(&mut m.c)?;
         self.redact_inbox_events(m)?;
         self.redact_deliveries(&mut m.c)?;
-        crate::store::delivery::cancel_stale(&mut m.c, m.ctx.now, &[])?;
         self.redact_relations(&mut m.c)?;
         self.redact_item_rows(&mut m.c)?;
         for board in &self.boards {
@@ -581,115 +599,111 @@ impl Removal {
             key: card.get("key").and_then(Value::as_str).map(str::to_owned),
             title: title.to_owned(),
         };
-        self.held.entry(item.to_owned()).or_default().push(held);
+        let states = self.held.entry(item.to_owned()).or_default();
+        if states.last().is_none_or(|last| {
+            last.board != held.board
+                || last.number != held.number
+                || last.key != held.key
+                || last.title != held.title
+        }) {
+            states.push(held);
+        }
     }
 
-    fn redact_events(&mut self, c: &mut Conn<'_, '_>) -> Result<Vec<i64>> {
-        let mut found = BTreeMap::<i64, Found>::new();
-        let by_item = "SELECT seq,item_id,data FROM @.events WHERE item_id=ANY($1)";
-        self.visit_events(
-            c,
-            &mut found,
-            by_item,
-            &self.items.iter().collect::<Vec<_>>(),
-        )?;
-        let named = found
-            .values()
-            .flat_map(|row| id_tokens(&row.data))
-            .filter(|token| {
-                (token.starts_with(board_core::TaskId::PREFIX)
-                    || token.starts_with(board_core::ProjectId::PREFIX))
-                    && !self.items.contains(*token)
-            })
-            .map(str::to_owned)
-            .collect::<Vec<_>>();
-        self.linked.extend(named);
-        self.visit_events(
-            c,
-            &mut found,
-            by_item,
-            &self.linked.iter().collect::<Vec<_>>(),
-        )?;
-        self.visit_events(
-            c,
-            &mut found,
-            "SELECT seq,item_id,data FROM @.events WHERE board_id=ANY($1)",
-            &self.scan_boards.iter().collect::<Vec<_>>(),
-        )?;
-        let naming = found
-            .values()
-            .filter_map(|row| row.item.as_ref())
-            .filter(|item| !self.items.contains(*item) && !self.linked.contains(*item))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-        self.visit_events(c, &mut found, by_item, &naming.iter().collect::<Vec<_>>())?;
-        self.linked.extend(naming);
-        let start_seq = self.start_seq;
-        self.visit_events(
-            c,
-            &mut found,
-            "SELECT seq,item_id,data FROM @.events WHERE seq>$1",
-            &start_seq,
-        )?;
-        let mut rewritten = Vec::new();
-        for (seq, Found { own, data, .. }) in found {
-            let mut value: Value = decode(&data)?;
+    fn redact_events(&mut self, c: &mut Conn<'_, '_>) -> Result<HashSet<i64>> {
+        let items = self.items.iter().cloned().collect::<Vec<_>>();
+        let boards = self.scan_boards.iter().cloned().collect::<Vec<_>>();
+        let start = self.start_seq;
+        let mut next = batched(
+            |conn, after| {
+                conn.rows(
+                    "SELECT seq,item_id,data,board_id FROM @.events WHERE seq>$1 \
+                     AND (item_id=ANY($2) OR board_id=ANY($3) OR seq>$4) ORDER BY seq LIMIT $5",
+                    &[after, &items, &boards, &start, &BATCH],
+                )
+            },
+            |row| col::<i64>(row, 0),
+        );
+        let mut rewritten = HashSet::new();
+        while let Some(row) = next(c)? {
+            let seq = col(&row, 0)?;
+            let item = col::<Option<&str>>(&row, 1)?;
+            let data: &str = col(&row, 2)?;
+            let own = item.is_some_and(|id| self.items.contains(id));
+            if own {
+                self.linked.extend(
+                    id_tokens(data)
+                        .filter(|token| {
+                            (token.starts_with(board_core::TaskId::PREFIX)
+                                || token.starts_with(board_core::ProjectId::PREFIX))
+                                && !self.items.contains(*token)
+                        })
+                        .map(str::to_owned),
+                );
+            } else if !self.names_removed(data) {
+                continue;
+            } else if let Some(id) = item
+                && col::<Option<&str>>(&row, 3)?
+                    .is_some_and(|board| self.scan_boards.contains(board))
+            {
+                self.linked.insert(id.to_owned());
+            }
+            let mut value: Value = decode(data)?;
             if own {
                 self.learn_position(seq, &value);
             }
-            if !self.scrub(&mut value, own) {
+            if self.scrub(&mut value, own) {
+                if seq > start {
+                    c.exec(
+                        "UPDATE @.events SET data=$1 WHERE seq=$2",
+                        &[&encode(&value)?, &seq],
+                    )?;
+                    rewritten.insert(seq);
+                } else {
+                    redact_history(c, seq, &value)?;
+                }
+            }
+        }
+
+        if self.linked.is_empty() {
+            return Ok(rewritten);
+        }
+        let linked = self.linked.iter().collect::<Vec<_>>();
+        let mut next = batched(
+            |conn, after| {
+                conn.rows(
+                    "SELECT seq,data FROM @.events WHERE seq>$1 AND seq<=$2 AND item_id=ANY($3) \
+                     AND (board_id=ANY($4)) IS NOT TRUE ORDER BY seq LIMIT $5",
+                    &[after, &start, &linked, &boards, &BATCH],
+                )
+            },
+            |row| col::<i64>(row, 0),
+        );
+        while let Some(row) = next(c)? {
+            let data: &str = col(&row, 1)?;
+            if !self.names_removed(data) {
                 continue;
             }
-            let encoded = encode(&value)?;
-            if seq > self.start_seq {
-                c.exec(
-                    "UPDATE @.events SET data=$1 WHERE seq=$2",
-                    &[&encoded, &seq],
-                )?;
-            } else {
-                c.exec(
-                    "UPDATE @.events SET data=$1,redacted=1 \
-                     WHERE seq=$2",
-                    &[&encoded, &seq],
-                )?;
+            let mut value: Value = decode(data)?;
+            if self.scrub(&mut value, false) {
+                redact_history(c, col(&row, 0)?, &value)?;
             }
-            rewritten.push(seq);
         }
         Ok(rewritten)
     }
 
-    fn visit_events(
-        &self,
-        c: &mut Conn<'_, '_>,
-        found: &mut BTreeMap<i64, Found>,
-        sql: &str,
-        value: &(dyn postgres::types::ToSql + Sync),
-    ) -> Result<()> {
-        let rows = c.rows(sql, &[value])?;
-        for row in &rows {
-            let seq: i64 = col(row, 0)?;
-            if found.contains_key(&seq) {
-                continue;
-            }
-            let item = col::<Option<&str>>(row, 1)?;
-            let own = item.is_some_and(|item| self.items.contains(item));
-            let data: &str = col(row, 2)?;
-            if own || self.names_removed(data) {
-                found.insert(
-                    seq,
-                    Found {
-                        own,
-                        item: item.map(str::to_owned),
-                        data: data.to_owned(),
-                    },
-                );
-            }
-        }
-        Ok(())
-    }
-
     fn redact_keyed_results(&self, c: &mut Conn<'_, '_>, deletion: &Deletion) -> Result<()> {
-        for row in c.rows("SELECT agent,key,result FROM @.idempotency", &[])? {
+        let mut next = batched(
+            |conn, (agent, key)| {
+                conn.rows(
+                    "SELECT agent,key,result FROM @.idempotency WHERE (agent,key)>($1,$2) \
+                     ORDER BY agent,key LIMIT $3",
+                    &[agent, key, &BATCH],
+                )
+            },
+            text_pair,
+        );
+        while let Some(row) = next(c)? {
             let result: &str = col(&row, 2)?;
             if !self.names_removed(result) && !self.may_quote(result) {
                 continue;
@@ -709,25 +723,25 @@ impl Removal {
     }
 
     fn redact_messages(&self, c: &mut Conn<'_, '_>) -> Result<()> {
-        let items: Vec<&str> = self.items.iter().map(String::as_str).collect();
-        let boards: Vec<&str> = self.boards.iter().map(String::as_str).collect();
-        let comments: Vec<&str> = self.comments.iter().map(String::as_str).collect();
-        let linked: Vec<&str> = self.linked.iter().map(String::as_str).collect();
-        let scan_boards: Vec<&str> = self.scan_boards.iter().map(String::as_str).collect();
-        if items.is_empty() && boards.is_empty() && comments.is_empty() {
+        if self.items.is_empty() && self.boards.is_empty() && self.comments.is_empty() {
             return Ok(());
         }
-        let rows = c.rows(
-            "SELECT id,data FROM @.messages \
-             WHERE item = ANY($1::text[]) \
-             OR board = ANY($2::text[]) \
-             OR comment = ANY($3::text[]) \
-             OR item = ANY($4::text[]) \
-             OR (topic='member_removed' \
-                 AND board = ANY($5::text[]))",
-            &[&items, &boards, &comments, &linked, &scan_boards],
-        )?;
-        for row in rows {
+        let items = self.items.iter().chain(&self.linked).collect::<Vec<_>>();
+        let boards = self.boards.iter().collect::<Vec<_>>();
+        let comments = self.comments.iter().collect::<Vec<_>>();
+        let scan_boards = self.scan_boards.iter().collect::<Vec<_>>();
+        let mut next = batched(
+            |conn, after| {
+                conn.rows(
+                    "SELECT id,data,seq FROM @.messages WHERE seq>$1 \
+                     AND (item=ANY($2) OR board=ANY($3) OR comment=ANY($4) \
+                         OR (topic='member_removed' AND board=ANY($5))) ORDER BY seq LIMIT $6",
+                    &[after, &items, &boards, &comments, &scan_boards, &BATCH],
+                )
+            },
+            |row| col::<i64>(row, 2),
+        );
+        while let Some(row) = next(c)? {
             let id: &str = col(&row, 0)?;
             let mut value: Value = decode(col(&row, 1)?)?;
             if !self.scrub_copy(c, &mut value)? {
@@ -749,47 +763,78 @@ impl Removal {
     }
 
     fn redact_inbox_events(&self, m: &mut Mutation<'_, '_>) -> Result<()> {
+        const BY_ITEM: &str = "SELECT recipient,seq,data FROM @.inbox_events \
+             WHERE kind='message_received' AND (recipient,seq)>($1,$2) \
+             AND (data::jsonb #>> '{data,message,ref,item}') COLLATE \"C\" = ANY($3) \
+             ORDER BY recipient,seq LIMIT $4";
+        const BY_BOARD: &str = "SELECT recipient,seq,data FROM @.inbox_events \
+             WHERE kind='message_received' AND (recipient,seq)>($1,$2) \
+             AND (cardinality($4::text[])>0 OR strpos(data,'member_removed')>0) \
+             AND ((data::jsonb #>> '{data,message,ref,item}') COLLATE \"C\" = ANY($3)) IS NOT TRUE \
+             AND (data::jsonb #>> '{data,message,ref,board}' = ANY($4) \
+                 OR (data::jsonb #>> '{data,message,topic}' = 'member_removed' \
+                     AND data::jsonb #>> '{data,message,ref,board}' = ANY($5))) \
+             ORDER BY recipient,seq LIMIT $6";
         let mut pending = HashMap::new();
         for event in &mut m.inbox_events {
             pending.insert((event.recipient.to_string(), integer(event.seq.0)?), event);
         }
-        let rows = m.c.rows(
-            "SELECT recipient,seq,data FROM @.inbox_events WHERE kind='message_received'",
-            &[],
-        )?;
-        for row in rows {
-            let data: &str = col(&row, 2)?;
-            if !self.names_removed(data) && !self.may_quote(data) {
-                continue;
+        let items = self.items.iter().chain(&self.linked).collect::<Vec<_>>();
+        let boards = self.boards.iter().collect::<Vec<_>>();
+        let scan_boards = self.scan_boards.iter().collect::<Vec<_>>();
+        for by_item in [true, false] {
+            let mut next = batched(
+                |conn, (recipient, seq)| {
+                    if by_item {
+                        conn.rows(BY_ITEM, &[recipient, seq, &items, &BATCH])
+                    } else {
+                        conn.rows(
+                            BY_BOARD,
+                            &[recipient, seq, &items, &boards, &scan_boards, &BATCH],
+                        )
+                    }
+                },
+                |row| Ok((col::<String>(row, 0)?, col::<i64>(row, 1)?)),
+            );
+            while let Some(row) = next(&mut m.c)? {
+                let data: &str = col(&row, 2)?;
+                if !self.names_removed(data) && !self.may_quote(data) {
+                    continue;
+                }
+                let mut value: Value = decode(data)?;
+                if !self.scrub_copy(&mut m.c, &mut value)? {
+                    continue;
+                }
+                let recipient: String = col(&row, 0)?;
+                let seq: i64 = col(&row, 1)?;
+                if let Some(event) = pending.remove(&(recipient.clone(), seq)) {
+                    *event = Arc::new(
+                        serde_json::from_value::<InboxEvent>(value.clone()).map_err(json_error)?,
+                    );
+                } else {
+                    value["redacted"] = Value::Bool(true);
+                }
+                m.c.exec(
+                    "UPDATE @.inbox_events SET data=$1 WHERE recipient=$2 AND seq=$3",
+                    &[&encode(&value)?, &recipient, &seq],
+                )?;
             }
-            let mut value: Value = decode(data)?;
-            if !self.scrub_copy(&mut m.c, &mut value)? {
-                continue;
-            }
-            let recipient: String = col(&row, 0)?;
-            let seq: i64 = col(&row, 1)?;
-            if let Some(event) = pending.remove(&(recipient.clone(), seq)) {
-                *event = Arc::new(
-                    serde_json::from_value::<InboxEvent>(value.clone()).map_err(json_error)?,
-                );
-            } else {
-                value["redacted"] = Value::Bool(true);
-            }
-            m.c.exec(
-                "UPDATE @.inbox_events SET data=$1 WHERE recipient=$2 AND seq=$3",
-                &[&encode(&value)?, &recipient, &seq],
-            )?;
         }
         Ok(())
     }
 
     fn redact_deliveries(&self, c: &mut Conn<'_, '_>) -> Result<()> {
-        let rows = c.rows(
-            "SELECT seq,batch_data FROM @.deliveries \
-             WHERE batch_data IS NOT NULL",
-            &[],
-        )?;
-        for row in rows {
+        let mut next = batched(
+            |conn, after| {
+                conn.rows(
+                    "SELECT seq,batch_data FROM @.deliveries \
+                     WHERE batch_data IS NOT NULL AND seq>$1 ORDER BY seq LIMIT $2",
+                    &[after, &BATCH],
+                )
+            },
+            |row| col::<i64>(row, 0),
+        );
+        while let Some(row) = next(c)? {
             let seq: i64 = col(&row, 0)?;
             let data: &str = col(&row, 1)?;
             if !self.names_removed(data) && !self.may_quote(data) {
@@ -846,12 +891,17 @@ impl Removal {
     }
 
     fn redact_relations(&self, c: &mut Conn<'_, '_>) -> Result<()> {
-        let rows = c.rows(
-            "SELECT a,b,data FROM @.item_relations \
-             WHERE kind='duplicates'",
-            &[],
-        )?;
-        for row in rows {
+        let mut next = batched(
+            |conn, (left, right)| {
+                conn.rows(
+                    "SELECT a,b,data FROM @.item_relations \
+                     WHERE kind='duplicates' AND (a,b)>($1,$2) ORDER BY a,b LIMIT $3",
+                    &[left, right, &BATCH],
+                )
+            },
+            text_pair,
+        );
+        while let Some(row) = next(c)? {
             let data: &str = col(&row, 2)?;
             if !self.names_removed(data) {
                 continue;
@@ -911,11 +961,22 @@ impl Removal {
     }
 }
 
-fn refresh_outcome_events(m: &mut Mutation<'_, '_>, rewritten: &[i64]) -> Result<()> {
-    let rewritten_set: HashSet<i64> = rewritten.iter().copied().collect();
+fn text_pair(row: &Row) -> Result<(String, String)> {
+    Ok((col(row, 0)?, col(row, 1)?))
+}
+
+fn redact_history(c: &mut Conn<'_, '_>, seq: i64, value: &Value) -> Result<()> {
+    c.exec(
+        "UPDATE @.events SET data=$1,redacted=1 WHERE seq=$2",
+        &[&encode(value)?, &seq],
+    )?;
+    Ok(())
+}
+
+fn refresh_outcome_events(m: &mut Mutation<'_, '_>, rewritten: &HashSet<i64>) -> Result<()> {
     for event in &mut m.events {
         let seq = integer(event.seq.0)?;
-        if !rewritten_set.contains(&seq) {
+        if !rewritten.contains(&seq) {
             continue;
         }
         let row = m.c.row("SELECT data FROM @.events WHERE seq=$1", &[&seq])?;

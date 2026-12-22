@@ -182,7 +182,9 @@ impl Workspace {
                  GRANT UPDATE (data, redacted) ON {schema}.events TO {runtime}; \
                  GRANT UPDATE (result) ON {schema}.idempotency TO {runtime}; \
                  GRANT UPDATE (data) ON {schema}.inbox_events TO {runtime}; \
-                 GRANT UPDATE (batch_data) ON {schema}.deliveries TO {runtime}; \
+                 GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt, \
+                     started_at, finished_at, failing_ms, interval_at, waits, lane) \
+                     ON {schema}.deliveries TO {runtime}; \
                  GRANT DELETE ON {schema}.boards, {schema}.instruction_revisions TO {runtime}; \
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
                      {schema}.messages, {schema}.hook_cursors, {schema}.inbox_overflow_topics, \
@@ -193,8 +195,8 @@ impl Workspace {
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
                  GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
                      {schema}.board_watches, {schema}.labels TO {runtime}; \
-                 GRANT INSERT, UPDATE, DELETE ON \
-                     {schema}.delivery_channels, {schema}.deliveries TO {runtime};",
+                 GRANT INSERT, UPDATE, DELETE ON {schema}.delivery_channels TO {runtime}; \
+                 GRANT INSERT, DELETE ON {schema}.deliveries TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,
             ))

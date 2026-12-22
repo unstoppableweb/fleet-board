@@ -197,6 +197,7 @@ mod items {
         hosted_wait_delivery_retry_contract,
         attachment_usage_contract, attachment_quota_contract, delete_blob_erasure_contract,
         hosted_keyed_board_delete_replay_contract, hosted_delete_replay_after_parent_delete_contract,
+        hosted_keyed_item_delete_replay_contract,
         attachment_comment_limit_contract, attachment_crud_contract,
         attachment_idempotency_contract, attachment_key_contract,
         attachment_owner_activity_contract, attachment_permissions_contract,
@@ -2373,6 +2374,98 @@ mod graph {
 
     fn id(ctx: &WriteCtx) -> Res<board_core::AgentId> {
         Ok(ctx.actor.id().ok_or("agent id")?)
+    }
+
+    #[test]
+    fn delete_redacts_all_history_and_keyed_result_batches() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(async {
+            let owner = agent(&store, "history-owner", 41).await?;
+            let board = board(&store, &owner, "history-batches").await?;
+            let item = task(&store, &owner, board, "original").await?;
+            let before = store.get_item(item).await?.cursor;
+            let mut writes = Vec::new();
+            for index in 0..9 {
+                let ctx = keyed(&owner, &format!("edit-{index}"), "update_item", index)?;
+                let patch = input::<ItemPatch>(json!({ "title": format!("revision-{index}") }))?;
+                store
+                    .update_item(&ctx, item, patch.clone(), Precondition::default())
+                    .await?;
+                writes.push((ctx, patch));
+            }
+            let recording = capture.start("SELECT agent,key,result FROM");
+            store
+                .delete_item(&owner, item, false, false, Precondition::default())
+                .await?;
+            assert!(recording.take()?.len() > 1);
+            let events = store
+                .events_after(&before, &board_store::EventFilter::default(), 32)
+                .await?;
+            let mut count = 0;
+            for event in events {
+                if let EventBody::ItemUpdated { item, .. } = &event.body {
+                    assert!(event.redacted);
+                    assert_eq!(item.title.as_str(), "(deleted item)");
+                    count += 1;
+                }
+            }
+            assert_eq!(count, writes.len());
+            for (ctx, patch) in writes {
+                let replay = store
+                    .update_item(&ctx, item, patch, Precondition::default())
+                    .await?;
+                assert!(replay.replayed);
+                assert_eq!(replay.value.item.title.as_str(), "(deleted item)");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn delete_survives_a_lost_commit_acknowledgement() -> TestResult {
+        let workspace = workspace()?;
+        let postgres = Arc::new(board_store_postgres::PgStore::open(
+            &workspace.runtime_config(),
+            postgres::NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let store: Arc<dyn Store> = postgres.clone();
+        runtime()?.block_on(async {
+            let owner = agent(&store, "delete-owner", 42).await?;
+            let board = board(&store, &owner, "delete-retry").await?;
+            let root = task(&store, &owner, board, "root").await?;
+            let new =
+                input(json!({ "board": board, "kind": "task", "title": "child", "parent": root }))?;
+            let child = store.create_item(&owner, new, None).await?;
+            let ctx = keyed(&owner, "delete-tree", "delete_item", 43)?;
+            let delete = || store.delete_item(&ctx, root, true, false, Precondition::default());
+            postgres.fail_next_commit_as_uncertain();
+            assert!(delete().await.is_err());
+            let ids = [child.value.item.id, root];
+            for item in ids {
+                assert!(matches!(
+                    store.get_item(item).await,
+                    Err(StoreError::NotFound { .. })
+                ));
+            }
+            let events = store
+                .events_after(&child.cursor, &board_store::EventFilter::default(), 16)
+                .await?;
+            let deleted: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.body {
+                    EventBody::ItemDeleted { item_id, .. } => Some(item_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(deleted, ids);
+            let replay = delete().await?;
+            assert!(replay.replayed && replay.events.is_empty());
+            assert_eq!(replay.value, 2);
+            Ok(())
+        })
     }
 
     #[test]

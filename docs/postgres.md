@@ -102,7 +102,9 @@ GRANT INSERT ON SCHEMA.events, SCHEMA.inbox_events,
 GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
 GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
 GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
-GRANT UPDATE (batch_data) ON SCHEMA.deliveries TO RUNTIME;
+GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
+    started_at, finished_at, failing_ms, interval_at, waits, lane)
+    ON SCHEMA.deliveries TO RUNTIME;
 GRANT INSERT, UPDATE ON SCHEMA.agents, SCHEMA.boards, SCHEMA.settings,
     SCHEMA.messages, SCHEMA.hook_cursors, SCHEMA.inbox_overflow_topics,
     SCHEMA.inbox_overflow_items TO RUNTIME;
@@ -113,8 +115,8 @@ GRANT DELETE ON SCHEMA.boards, SCHEMA.messages, SCHEMA.inbox_events,
 GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
 GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
     SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
-GRANT INSERT, UPDATE, DELETE ON
-    SCHEMA.delivery_channels, SCHEMA.deliveries TO RUNTIME;
+GRANT INSERT, UPDATE, DELETE ON SCHEMA.delivery_channels TO RUNTIME;
+GRANT INSERT, DELETE ON SCHEMA.deliveries TO RUNTIME;
 ```
 
 The attachment tables take only the privileges that the store uses.
@@ -138,18 +140,21 @@ Orphaned `instruction_revisions` (no live board version and no pending
 message citing the revision) are removed by reference, not by age. On
 a workspace that predates these grants, re-apply the full grant block
 above, which adds `DELETE` on `SCHEMA.inbox_events` and
-`SCHEMA.instruction_revisions`. On a workspace that predates push
-delivery, re-apply the full grant block above, which adds `INSERT`,
-`UPDATE`, and `DELETE` on `SCHEMA.delivery_channels` and
-`SCHEMA.deliveries`. To enable board, item and comment deletes and
-revision purges in an existing workspace, connect as the owner and add:
+`SCHEMA.instruction_revisions`. If the workspace predates push delivery,
+apply the full grant block again. For an existing workspace with push
+delivery, connect as the owner. Apply these changes to enable favorites,
+board, item and comment deletes, and revision purges:
 
 ```sql
-GRANT DELETE ON SCHEMA.boards TO RUNTIME;
+GRANT SELECT, INSERT, DELETE ON SCHEMA.favorites TO RUNTIME;
+GRANT DELETE ON SCHEMA.boards, SCHEMA.instruction_revisions TO RUNTIME;
 GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
 GRANT UPDATE (result) ON SCHEMA.idempotency TO RUNTIME;
 GRANT UPDATE (data) ON SCHEMA.inbox_events TO RUNTIME;
-GRANT UPDATE (batch_data) ON SCHEMA.deliveries TO RUNTIME;
+REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
+GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
+    started_at, finished_at, failing_ms, interval_at, waits, lane)
+    ON SCHEMA.deliveries TO RUNTIME;
 ```
 
 ## Run `boardd migrate`
