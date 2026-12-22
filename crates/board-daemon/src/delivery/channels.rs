@@ -894,10 +894,13 @@ impl FleetChannel {
         let DeliveryChannelRegistration::Fleet { fleet_home, .. } = registration else {
             return Ok(None);
         };
-        if !board_core::delivery::valid_session(session)
-            || (self.fleet_bin.is_none() && self.path.is_none() && self.runner.is_none())
-        {
+        if !board_core::delivery::valid_session(session) {
             return Ok(None);
+        }
+        if self.missing_fleet() {
+            return Err(Attempt::retry(failure(
+                DeliveryFailureReason::FleetNotFound,
+            )));
         }
         let mut command = self.command(fleet_home.as_deref());
         command.args(["--json", "session", "show", session]);
@@ -914,6 +917,10 @@ impl FleetChannel {
             .await
             .map_err(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))??;
         Ok(Self::session_scope(&output))
+    }
+
+    fn missing_fleet(&self) -> bool {
+        self.fleet_bin.is_none() && self.path.is_none() && self.runner.is_none()
     }
 
     fn session_scope(output: &process::ProcessOutput) -> Option<(String, String)> {
@@ -1071,7 +1078,7 @@ impl FleetChannel {
         // would be looked up on PATH at spawn time, including relative entries
         // the start-up lookup ignores; fail instead, so the channel degrades
         // and its escalation agent is told. Tests use their own PATH.
-        if self.fleet_bin.is_none() && self.path.is_none() && self.runner.is_none() {
+        if self.missing_fleet() {
             return Ok(Attempt::retry(failure(
                 DeliveryFailureReason::FleetNotFound,
             )));

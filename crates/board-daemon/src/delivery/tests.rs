@@ -750,7 +750,15 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let fleet = Arc::new(fake_fleet(home).await?);
-    let (store, agent_id, _, batch) = repoint_fixture(home, Timestamp::now()).await?;
+    let (store, agent_id, _, mut batch) = repoint_fixture(home, Timestamp::now()).await?;
+    let absent = FleetChannel::new(None);
+    let result =
+        settle_pending_repoint(store.as_ref(), &absent, agent_id, &mut batch.channel).await;
+    let RepointSettlement::Deferred(attempt) = result else {
+        panic!("expected a deferred repoint");
+    };
+    let reason = attempt.failure().unwrap().reason;
+    assert_eq!(reason, DeliveryFailureReason::FleetNotFound);
     let key = batch.key.clone();
     let deliver = |batch, pause| {
         deliver_batch(
@@ -2667,7 +2675,28 @@ async fn a_recovery_probe_started_by_the_worker_checks_the_receiver_before_hando
     guarded_probe(true, false, true).await
 }
 
+#[tokio::test]
+async fn fleet_probes_recheck_after_status() -> TestResult {
+    probe_case(false, false, ProbePath::Status).await?;
+    probe_case(true, false, ProbePath::Status).await
+}
+
+enum ProbePath {
+    Direct,
+    Worker,
+    Status,
+}
+
 async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestResult {
+    let path = if via_start {
+        ProbePath::Worker
+    } else {
+        ProbePath::Direct
+    };
+    probe_case(recovery, expired, path).await
+}
+
+async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResult {
     use board_core::{ActorRef, AgentKind, AgentLookup, AgentState, NewAgent, TokenDigest};
     use board_store::{SendMessage, WriteCtx};
 
@@ -2776,7 +2805,9 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
     );
     let (inside_show, showing) = oneshot::channel();
     let (leave_show, released) = oneshot::channel();
+    let during_status = matches!(path, ProbePath::Status);
     let scripted = Arc::new(ScriptedFleet {
+        pause_status: during_status,
         old: true,
         pipe: std::sync::Mutex::default(),
         hang: std::sync::atomic::AtomicBool::default(),
@@ -2787,7 +2818,9 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
     let fleet = Arc::new(FleetChannel::with_runner(scripted.clone()));
     let webhook = transports(dir.path()).webhook;
     let channel = agent.delivery_channels[0].clone();
-    let (job, answer) = if via_start {
+    let channel_id = channel.id.clone();
+    let writer = Arc::clone(&store);
+    let (job, answer) = if matches!(path, ProbePath::Worker) {
         let transports = Transports { webhook, fleet };
         let mut reservations = Reservations::new(Arc::default());
         let mut tasks = Jobs::new();
@@ -2845,12 +2878,33 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
         let epochs = daemon.disables.watch(agent.id, inactive_shutdown());
         let (mut probe, answer) = manual_probe(channel);
         probe.agent = AgentRef::from(&agent);
+        if during_status {
+            probe.requester = ActorRef::Agent {
+                agent: probe.agent.clone(),
+                token_digest: digest,
+            };
+        }
         (
             tokio::spawn(deliver_probe(store, webhook, fleet, probe, epochs)),
             Some(answer),
         )
     };
-    if !expired {
+    if during_status {
+        tokio::time::timeout(Duration::from_secs(10), showing).await??;
+        if recovery {
+            ctx.actor = ActorRef::Agent {
+                agent: AgentRef::from(&agent),
+                token_digest: digest,
+            };
+            writer
+                .repoint_fleet_channel(&ctx, agent.id, channel_id, "ses_next".into())
+                .await?;
+        } else {
+            writer
+                .rotate_agent_token(&ctx, agent.id, TokenDigest::new([93; 32]))
+                .await?;
+        }
+    } else if !expired {
         tokio::time::timeout(Duration::from_secs(10), showing).await??;
         daemon
             .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
@@ -2863,6 +2917,13 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
             .is_none()
     );
     let _ = stop.send(());
+    if during_status && recovery {
+        let current = writer.get_agent(&lookup).await?;
+        assert_eq!(
+            current.delivery_channels[0].state,
+            board_core::DeliveryChannelState::Degraded
+        );
+    }
     assert_eq!(
         bytes.await??,
         0,
@@ -3236,6 +3297,7 @@ const PIPE_BYTES: usize = 16;
 /// `send` records its input.
 #[derive(Debug)]
 struct ScriptedFleet {
+    pause_status: bool,
     old: bool,
     /// When set, the first command writes its input here, a bounded pipe
     /// that the test reads, and exits when its input is done: 0, or 2 (an
@@ -3271,8 +3333,15 @@ impl super::channels::FleetRunner for ScriptedFleet {
             cut: false,
         };
         if args == ["daemon", "status"] {
+            if self.pause_status {
+                let entered = self.inside_show.lock().unwrap().take().unwrap();
+                entered.send(()).unwrap();
+                let release = self.leave_show.lock().await.take().unwrap();
+                release.await.unwrap();
+            }
             return Ok(output(0, b""));
         }
+        assert!(!self.pause_status, "stale probe ran a session command");
         let given = self.pipe.lock().ok().and_then(|mut pipe| pipe.take());
         if self.old && given.is_none() && args.iter().any(|arg| arg == "--if-state") {
             return Ok(output(2, b""));
@@ -3690,6 +3759,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     let (leave_show, show_released) = oneshot::channel();
     let (pipe, mut piped) = tokio::io::duplex(PIPE_BYTES);
     let scripted = Arc::new(ScriptedFleet {
+        pause_status: false,
         old: matches!(
             at,
             DeleteAt::DuringTheFleetShow | DeleteAt::MidStdinWriteOnAnOlderFleet

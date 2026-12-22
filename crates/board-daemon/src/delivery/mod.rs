@@ -123,7 +123,7 @@ async fn attempt(
     key: &str,
     check: &SendCheck<'_>,
 ) -> Result<Attempt, process::Overdue> {
-    attempt_checked(
+    let result = attempt_checked(
         &ExecChannel::real(),
         webhook,
         fleet,
@@ -137,11 +137,18 @@ async fn attempt(
     )
     .await
     .or_else(|halt| match halt {
+        Halt::Stale if check.fleet_probe.is_some() => Ok(Attempt::Wait),
         Halt::Stale => Ok(Attempt::retry(channels::failure(
             DeliveryFailureReason::Network,
         ))),
         Halt::Unreaped(overdue) => Err(overdue),
-    })
+    })?;
+    // A route can still change between this last read and the health write.
+    // Closing that window requires a conditional update in the store.
+    if result != Attempt::Wait && !check.probe_current().await {
+        return Ok(Attempt::Wait);
+    }
+    Ok(result)
 }
 
 /// Why an attempt has no outcome to record.
@@ -254,6 +261,7 @@ async fn attempt_checked(
 /// when hyper polls it, and after a process starts, right before the write.
 pub(crate) struct SendCheck<'a> {
     fleet_batch: Option<&'a DeliveryBatch>,
+    fleet_probe: Option<FleetProbe<'a>>,
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
     generation: u64,
@@ -270,9 +278,17 @@ pub(crate) struct SendCheck<'a> {
     pause: Option<&'a SendPause>,
 }
 
+struct FleetProbe<'a> {
+    store: &'a dyn Store,
+    agent: AgentId,
+    channel: &'a board_core::DeliveryChannel,
+    requester: Option<&'a board_core::ActorRef>,
+}
+
 impl SendCheck<'_> {
     pub(crate) const ALWAYS: SendCheck<'static> = SendCheck {
         fleet_batch: None,
+        fleet_probe: None,
         store: None,
         generation: 0,
         disable: None,
@@ -281,6 +297,25 @@ impl SendCheck<'_> {
         pause: None,
     };
 
+    // These reads follow status, but a change can still race the final handoff.
+    async fn probe_current(&self) -> bool {
+        let Some(probe) = &self.fleet_probe else {
+            return true;
+        };
+        if let Some(requester) = probe.requester
+            && !requester_still_valid(probe.store, requester).await
+        {
+            return false;
+        }
+        latest_delivery_channel(probe.store, probe.agent, &probe.channel.id)
+            .await
+            .is_some_and(|current| {
+                current.registration == probe.channel.registration
+                    && current.pending_session == probe.channel.pending_session
+                    && (probe.requester.is_some() || current.state == probe.channel.state)
+            })
+    }
+
     pub(crate) async fn current(&self) -> Result<(), Stale> {
         self.hold(PauseAt::BeforeTheCheck).await;
         if let (Some(store), Some(batch)) = (&self.store, self.fleet_batch)
@@ -288,7 +323,7 @@ impl SendCheck<'_> {
         {
             return Err(Stale);
         }
-        if !self.is_current() {
+        if !self.probe_current().await || !self.is_current() {
             return Err(Stale);
         }
         self.hold(PauseAt::AfterTheCheck).await;
@@ -322,6 +357,7 @@ impl SendCheck<'_> {
             .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
         let check = SendCheck {
             fleet_batch: None,
+            fleet_probe: None,
             store: self.store.clone(),
             generation: self.generation,
             disable: None,
@@ -798,6 +834,7 @@ async fn deliver_batch(
             return None;
         }
         let check = SendCheck {
+            fleet_probe: None,
             fleet_batch: matches!(
                 batch.channel.registration,
                 DeliveryChannelRegistration::Fleet { .. }
@@ -1081,7 +1118,9 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
         .ok()
         .flatten()
         .is_some_and(|current| {
-            current.id == agent.id && current.state == board_core::AgentState::Active
+            current.id == agent.id
+                && current.state == board_core::AgentState::Active
+                && current.expires_at.is_none_or(|at| Timestamp::now() < at)
         })
 }
 
@@ -1189,6 +1228,16 @@ async fn deliver_probe(
     let mut overdue = None;
     let transport = if let Some(receiver) = receiver {
         let check = SendCheck {
+            fleet_probe: matches!(
+                probe.channel.registration,
+                DeliveryChannelRegistration::Fleet { .. }
+            )
+            .then_some(FleetProbe {
+                store: store.as_ref(),
+                agent: probe.agent.id,
+                channel: &probe.channel,
+                requester: Some(&probe.requester),
+            }),
             fleet_batch: None,
             store: None,
             generation: 0,
@@ -1317,6 +1366,16 @@ async fn deliver_channel_probe(
     payload.session = probe.session;
     let key = format!("probe-{}", rand::random::<u64>());
     let check = SendCheck {
+        fleet_probe: matches!(
+            channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        )
+        .then_some(FleetProbe {
+            store: store.as_ref(),
+            agent: probe.agent.id,
+            channel: &channel,
+            requester: None,
+        }),
         fleet_batch: None,
         store: None,
         generation: 0,
