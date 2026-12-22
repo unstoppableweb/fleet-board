@@ -4711,6 +4711,18 @@ impl Store for SqliteStore {
         self.read(move |conn, store| queries::board_snapshot(conn, store, id, Some(member)))
             .await
     }
+    async fn get_board_scoped(
+        &self,
+        board: &BoardRef,
+        member: AgentId,
+    ) -> Result<Snapshot<BoardWithStatuses>> {
+        let board = board.clone();
+        self.read(move |conn, store| {
+            let id = queries::hosted_board(conn, &board, member)?;
+            queries::board_snapshot(conn, store, id, Some(member))
+        })
+        .await
+    }
     async fn list_boards(&self, page: PageRequest, member: Option<AgentId>) -> Result<Page<Board>> {
         self.read(move |c, b| queries::boards(c, b, &page, member))
             .await
@@ -6965,6 +6977,16 @@ impl Store for SqliteStore {
             };
             let mine = claim.owner == ClaimNextOwner::Mine;
             db::active_agent(m.conn,owner)?;
+            if !mine && m.admin_grants_only {
+                db::require_board_member(m.conn, claim.board, owner).map_err(|err| match err {
+                    StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                        StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                            board: claim.board,
+                        })
+                    }
+                    other => other,
+                })?;
+            }
             project_check(m,claim.board,claim.project)?;
             let statuses = db::statuses(m.conn, claim.board, ItemKind::Task)?;
             let labels = &claim.labels;
@@ -8431,6 +8453,13 @@ fn claim_one(
     }
     let owner = db::active_agent(m.conn, claim.owner)?;
     if !was_done && t.card.owner.as_ref().map(|o| o.id) == Some(claim.owner) {
+        if m.admin_grants_only && !db::is_board_member(m.conn, t.card.board_id, claim.owner)? {
+            return Err(StoreError::Forbidden(
+                ForbiddenReason::ProposedOwnerNotMember {
+                    board: t.card.board_id,
+                },
+            ));
+        }
         return Ok(ItemTransition {
             item: t.card,
             cleared_relation: None,
@@ -8463,7 +8492,14 @@ fn claim_one(
         None
     };
     if m.admin_grants_only {
-        db::require_board_member(m.conn, t.card.board_id, owner.id)?;
+        db::require_board_member(m.conn, t.card.board_id, owner.id).map_err(|err| match err {
+            StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+                StoreError::Forbidden(ForbiddenReason::ProposedOwnerNotMember {
+                    board: t.card.board_id,
+                })
+            }
+            other => other,
+        })?;
     } else {
         join(m, t.card.board_id, owner.id, true)?;
     }

@@ -1031,7 +1031,8 @@ export interface ParseFilterResult {
 
 export type QueryItemsParams =
   | ItemQuery
-  | { boards: string[]; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status"; group?: string; today?: string };
+  | { all_boards: true; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status" | "status_category"; group?: string }
+  | { boards: string[]; kind: ItemKind; filter?: string; order?: string; limit?: number; after?: PageToken; group_by?: "status" | "status_category"; group?: string; today?: string };
 
 export interface BoardColumn {
   status: Status;

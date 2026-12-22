@@ -338,6 +338,32 @@ pub(super) fn remove_membership(
     Ok(())
 }
 
+pub(in crate::store) fn board_memberships(
+    c: &mut Conn<'_, '_>,
+    agent: AgentId,
+    boards: &[BoardId],
+) -> Result<HashSet<BoardId>> {
+    let agent = agent.to_string();
+    if boards.is_empty() {
+        c.rows(
+            "SELECT board_id FROM @.board_members WHERE agent_id=$1",
+            &[&agent],
+        )?
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect()
+    } else {
+        let ids: Vec<String> = boards.iter().map(ToString::to_string).collect();
+        c.rows(
+            "SELECT board_id FROM @.board_members WHERE agent_id=$1 AND board_id=ANY($2::text[])",
+            &[&agent, &ids],
+        )?
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect()
+    }
+}
+
 pub(super) fn agent_boards(
     c: &mut Conn<'_, '_>,
     id: AgentId,

@@ -7,7 +7,7 @@ import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { favoriteBoardGroup, favoritePanel, favoritesLoading, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
+import { favoriteBoardGroup, favoritePanel, favoritesLoading, filterBoardScope, pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -665,4 +665,17 @@ it("waits for all local snapshots before paging without a board filter", () => {
   expect.soft(pageBoardIds(ready, 2, false, true)).toBeUndefined();
   expect(pageBoardIds(ready, 2, true, true)).toEqual([...ready]);
   expect(pageBoardIds(ready, 1, true, true)).toBeUndefined();
+});
+
+it("falls back to client filtering when an explicit board subset exceeds 200 boards", () => {
+  const exact200 = new Set(Array.from({ length: 200 }, (_, i) => `brd_${i}`));
+  expect(filterBoardScope(exact200, 205, true)).toEqual({ boards: [...exact200] });
+
+  const over200 = new Set(Array.from({ length: 201 }, (_, i) => `brd_${i}`));
+  // Explicit subset (>200 of 205): must return null (client fallback) rather than widening to all_boards.
+  expect(filterBoardScope(over200, 205, true)).toBeNull();
+  expect(filterBoardScope(over200, 205, true, true)).toBeNull();
+  // All 201 readable boards selected: all_boards matches the exact set.
+  expect(filterBoardScope(over200, 201, true)).toEqual({ all_boards: true });
+  expect(filterBoardScope(over200, 201, false)).toEqual({ all_boards: true });
 });

@@ -2826,7 +2826,14 @@ test("unified board names and list row links redact token-shaped text", async ({
     const page = await context.newPage();
     await shown.install(page);
     await authorize(page, state);
-    // Abort the fuzzy filter chunk so rows stay mounted while the search field holds the token.
+    // Disable server filtering and abort the fuzzy filter chunk so rows stay
+    // mounted while the search field holds the token.
+    await page.route("**/api/v1/hello", async (route) => {
+      const response = await route.fetch();
+      const welcome = await response.json();
+      welcome.manifest.features = welcome.manifest.features.filter((name: string) => name !== "query");
+      await route.fulfill({ response, json: welcome });
+    });
     await page.route("**/assets/filter-*.js", (route) => route.abort());
 
     await page.goto(`${state.httpUrl}/#/unified`);
@@ -2917,6 +2924,73 @@ test("unified board names and list row links redact token-shaped text", async ({
 
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
+  } finally {
+    await quietRoutes(context);
+    await context.close();
+  }
+});
+
+test("unified list server-mode filter notices redact token-shaped error messages", async ({ browser }) => {
+  const state = readState();
+  const prefix = ["b", "a", "t", "_"].join("");
+  const errorBody = seededBody(0x4710, 52);
+  const synthetic = `${prefix}${errorBody}`;
+  const piece = errorBody.slice(0, 20);
+  const slug = await createBoard(state, "ul-server-rdt");
+
+  const context = await browser.newContext();
+  const hits = await installBackstop(context);
+  try {
+    const page = await context.newPage();
+    await authorize(page, state);
+
+    // Intercept query_items to reply with a 400 error that includes the token-shaped string.
+    await page.route("**/api/v1/rpc", async (route) => {
+      const req = route.request();
+      const pd = req.postData() ?? "";
+      if (req.method() === "POST" && pd.includes("query_items")) {
+        await route.fulfill({
+          status: 400,
+          contentType: "application/json",
+          body: JSON.stringify({ error: { code: "invalid_filter", message: `invalid filter: ${synthetic}` } }),
+        });
+        return;
+      }
+      await route.continue();
+    });
+
+    await page.goto(`${state.httpUrl}/#/unified`);
+    await expect(page.getByTestId("unified")).toBeVisible();
+    await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+
+    await page.getByTestId("board-filter-toggle").click();
+    const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+    await page.keyboard.press("Escape");
+
+    await page.getByTestId("board-search").fill(synthetic);
+    await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
+
+    // Wait for both the inline filter error banner and the redacted notice toast to appear.
+    await expect(page.getByTestId("filter-error")).toBeVisible({ timeout: 10_000 });
+    const redactedNotice = page.locator("[role='alert'], [role='status']").filter({ hasText: "invalid filter:" });
+    await expect(redactedNotice.first()).toBeVisible({ timeout: 5_000 });
+    const noticeText = await redactedNotice.first().innerText();
+    expect(noticeText.includes(prefix), "redacted notice keeps token prefix marker").toBe(true);
+    expect(noticeText.includes(piece), "redacted notice strips raw token body").toBe(false);
+
+    // No notice or alert may contain the raw token piece.
+    const alertTexts = await page.locator("[role='alert'], [role='status']").allInnerTexts();
+    for (const text of alertTexts) {
+      expect(text.includes(piece), "server-mode alert holds no raw token piece").toBe(false);
+    }
+    // The page body text must not contain the raw token piece (covers toasts from onNotice).
+    const pageText = await page.evaluate(() => document.body.innerText);
+    expect(pageText.includes(piece), "page text holds no raw token piece after server filter error").toBe(false);
+
+    expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
+    await flagsArrived(page, hits);
+    expect(hits.filter((where) => where !== "value of input"), "no backstop hit in server filter error mode").toEqual([]);
   } finally {
     await quietRoutes(context);
     await context.close();
