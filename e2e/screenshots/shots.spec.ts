@@ -911,18 +911,19 @@ test("captures CSV tables, Find, Source and a malformed file", async ({ page, br
   mkdirSync(output, { recursive: true });
   const state = readState();
   const board = await createBoard(state, "csv-shots");
-  await createTask(state, board, "Review the release timings");
-  const item = `${board}#1`;
+  const task = await createTask(state, board, "Review the release timings", { status: "In Progress" });
+  const item = `${board}#${task.item.number}`;
   const rows = Array.from({ length: 160 }, (_, index) =>
     `${index + 1},${index === 93 ? "Retry" : "Complete"},${["Build", "Test", "Publish"][index % 3]},${24 + index % 13}`);
-  const data = await upload(state, { item, name: "timings.csv", type: "text/csv" }, Buffer.from(["Run,Status,Stage,Seconds", ...rows].join("\n")));
+  await upload(state, { item, name: "timings.csv", type: "text/csv" }, Buffer.from(["Run,Status,Stage,Seconds", ...rows].join("\n")));
   await upload(state, { item, name: "draft.csv", type: "text/csv" }, Buffer.from("Run,Status,Stage,Seconds\n1,Complete,Build,27\n2,Complete,Test"));
   await upload(state, { item, name: "links.csv", type: "text/csv" }, Buffer.from(`Run,Report\n1,${state.httpUrl}/#token=example`));
   const capture = async (target: Page, name: string) => target.screenshot({ path: join(output, `csv-${name}.png`), animations: "disabled" });
   const table = async (target: Page, name: string) => {
     await target.setViewportSize({ width: 1600, height: 1000 });
-    await authorize(target, state);
-    await target.goto(`${boardUrl(state, board)}/i/1/a/${data.attachment.id}`);
+    await openBoard(target, state, board);
+    await target.locator(`article.card[data-ref="${item}"] .card-title`).click();
+    await target.getByTestId("attachment-open").filter({ hasText: "timings.csv" }).click();
     await expect(target.getByTestId("preview-body").getByRole("table")).toBeVisible();
     if (target === page) await capture(target, "default");
     await target.getByRole("searchbox", { name: "Find in CSV" }).fill("retry");
