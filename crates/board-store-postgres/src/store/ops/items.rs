@@ -43,7 +43,8 @@ pub(in crate::store) use waits::{
 pub(in crate::store) use write::remove_label;
 
 pub(in crate::store) use comment_edits::{
-    comment_revisions, edit_comment, hydrate_reactions, list_reactions, react, reaction_recipient,
+    comment_revisions, delete_comment, edit_comment, hydrate_reactions, list_reactions,
+    purge_comment_revisions, react, reaction_recipient,
 };
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,

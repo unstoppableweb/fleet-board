@@ -179,6 +179,10 @@ impl Workspace {
                      {schema}.board_aliases FROM {runtime}; \
                  GRANT INSERT ON {schema}.events, {schema}.inbox_events, \
                      {schema}.instruction_revisions TO {runtime}; \
+                 GRANT UPDATE (data, redacted) ON {schema}.events TO {runtime}; \
+                 GRANT UPDATE (result) ON {schema}.idempotency TO {runtime}; \
+                 GRANT UPDATE (data) ON {schema}.inbox_events TO {runtime}; \
+                 GRANT UPDATE (batch_data) ON {schema}.deliveries TO {runtime}; \
                  GRANT DELETE ON {schema}.instruction_revisions TO {runtime}; \
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings, \
                      {schema}.messages, {schema}.hook_cursors, {schema}.inbox_overflow_topics, \

@@ -37,7 +37,7 @@ export function ids(data: unknown): MessageId[] {
   return data.ids.filter((id): id is MessageId => typeof id === "string");
 }
 
-function summary(data: unknown): MessageSummary | null {
+export function inboxEventMessage(data: unknown): MessageSummary | null {
   if (!isRecord(data) || !isRecord(data.message)) return null;
   const message = data.message as Partial<MessageSummary>;
   return typeof message.id === "string" && typeof message.created_at === "number" ? (message as MessageSummary) : null;
@@ -174,7 +174,7 @@ export class InboxStore {
     let result: InboxApply = "applied";
     switch (event.kind) {
       case "message_received": {
-        const message = summary(event.data);
+        const message = inboxEventMessage(event.data);
         if (message) this.receive(message);
         else result = "skipped";
         break;
