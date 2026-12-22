@@ -1,5 +1,3 @@
-// Stylesheets for the board settings page and inbox panel, loaded with those
-// lazy chunks instead of `panelStyles.ts`.
-import "../styles/board-settings-page.css";
+// Stylesheets shared by the lazy inbox panel and create form.
 import "../styles/inbox-panel.css";
 import "../styles/create-form.css";

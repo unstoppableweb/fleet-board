@@ -1,9 +1,7 @@
 /* ---- Board settings: what the board view needs (the page itself is
    board-settings-page.css, loaded with `BoardSettings.tsx`) ---- */
 
-.toolbar[hidden],
-.board[hidden],
-.board-settings[hidden] {
+:is(.toolbar, .board)[hidden] {
   display: none;
 }
 
