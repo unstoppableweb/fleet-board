@@ -493,10 +493,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const gen = ++totalsGen;
     const shownIds = new Set(shown.map((entry) => entry.id));
     const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
-    const params = boards !== undefined
-      ? { boards, kind: "task" as const, property: "status_category" }
-      : { all_boards: true, kind: "task" as const, property: "status_category" };
-    void props.client.rpc("facet_counts", params).then((res) => {
+    const boardScope = boards !== undefined ? { boards } : { all_boards: true };
+    void props.client.rpc("facet_counts", { ...boardScope, kind: "task", filter: "", property: "status_category" }).then((res) => {
       if (closed || gen !== totalsGen) return;
       const map = new Map<Category, number>(UNIFIED_CATEGORIES.map((c) => [c, 0]));
       for (const entry of res.values) {

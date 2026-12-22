@@ -1464,7 +1464,7 @@ export interface Methods {
   /** Cards matching a filter, in one order (manifest feature `query`). With `group_by: "status"` returns `QueryGroupsPage`. */
   query_items: { params: QueryItemsParams; result: Paged<ItemCard> | QueryGroupsPage };
   /** Per-property counts under the other active filters (manifest feature `query`). */
-  facet_counts: { params: { boards?: string[]; all_boards?: boolean; kind: ItemKind; filter?: string; property: string }; result: FacetResult };
+  facet_counts: { params: { boards?: string[]; all_boards?: boolean; kind: ItemKind; filter: string; property: string }; result: FacetResult };
   /** Parses and resolves a filter expression; returns its canonical form and resolved structure. */
   parse_filter: { params: { text: string; boards?: string[]; all_boards?: boolean }; result: ParseFilterResult };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
