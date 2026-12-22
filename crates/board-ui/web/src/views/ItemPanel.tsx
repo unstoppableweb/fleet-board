@@ -57,7 +57,7 @@ import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGu
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
-import { HiddenDialog, keepFocusOnChange } from "../ui/layers";
+import { HiddenDialog, keepFocusOnChange, layerContains } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
@@ -1506,7 +1506,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   };
   keepFocusOnChange(writeBlocked, (element) => {
     const kind = menu()?.kind;
-    return (kind !== undefined && element.closest(`[data-testid="${kind}-menu"]`) !== null)
+    return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
       || (steal() !== null && element.closest('[data-testid="steal-confirm"]') !== null)
       || (dueOpen() && element.closest('[data-testid="due-popover"]') !== null);
   }, () => p.blocked() ? undefined : fields?.closest("aside") ?? undefined);
@@ -2128,6 +2128,8 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     }
     return held;
   };
+  // The top-level composer keeps its upload queue even if no thread rows render.
+  const commentUploads = (): ThreadUi => uiOf("");
   const me = (): AgentRef => {
     const id = p.props.self ?? "";
     return { id, name: p.props.agents()?.find((agent) => agent.id === id)?.name ?? "you" };
@@ -2150,7 +2152,9 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     agent: p.agent,
   };
   createEffect(() => {
-    if (threadEnv.mayWrite()) resumeReplies(threadEnv, threadUis.values());
+    if (threadEnv.frozen() || store.id === null) return;
+    commentUploads();
+    resumeReplies(threadEnv, threadUis.values());
   });
   let section: HTMLElement | undefined;
   /** The thread of the comment (or control) with focus in this feed, if any. */
@@ -2263,25 +2267,27 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     // A reload's read is in flight (`frozen`): nothing may start a write, Ctrl/Cmd+Enter included
     // (`requestSubmit` ignores the disabled Post button).
     if (text.trim() === "" || busy() || frozen() || !threadEnv.mayWrite() || commentBytes(text) > MAX_COMMENT_BYTES) return;
-    const env = p.attach;
-    const chosen = env === undefined ? [] : files();
+    const chosen = p.attach === undefined ? [] : files();
+    const uploads = chosen.length === 0 ? undefined : commentUploads();
     let written: Awaited<ReturnType<ItemController["addComment"]>> | undefined;
     setNotes([]);
     // One idempotency key per draft: a retry of the same text after a lost answer replays the first
     // comment instead of posting it twice (as the quick reply does).
     const key = commentKeys.for(text);
     void p
-      .write("add the comment", setBusy, async () => {
+      .write("add the comment", (value) => {
+        setBusy(value);
+        uploads?.setSending(value);
+      }, async () => {
         // Comments only: the wire's `kind` stays for older clients, always `comment` from here.
         const result = await p.controller.addComment(text, "comment", key);
         commentKeys.settle();
         written = result;
         setBody("");
         setFiles([]);
-        if (chosen.length === 0 || env === undefined) return;
-        const ui = uiOf(result.comment.id);
-        ui.owed.push({ reply: result.comment.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
-        await sendOwedFiles(threadEnv, ui);
+        if (uploads === undefined) return;
+        uploads.owed.push({ reply: result.comment.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        await sendOwedFiles(threadEnv, uploads);
       })
       .then((ok) => {
         // The notes' code loads only when there is something to say.

@@ -17,7 +17,7 @@ import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
-import { keepFocusOnChange } from "../ui/layers";
+import { keepFocusOnChange, layerContains } from "../ui/layers";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { LabelChip } from "./Card";
 import { loadPropertyMenu } from "./properties";
@@ -228,7 +228,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   let toggle: HTMLButtonElement | undefined;
   keepFocusOnChange(p.frozen, (element) => {
     const open = menu();
-    return open !== null && element.closest(`[data-testid="${open.kind}-menu"]`) !== null;
+    return open !== null && layerContains(`[data-testid="${open.kind}-menu"]`, element);
   }, () => p.blocked() ? undefined : toggle);
   // Close the portaled picker if its row leaves or the panel is unavailable.
   createEffect(() => {
@@ -279,7 +279,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     setTitle("");
     // A cancelled draft's create is dropped: the same title typed later is a new create.
     typed = null;
-    queueMicrotask(() => addButton?.focus());
+    queueMicrotask(() => (addButton?.disabled ? toggle : addButton)?.focus());
   };
   const tooLong = (line: string): boolean => [...line].length > MAX_TITLE;
   /**

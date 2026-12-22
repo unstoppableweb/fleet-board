@@ -37,6 +37,14 @@ export function within(layer: string | undefined, ancestor: string): boolean {
   return false;
 }
 
+/** Whether an element is in a marked layer or one of its portaled children. */
+export function layerContains(selector: string, element: Element): boolean {
+  const layerOf = (node: Element | null): string | undefined =>
+    node?.closest<HTMLElement>("[data-ui-layer]")?.dataset.uiLayer;
+  const layer = layerOf(document.querySelector(selector));
+  return layer !== undefined && within(layerOf(element), layer);
+}
+
 export const FIELDS = "a[href],button:enabled,input:enabled,select:enabled,textarea:enabled";
 export const FOCUSABLE = `${FIELDS},[tabindex]:not([tabindex='-1'])`;
 
