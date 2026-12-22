@@ -354,7 +354,7 @@ describe("lazy board init (initFromSummary / applyLightBoard)", () => {
   it("ensureLightStatuses and ensureLightLabels populate real status names and labels without get_board_view", async () => {
     let getBoardViewCalls = 0;
     const sumA = summary("brd_a", "alpha");
-    const todoStatus = status(sumA.id, "sts_todo", "Todo", "queued", 0);
+    const todoStatus = status(sumA.id, "sts_todo", "Todo", "queued", 2);
     const activeStatus = status(sumA.id, "sts_active", "In Progress", "active", 1);
     const rpc: Rpc = <M extends MethodName>(method: M) => {
       if (method === "get_board_view") getBoardViewCalls += 1;
@@ -373,7 +373,16 @@ describe("lazy board init (initFromSummary / applyLightBoard)", () => {
     const controller = new BoardController(rpc, sumA.id);
     controller.initFromSummary(sumA, cursor(5));
     const c1 = cardWithCategory(sumA.id, "tsk_1", "sts_todo", "a0", "queued");
-    controller.applyForeignCards([c1], cursor(5));
+    const entry = { ...sumA, order: 0, store: controller.store };
+    const column = newServerColumn();
+    applyServerPage(
+      column,
+      { items: [c1], cursor: cursor(5), next: "more" },
+      () => entry,
+      (_, cards, at) => controller.applyForeignCards(cards, at),
+    );
+    const rows = () => unifiedColumn([entry], "queued", undefined, { kind: "server", through: column.through });
+    expect(rows()).toHaveLength(1);
     expect(controller.store.hasRealStatuses).toBe(false);
     expect(statusNote(controller.store, c1)).toBeUndefined();
 
@@ -383,6 +392,7 @@ describe("lazy board init (initFromSummary / applyLightBoard)", () => {
     expect(controller.store.hasLightInit).toBe(true);
     expect(controller.store.hasRealStatuses).toBe(true);
     expect(statusNote(controller.store, c1)).toBe("Todo");
+    expect(rows()).toHaveLength(1);
     expect(controller.store.card(c1.id)).toBeDefined();
     expect(controller.store.label("lbl_1")?.name).toBe("bug");
     expect(targetStatus(controller.store, "active")?.id).toBe("sts_active");

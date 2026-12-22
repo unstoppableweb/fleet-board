@@ -152,6 +152,8 @@ export function unifiedColumn(
   if (through === null) return [];
   const keyed: Array<{ entry: UnifiedEntry; key: UnifiedKey }> = [];
   for (const board of boards) {
+    const position = through?.board === board.id ? board.store.status(through.status)?.position : undefined;
+    const bound = through && position !== undefined && position !== through.position ? { ...through, position } : through;
     for (const status of board.store.statuses()) {
       if (status.category !== category) continue;
       const ids = source.kind === "server" ? board.store.heldIds(status.id) : board.store.columnIds(status.id);
@@ -162,7 +164,7 @@ export function unifiedColumn(
         // a `column_reranked` reloads the category's pages, which bring the
         // fresh ranks (`applyHeldCard`), and a conflict changed no other rank.
         const key = keyOf(board, card);
-        if (key === undefined || (through !== undefined && compareKeys(key, through) > 0)) continue;
+        if (key === undefined || (bound !== undefined && compareKeys(key, bound) > 0)) continue;
         keyed.push({ entry: { board, id }, key });
       }
     }
