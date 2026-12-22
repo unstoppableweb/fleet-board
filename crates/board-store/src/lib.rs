@@ -1727,10 +1727,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Resolves a board reference and reads the board for a member.
-    /// SQLite checks membership and reads the board in one snapshot.
+    /// SQLite and PostgreSQL resolve the reference, check membership,
+    /// and read the board in one snapshot.
+    /// A missing board or grant returns `NotFound { what: "board" }`.
     /// The default calls [`Store::resolve_board_for_member`] and then
-    /// [`Store::get_board_for_member`]. After successful resolution,
-    /// PostgreSQL returns `Unsupported` from the second call.
+    /// [`Store::get_board_for_member`].
     async fn get_board_scoped(
         &self,
         board: &BoardRef,
