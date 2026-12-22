@@ -155,11 +155,6 @@ These waits deliver the result to your client; whether that wakes an idle agent 
 
 ## Structured waits
 
-PostgreSQL wait writes and recipient searches are store operations only.
-The daemon does not serve PostgreSQL. The PostgreSQL store omits `find_items` and
-`wait.target_expired` from the manifest. Private wait notices are deferred
-with the PostgreSQL inbox.
-
 A task or project can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
 
 - Give `wait`, the item's `wait_id`. The tool requires it.

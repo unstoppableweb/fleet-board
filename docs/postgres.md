@@ -413,9 +413,9 @@ streams, hooks, and read-message and 30-day inbox-event retention
 pruning, push delivery (outbox, probes, reports, hosted payload
 scoping, and fleet repoint) are served on PostgreSQL. The store also
 serves private favorites, `delete_item` and `delete_board`. The manifest
-omits `backup` and `wait.target_expired`. A call to `backup` returns `unsupported` and
-writes nothing. Hosted mode is off in `boardd`, while the store serves
-hosted scoped reads (`get_board_for_member`, `board_memberships`,
+includes `wait.target_expired` but omits `backup`. A call to `backup`
+returns `unsupported` and writes nothing. Hosted mode is off in `boardd`,
+while the store serves hosted scoped reads (`get_board_for_member`, `board_memberships`,
 `list_statuses_for_member`, `watch_visibility`). Use `pg_dump` for the
 database, and back up `$BOARD_HOME/attachments` from the same recovery
 point. The first agent registers as on SQLite, over the socket with no
