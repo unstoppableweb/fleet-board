@@ -680,6 +680,29 @@ test("a focused read-only peek in Unified blocks property shortcuts on a hovered
   await expect.poll(async () => (await getItem(state, writableRef)).item.owner?.id).toBe(visitor.agent.id);
 });
 
+test("a board peek keeps focus when membership removes the comment composer", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "board-peek");
+  const visitor = await newAgent(state, "peek-visitor", "human");
+  await joinBoard(state, board, visitor);
+  const { item } = await createTask(state, board, "Task with a comment draft", { status: "Queued" });
+  await openBoard(page, state, board, visitor);
+  await card(page, `${board}#${item.number}`).press("Space");
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toHaveAttribute("data-layout", "peek");
+  const comment = panel.getByTestId("comment-text");
+  await comment.fill("Keep this draft");
+  await expect(comment).toBeFocused();
+
+  await rpc(state, "leave_board", { board }, visitor);
+  const join = panel.getByTestId("item-join").getByRole("button", { name: "Join board" });
+  await expect(join).toBeVisible();
+  await expect(comment).toHaveCount(0);
+  await expect(panel, "Focus stays in the board peek after the composer is removed").toBeFocused();
+  await join.click();
+  await expect(comment).toHaveText("Keep this draft");
+});
+
 test("a sub-task batch stops between requests after the viewer leaves", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "subtask-membership");
@@ -689,12 +712,16 @@ test("a sub-task batch stops between requests after the viewer leaves", async ({
   const sent: string[] = [];
   let release!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
+  let firstCreated!: (ok: boolean) => void;
+  const firstReply = new Promise<boolean>((resolve) => { firstCreated = resolve; });
   await page.route("**/api/v1/rpc", async (route) => {
     const call = route.request().postDataJSON();
     if (call?.method !== "create_item" || call.params?.parent !== item.id) return route.continue();
     sent.push(call.params.title);
     if (sent.length !== 1) return route.continue();
     const response = await route.fetch();
+    const result = await response.json() as { ok: boolean };
+    firstCreated(response.ok() && result.ok);
     await held;
     await route.fulfill({ response });
   });
@@ -713,7 +740,7 @@ test("a sub-task batch stops between requests after the viewer leaves", async ({
       element.dispatchEvent(new ClipboardEvent("paste", { clipboardData: data, bubbles: true, cancelable: true }));
     });
     await batch.getByRole("button", { name: "Create" }).click();
-    await expect.poll(() => sent).toEqual(["First child"]);
+    expect(await firstReply, "The first request must succeed before leaving").toBe(true);
     await rpc(state, "leave_board", { board }, visitor);
     await expect(join).toBeVisible();
   } finally {
