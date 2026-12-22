@@ -6627,11 +6627,12 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily). The Members list is lazy while the
-  presence dots and cache stay in the entry. Two budgets
-  guard what a user loads: the first load (80 KB, the maintainers' cap) and a
-  typical task open (160 KB: the first load, the board view, the task panel,
-  its lazy sections and the comment box, measured by a Playwright case in
-  CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
+  presence dots and cache stay in the entry. The first load stays within
+  80 KB. Playwright measures a typical task open in CI. All views share
+  the navigation shell, so only its named files have a separate limit
+  (measured size plus 100 B, at most 7,168 B). All other scripts and
+  stylesheets, including the first load, stay within 160 KB together.
+  Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
   and the total JS and CSS stays at or below 364,813 B (about 356.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the

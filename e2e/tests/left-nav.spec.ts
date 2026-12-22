@@ -1,5 +1,48 @@
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createProjectItem, createTask, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+
+test("the task appears before the rail and the rail causes zero layout shift", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-shift");
+  const { item } = await createTask(state, board, "Keep the page in place");
+  await page.setViewportSize({ width: 1200, height: 844 });
+  await authorize(page, state);
+  await page.addInitScript(() => localStorage.setItem("board.nav.width.v1", JSON.stringify({ widthPx: 320 })));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(/\/assets\/LeftNav-[\w-]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`, { waitUntil: "domcontentloaded" });
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toHaveAttribute("data-loaded", "true");
+  await expect(panel.locator('[data-testid="comment-text"][contenteditable]')).toBeVisible();
+  await frames(page);
+  const before = await panel.boundingBox();
+  expect(before?.x).toBe(320);
+  await expect(page.locator(".nav-slot")).toHaveCSS("width", "320px");
+  await expect(page.getByTestId("left-nav")).toBeHidden();
+  const finish = await page.evaluateHandle(() => {
+    if (!PerformanceObserver.supportedEntryTypes.includes("layout-shift")) throw new Error("Layout shift measurement is unavailable");
+    let shift = 0;
+    const add = (entries: PerformanceEntry[]) => {
+      for (const entry of entries) shift += (entry as PerformanceEntry & { value: number }).value;
+    };
+    const observer = new PerformanceObserver((list) => add(list.getEntries()));
+    observer.observe({ type: "layout-shift" });
+    return () => {
+      add(observer.takeRecords());
+      observer.disconnect();
+      return shift;
+    };
+  });
+  release();
+  await expect(page.getByTestId("left-nav").locator('[aria-current="page"]')).toBeVisible();
+  await frames(page);
+  expect(await panel.boundingBox()).toEqual(before);
+  expect(await finish.evaluate((read) => read())).toBe(0);
+});
 
 test("task and project links keep navigation beside the page or in the drawer", async ({ page }) => {
   const state = readState();
@@ -66,8 +109,26 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   const tree = nav.locator("#nav-boards");
   const scroll = await tree.evaluate((node) => { node.scrollTop = 45; return node.scrollTop; });
   expect(scroll).toBeGreaterThan(0);
-  const checkTree = async () => {
+  let reloads = 0;
+  page.on("request", (request) => {
+    if (/\/assets\/LeftNav-[\w-]+\.js$/.test(request.url()) ||
+        (request.url().endsWith("/api/v1/rpc") && request.postDataJSON()?.method === "list_boards")) reloads++;
+  });
+  const stable = await tree.evaluateHandle((node) => {
+    const slot = node.closest(".nav-slot")!;
+    let flashed = false;
+    const observer = new MutationObserver(() => { flashed = true; });
+    observer.observe(slot, { attributeFilter: ["hidden"] });
+    observer.observe(node.closest("nav")!, { attributeFilter: ["hidden", "class"] });
+    return (done: boolean) => {
+      if (done) observer.disconnect();
+      return !flashed && node.isConnected && node.getClientRects().length > 0;
+    };
+  });
+  const checkTree = async (done = false) => {
     await expect(nav).toBeVisible();
+    expect(await stable.evaluate((check, finished) => check(finished), done)).toBe(true);
+    expect(reloads).toBe(0);
     await expect(nav.locator(`[data-slug="${first}"]`)).toHaveAttribute("aria-expanded", "true");
     await expect(board).toHaveAttribute("aria-expanded", "true");
     expect(await tree.evaluate((node) => node.scrollTop)).toBe(scroll);
@@ -77,7 +138,7 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
   await checkTree();
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(new RegExp(`#/b/${second}$`));
-  await checkTree();
+  await checkTree(true);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole("button", { name: "Open navigation" })).toBeVisible();

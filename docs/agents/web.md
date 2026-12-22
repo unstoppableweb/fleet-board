@@ -49,17 +49,12 @@ PNGs written by `scripts/ui-screenshots.sh`.
 
 `Navigation.tsx` keeps one shell per session. Follow the
 [navigation state model](../design/views.md#navigation-state-model).
-The rail and its global links appear before the board list loads.
-On a direct task link, `ItemPanel` gives the task sections priority.
-It requests the desktop board list 1.5 seconds after it gets the task.
-Projects and item errors do not wait. Moving the pointer in the rail,
-focusing it or pressing `[` requests the list immediately.
-The phone drawer loads the list when it opens. Once the list
-loads, keep it mounted across routes. `left-nav.spec.ts` checks both widths.
-
-The task budget test waits for the sections and two frames without pending
-script or stylesheet requests. It counts the navigation files if the request
-starts before that check ends. It does not wait for the delayed request.
+On desktop, reserve the saved rail width before the first paint. Leave
+the rail empty until the navigation code arrives. On a direct item link,
+`ItemPanel` requests navigation as soon as it shows the item or an error.
+Do not wait for a timer, an idle period or user input. On a phone, load
+the board list when the drawer opens. Keep it mounted across routes.
+`left-nav.spec.ts` checks for zero layout shift and reuse of the rail.
 
 ## Commands
 
@@ -156,13 +151,19 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task open ≤ 160 KB**: what a typical task open loads (the first load,
+- **Task content ≤ 160 KB**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
   at most 160 KB …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
-  and stylesheet the page fetches until the panel's sections have mounted,
-  and checks the sum in CI. The script also prints the task panel's static
+  and stylesheet through the point when the sections and rail appear
+  and asset requests stop for two frames. It reports content, shell and sum.
+  Navigation belongs to the app shell because every view shares it. A task
+  opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
+  `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
+  cap of the measured size plus 100 B, up to 7,168 B. Ignore only the
+  build hash in each name. Count all other files against the original
+  163,840 B content cap. The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
   `dist/.vite/manifest.json`, `scripts/ui-graph.mjs`) and its full reach
@@ -170,8 +171,8 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load (the maintainers' 80 KB) and the task open (160 KB) are the
-user-facing guards. Two growth guards follow:
+The first load, task content and navigation shell have separate limits.
+Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.

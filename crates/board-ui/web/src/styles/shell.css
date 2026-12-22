@@ -17,6 +17,7 @@
   --rail: min(var(--nav-width), calc(100vw - 600px));
   position: relative;
   width: var(--rail);
+  background: var(--bg-primary);
 }
 
 .left-nav {
@@ -35,6 +36,10 @@
   position: absolute;
   clip-path: inset(100%);
   pointer-events: none;
+}
+
+.nav-slot:not([role="dialog"]) .left-nav:not(:has(.nav-heading, .lazy-error)) {
+  display: none;
 }
 
 .nav-head,

@@ -712,13 +712,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
 
   const navigation = useContext(Navigation);
-  const boardDelay = createMemo(() => props.kind === "project" || loadFailed() ? 0 : card() ? 1500 : undefined);
   createEffect(() => {
-    if (props.layout !== "page" || !navigation) return;
-    const delay = boardDelay();
-    if (delay === undefined) return;
-    const timer = setTimeout(navigation.loadBoards, delay);
-    onCleanup(() => clearTimeout(timer));
+    if (props.layout === "page" && ((!blocked() && card()) || loadFailed())) navigation?.loadBoards();
   });
   const inbox = navigation?.favoritesInbox;
   const refreshing = (): JSX.Element => (

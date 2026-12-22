@@ -3,6 +3,7 @@ import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
 import { hasFavorites } from "../features";
+import { readPreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -11,6 +12,7 @@ import { InboxButton, type InboxUi } from "./Inbox";
 import { SignedIn } from "./SignedIn";
 import { WaitingEntry, type WaitingUi } from "./Waiting";
 import { lazyPanel } from "./lazy";
+import { navWidth, WIDTH_KEY } from "./navWidth";
 
 const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation");
 
@@ -73,7 +75,6 @@ export function Shell(props: {
     queueMicrotask(() => opener?.focus());
   };
   const enter = (): void => {
-    loadBoards();
     if (!wide()) {
       props.inbox?.setOpen(false);
       if (account()?.activity) account()?.toggle();
@@ -150,12 +151,12 @@ export function Shell(props: {
     }}>
       <div class="shell">
         <div class="nav-slot" hidden={!drawer() && !wide()} role={drawer() ? "dialog" : undefined}
+          ref={(slot) => slot.style.setProperty("--nav-width", `${navWidth(readPreference(WIDTH_KEY).widthPx, Infinity)}px`)}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={(event) => {
             if (event.target === event.currentTarget && drawer()) close();
           }}>
           <nav ref={nav} id="left-nav" class="left-nav" aria-label="Boards and views" data-testid="left-nav"
-            onPointerMove={loadBoards} onFocusIn={loadBoards}
             onClick={(event) => {
               const link = event.target instanceof Element && event.target.closest("a");
               if (drawer() && link && props.isCurrent(link.hash)) close();

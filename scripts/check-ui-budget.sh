@@ -10,9 +10,9 @@
 #   owner's (2026-11-13), and only the owner changes it;
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
-#   160 KB. It is measured, not listed: the Playwright case "a typical task
-#   open loads at most 160 KB …" (e2e/tests/item-detail.spec.ts) gzips every
-#   script and stylesheet the page fetches and checks the sum in CI. Here the
+#   160 KB plus the shared navigation shell. The Playwright case "a typical
+#   task open loads at most 160 KB …" (e2e/tests/item-detail.spec.ts) gzips
+#   every script and stylesheet and checks both limits in CI. Here the
 #   task panel's static closure (the first load plus UI_TASK_PANEL, default
 #   src/views/ItemPanel.tsx, and every chunk and stylesheet it imports
 #   statically, from Vite's module graph: dist/.vite/manifest.json,
