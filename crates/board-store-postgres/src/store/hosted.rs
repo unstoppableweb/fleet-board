@@ -511,11 +511,10 @@ pub(crate) fn replay(
     // claim-next's proof the item that it claimed or moved: a retry that
     // resolves the item by its key matches, and the grant check below
     // covers that item too.
-    let created = saved.payload.pointer("/item/id").and_then(Value::as_str);
-    if matches!(
-        method,
-        "create_item" | "claim_next_task" | "claim_next_owned_task"
-    ) && let Some(item) = created
+    let created = method == "create_item"
+        && saved.payload.get("created").and_then(Value::as_bool) == Some(true);
+    if (created || matches!(method, "claim_next_task" | "claim_next_owned_task"))
+        && let Some(item) = saved.payload.pointer("/item/id").and_then(Value::as_str)
     {
         saved
             .hosted_scope

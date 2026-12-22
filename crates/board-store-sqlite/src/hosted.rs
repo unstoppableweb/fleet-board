@@ -213,19 +213,6 @@ impl<'a> HostedGate<'a> {
             return Ok(None);
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
-        let raw_value: Value = serde_json::from_str(&raw).map_err(db::json_error)?;
-        let (saved, created_item_id) = if is_ledger(&raw_value) {
-            let saved: Ledger = serde_json::from_value(raw_value).map_err(|_| invalid_reply())?;
-            let created = keyed_create_ids(&method, &saved.payload).map(|(_, item)| item);
-            (saved, created)
-        } else {
-            let (board, item) = keyed_create_ids(&method, &raw_value).ok_or_else(item_missing)?;
-            let saved = Ledger {
-                hosted_scope: legacy_create_proof(scope, board, item)?,
-                payload: raw_value,
-            };
-            (saved, None)
-        };
         // A matched retry of a write that removes its own target (a deleted
         // comment, item, attachment or board, a released alias) checks the
         // saved proof and does not resolve the target again.
@@ -242,6 +229,8 @@ impl<'a> HostedGate<'a> {
         } else {
             None
         };
+        let saved: Ledger = serde_json::from_str(&raw).map_err(|_| item_missing())?;
+        let created_item_id = keyed_create_id(&method, &saved.payload);
         if matched
             && let Some(current) = current
             && (!current.items.iter().all(|item| {
@@ -669,41 +658,12 @@ impl<'a> HostedGate<'a> {
     }
 }
 
-fn keyed_create_ids(method: &str, payload: &Value) -> Option<(BoardId, ItemId)> {
+fn keyed_create_id(method: &str, payload: &Value) -> Option<ItemId> {
     if method != "create_item" {
         return None;
     }
     let result = board_store::ItemCreated::deserialize(payload).ok()?;
-    result
-        .created
-        .then_some((result.item.board_id, result.item.id))
-}
-
-fn legacy_create_proof(scope: &Scope, board: BoardId, item: ItemId) -> Result<Proof> {
-    if scope.method != "create_item"
-        || !matches!(scope.target, Target::Board(BoardRef::Id(id)) if id == board)
-    {
-        return Err(item_missing());
-    }
-    let refs = scope.references();
-    if refs
-        .boards
-        .iter()
-        .any(|(reference, _)| *reference != BoardRef::Id(board))
-        || refs.items.iter().any(|(reference, _)| {
-            matches!(
-                reference,
-                ItemRef::Number(BoardRef::Slug(_), _) | ItemRef::Key(BoardRef::Slug(_), _)
-            )
-        })
-    {
-        return Err(item_missing());
-    }
-    Ok(Proof {
-        boards: vec![(board, false)],
-        named: vec![board],
-        items: vec![item],
-    })
+    result.created.then_some(result.item.id)
 }
 
 fn keep<T>(items: &mut Vec<T>, visible: impl Fn(&T) -> Result<bool>) -> Result<()> {

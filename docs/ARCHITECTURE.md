@@ -5991,12 +5991,8 @@ another board can hold. PostgreSQL writes hosted results in `idempotency.result`
 as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
 Scoped replay also accepts bare ledgers with a valid proof and rechecks access
 for either format. The top-level envelope is reserved for hosted results.
-PostgreSQL refuses legacy rows without a proof in hosted mode.
-SQLite writes the bare JSON form. For a legacy row, SQLite accepts
-only a `create_item` result with `created: true`. The request must
-use the saved board ID, not a slug or alias. The caller must still
-have access to the board and the item.
-In both stores a result written in hosted
+SQLite writes the bare JSON form. In hosted mode, both stores refuse
+to replay a row without `hosted_scope`. A result written in hosted
 mode requires scoped replay for its retention period. Turning off hosted
 mode still leaves those results subject to that contract. Plain lookup and
 plain keyed retries return an internal error for such rows.
