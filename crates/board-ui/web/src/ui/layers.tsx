@@ -2,7 +2,7 @@
 // ConfirmDialog, a Tooltip) and the layer it opened from, so a press inside a child counts
 // as inside its parents. Its own module, with no Popover code, so a primitive that only
 // registers (Tooltip, imported by Button on the first load) doesn't pull Popover in.
-import { createContext, onCleanup, useContext, type JSX } from "solid-js";
+import { createComputed, createContext, on, onCleanup, useContext, type JSX } from "solid-js";
 import { uid } from "./ids";
 
 /** The layer a component renders inside, if any: a popover opened there is its child. */
@@ -37,8 +37,28 @@ export function within(layer: string | undefined, ancestor: string): boolean {
   return false;
 }
 
+/** Whether an element is in a marked layer or one of its portaled children. */
+export function layerContains(selector: string, element: Element): boolean {
+  const layerOf = (node: Element | null): string | undefined =>
+    node?.closest<HTMLElement>("[data-ui-layer]")?.dataset.uiLayer;
+  const layer = layerOf(document.querySelector(selector));
+  return layer !== undefined && within(layerOf(element), layer);
+}
+
 export const FIELDS = "a[href],button:enabled,input:enabled,select:enabled,textarea:enabled";
 export const FOCUSABLE = `${FIELDS},[tabindex]:not([tabindex='-1'])`;
+
+/** Keep focus in the same view if a state change removes or disables its control. */
+export function keepFocusOnChange(state: () => unknown, contains: (element: Element) => boolean, fallback: () => HTMLElement | undefined): void {
+  createComputed(on(state, () => {
+    const held = document.activeElement;
+    if (!held || !contains(held)) return;
+    queueMicrotask(() => {
+      const active = document.activeElement;
+      if (active === document.body || (active === held && held.matches(":disabled"))) fallback()?.focus({ preventScroll: true });
+    });
+  }, { defer: true }));
+}
 
 export function wrapTab(event: KeyboardEvent, dialog: HTMLElement, selector = FOCUSABLE): void {
   const candidates = [...dialog.querySelectorAll<HTMLElement>(selector)];

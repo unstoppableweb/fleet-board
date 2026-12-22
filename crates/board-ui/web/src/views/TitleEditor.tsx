@@ -22,7 +22,7 @@ export interface TitleEditorProps {
   controller: ItemController;
   /** The panel's write wrapper (busy state, notices, unauthorized). */
   write: (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
-  /** Whether the panel is reloading (saving is disabled meanwhile). */
+  /** Whether the panel is reloading or the viewer is a non-member. */
   frozen: () => boolean;
   directory: MentionDirectory | undefined;
   /** The title and version the edit starts from. */
@@ -48,9 +48,10 @@ export function TitleEditor(p: TitleEditorProps): JSX.Element {
     input?.select();
   });
   const save = (): void => {
+    if (busy() || p.frozen()) return;
     const from = base();
     const text = shown.restore(draft()).trim();
-    if (busy() || text === "") return;
+    if (text === "") return;
     if (text === from.title && conflict() === null) {
       p.onCancel();
       return;
@@ -119,7 +120,7 @@ export function TitleEditor(p: TitleEditorProps): JSX.Element {
         <Button variant="secondary" size="sm" testid="title-cancel" disabled={busy()} onClick={() => p.onCancel()}>
           Cancel
         </Button>
-        <Button variant="primary" size="sm" testid="title-save" disabled={busy() || p.frozen() || draft().trim() === ""} onClick={save}>
+        <Button variant={p.frozen() ? "secondary" : "primary"} size="sm" testid="title-save" disabled={busy() || p.frozen() || draft().trim() === ""} onClick={save}>
           {busy() ? "Saving…" : "Save"}
         </Button>
       </div>

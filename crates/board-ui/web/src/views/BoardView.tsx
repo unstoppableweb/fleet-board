@@ -9,6 +9,7 @@ import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } f
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { Notice } from "../ui/Notice";
+import { keepFocusOnChange, wrapTab } from "../ui/layers";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
@@ -76,16 +77,24 @@ export interface PendingDrop {
   to: string;
 }
 
-export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
+export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; readOnly: boolean; join?: () => Promise<void>; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
   const [message, setMessage] = createSignal("");
+  const [joining, setJoining] = createSignal(false);
   // A move message typed and not sent asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a move message", () => message().trim() !== ""));
   let text: HTMLTextAreaElement | undefined;
+  let form: HTMLFormElement | undefined;
+  const task = props.drop.task;
+  onCleanup(() => queueMicrotask(() => {
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus();
+  }));
+  const submit = (): void => { if (!props.hidden && !props.readOnly) props.confirm(message()); };
   createEffect(() => { if (!props.hidden) text?.focus(); });
+  keepFocusOnChange(() => props.readOnly, (element) => form?.contains(element) === true, () => props.hidden ? undefined : text);
   return (
     <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
       <form
-        ref={countEdits}
+        ref={(el) => countEdits((form = el))}
         class="dialog"
         role="dialog"
         aria-modal={props.hidden ? undefined : "true"}
@@ -93,7 +102,7 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
         data-testid="drop-message"
         onSubmit={(e) => {
           e.preventDefault();
-          if (!props.hidden) props.confirm(message());
+          submit();
         }}
         onKeyDown={(e) => {
           if (props.hidden) return;
@@ -102,13 +111,25 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
             props.cancel();
           } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
             e.preventDefault();
-            props.confirm(message());
+            submit();
+          } else if (e.key === "Tab" && form) {
+            wrapTab(e, form);
           }
         }}
       >
         <h2 id="drop-message-title">
           {redactText(`Move ${props.drop.label} to ${props.drop.to}`)}
         </h2>
+        <Show when={props.readOnly}>
+          <Notice actions={props.join ? (
+            <Button variant="primary" size="sm" busy={joining()} onClick={() => {
+              setJoining(true);
+              void props.join?.().finally(() => setJoining(false));
+            }}>{joining() ? "Joining…" : "Join board"}</Button>
+          ) : undefined}>
+            {boardMembershipGuidance("Join this board to move this item.", props.join !== undefined)}
+          </Notice>
+        </Show>
         <textarea
           ref={text}
           class="editor"
@@ -126,9 +147,9 @@ export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confir
           <button type="button" class="tool" data-testid="drop-message-cancel" onClick={() => props.cancel()}>
             Cancel
           </button>
-          <button type="submit" class="primary" data-testid="drop-message-move">
+          <Button type="submit" size="sm" variant={props.readOnly ? "secondary" : "primary"} disabled={props.readOnly} testid="drop-message-move">
             Move
-          </button>
+          </Button>
         </div>
       </form>
     </div>
@@ -524,6 +545,8 @@ export function BoardView(props: {
     view.board();
     return store.member;
   });
+  keepFocusOnChange(member, (element) => element.matches('[data-testid="new-item"], [data-testid="column-new"], [data-testid="join-board"]'), () => searchField);
+  const canCreate = (): boolean => member() !== false && board() !== null && !deleted() && !unavailable();
   /** The membership read failed: the role is unknown until Retry reads it (the join prompt cannot show meanwhile). */
   const membershipFailed = createMemo(() => {
     view.board();
@@ -677,12 +700,12 @@ export function BoardView(props: {
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !openerBusy(), run: () => setPaletteOpen(true) }));
   /** Opens the create form (from a column's "+", with its status preset). */
   const openCreate = (preset?: StatusId): void => {
-    if (settingsOpen() || creating() !== null || pendingDrop() !== null || board() === null || store.boardDeleted) return;
+    if (!canCreate() || pageOpen() || settingsOpen() || creating() !== null || pendingDrop() !== null) return;
     setAgentsWanted(true);
     setCreating(preset === undefined ? {} : { preset });
   };
   // `c` opens the create form (the shortcut registry keeps it out of fields and dialogs).
-  onCleanup(registerShortcut({ id: "item.create", key: "c", scope: "board", label: kind === "task" ? "New task" : "New project", when: () => !pageOpen(), run: () => openCreate() }));
+  onCleanup(registerShortcut({ id: "item.create", key: "c", scope: "board", label: kind === "task" ? "New task" : "New project", when: () => canCreate() && !pageOpen() && !settingsOpen(), run: () => openCreate() }));
   /** The create form's columns: the board's, but never the Duplicate status. */
   const createStatuses = createMemo(() => statuses().filter((status) => status.role !== "duplicate"));
   /** The description's `@` autocomplete, as the item panel builds it. */
@@ -716,22 +739,24 @@ export function BoardView(props: {
     setConn("offline");
   });
 
-  const join = (): void => {
-    if (!selfJoinAllowed() || joining()) return;
-    setJoining(true);
+  const joinBoard = (): Promise<boolean> =>
     controller.join().then(
-      () => setJoining(false),
+      () => true,
       (e: unknown) => {
-        setJoining(false);
         if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
         // The app shows its own "not allowed" toast for every 403.
         else if (!(isApiError(e) && e.code === "forbidden")) notify(`Could not join the board: ${e instanceof Error ? e.message : "error"}`);
+        return false;
       },
     );
+  const join = (): void => {
+    if (!selfJoinAllowed() || joining()) return;
+    setJoining(true);
+    void joinBoard().finally(() => setJoining(false));
   };
 
   const drop = (task: string, status: string, index: number): void => {
-    if (unavailable()) return;
+    if (unavailable() || member() === false) return;
     const card = store.card(task);
     const label = card ? `${ctx.slug()}#${card.number}` : kind === "project" ? "Project" : "Task";
     let position: Position;
@@ -760,6 +785,7 @@ export function BoardView(props: {
   };
 
   const move = (task: string, status: string, position: Position, label: string, message?: string): void => {
+    if (unavailable() || member() === false) return;
     void controller.move(task, status, position, message).then((result) => {
       if (result.ok || store.boardDeleted || controller.isDisposed) return;
       if (result.notMember) {
@@ -914,7 +940,7 @@ export function BoardView(props: {
         unavailable={unavailable() || deleted() || error() !== null || outOfSync()}
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
-        <Show when={board() && !deleted()}>
+        <Show when={canCreate()}>
           <Button
             variant="primary"
             size="sm"
@@ -1083,27 +1109,32 @@ export function BoardView(props: {
           </button>
         </div>
       </Show>
-      <Show when={member() === false && !deleted() && board()}>
-        {(b) => (
-          <section class="notice join" data-testid="join-prompt" aria-labelledby="join-title" inert={pageOpen()}>
-            <div class="join-head">
-              <h2 id="join-title">You have not joined this board</h2>
-              <span class="spacer" />
-              <Show when={selfJoinAllowed()}>
-                <button type="button" class="primary" data-testid="join-board" disabled={joining()} onClick={join}>
-                  {joining() ? "Joining…" : "Join board"}
-                </button>
-              </Show>
+      <Show when={member() === false && !deleted() && !unavailable() && !pageOpen() && !settingsOpen() && board()}>
+        {(b) => {
+          const hasInstructions = () => b().instructions.trim() !== "";
+          return (
+            <div class="board-notice">
+              <Notice testid="join-prompt" actions={
+                <>
+                  <Show when={hasInstructions()}>
+                    <Button size="sm" aria-expanded={openDrawer() === "instructions"} aria-controls="instructions-panel" onClick={() => toggleDrawer("instructions")}>
+                      Read instructions
+                    </Button>
+                  </Show>
+                  <Show when={selfJoinAllowed() && props.item() === null && !creating() && !pendingDrop()}>
+                    <Button variant="primary" size="sm" testid="join-board" busy={joining()} onClick={join}>
+                      {joining() ? "Joining…" : "Join board"}
+                    </Button>
+                  </Show>
+                </>
+              }>
+                You haven't joined this board.{" "}
+                {hasInstructions() ? `Agents here follow its instructions (v${b().instructions_version}).` : "This board has no instructions yet."}
+                <Show when={!selfJoinAllowed()}>{" "}{boardMembershipGuidance("", false)}</Show>
+              </Notice>
             </div>
-            <p class="muted">
-              Agents on this board follow its instructions (version {b().instructions_version}).{" "}
-              {boardMembershipGuidance("Join it to move cards.", selfJoinAllowed())}
-            </p>
-            <div class="join-instructions">
-              <InstructionsText text={b().instructions} refs={refs} />
-            </div>
-          </section>
-        )}
+          );
+        }}
       </Show>
       <Show when={noMatches()}>
         <div class="board-notice" inert={pageOpen()}>
@@ -1132,7 +1163,7 @@ export function BoardView(props: {
         inert={pageOpen()}
       >
         <Show when={!deleted() && !unavailable()}>
-          <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
+          <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} canCreate={canCreate()} />}</For>} keyed>
             {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
           </Show>
         </Show>
@@ -1257,6 +1288,7 @@ export function BoardView(props: {
         {(open) => (
           <CreateItemForm
             hidden={unavailable()}
+            readOnly={member() === false}
             kind={kind}
             statuses={createStatuses()}
             preset={open().preset}
@@ -1267,21 +1299,13 @@ export function BoardView(props: {
             directory={createDirectory}
             create={(draft, key) => controller.createItem(draft, key)}
             selfJoinAllowed={selfJoinAllowed()}
-            join={() =>
-              controller.join().then(
-                () => true,
-                (e: unknown) => {
-                  if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-                  else if (!(isApiError(e) && e.code === "forbidden")) notify(`Could not join the board: ${e instanceof Error ? e.message : "error"}`);
-                  return false;
-                },
-              )
-            }
+            join={joinBoard}
             onCreated={(item) => {
               setCreating(null);
               openItem(item.number);
             }}
             onCancel={() => setCreating(null)}
+            restoreFocus={() => searchField?.focus()}
             onUnauthorized={props.onUnauthorized}
           />
         )}
@@ -1290,6 +1314,8 @@ export function BoardView(props: {
         {(drop) => (
           <DropMessage
             hidden={unavailable()}
+            readOnly={member() === false}
+            join={selfJoinAllowed() ? async () => { await joinBoard(); } : undefined}
             drop={drop()}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {

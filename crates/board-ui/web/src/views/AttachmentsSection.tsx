@@ -20,7 +20,7 @@ import { lazyPanel } from "./lazy";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
 
-type SectionProps = { env: AttachmentsEnv; frozen: () => boolean };
+type SectionProps = { env: AttachmentsEnv; frozen: () => boolean; readOnly?: boolean };
 
 // The section owns one handoff. Departing rows or search save real focus;
 // either layout consumes it once. Outside focus cancels it. Controls are
@@ -49,7 +49,7 @@ function attachmentRow(p: SectionProps, a: Attachment, removing: Accessor<string
         <Button variant="ghost" size="sm" busy={fetching()} onClick={() => download(p.env, a, setFetching)} testid="attachment-download">
           {fetching() ? "Downloading…" : "Download"}
         </Button>
-        <Show when={removable()}>
+        <Show when={!p.readOnly && removable()}>
           <button
             type="button"
             class="chip-x"
@@ -116,14 +116,15 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     return controller.attachmentsLoading;
   };
   const failed = () => pages().retryCap !== undefined;
+  const uploadDisabled = () => p.readOnly || p.frozen() || uploading();
   const upload = (files: FileList | null | undefined): void => {
-    if (!files?.length || uploading() || p.frozen()) return;
+    if (!files?.length || uploadDisabled()) return;
     p.env.setNotice(null);
     setUploading(true);
     void uploadFiles(p.env, files).finally(() => setUploading(false));
   };
   const remove = (a: Attachment): void => {
-    if (p.frozen() || removing() !== null) return;
+    if (p.readOnly || p.frozen() || removing() !== null) return;
     p.env.setNotice(null);
     setRemoving(a.id);
     void controller.deleteAttachment(a.id).catch((error: unknown) => reportFileError(p.env, `remove ${a.name}`, error, a.name))
@@ -133,8 +134,8 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     if (!dragHasFiles(e)) return;
     e.preventDefault();
     e.stopPropagation();
-    if (e.dataTransfer) e.dataTransfer.dropEffect = p.frozen() ? "none" : "copy";
-    setOver(true);
+    if (e.dataTransfer) e.dataTransfer.dropEffect = uploadDisabled() ? "none" : "copy";
+    setOver(!uploadDisabled());
   };
   const onDragLeave = (e: DragEvent): void => {
     const next = e.relatedTarget;
@@ -178,16 +179,16 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
             e.currentTarget.value = "";
           }}
         />
-        <Button size="sm" testid="attachment-add" disabled={uploading() || p.frozen()} onClick={() => input?.click()}>
+        <Button size="sm" testid="attachment-add" disabled={uploadDisabled()} onClick={() => input?.click()}>
           {uploading() ? "Uploading…" : "Attach files"}
         </Button>
       </div>
       <Show when={tree()} fallback={
-        <Show when={pages().all[0]} keyed fallback={<p class="muted attach-hint">{pages().loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
+        <Show when={pages().all[0]} keyed fallback={<p class="muted attach-hint">{pages().loaded || failed() ? (p.readOnly ? "No attachments." : "No attachments. Drop files here or use Attach files.") : "Loading…"}</p>}>
           {file => <ul class="attachments" data-testid="attachments"><li>{row(file)}</li></ul>}
         </Show>
       }>
-        <AttachmentTree env={p.env} files={pages().all} row={row} focus={focus} />
+        <AttachmentTree env={p.env} files={pages().all} row={row} focus={focus} readOnly={p.readOnly} />
       </Show>
       <Show
         when={failed()}

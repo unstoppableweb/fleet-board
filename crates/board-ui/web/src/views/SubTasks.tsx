@@ -17,6 +17,7 @@ import type { ItemController } from "../store/itemController";
 import { Button } from "../ui/Button";
 import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
+import { keepFocusOnChange, layerContains } from "../ui/layers";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { LabelChip } from "./Card";
 import { loadPropertyMenu } from "./properties";
@@ -200,7 +201,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       slugOf: (board) => (board === p.boardId ? p.slug() : p.boardSlug?.(board)),
       rpc: p.rpc,
       self: p.self,
-      unavailable: p.blocked,
+      unavailable: () => !alive || p.frozen(),
       notify: (text) => p.notify(redactText(text)),
       report: (error) => p.notify(redactText(`Could not change ${ref()}: ${error instanceof Error ? error.message : "error"}`)),
       refresh: () => readSoon(),
@@ -224,16 +225,21 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   };
   type MenuModule = Awaited<ReturnType<typeof loadPropertyMenu>>;
   const [menu, setMenu] = createSignal<{ id: string; kind: PropertyKind; anchor: HTMLElement; mod: MenuModule } | null>(null);
+  let toggle: HTMLButtonElement | undefined;
+  keepFocusOnChange(p.frozen, (element) => {
+    const open = menu();
+    return open !== null && layerContains(`[data-testid="${open.kind}-menu"]`, element);
+  }, () => p.blocked() ? undefined : toggle);
   // Close the portaled picker if its row leaves or the panel is unavailable.
   createEffect(() => {
     const open = menu();
-    if (p.blocked() || (open !== null && !rows().some((row) => row.id === open.id))) setMenu(null);
+    if (p.frozen() || (open !== null && !rows().some((row) => row.id === open.id))) setMenu(null);
   });
   const openMenu = (id: string, kind: PropertyKind, anchor: HTMLElement): void => {
     if (p.frozen()) return;
     void loadPropertyMenu().then(
       (mod) => {
-        if (alive && !p.blocked() && anchor.isConnected) setMenu({ id, kind, anchor, mod });
+        if (alive && !p.frozen() && anchor.isConnected) setMenu({ id, kind, anchor, mod });
       },
       () => p.notify("Could not load the menu. Try again."),
     );
@@ -273,7 +279,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     setTitle("");
     // A cancelled draft's create is dropped: the same title typed later is a new create.
     typed = null;
-    queueMicrotask(() => addButton?.focus());
+    queueMicrotask(() => (addButton?.disabled ? toggle : addButton)?.focus());
   };
   const tooLong = (line: string): boolean => [...line].length > MAX_TITLE;
   /**
@@ -286,7 +292,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     let made = 0;
     try {
       for (const one of creates) {
-        if (p.blocked()) break;
+        if (!alive || p.frozen()) break;
         await p.rpc(
           "create_item",
           { board: p.boardId, kind: "task", title: one.title, parent, ...(one.project ? { project: one.project } : {}), priority: one.priority },
@@ -320,7 +326,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     });
   };
   const onPaste = (e: ClipboardEvent): void => {
-    if (p.blocked()) return;
+    if (busy() || p.frozen()) return;
     const lines = (e.clipboardData?.getData("text/plain") ?? "").split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
     if (lines.length < 2) return;
     e.preventDefault();
@@ -331,7 +337,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   /** Yes on the batch: it stays (with its keys) until every line is created; a refusal keeps the rest. */
   const createSeveral = (): void => {
     const batch = several();
-    if (batch === null || busy() || p.blocked()) return;
+    if (batch === null || busy() || p.frozen()) return;
     void create(batch).then((made) => {
       if (made === batch.length) {
         // A title typed before the paste stays in the field (it was not one of the lines).
@@ -364,7 +370,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     <section class="item-section sub-tasks" aria-labelledby="item-subtasks-head" data-testid="subtasks-section" data-done={done()} data-total={total()}>
       <div class="section-head">
         <h3 id="item-subtasks-head">
-          <button type="button" class="sub-tasks-toggle" data-testid="subtasks-toggle" aria-expanded={!collapsed()} onClick={() => setCollapsed(!collapsed())}>
+          <button ref={toggle} type="button" class="sub-tasks-toggle" data-testid="subtasks-toggle" aria-expanded={!collapsed()} onClick={() => setCollapsed(!collapsed())}>
             Sub-tasks
             <Show when={total() > 0 && done() === undefined}>
               {/* Without the daemon's open count: the number of sub-tasks only (no progress is made up). */}
@@ -444,7 +450,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
               placeholder="Sub-task title"
               maxLength={MAX_TITLE}
               value={title()}
-              disabled={busy()}
+              readOnly={busy() || p.frozen()}
               onInput={(e) => setTitle(e.currentTarget.value)}
               onPaste={(e) => onPaste(e)}
               onKeyDown={(e) => {
@@ -455,10 +461,10 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
                 }
               }}
             />
-            <Button variant="ghost" size="sm" testid="subtasks-add-cancel" onClick={closeAdd}>
+            <Button variant="ghost" size="sm" testid="subtasks-add-cancel" disabled={busy()} onClick={closeAdd}>
               Cancel
             </Button>
-            <Button size="sm" type="submit" testid="subtasks-add-save" disabled={busy() || title().trim() === ""}>
+            <Button size="sm" type="submit" testid="subtasks-add-save" disabled={busy() || p.frozen() || title().trim() === ""}>
               Add
             </Button>
           </form>
@@ -482,7 +488,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       <Show when={several()}>
         {(lines) => (
           <ConfirmDialog
-            open={!p.blocked()}
+            open={!p.frozen()}
             title={`Create ${lines().length} sub-tasks?`}
             action="Create"
             busy={busy()}

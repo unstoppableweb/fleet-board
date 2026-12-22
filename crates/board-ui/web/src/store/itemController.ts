@@ -28,7 +28,7 @@ const RECOVERY_MAX_MS = 30_000;
 
 /** The upload and download routes (`ApiClient`); only given when the daemon has the `attachments` feature. */
 export interface AttachmentTransport {
-  upload(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten>;
+  upload(meta: UploadMeta, file: Blob, signal?: AbortSignal, beforeSend?: () => void): Promise<AttachmentWritten>;
   download(id: string, signal?: AbortSignal, read?: AttachmentReader): Promise<Blob>;
 }
 
@@ -56,6 +56,8 @@ export interface ItemControllerOptions {
   requiresGrant?: boolean;
   /** The containing board is unavailable, even if the item has not been read again. */
   writesBlocked?: () => boolean;
+  /** A viewer can read the item but cannot dispatch writes. */
+  readOnly?: () => boolean;
   /** Override page sizes (default: 50/100 for tasks, 100/200 for projects). */
   commentPage?: number;
   historyPage?: number;
@@ -367,6 +369,7 @@ export class ItemController {
   private revalidation = false;
   private readonly requiresGrant: boolean;
   private readonly writesBlocked: (() => boolean) | undefined;
+  private readonly readOnly: (() => boolean) | undefined;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
   private depsRefresh: "idle" | "running" | "again" = "idle";
   /**
@@ -403,6 +406,7 @@ export class ItemController {
     this.transport = options.attachments;
     this.requiresGrant = options.requiresGrant ?? false;
     this.writesBlocked = options.writesBlocked;
+    this.readOnly = options.readOnly;
     this.commentPage = options.commentPage;
     this.historyPage = options.historyPage;
   }
@@ -903,7 +907,12 @@ export class ItemController {
       const timeline = this.timelineCount;
       try {
         this.requireId(true);
-        const result = await transport.upload({ item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) }, file.blob, this.abort.signal);
+        const result = await transport.upload(
+          { item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) },
+          file.blob,
+          this.abort.signal,
+          () => { this.requireId(true); },
+        );
         if (result.replayed) void this.fetchAttachment(result.attachment.id);
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
         outcome.attached.push(result.attachment);
@@ -972,7 +981,7 @@ export class ItemController {
       // Never sent from a pending reload: wait for it to settle; if it adopted
       // a new timeline, the user reviews the current text first.
       if (this.reloadPending) await this.reloadSettled;
-      if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
+      if (this.writeUnavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
       if (base.timeline !== this.timelineCount) {
         if (this.store.textStale) await this.repull();
         return { ok: false, conflict: true, reason: "reloaded" };
@@ -993,7 +1002,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
+        if (this.writeUnavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         if (this.store.description !== base.text || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
         version = this.store.descriptionVersion;
@@ -1020,7 +1029,7 @@ export class ItemController {
     let version = base.version;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (this.reloadPending) await this.reloadSettled;
-      if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
+      if (this.writeUnavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
       if (base.timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
       const id = this.store.id;
       if (id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
@@ -1038,7 +1047,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
+        if (this.writeUnavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         const card = this.store.card;
         if (card === null || card.title !== base.title || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
@@ -1226,7 +1235,7 @@ export class ItemController {
           epoch: () => this.epoch,
           idle,
           list: async (params) => {
-            const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.requireId(), newest_first: true }));
+            const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.readId(), newest_first: true }));
             return this.sameStore(page.cursor) ? page : undefined;
           },
           setTimer: this.setTimer,
@@ -1644,11 +1653,21 @@ export class ItemController {
     return this.disposed || this.revalidation || this.failedLoad !== null || !!this.writesBlocked?.();
   }
 
+  private get writeUnavailable(): boolean {
+    return this.unavailable || !!this.readOnly?.();
+  }
+
   /** An upload already in progress can continue through an ordinary reload. */
   private requireId(duringReload = false): string {
+    if (this.readOnly?.()) throw new Error("Join the board to change this item.");
+    const id = this.readId();
+    if (!duringReload && this.reloadPending) throw new ReloadPendingError();
+    return id;
+  }
+
+  private readId(): string {
     const id = this.store.id;
     if (id === null || this.unavailable) throw new Error("the item is closed");
-    if (!duringReload && this.reloadPending) throw new ReloadPendingError();
     return id;
   }
 

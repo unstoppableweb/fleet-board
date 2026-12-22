@@ -19,17 +19,14 @@ type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<u
  * message shows inline. Writes follow the
  * panel's rules (`write`, disabled while a reload is pending).
  */
-export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write }): JSX.Element {
+export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [input, setInput] = createSignal("");
   // A pull request typed and not added asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a pull request", () => input().trim() !== ""));
   const [invalid, setInvalid] = createSignal<string | null>(null);
   const adder = addForm();
-  const frozen = (): boolean => {
-    p.track();
-    return p.controller.reloading;
-  };
+  const frozen = p.frozen;
   const refs = (): readonly string[] => {
     p.track();
     return p.controller.store.card?.pull_requests ?? [];
@@ -37,7 +34,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
   const add = (e: SubmitEvent): void => {
     e.preventDefault();
     const value = input().trim();
-    if (value === "" || busy()) return;
+    if (value === "" || busy() || frozen()) return;
     setInvalid(null);
     let refused: string | null = null;
     void p
@@ -66,7 +63,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
           Pull requests <span class="muted" data-testid="pr-count">{refs().length}</span>
         </h3>
         <span class="spacer" />
-        <Button variant="secondary" size="sm" testid="pr-open" ref={adder.button} aria-expanded={adder.open()} onClick={adder.toggle}>
+        <Button variant="secondary" size="sm" testid="pr-open" ref={adder.button} aria-expanded={adder.open()} disabled={frozen()} onClick={adder.toggle}>
           Add PR
         </Button>
       </div>

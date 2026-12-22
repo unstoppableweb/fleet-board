@@ -6,7 +6,7 @@ import { StatusGlyph } from "../ui/StatusGlyph";
 import { HEX, OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
 
 /** A windowed column: only the visible rows plus overscan are in the DOM. */
-export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
+export function Column(props: { status: Status; ctx: BoardCtx; canCreate: boolean }): JSX.Element {
   const { ctx } = props;
   const id = (): string => props.status.id;
   let scroll: HTMLDivElement | undefined;
@@ -128,7 +128,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
           {ctx.filtering() ? `${shown()}/${total()}` : total()}
         </span>
         {/* No "+" on the Duplicate column: nothing is created as a duplicate. */}
-        <Show when={props.status.role !== "duplicate"}>
+        <Show when={props.canCreate && props.status.role !== "duplicate"}>
           <button
             type="button"
             class="column-new"
