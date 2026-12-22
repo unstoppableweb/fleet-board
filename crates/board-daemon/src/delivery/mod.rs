@@ -244,6 +244,8 @@ async fn attempt_checked(
     }
 }
 
+const DECISION_BUDGET: Duration = Duration::from_secs(5);
+
 /// Checks, right before a channel hands a payload off, that no comment
 /// delete or purge began after the worker read or checked it: the
 /// webhook's DNS lookup, client set-up and secret load can take seconds, and
@@ -257,8 +259,7 @@ pub(crate) struct SendCheck<'a> {
     store: Option<Arc<dyn Store>>,
     generation: u64,
     /// The receiver's disable epoch and the value the worker noted before
-    /// its store check: a disable that began after that note makes the
-    /// attempt stale. `None` for a channel probe.
+    /// its store check. A changed epoch makes the attempt stale.
     disable: Option<(&'a Hold, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
@@ -281,35 +282,59 @@ impl SendCheck<'_> {
 
     pub(crate) async fn current(&self) -> Result<(), Stale> {
         self.hold(PauseAt::BeforeTheCheck).await;
-        if !self.is_current() {
+        if !self.is_current().await {
             return Err(Stale);
         }
         self.hold(PauseAt::AfterTheCheck).await;
         Ok(())
     }
 
-    /// Whether the payload is still current: no comment delete or purge
-    /// began since the worker noted the generation, no disable of the
-    /// receiver began since the worker noted its epoch, and the receiver's
-    /// credential has not expired. No await.
-    pub(crate) fn is_current(&self) -> bool {
-        self.is_current_with_disable(self.disable)
+    async fn is_current(&self) -> bool {
+        self.is_current_with_disable(self.disable).await
     }
 
-    fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
-        self.store
-            .as_ref()
-            .is_none_or(|store| store.redaction_generation().started == self.generation)
-            && disable
-                .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
-            && self.expires_at.is_none_or(|at| Timestamp::now() < at)
-            && self.reads.as_ref().is_none_or(|watch| watch.is_open())
+    async fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
+        let by = tokio::time::Instant::now() + DECISION_BUDGET;
+        loop {
+            if tokio::time::Instant::now() >= by {
+                return false;
+            }
+            if let Some((hold, noted)) = disable {
+                let state = &hold.epochs().state;
+                let current = *state.borrow();
+                if current.epoch != noted {
+                    return false;
+                }
+                if current.pending != 0 {
+                    let mut receiver = state.subscribe();
+                    let settled = receiver.wait_for(|state| state.pending == 0);
+                    if !matches!(tokio::time::timeout_at(by, settled).await, Ok(Ok(_))) {
+                        return false;
+                    }
+                    continue;
+                }
+            }
+            if let Some(watch) = &self.reads
+                && !watch.is_open()
+            {
+                if tokio::time::timeout_at(by, watch.revoked()).await != Ok(false) {
+                    return false;
+                }
+                continue;
+            }
+            return self
+                .store
+                .as_ref()
+                .is_none_or(|store| store.redaction_generation().started == self.generation)
+                && self.expires_at.is_none_or(|at| Timestamp::now() < at)
+                && tokio::time::Instant::now() < by;
+        }
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
     /// transport polls the body.
     /// The check keeps its agent's registry entry while it is alive.
-    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+    pub(crate) fn owned(&self) -> impl Future<Output = bool> + Send + 'static + use<> {
         let disable = self
             .disable
             .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
@@ -321,7 +346,11 @@ impl SendCheck<'_> {
             reads: self.reads.clone(),
             pause: None,
         };
-        move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
+        async move {
+            check
+                .is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
+                .await
+        }
     }
 
     /// The pause's hold for the webhook body, when it holds there: the body
@@ -342,8 +371,8 @@ impl SendCheck<'_> {
 }
 
 /// The disable epochs of the agents, kept in memory by the daemon. A disable
-/// raises its agent's epoch, and marks it pending, before its store commit;
-/// it ends pending when the store call returns. The delivery worker notes
+/// marks its agent pending before its store commit. A hosted disable
+/// raises the epoch on commit or an unknown outcome. The delivery worker notes
 /// the epoch, once no disable is pending, before it reads the agent's state
 /// in the store, and [`SendCheck`] compares it at each hand-off: so a disable
 /// that commits after that read is seen there, with no await. A restart
@@ -353,11 +382,9 @@ impl SendCheck<'_> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, Arc<Epochs>>>>);
 
-/// One agent's disable state: the epoch that the send check reads with no
-/// lock, and the same state on a watch channel for a worker that waits.
+/// One snapshot covers both the epoch and the pending count.
 #[derive(Debug)]
 struct Epochs {
-    epoch: Arc<AtomicU64>,
     state: watch::Sender<DisableState>,
 }
 
@@ -373,7 +400,6 @@ impl Epochs {
         self.state.send_modify(|state| {
             state.epoch += 1;
             state.pending += pending;
-            self.epoch.store(state.epoch, Ordering::SeqCst);
         });
     }
 }
@@ -388,7 +414,6 @@ impl Disables {
     fn hold(&self, agent: AgentId) -> Hold {
         let epochs = Arc::clone(self.entries().entry(agent).or_insert_with(|| {
             Arc::new(Epochs {
-                epoch: Arc::default(),
                 state: watch::channel(DisableState::default()).0,
             })
         }));
@@ -419,7 +444,13 @@ impl Disables {
     pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
         let hold = self.hold(agent);
         hold.epochs().raise(1);
-        DisableGuard(hold)
+        DisableGuard { hold, raise: false }
+    }
+
+    pub(crate) fn begin_hosted(&self, agent: AgentId) -> DisableGuard {
+        let hold = self.hold(agent);
+        hold.epochs().state.send_modify(|state| state.pending += 1);
+        DisableGuard { hold, raise: true }
     }
 
     /// Raises the epoch of `agent` if its registry entry is held.
@@ -475,13 +506,15 @@ struct EpochWatch {
 }
 
 impl EpochWatch {
-    /// The agent's epoch once no disable is pending, or `None` on shutdown.
+    /// The settled epoch, or `None` at shutdown or the decision deadline.
     async fn settled(&mut self) -> Option<u64> {
+        let by = tokio::time::Instant::now() + DECISION_BUDGET;
         tokio::select! {
             biased;
             _ = self.shutdown.wait_for(|stopping| *stopping) => None,
+            () = tokio::time::sleep_until(by) => None,
             state = self.state.wait_for(|state| state.pending == 0) => {
-                state.ok().map(|state| state.epoch)
+                state.ok().filter(|_| tokio::time::Instant::now() < by).map(|state| state.epoch)
             }
         }
     }
@@ -489,14 +522,23 @@ impl EpochWatch {
 
 /// One disable in flight ([`Disables::begin`]).
 #[derive(Debug)]
-pub(crate) struct DisableGuard(Hold);
+pub(crate) struct DisableGuard {
+    hold: Hold,
+    raise: bool,
+}
+
+impl DisableGuard {
+    pub(crate) fn refused(mut self) {
+        self.raise = false;
+    }
+}
 
 impl Drop for DisableGuard {
     fn drop(&mut self) {
-        self.0
-            .epochs()
-            .state
-            .send_modify(|state| state.pending = state.pending.saturating_sub(1));
+        self.hold.epochs().state.send_modify(|state| {
+            state.pending = state.pending.saturating_sub(1);
+            state.epoch += u64::from(self.raise);
+        });
     }
 }
 
@@ -671,7 +713,12 @@ async fn deliver_batch(
     let mut retry = false;
     let result = loop {
         while store.redaction_generation().started != generation {
-            generation = crate::hub::settled_generation(store.as_ref()).await;
+            generation = tokio::time::timeout(
+                DECISION_BUDGET,
+                crate::hub::settled_generation(store.as_ref()),
+            )
+            .await
+            .ok()?;
             match store.delivery_batch(&batch.channel.id, &batch.key).await {
                 Ok(Some(stored))
                     if stored.channel.id == batch.channel.id
@@ -702,18 +749,17 @@ async fn deliver_batch(
             items.dedup();
             let scope =
                 VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
-            let Ok(watch) = store.watch_visibility(scope).await else {
-                return None;
+            let read = async {
+                let watch = store.watch_visibility(scope).await.ok()?;
+                let content = batch.channel.registration.content();
+                let payload = store
+                    .scope_delivery_items(batch.agent.id, batch.payload.clone(), content)
+                    .await
+                    .ok()?;
+                Some((watch, payload))
             };
-            let payload = batch.payload.clone();
-            let content = batch.channel.registration.content();
-            match store
-                .scope_delivery_items(batch.agent.id, payload, content)
-                .await
-            {
-                Ok(payload) => batch.payload = payload,
-                Err(_) => return None,
-            }
+            let (watch, payload) = tokio::time::timeout(DECISION_BUDGET, read).await.ok()??;
+            batch.payload = payload;
             Some(watch)
         } else {
             None
@@ -731,9 +777,10 @@ async fn deliver_batch(
             // Hosted mode reads the body only through the recipient's
             // current grant on the comment's board.
             if reads.is_some() {
-                store
-                    .get_comment_for_member(comment, batch.agent.id)
+                let read = store.get_comment_for_member(comment, batch.agent.id);
+                tokio::time::timeout(DECISION_BUDGET, read)
                     .await
+                    .ok()?
                     .ok()
                     .filter(|comment| !comment.is_deleted() && !comment.redacted)
                     .map(|comment| comment.body)
@@ -793,6 +840,7 @@ async fn deliver_batch(
             reads: reads.clone(),
             pause: pause.as_deref(),
         };
+        let by = tokio::time::Instant::now() + DECISION_BUDGET;
         match attempt_checked(
             &exec,
             &webhook,
@@ -808,11 +856,11 @@ async fn deliver_batch(
         .await
         {
             Ok(result) => break result,
-            // A grant end or an item move that is still committing is
-            // waited for, with no spin, before the next attempt reads again.
             Err(Halt::Stale) => {
-                if let Some(watch) = &reads {
-                    let _ = watch.revoked().await;
+                if let Some(watch) = &reads
+                    && tokio::time::timeout_at(by, watch.revoked()).await.is_err()
+                {
+                    break Attempt::Wait;
                 }
             }
             // A child is not reaped: record nothing (no retry can overlap it).

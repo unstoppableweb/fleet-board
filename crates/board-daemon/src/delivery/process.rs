@@ -285,7 +285,7 @@ pub(super) enum RunError {
 #[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
     bytes: &'a [u8],
-    current: Option<&'a (dyn Fn() -> bool + Sync)>,
+    current: Option<&'a super::SendCheck<'a>>,
 }
 
 impl<'a> Input<'a> {
@@ -298,16 +298,18 @@ impl<'a> Input<'a> {
     }
 
     /// Bytes whose `current` check runs right before the write.
-    pub(super) const fn checked(bytes: &'a [u8], current: &'a (dyn Fn() -> bool + Sync)) -> Self {
+    pub(super) const fn checked(bytes: &'a [u8], current: &'a super::SendCheck<'a>) -> Self {
         Self {
             bytes,
             current: Some(current),
         }
     }
 
-    /// Whether the bytes are still current. No await.
-    fn is_current(self) -> bool {
-        self.current.is_none_or(|current| current())
+    async fn is_current(self) -> bool {
+        match self.current {
+            Some(check) => check.is_current().await,
+            None => true,
+        }
     }
 }
 
@@ -331,9 +333,10 @@ pub(super) async fn write_checked(
     input: Input<'_>,
 ) -> std::io::Result<Feed> {
     let mut rest = input.bytes;
+    let mut decision = std::pin::pin!(input.is_current());
     std::future::poll_fn(|cx| {
         while !rest.is_empty() {
-            if !input.is_current() {
+            if !std::task::ready!(decision.as_mut().poll(cx)) {
                 let feed = if rest.len() == input.bytes.len() {
                     Feed::Stale
                 } else {
@@ -341,6 +344,7 @@ pub(super) async fn write_checked(
                 };
                 return std::task::Poll::Ready(Ok(feed));
             }
+            decision.set(input.is_current());
             match std::pin::Pin::new(&mut *writer).poll_write(cx, rest) {
                 std::task::Poll::Ready(Ok(0)) => {
                     return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));

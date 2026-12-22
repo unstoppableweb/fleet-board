@@ -15,6 +15,54 @@ fn inactive_shutdown() -> watch::Receiver<bool> {
     SHUTDOWN.subscribe()
 }
 
+#[tokio::test(start_paused = true)]
+async fn hosted_stream_decision_keeps_the_delivery_attempt_across_grant_rollbacks() {
+    let grant = Arc::new(board_store::ReadWatch::default());
+    let check = SendCheck {
+        reads: Some(Arc::clone(&grant)),
+        ..SendCheck::ALWAYS
+    };
+    let decision = check.current();
+    tokio::pin!(decision);
+    for _ in 0..2 {
+        assert!(grant.begin_end());
+        assert!(futures::poll!(&mut decision).is_pending());
+        grant.finish_end(true, false, &[]);
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), decision)
+            .await
+            .unwrap()
+            .is_ok()
+    );
+    assert!(grant.begin_end());
+    let pending = check.current();
+    tokio::pin!(pending);
+    assert!(futures::poll!(&mut pending).is_pending());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    grant.finish_end(true, false, &[]);
+    assert!(matches!(
+        futures::poll!(&mut pending),
+        std::task::Poll::Ready(Err(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_stream_decision_bounds_the_receiver_wait() {
+    let disables = Disables::default();
+    let receiver = AgentId::new();
+    let mut epochs = disables.watch(receiver, inactive_shutdown());
+    let _held = disables.begin(receiver);
+    let decision = epochs.settled();
+    tokio::pin!(decision);
+    assert!(futures::poll!(&mut decision).is_pending());
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(matches!(
+        futures::poll!(&mut decision),
+        std::task::Poll::Ready(None)
+    ));
+}
+
 fn agent() -> AgentRef {
     AgentRef {
         id: board_core::AgentId::new(),
@@ -2394,6 +2442,11 @@ async fn process_payload_after_a_grant_end_after_launch_has_no_preview() -> Test
     delete_across_a_claimed_batch(DeleteAt::MentionGrantEndAfterLaunch).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_stream_decision_keeps_the_process_after_a_refused_disable() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionRefusedDisable).await
+}
+
 /// Hosted mode: the task of the mention moves to a board without a grant
 /// for the receiver after the fleet channel's check. The send carries no
 /// preview of the comment and no name of the task.
@@ -2766,7 +2819,7 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
 
     async fn owned_check(
         watch: &mut EpochWatch,
-    ) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+    ) -> impl Future<Output = bool> + Send + 'static + use<> {
         let noted = watch.settled().await.unwrap();
         SendCheck {
             disable: Some((&watch.hold, noted)),
@@ -2834,9 +2887,12 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
     drop(watch);
     assert_eq!(daemon.disables.len(), 1, "the owned check keeps its entry");
     let guard = daemon.disables.begin(agent.id);
-    assert!(!check(), "a disable after the worker's hold is seen");
+    tokio::pin!(check);
+    assert!(
+        matches!(futures::poll!(&mut check), std::task::Poll::Ready(false)),
+        "a disable after the worker's hold is seen"
+    );
     drop(guard);
-    drop(check);
     assert_eq!(
         daemon.disables.len(),
         0,
@@ -2916,6 +2972,7 @@ enum DeleteAt {
     /// Hosted mode: the receiver's board grant ends after the fleet
     /// channel's check, while its `send` process starts.
     MentionGrantEndAfterLaunch,
+    MentionRefusedDisable,
     /// Hosted mode: the task moves to a board without a grant for the
     /// receiver after the fleet channel's check, while its `send` starts.
     MentionMoveAfterLaunch,
@@ -3006,6 +3063,7 @@ impl DeleteAt {
                 | Self::MentionRetryAfterDelete
                 | Self::MentionPurgeAfterLaunch
                 | Self::MentionGrantEndAfterLaunch
+                | Self::MentionRefusedDisable
                 | Self::MentionMoveAfterLaunch
         )
     }
@@ -3369,7 +3427,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     };
     if matches!(
         at,
-        DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+        DeleteAt::MentionGrantEndAfterLaunch
+            | DeleteAt::MentionMoveAfterLaunch
+            | DeleteAt::MentionRefusedDisable
     ) {
         store.set_admin_grants_only(true);
     }
@@ -3472,6 +3532,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::MentionDeleteAfterLaunch
         | DeleteAt::MentionPurgeAfterLaunch
         | DeleteAt::MentionGrantEndAfterLaunch
+        | DeleteAt::MentionRefusedDisable
         | DeleteAt::MentionMoveAfterLaunch
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
@@ -3496,6 +3557,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::MentionDeleteAfterLaunch
             | DeleteAt::MentionPurgeAfterLaunch
             | DeleteAt::MentionGrantEndAfterLaunch
+            | DeleteAt::MentionRefusedDisable
             | DeleteAt::MentionMoveAfterLaunch
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
@@ -3510,7 +3572,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     );
     let retry_hold = matches!(
         at,
-        DeleteAt::AfterTheFleetStartThenMarkRead | DeleteAt::RefusedDisableAfterTheFleetStart
+        DeleteAt::AfterTheFleetStartThenMarkRead
+            | DeleteAt::RefusedDisableAfterTheFleetStart
+            | DeleteAt::MentionRefusedDisable
     )
     .then(|| pause.hold_the_retry());
     let pause = paused.then(|| Arc::new(pause));
@@ -3684,7 +3748,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
                     .await?;
             }
-            DeleteAt::RefusedDisableAfterTheFleetStart => {
+            DeleteAt::RefusedDisableAfterTheFleetStart | DeleteAt::MentionRefusedDisable => {
                 crate::test_support::refuse_next_credential_change(&daemon);
                 let refused = daemon
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
@@ -3749,9 +3813,11 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                         .await?
                         .expires_at,
                     ..SendCheck::ALWAYS
-                }
-                .owned();
-                assert!(check(), "the check accepts the receiver before the sweep");
+                };
+                assert!(
+                    check.owned().await,
+                    "the check accepts the receiver before the sweep"
+                );
                 let ready = Arc::new(tokio::sync::Notify::new());
                 let release = Arc::new(tokio::sync::Notify::new());
                 let sweep = tokio::spawn(crate::board::SWEEP_HOLD.scope(
@@ -3762,7 +3828,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     },
                 ));
                 tokio::time::timeout(Duration::from_secs(30), ready.notified()).await?;
-                let current = check();
+                let current = check.owned().await;
                 release.notify_one();
                 let expired = tokio::time::timeout(Duration::from_secs(30), sweep).await???;
                 assert!(!current, "the check stops before the sweep store call");
@@ -3866,7 +3932,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     }
     if let Some((due, resume)) = retry_hold {
         let reached = tokio::time::timeout(Duration::from_secs(30), due).await?;
-        if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
+        if matches!(at, DeleteAt::MentionRefusedDisable) {
+            assert!(reached.is_err(), "the original process sends the payload");
+        } else if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
             assert!(
                 reached.is_ok(),
                 "a refused disable makes the first attempt stale, and the retry starts"
@@ -4011,14 +4079,17 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         assert_eq!(sent.len(), 1, "one send, with the reloaded payload");
         if matches!(
             at,
-            DeleteAt::MentionLive | DeleteAt::MentionPurgeAfterLaunch
+            DeleteAt::MentionLive
+                | DeleteAt::MentionPurgeAfterLaunch
+                | DeleteAt::MentionRefusedDisable
         ) {
-            let first_line = if matches!(at, DeleteAt::MentionLive) {
-                format!("@claimed-receiver\\t{SECRET}")
-            } else {
-                assert!(!sent[0].contains(SECRET), "the mention quotes removed text");
-                "Current visible text".to_owned()
-            };
+            let first_line =
+                if matches!(at, DeleteAt::MentionLive | DeleteAt::MentionRefusedDisable) {
+                    format!("@claimed-receiver\\t{SECRET}")
+                } else {
+                    assert!(!sent[0].contains(SECRET), "the mention quotes removed text");
+                    "Current visible text".to_owned()
+                };
             let label = format!(
                 "Preview for message {newest} · comment {}: {first_line}",
                 comment.id

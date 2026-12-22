@@ -3097,8 +3097,12 @@ generation right before they send:
   read and its cancellation check give the retryable `unavailable` while a
   change is in progress, and it sends its `WWW-Authenticate` challenge only
   with a 401 (a confirmed revocation); a retryable error of its credential
-  check stays retryable. An open SSE stream of the credential still ends
-  when the flag is set. An open `/mcp` `events/stream` does not end when
+  check stays retryable. A local SSE stream ends when the flag is set.
+  A hosted board or inbox SSE stream waits up to 5 s for the credential
+  decision. The producer and the response body share this wait. A refused
+  change keeps the stream open. A revocation, an unknown outcome or a
+  timeout ends it. The client resumes with its last `Last-Event-ID`.
+  An open `/mcp` `events/stream` does not end when
   the flag is set for a change in flight. Its frames wait at the agent's
   credential lock for the change's outcome, and it never gets a 401 or
   `unauthorized` for a pending change. A confirmed revocation ends it with
@@ -3332,13 +3336,14 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  Hosted downloads register a watch for the caller, board, item and
+  Hosted downloads wait up to 5 s for a pending grant change during the
+  first attachment read. They register a watch for the caller, board, item and
   attachment before the final credential and membership reads. Relevant
   writes mark the watch pending before they commit and settle it after the
   commit or the rollback. If the watch changes during those reads, the
   download checks access again before handing off headers. After handoff,
-  each chunk waits for a pending watch, then checks it, the credential and
-  its expiry. A committed end or a revoked credential ends the body before
+  each chunk uses the hosted release check with a 5 s deadline for the
+  watches, credential and expiry. A timeout, a committed end or a revoked credential ends the body before
   the next chunk. Local downloads
   still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
@@ -3370,9 +3375,10 @@ generation right before they send:
   a prefix and the child exits with zero, the attempt ends as
   `maybe_started` (§8.5): the worker records it and retries with the usual
   backoff. A nonzero exit or timeout keeps its failure outcome.
-  The daemon keeps a disable epoch per agent in memory: a disable raises it,
-  and marks it pending, before its store commit, and the mark ends when the
-  store call returns. The worker waits until no disable of the receiver is
+  The daemon keeps a disable epoch per agent in memory. A disable marks
+  the epoch pending before the store call. In hosted mode the epoch rises
+  at the end of the call unless the store refused the disable. Locally it
+  rises at the start. The worker waits up to 5 s until no disable of the receiver is
   pending and notes the epoch before it reads the agent's state and
   `expires_at`. A batch reuses that expiry and notes the epoch again
   before a retry renews its lease. When shutdown begins, a delivery or
@@ -3380,7 +3386,10 @@ generation right before they send:
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state. The check does not wait.
+  restart, the worker reads the stored agent state. At each hosted handoff,
+  the worker waits up to 5 s for pending grants and disables, within the
+  transport deadline. After a rollback it checks the same payload again
+  before it starts the transport or sends more bytes.
   `process::write_checked` checks before it writes bytes to the pipe.
   The webhook body checks in `poll_frame`, right before it returns the
   frame to hyper.
@@ -3770,8 +3779,11 @@ appends `comment_revisions_purged` when it removed anything.
   identifiers. Its cursor is a head read after the grant check, not the
   cursor of the withheld event. A stream also resets or closes when access to a selected board
   ends. SSE and HTTP MCP check selected and referenced boards before handoff.
-  The store registers a scoped watch before each check and flags matching
-  grant losses before commit. A flagged watch closes the stream or withholds
+  The store registers a scoped watch before each check and marks matching
+  grant losses pending before commit. Board and inbox SSE use the hosted
+  reply check for each chunk. The board check keeps the same watch across
+  rollbacks. The board reads and the decision share a 5 s deadline. At the
+  deadline the stream ends. A committed grant loss closes the stream or withholds
   the RPC event page, including a page read by stdio MCP. Hosted
   `activity` and `item_history` check the current board and filter events in
   the page's read transaction. SQLite applies a server-side time budget

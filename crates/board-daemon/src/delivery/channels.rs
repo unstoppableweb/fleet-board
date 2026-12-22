@@ -247,8 +247,7 @@ impl ExecChannel {
         let Ok(input) = serde_json::to_vec(json_payload(payload).as_ref()) else {
             return Ok(Attempt::refused());
         };
-        let current = || check.is_current();
-        let input = process::Input::checked(&input, &current);
+        let input = process::Input::checked(&input, check);
         let timeout = Duration::from_secs(u64::from(*timeout_secs));
         #[cfg(feature = "test-support")]
         let ran = match &self.runner {
@@ -597,7 +596,7 @@ impl WebhookChannel {
 /// Its exact size keeps the `Content-Length` header.
 struct CheckedBody<F> {
     bytes: Option<bytes::Bytes>,
-    current: F,
+    current: std::pin::Pin<Box<F>>,
     stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A test's hold before the check (`SendPause::at_the_body`): it
     /// reports the poll, then waits until the test lets it go.
@@ -612,7 +611,7 @@ impl<F> CheckedBody<F> {
         let stale = std::sync::Arc::default();
         let body = Self {
             bytes: Some(bytes.into()),
-            current,
+            current: Box::pin(current),
             stale: std::sync::Arc::clone(&stale),
             hold: None,
         };
@@ -625,7 +624,7 @@ impl<F> CheckedBody<F> {
 #[error("the payload is stale")]
 struct StaleBody;
 
-impl<F: Fn() -> bool + Unpin> http_body::Body for CheckedBody<F> {
+impl<F: Future<Output = bool>> http_body::Body for CheckedBody<F> {
     type Data = bytes::Bytes;
     type Error = StaleBody;
 
@@ -642,14 +641,16 @@ impl<F: Fn() -> bool + Unpin> http_body::Body for CheckedBody<F> {
             }
             self.hold = None;
         }
-        let Some(bytes) = self.bytes.take() else {
+        if self.bytes.is_none() {
             return std::task::Poll::Ready(None);
-        };
-        if !(self.current)() {
+        }
+        let current = std::task::ready!(self.current.as_mut().poll(cx));
+        let bytes = self.bytes.take();
+        if !current {
             self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
             return std::task::Poll::Ready(Some(Err(StaleBody)));
         }
-        std::task::Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
+        std::task::Poll::Ready(bytes.map(|bytes| Ok(http_body::Frame::data(bytes))))
     }
 
     fn is_end_stream(&self) -> bool {
@@ -1080,7 +1081,6 @@ impl FleetChannel {
             return Ok(Attempt::refused());
         };
         // Each `send` checks again after its process starts.
-        let current = || check.is_current();
         if !self.known_old() {
             let no_steering = self.known_no_steering(channel_id);
             let (states, steer) = fleet_predicate(wake, !no_steering);
@@ -1099,7 +1099,7 @@ impl FleetChannel {
             send.args(["--if-state", &states]);
             check.current().await?;
             match self
-                .run_fleet(send, process::Input::checked(&input, &current), budget())
+                .run_fleet(send, process::Input::checked(&input, check), budget())
                 .await?
             {
                 Ok(output) => match output.code {
@@ -1132,7 +1132,7 @@ impl FleetChannel {
                                 match self
                                     .run_fleet(
                                         retry,
-                                        process::Input::checked(&input, &current),
+                                        process::Input::checked(&input, check),
                                         budget(),
                                     )
                                     .await?
@@ -1220,7 +1220,7 @@ impl FleetChannel {
         check.current().await?;
         Ok(
             match self
-                .run_fleet(send, process::Input::checked(&input, &current), budget())
+                .run_fleet(send, process::Input::checked(&input, check), budget())
                 .await?
             {
                 Ok(output) if output.code == Some(0) => Attempt::Delivered,
