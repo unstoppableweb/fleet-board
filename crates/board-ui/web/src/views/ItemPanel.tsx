@@ -711,8 +711,16 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     props.close();
   };
 
-  // The same button in either header (the page's or the peek's), a node of its own in each.
-  const inbox = useContext(Navigation)?.favoritesInbox;
+  const navigation = useContext(Navigation);
+  const boardDelay = createMemo(() => props.kind === "project" || loadFailed() ? 0 : card() ? 1500 : undefined);
+  createEffect(() => {
+    if (props.layout !== "page" || !navigation) return;
+    const delay = boardDelay();
+    if (delay === undefined) return;
+    const timer = setTimeout(navigation.loadBoards, delay);
+    onCleanup(() => clearTimeout(timer));
+  });
+  const inbox = navigation?.favoritesInbox;
   const refreshing = (): JSX.Element => (
     <Show when={reloading()}>
       <span class="muted" role="status" data-testid="item-reloading">Refreshing…</span>

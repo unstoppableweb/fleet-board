@@ -6,6 +6,7 @@
 }
 
 .nav-content {
+  position: relative;
   grid-column: 2;
   min-width: 0;
   min-height: 0;

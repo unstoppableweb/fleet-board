@@ -45,6 +45,22 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
 
+## Navigation
+
+`Navigation.tsx` keeps one shell per session. Follow the
+[navigation state model](../design/views.md#navigation-state-model).
+The rail and its global links appear before the board list loads.
+On a direct task link, `ItemPanel` gives the task sections priority.
+It requests the desktop board list 1.5 seconds after it gets the task.
+Projects and item errors do not wait. Moving the pointer in the rail,
+focusing it or pressing `[` requests the list immediately.
+The phone drawer loads the list when it opens. Once the list
+loads, keep it mounted across routes. `left-nav.spec.ts` checks both widths.
+
+The task budget test waits for the sections and two frames without pending
+script or stylesheet requests. It counts the navigation files if the request
+starts before that check ends. It does not wait for the delayed request.
+
 ## Commands
 
 ```bash

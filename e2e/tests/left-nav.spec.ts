@@ -1,5 +1,41 @@
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+
+test("task and project links keep navigation beside the page or in the drawer", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-page");
+  await authorize(page, state);
+  const nav = page.getByTestId("left-nav");
+  const panel = page.getByTestId("item-panel");
+  const parent = nav.locator(`[data-slug="${board}"]`);
+  const current = nav.locator('[aria-current="page"]');
+  for (const kind of ["task", "project"] as const) {
+    const create = kind === "task" ? createTask : createProjectItem;
+    const { item } = await create(state, board, "Open from address");
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto(`${boardUrl(state, board, kind)}/i/${item.number}`);
+      await expect(panel).toHaveAttribute("data-loaded", "true");
+      if (width < 900) await page.getByTestId("nav-open").click();
+      await expect(nav).toBeVisible();
+      await expect(parent).toHaveAttribute("data-current", "");
+      await expect(parent).toHaveAttribute("aria-expanded", "true");
+      await expect(current).toHaveText(kind === "task" ? "Tasks" : "Projects");
+      await expect(current).toBeVisible();
+      if (width >= 900) {
+        for (const span of [900, 1140, 1280]) {
+          await page.setViewportSize({ width: span, height: 844 });
+          expect((await panel.boundingBox())!.x).toBe((await nav.boundingBox())!.width);
+          expect(await panel.locator(".item-body").evaluate((body) => body.scrollWidth - body.clientWidth)).toBe(0);
+        }
+        await page.keyboard.press("[");
+        await expect(current).toBeFocused();
+      }
+      await nav.getByRole("button", { name: "Skip to content" }).press("Enter");
+      await expect(panel).toBeFocused();
+    }
+  }
+});
 
 test("resize the rail and navigate boards with the rail and drawer", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -26,12 +62,22 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
 
   await board.locator("..").getByRole("link", { name: "Tasks", exact: true }).click();
   await expect(current).toHaveText("Tasks");
+  await page.setViewportSize({ width: 1440, height: 420 });
+  const tree = nav.locator("#nav-boards");
+  const scroll = await tree.evaluate((node) => { node.scrollTop = 45; return node.scrollTop; });
+  expect(scroll).toBeGreaterThan(0);
+  const checkTree = async () => {
+    await expect(nav).toBeVisible();
+    await expect(nav.locator(`[data-slug="${first}"]`)).toHaveAttribute("aria-expanded", "true");
+    await expect(board).toHaveAttribute("aria-expanded", "true");
+    expect(await tree.evaluate((node) => node.scrollTop)).toBe(scroll);
+  };
   await page.locator(`article.card[data-ref="${second}#${item.number}"] .card-title`).click();
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
-  await expect(nav).toBeHidden();
+  await checkTree();
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(new RegExp(`#/b/${second}$`));
-  await expect(nav).toBeVisible();
+  await checkTree();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole("button", { name: "Open navigation" })).toBeVisible();
@@ -151,9 +197,10 @@ test("a direct task page takes focus from a drawer opened during loading", async
   await expect(nav).toBeHidden();
   await expect(page.locator(".nav-content[inert], .nav-slot[aria-modal=true]")).toHaveCount(0);
   await page.keyboard.press("[");
-  await expect(panel).toBeFocused();
+  await expect(nav).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("nav-open")).toBeVisible();
+  await expect(page.getByTestId("nav-open")).toBeFocused();
+  await expect(panel).toBeVisible();
 });
 
 test("a missing board task link still offers navigation", async ({ page }) => {
@@ -253,7 +300,7 @@ test("losing access to an open task restores navigation without old Find PR resu
   await result.click();
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-loaded", "true");
-  await expect(nav).toBeHidden();
+  await expect(nav).toBeVisible();
   expect(inventoryReads).toBe(beforeOpen);
   await page.route("**/api/v1/rpc", (route) => route.request().postDataJSON()?.method === "get_board_view"
     ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable", retryable: false } } })
@@ -297,7 +344,9 @@ test("My tasks opens an owned task on another board and returns to the same scop
   await card.locator(".card-title").click();
   await expect(page).toHaveURL(new RegExp(`#/mine/b/${second}/i/${item.number}$`));
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
-  await expect(nav).toBeHidden();
+  await expect(nav).toBeVisible();
+  await expect(nav.locator(`[data-slug="${second}"]`)).toHaveAttribute("data-current", "");
+  await expect(nav.locator('[aria-current="page"]')).toHaveText("Tasks");
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(/#\/mine$/);
   await expect(mine).toHaveAttribute("aria-current", "page");

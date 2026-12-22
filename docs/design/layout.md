@@ -104,8 +104,12 @@ focus ring visible. Use spacing, not rules, between groups. Scroll the
 board tree separately and let the entire rail scroll on short screens.
 
 Below 900 px, give the view the whole width. Open the same navigation
-in a modal drawer, `min(280px, 85vw)` wide. Use 44 px targets. A full
-item page always gets the whole width. A Waiting pane is not a full page.
+in a modal drawer, `min(280px, 85vw)` wide. Use 44 px targets.
+
+Fit the full item page in the content column below the top bar. When the
+column is 900 px wide or less, put task properties below the title and
+project properties below the main text. With the default rail, this change
+occurs at a window width of 1,140 px. Do not scroll the page horizontally.
 
 ## The top bar
 

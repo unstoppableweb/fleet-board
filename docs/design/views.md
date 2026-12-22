@@ -8,7 +8,7 @@ rules for each view: docs/agents/web.md.
 
 | Linear | fleet-board | Route |
 | --- | --- | --- |
-| Sidebar | Left nav | every view but the task page |
+| Sidebar | Left nav | every app view |
 | Workspace's team list | Board picker | `#/` |
 | Team | Board (`slug`) | `#/b/<slug>` |
 | Team's issues, board layout | Task view | `#/b/<slug>` |
@@ -61,7 +61,7 @@ when available. Inbox opens its panel. The wait count links to the Waiting
 view when supported. Its chevron opens the quick list. Find PR searches
 across boards. Show Favorites after Find PR and before Boards when the
 star is available and the daemon offers `query` and `query_items`. Mark
-the link current in both segments and on their item routes. Do not show
+the link current in both segments until a full item page opens. Do not show
 a count.
 
 Boards lists readable boards in daemon order. The group and each board
@@ -71,8 +71,20 @@ If a board read fails, keep global actions available and offer Retry.
 
 Preferences, identity and connection state belong at the bottom. The
 identity opens My Activity only with `activity.filters`. A signed-out
-viewer gets sign-in help instead. The rail remains on the picker, views,
-settings and item peek. Only full item pages and session gates omit it.
+viewer gets sign-in help instead.
+
+### Navigation state model
+
+| State | At least 900 px | Below 900 px |
+| --- | --- | --- |
+| Every app view, including loading, errors and missing items | Show the rail | Show Open navigation |
+| Full task or project page | Keep the same rail | Keep the same drawer opener |
+| Session check or sign-in gate | No rail | No opener |
+
+On a full page, expand Boards and the item's board. Mark the board and
+its Tasks or Projects link, even if the item came from another list.
+Keep the other sections open and preserve the scroll position. On return,
+mark the original view again. A peek or a Waiting pane keeps its view current.
 
 ## Board view
 
@@ -171,7 +183,7 @@ before.
   A new wait on the item shows it waiting again. J/K, Home/End,
   the count and the automatic advance skip marked rows.
 - **The item's properties** fold under its title when the pane is 900 px
-  wide or less, as the task page does on a window of that width.
+  wide or less. The task page uses the same rule for its content width.
 - **Project tabs** change the content of the pane. The waiting address,
   selected row and list scroll stay in place.
 - **Below 768 px of view width** there is one column: the list, or the selected item.

@@ -42,11 +42,11 @@ export default function LeftNav(props: {
   const client = props.client;
   const hosted = !allowsBoardSelfJoin(client.manifest?.features);
   const destination = createMemo((previous: string | null | undefined) => {
-    if (props.pageOpen) return previous;
+    if (props.pageOpen && previous !== undefined) return previous;
     const board = route();
     return board ? boardHash(board.slug, "task") : props.view;
   });
-  const enabled = createMemo(() => destination() !== undefined && (hosted || open()));
+  const enabled = createMemo(() => hosted || open());
   const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
   const { list, byId, ids } = boardRows(boards);
   if (hosted) createEffect(on(ids, (_ids, previous) => {
@@ -54,6 +54,11 @@ export default function LeftNav(props: {
   }));
   const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
+  createEffect(on(() => props.pageOpen && current(), (id) => {
+    if (!props.pageOpen) return;
+    setOpen(true);
+    if (id && !active(id)) setExpanded(new Set(expanded()).add(id));
+  }));
   let refresh: ReturnType<typeof setTimeout>;
   const reload = (): void => {
     clearTimeout(refresh);
@@ -118,7 +123,7 @@ export default function LeftNav(props: {
                   return (
                     <li>
                       <button type="button" class="nav-row" aria-expanded={active(id)} aria-controls={`nav-${id}`}
-                        data-current={current() === id && !active(id) ? "" : undefined} aria-label={label()}
+                        data-current={current() === id && (props.pageOpen || !active(id)) ? "" : undefined} aria-label={label()}
                         data-testid="nav-board" data-slug={slug()} onClick={() => toggle(id)}>
                         <ChevronDownIcon /><span title={label()}>{name()}</span>
                       </button>
