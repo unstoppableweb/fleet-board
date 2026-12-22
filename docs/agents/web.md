@@ -161,7 +161,7 @@ everywhere; it fails above a checked limit:
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
-  cap of the measured size plus 100 B, up to 7,168 B. Ignore only the
+  cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
   build hash in each name. Count all other files against the original
   163,840 B content cap. The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -176,14 +176,16 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 364,813 B** (about 356.3 KB) covers all JS and CSS in
+- **Total at most 365,460 B** (about 356.9 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  previous cap (357,865 B) was main's measured total with the board settings changes
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15).
+  The cap uses main's measured total (364,699 B), plus 661 B for navigation
+  on every page, plus 100 B of room. The previous cap was 364,813 B.
+  The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor font
   change (311,610 B), plus 1,106 B for the board view changes (312,716 B),

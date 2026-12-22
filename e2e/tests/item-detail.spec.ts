@@ -2516,7 +2516,7 @@ test("a typical task open loads at most 160 KB of task content plus the navigati
     "BoardPicker.css",
     "Divider.js",
   ]);
-  const shellCap = 7168;
+  const shellCap = 7831;
   let content = 0;
   let shell = 0;
   for (const [path, size] of files) {
