@@ -10,6 +10,7 @@ import { createMemo, createSignal, For, onCleanup, onMount, Show, type JSX } fro
 import type { ItemKind, Label, LabelAppliesTo, Status, StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
 import { STATUS_CATEGORIES } from "../filters";
+import { navigationBlocked } from "../navGuard";
 import { redactText } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
 import { Button } from "../ui/Button";
@@ -103,13 +104,14 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
   // An open edit is unsaved only once it differs from what it opened on: its
   // name from the projection it showed (`tokenProjection.ts`), the rest from
   // the status as opened. Opening and leaving with no change asks nothing.
-  ctx.trackDirty("Statuses", () => {
+  const editDirty = (): boolean => {
     const open = editing();
-    const changed =
+    return (
       open !== null &&
-      (open.draft.name !== (open.draft.shown?.text ?? open.status.name) || open.draft.category !== open.status.category || open.draft.color !== (open.status.color ?? null));
-    return changed || creating().name.trim() !== "";
-  });
+      (open.draft.name !== (open.draft.shown?.text ?? open.status.name) || open.draft.category !== open.status.category || open.draft.color !== (open.status.color ?? null))
+    );
+  };
+  ctx.trackDirty("Statuses", () => editDirty() || creating().name.trim() !== "");
   const { busy, error, setError, run } = busyState();
   const [announcement, setAnnouncement] = createSignal("");
   const list = createMemo(() => {
@@ -220,6 +222,22 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
   /** Where a deleted status's items may go: another status of the kind, never the Duplicate one (it needs a mark). */
   const destinations = (): Status[] => list().filter((s) => s.id !== deleting()?.id && s.role !== "duplicate");
 
+  const selectKind = (next: ItemKind, tab: HTMLButtonElement): void => {
+    if (next === kind()) return;
+    const select = (): void => {
+      if (!tab.isConnected) return;
+      setKind(next);
+      setEditing(null);
+      setError(null);
+      tab.focus({ preventScroll: true });
+    };
+    if (editDirty()) {
+      tab.parentElement?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+      if (navigationBlocked(location.hash, select)) return;
+    }
+    select();
+  };
+
   return (
     <section class="settings-section" data-testid="settings-statuses" aria-labelledby="statuses-title">
       <h3 id="statuses-title">Statuses</h3>
@@ -233,10 +251,8 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
           if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
           e.preventDefault();
           const next = key === "Home" ? "task" : key === "End" ? "project" : kind() === "task" ? "project" : "task";
-          if (next === kind()) return;
           const tab = e.currentTarget.querySelector<HTMLButtonElement>(`[data-kind="${next}"]`);
-          tab?.focus();
-          tab?.click();
+          if (tab) selectKind(next, tab);
         }}
       >
         <For each={STATUS_KINDS}>
@@ -250,12 +266,7 @@ export function StatusesSection(props: { ctx: SettingsCtx; tick: () => void; loa
               aria-selected={kind() === k}
               aria-controls="statuses-panel"
               tabindex={kind() === k ? 0 : -1}
-              onClick={() => {
-                if (k === kind()) return;
-                setKind(k);
-                setEditing(null);
-                setError(null);
-              }}
+              onClick={(e) => selectKind(k, e.currentTarget)}
             >
               {KIND_NAME[k]}
             </button>

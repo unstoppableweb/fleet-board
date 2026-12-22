@@ -1024,12 +1024,12 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   onCleanup(() => smallScreen.removeEventListener("change", resize));
 
   const [tabStrip, setTabStrip] = createSignal<HTMLDivElement>();
-  let keyboardMove: { from: HTMLAnchorElement; to: HTMLAnchorElement } | undefined;
+  let tabMove: { from: HTMLAnchorElement; to: HTMLAnchorElement } | undefined;
   createEffect(() => {
     const active = section();
     const strip = tabStrip();
-    const move = keyboardMove;
-    keyboardMove = undefined;
+    const move = tabMove;
+    tabMove = undefined;
     if (!mobile() || !strip || props.hidden) return;
     const tab = strip.querySelector<HTMLAnchorElement>(`[data-section="${active}"]`);
     if (!tab) return;
@@ -1043,27 +1043,48 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     if (move?.to === tab && document.activeElement === move.from) tab.focus({ preventScroll: true });
   });
 
+  const activateTab = (tab: HTMLAnchorElement): void => {
+    const current = tabStrip()?.querySelector<HTMLAnchorElement>('[aria-selected="true"]');
+    if (!current) return;
+    // The prompt restores focus to the selected tab if the user cancels.
+    current.focus({ preventScroll: true });
+    if (current === tab) return;
+    const go = (): void => {
+      if (!tab.isConnected) return;
+      tabMove = { from: current, to: tab };
+      navigateAnyway(tab.hash);
+    };
+    if (!navigationBlocked(tab.hash, go)) go();
+  };
+
   const onSectionKey = (e: KeyboardEvent & { currentTarget: HTMLDivElement }): void => {
     if (!mobile() || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
     const tabs = [...e.currentTarget.querySelectorAll<HTMLAnchorElement>("[role=tab]")];
-    const at = tabs.findIndex((tab) => tab.dataset.section === section());
+    const at = tabs.findIndex((tab) => tab === e.target);
     if (at < 0) return;
     const next = e.key === "ArrowRight" ? (at + 1) % tabs.length
       : e.key === "ArrowLeft" ? (at + tabs.length - 1) % tabs.length
       : e.key === "Home" ? 0 : e.key === "End" ? tabs.length - 1 : e.key === " " ? at : -1;
     if (next < 0) return;
     e.preventDefault();
-    const current = tabs[at];
     const tab = tabs[next];
-    if (!current || !tab || current === tab) return;
-    // The prompt restores its opener on cancel. Record the handoff only when navigation goes ahead.
-    current.focus({ preventScroll: true });
-    const go = (): void => {
-      keyboardMove = { from: current, to: tab };
-      navigateAnyway(tab.hash);
-    };
-    if (!navigationBlocked(tab.hash, go)) go();
+    if (tab) activateTab(tab);
   };
+
+  const clickedTab = (e: MouseEvent): HTMLAnchorElement | null => {
+    if (!mobile() || e.defaultPrevented || e.button !== 0 || e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return null;
+    const tab = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>("a[role=tab]") : null;
+    return tab && tabStrip()?.contains(tab) ? tab : null;
+  };
+  // Set the prompt's focus return target before App handles link clicks.
+  const onSectionClick = (e: MouseEvent): void => {
+    const tab = clickedTab(e);
+    if (!tab) return;
+    e.preventDefault();
+    activateTab(tab);
+  };
+  window.addEventListener("click", onSectionClick, true);
+  onCleanup(() => window.removeEventListener("click", onSectionClick, true));
 
   return (
     <Show when={board()}>
@@ -1074,7 +1095,14 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
               ‹ Back to the board
             </a>
             <h2 id="settings-title">Settings</h2>
-            <div ref={setTabStrip} class="settings-nav-links" role={mobile() ? "tablist" : undefined} aria-labelledby={mobile() ? "settings-title" : undefined} onKeyDown={onSectionKey}>
+            <div
+              ref={setTabStrip}
+              class="settings-nav-links"
+              role={mobile() ? "tablist" : undefined}
+              aria-labelledby={mobile() ? "settings-title" : undefined}
+              onKeyDown={onSectionKey}
+              onMouseDown={(e) => { if (clickedTab(e)) e.preventDefault(); }}
+            >
               <For each={SECTIONS}>
                 {([key, label]) => (
                   <a
