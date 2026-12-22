@@ -619,7 +619,7 @@ pub(in crate::store) fn comment_revisions(
 
 /// Replaces a non-empty `answers` list on a waiting-on event change with
 /// an empty list. An empty list or absent key is left unchanged.
-fn clear_event_answers(map: &mut serde_json::Map<String, Value>) -> bool {
+pub(super) fn clear_event_answers(map: &mut serde_json::Map<String, Value>) -> bool {
     if map
         .get("answers")
         .and_then(Value::as_array)
@@ -630,6 +630,44 @@ fn clear_event_answers(map: &mut serde_json::Map<String, Value>) -> bool {
     } else {
         false
     }
+}
+
+pub(super) fn redact_attachment(map: &mut serde_json::Map<String, Value>) -> bool {
+    let mut changed = map.remove("path").is_some();
+    for (key, safe) in [
+        ("name", board_core::attachment::DELETED_ATTACHMENT_NAME),
+        (
+            "content_type",
+            board_core::attachment::DELETED_ATTACHMENT_TYPE,
+        ),
+        ("sha256", board_core::attachment::DELETED_ATTACHMENT_SHA256),
+    ] {
+        if map.get(key).and_then(Value::as_str) != Some(safe) {
+            map.insert(key.into(), Value::String(safe.to_owned()));
+            changed = true;
+        }
+    }
+    changed
+}
+
+pub(super) fn redact_comment(
+    map: &mut serde_json::Map<String, Value>,
+    text: &str,
+    deleted: bool,
+) -> bool {
+    if map.get("redacted").and_then(Value::as_bool) == Some(true)
+        && map.get("body").and_then(Value::as_str) == Some(text)
+    {
+        return false;
+    }
+    map.insert("body".into(), Value::String(text.to_owned()));
+    map.remove("mentions");
+    map.remove("structured");
+    if deleted {
+        map.remove("attachments");
+    }
+    map.insert("redacted".into(), Value::Bool(true));
+    true
 }
 
 /// Fields next to a comment object (in a keyed result or an event
@@ -719,12 +757,7 @@ impl Redaction<'_> {
                     if let Some(Value::Object(tombstone)) = replacement {
                         map.clone_from(tombstone);
                     } else {
-                        map.insert("body".into(), Value::String(self.text.to_owned()));
-                        map.remove("mentions");
-                        map.remove("structured");
-                        if self.keep_body.is_none() {
-                            map.remove("attachments");
-                        }
+                        return redact_comment(map, self.text, self.keep_body.is_none());
                     }
                     map.insert("redacted".into(), Value::Bool(true));
                     return true;
@@ -740,20 +773,7 @@ impl Redaction<'_> {
                     && map.get("comment_id").and_then(Value::as_str) == Some(self.id)
                     && map.contains_key("sha256")
                 {
-                    changed |= map.remove("path").is_some();
-                    for (key, safe) in [
-                        ("name", board_core::attachment::DELETED_ATTACHMENT_NAME),
-                        (
-                            "content_type",
-                            board_core::attachment::DELETED_ATTACHMENT_TYPE,
-                        ),
-                        ("sha256", board_core::attachment::DELETED_ATTACHMENT_SHA256),
-                    ] {
-                        if map.get(key).and_then(Value::as_str) != Some(safe) {
-                            map.insert(key.into(), Value::String(safe.to_owned()));
-                            changed = true;
-                        }
-                    }
+                    changed |= redact_attachment(map);
                 }
                 let mut redacted_child = false;
                 for child in map.values_mut() {
@@ -862,11 +882,12 @@ fn redact_notice_copies(
     for row in &results {
         let agent: &str = col(row, 0)?;
         let key: &str = col(row, 1)?;
-        let mut value: Value = decode(col::<&str>(row, 2)?)?;
-        if redaction.apply_to_notices(&mut value, seqs) {
+        if let Some(encoded) = crate::store::hosted::redact_result(col(row, 2)?, |payload| {
+            Ok(redaction.apply_to_notices(payload, seqs))
+        })? {
             c.exec(
                 "UPDATE @.idempotency SET result=$3 WHERE agent=$1 AND key=$2",
-                &[&agent, &key, &encode(&value)?],
+                &[&agent, &key, &encoded],
             )?;
         }
     }
@@ -933,11 +954,12 @@ fn redact_keyed_results(
     for row in &rows {
         let agent: &str = col(row, 0)?;
         let key: &str = col(row, 1)?;
-        let mut value: Value = decode(col::<&str>(row, 2)?)?;
-        if redaction.apply(&mut value, replacement) {
+        if let Some(encoded) = crate::store::hosted::redact_result(col(row, 2)?, |payload| {
+            Ok(redaction.apply(payload, replacement))
+        })? {
             c.exec(
                 "UPDATE @.idempotency SET result=$3 WHERE agent=$1 AND key=$2",
-                &[&agent, &key, &encode(&value)?],
+                &[&agent, &key, &encoded],
             )?;
             changed += 1;
         }

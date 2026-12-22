@@ -687,11 +687,8 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
 
     #[rustfmt::skip]    async fn move_item_board(&self, ctx: &WriteCtx, item: ItemId, to_board: BoardId, status: Option<StatusRef>, project: Option<ProjectId>, message: Option<StatusMessage>, precondition: Precondition, quota: u64) -> Result<Written<ItemBoardMoved>> { self.write(ctx, (item, to_board, status, project, message, precondition, quota), items::move_item_board).await }
-    // Item and board deletes redact stored text in place (events, keyed
-    // results, instruction revisions). The runtime role only appends events
-    // and cannot delete boards, so these wait for that privilege change.
-    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("item deletion")) }
-    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("board deletion")) }
+    #[rustfmt::skip]    async fn delete_item(&self, ctx: &WriteCtx, item: ItemId, cascade: bool, detach: bool, precondition: Precondition) -> Result<Written<u64>> { self.write(ctx, (item, cascade, detach, precondition), items::delete_item).await }
+    #[rustfmt::skip]    async fn delete_board(&self, ctx: &WriteCtx, board: BoardId) -> Result<Written<u64>> { self.write(ctx, board, items::delete_board).await }
 
     async fn claim_delivery(
         &self,
@@ -1097,6 +1094,38 @@ impl Store for PgStore {
         self.read(move |c, _| items::erasure_sources(c, &comment.to_string()))
             .await
     }
+    async fn deleted_at(
+        &self,
+        cursor: &Cursor,
+        kind: board_store::DeletedKind,
+    ) -> Result<Option<ErasureSource>> {
+        use board_store::DeletedKind;
+        let cursor = *cursor;
+        self.read(move |conn, store| {
+            match db::check_cursor(conn, store, &cursor) {
+                Ok(()) => {}
+                Err(StoreError::SnapshotRequired) => return Ok(None),
+                Err(error) => return Err(error),
+            }
+            let (column, event) = match kind {
+                DeletedKind::Item => ("item_id", board_core::EventKind::ItemDeleted),
+                DeletedKind::Board => ("board_id", board_core::EventKind::BoardDeleted),
+            };
+            let sql = format!(
+                "SELECT {column} FROM @.events WHERE seq<=$1 AND kind=$2 ORDER BY seq DESC LIMIT 1"
+            );
+            let Some(row) = conn.opt(&sql, &[&db::integer(cursor.seq.0)?, &event.as_str()])? else {
+                return Ok(None);
+            };
+            db::col::<Option<&str>>(&row, 0)?
+                .map(|id| match kind {
+                    DeletedKind::Item => id.parse().map(ErasureSource::Item).map_err(db::invalid),
+                    DeletedKind::Board => id.parse().map(ErasureSource::Board).map_err(db::invalid),
+                })
+                .transpose()
+        })
+        .await
+    }
     async fn delete_blob_erasures(&self, source: ErasureSource) -> Result<Vec<String>> {
         let id = match source {
             ErasureSource::Comment(id) => id.to_string(),
@@ -1373,6 +1402,7 @@ fn touch_once(
     let cursor = db::head(&mut c, store_id)?;
     db::commit(tx, fence)?;
     Ok(super::Outcome {
+        erasure: None,
         value: serde_json::Value::Null,
         events: Vec::new(),
         inbox_events: Vec::new(),

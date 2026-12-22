@@ -196,11 +196,7 @@ pub(in crate::store) fn replace(
 
 /// Cancels stale delivery rows not in `excluded`. Three passes: inactive
 /// channels/agents, unread-drained pending rows, and drained batches.
-pub(super) fn cancel_stale(
-    c: &mut Conn<'_, '_>,
-    now: Timestamp,
-    excluded: &[String],
-) -> Result<()> {
+fn cancel_stale(c: &mut Conn<'_, '_>, now: Timestamp, excluded: &[String]) -> Result<()> {
     let excluded_vec: Vec<String> = excluded.to_vec();
     c.exec(
         "UPDATE @.deliveries SET state='cancelled',finished_at=$1 \

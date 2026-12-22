@@ -7,10 +7,12 @@ mod attachments;
 mod board_move;
 mod comment_edits;
 mod comments;
+mod delete;
 mod deps;
 mod find;
 mod groups;
 mod history;
+mod item_redaction;
 mod owners;
 mod query;
 mod read;
@@ -30,6 +32,7 @@ pub(in crate::store) use attachments::{
     total_bytes as attachment_total,
 };
 pub(in crate::store) use board_move::move_item_board;
+pub(in crate::store) use delete::{delete_board, delete_item};
 pub(in crate::store) use deps::counts as dependency_counts;
 pub(in crate::store) use find::find_items;
 pub(in crate::store) use groups::{facet_counts, query_groups};

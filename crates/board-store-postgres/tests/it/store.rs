@@ -37,7 +37,7 @@ macro_rules! cases {
 cases! {
     board_status_contract, estimate_scale_contract, list_boards_member_filter_contract,
     wiki_append_contract, wiki_revision_keyed_replay_contract, wiki_revision_byte_limits_contract,
-    wiki_revision_expiry_contract, wiki_revision_rollback_contract,
+    wiki_revision_expiry_contract, wiki_revision_rollback_contract, wiki_board_delete_expiry_contract,
     hosted_event_scan_continuation_contract, concurrent_event_order_contract, idempotent_board_replay_contract,
     slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,
@@ -152,11 +152,11 @@ mod items {
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
         member_history_dependency_counts_contract,
         hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
-        // The slices of these contracts that need no inbox or item delete.
-        dependency_counter_transitions_contract, duplicate_dependency_repoint_without_inbox_contract,
-        owner_activity_list_contract,
+        cross_board_dependency_contract, dependency_counter_maintenance_contract,
+        duplicate_dependency_repoint_contract, duplicate_replacement_and_deletion_contract,
+        owner_activity_list_contract, owner_preconditions_contract,
         // Resolve refs, title search and filter catalog.
-        resolve_items_without_delete_contract, title_search_contract,
+        resolve_items_contract, title_search_contract,
         filter_catalog_contract,
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
@@ -190,21 +190,21 @@ mod items {
         delivery_repoint_contract,
         delivery_urgency_contract,
         delivery_wait_accounting_contract,
-        // Hosted delivery scoping on claim and retry (hosted_delivery_scope_contract
-        // and hosted_delivery_watch_contract await delete_item and watch_visibility).
+        hosted_delivery_scope_contract, hosted_delivery_watch_contract,
+        hosted_notice_scope_contract, hosted_duplicate_summary_contract,
+        wait_delivery_source_deletion_contract,
         hosted_delivery_retry_scope_contract,
         hosted_wait_delivery_retry_contract,
-        // Attachments. Not here: the usage, quota, blob erasure and
-        // hosted delete replay cases (they delete comments, items or
-        // boards) and the quota race case (it needs a backup).
+        attachment_usage_contract, attachment_quota_contract, delete_blob_erasure_contract,
+        hosted_keyed_board_delete_replay_contract, hosted_delete_replay_after_parent_delete_contract,
+        hosted_keyed_item_delete_replay_contract,
         attachment_comment_limit_contract, attachment_crud_contract,
         attachment_idempotency_contract, attachment_key_contract,
         attachment_owner_activity_contract, attachment_permissions_contract,
         attachment_storage_full_contract, attachment_total_usage_contract,
         idempotency_method_contract, move_board_dependencies_and_quota_contract,
-        // Inbox notices of item, board and member events, the overflow
-        // digest and mentions. The cases that need push delivery or item
-        // or board deletes stay out.
+        inbox_board_access_local_contract, comment_threads_contract,
+        mentions_side_effects_and_current_search_contract,
         inbox_overflow_contract, inbox_notifications_contract, inbox_races_contract,
         wait_reactivate_contract,
         structured_wait_answer_race_contract, dependency_notifications_contract,
@@ -218,12 +218,20 @@ mod items {
         // Comment threads, edits, revisions and reactions; full delete contract.
         comment_delete_contract, wait_answered_comment_delete_contract,
         comment_edit_contract, comment_edit_participants_contract,
-        commit_generation_contract, comment_reactions_contract,
-        comment_thread_races_contract, comment_threads_without_inbox_contract,
-        // Item queries, the unified column and stats. Not here: the
-        // deletes of the paging race case (needs `delete_item`).
-        query_items_filter_with_comment_mentions_contract, query_items_order_contract,
-        query_items_small_set_contract, query_items_paging_race_without_delete_contract,
+        commit_generation_contract, comment_reactions_contract, comment_thread_races_contract,
+        wiki_board_delete_contract, board_aliases_contract, board_roles_admin_operations_contract,
+        membership_ownership_contract,
+        item_key_precondition_contract, idempotency_lookup_contract, comments_counters_contract,
+        projects_messages_instructions_contract, atomic_key_replay_contract,
+        item_patch_and_timestamps_contract, open_child_count_contract,
+        move_board_races_contract, move_board_identity_aliases_history_contract,
+        project_activity_history_contract, description_revisions_contract, pull_request_search_contract,
+        item_delete_redaction_contract, board_delete_redaction_contract,
+        item_delete_quote_contract, item_delete_quote_subject_contract,
+        item_delete_former_canonical_contract, item_delete_purged_summary_contract,
+        query_items_paging_race_contract,
+        query_items_filter_contract, query_items_order_contract,
+        query_items_small_set_contract,
         query_items_scope_snapshot_contract, stats_contract, stats_member_scoping_contract,
         unified_column_contract, query_groups_contract, facet_counts_contract,
         grouped_paging_change_contract, grouped_scope_snapshot_contract,
@@ -384,8 +392,7 @@ mod rerank {
 /// An erasure record holds the generation of its digest. A new
 /// reference to the digest moves the generation on, and an
 /// acknowledgement for an older generation keeps the record, also when
-/// no attachment uses the key. The shared erasure cases need comment,
-/// item and board deletes, which this backend does not have yet.
+/// no attachment uses the key.
 mod erasure {
     use std::error::Error;
 
@@ -2370,6 +2377,98 @@ mod graph {
     }
 
     #[test]
+    fn delete_redacts_all_history_and_keyed_result_batches() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(async {
+            let owner = agent(&store, "history-owner", 41).await?;
+            let board = board(&store, &owner, "history-batches").await?;
+            let item = task(&store, &owner, board, "original").await?;
+            let before = store.get_item(item).await?.cursor;
+            let mut writes = Vec::new();
+            for index in 0..9 {
+                let ctx = keyed(&owner, &format!("edit-{index}"), "update_item", index)?;
+                let patch = input::<ItemPatch>(json!({ "title": format!("revision-{index}") }))?;
+                store
+                    .update_item(&ctx, item, patch.clone(), Precondition::default())
+                    .await?;
+                writes.push((ctx, patch));
+            }
+            let recording = capture.start("SELECT agent,key,result FROM");
+            store
+                .delete_item(&owner, item, false, false, Precondition::default())
+                .await?;
+            assert!(recording.take()?.len() > 1);
+            let events = store
+                .events_after(&before, &board_store::EventFilter::default(), 32)
+                .await?;
+            let mut count = 0;
+            for event in events {
+                if let EventBody::ItemUpdated { item, .. } = &event.body {
+                    assert!(event.redacted);
+                    assert_eq!(item.title.as_str(), "(deleted item)");
+                    count += 1;
+                }
+            }
+            assert_eq!(count, writes.len());
+            for (ctx, patch) in writes {
+                let replay = store
+                    .update_item(&ctx, item, patch, Precondition::default())
+                    .await?;
+                assert!(replay.replayed);
+                assert_eq!(replay.value.item.title.as_str(), "(deleted item)");
+            }
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn delete_survives_a_lost_commit_acknowledgement() -> TestResult {
+        let workspace = workspace()?;
+        let postgres = Arc::new(board_store_postgres::PgStore::open(
+            &workspace.runtime_config(),
+            postgres::NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let store: Arc<dyn Store> = postgres.clone();
+        runtime()?.block_on(async {
+            let owner = agent(&store, "delete-owner", 42).await?;
+            let board = board(&store, &owner, "delete-retry").await?;
+            let root = task(&store, &owner, board, "root").await?;
+            let new =
+                input(json!({ "board": board, "kind": "task", "title": "child", "parent": root }))?;
+            let child = store.create_item(&owner, new, None).await?;
+            let ctx = keyed(&owner, "delete-tree", "delete_item", 43)?;
+            let delete = || store.delete_item(&ctx, root, true, false, Precondition::default());
+            postgres.fail_next_commit_as_uncertain();
+            assert!(delete().await.is_err());
+            let ids = [child.value.item.id, root];
+            for item in ids {
+                assert!(matches!(
+                    store.get_item(item).await,
+                    Err(StoreError::NotFound { .. })
+                ));
+            }
+            let events = store
+                .events_after(&child.cursor, &board_store::EventFilter::default(), 16)
+                .await?;
+            let deleted: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event.body {
+                    EventBody::ItemDeleted { item_id, .. } => Some(item_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(deleted, ids);
+            let replay = delete().await?;
+            assert!(replay.replayed && replay.events.is_empty());
+            assert_eq!(replay.value, 2);
+            Ok(())
+        })
+    }
+
+    #[test]
     fn favorite_event_failure_rolls_back_the_row_and_private_head() -> TestResult {
         let workspace = workspace()?;
         let schema = &workspace.schema;
@@ -2410,6 +2509,84 @@ mod graph {
         })??;
         assert_eq!(received, committed[0]);
         Ok(())
+    }
+
+    #[test]
+    fn hosted_inbox_board_access() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let admin = agent(&store, "admin", 41).await?;
+            let reader = agent(&store, "reader", 42).await?;
+            let source = board(&store, &admin, "source").await?;
+            let other = board(&store, &admin, "other").await?;
+            store.set_admin_grants_only(true);
+            board_store::conformance::inbox_board_access_contract(
+                store.as_ref(),
+                &admin,
+                source,
+                other,
+                id(&reader)?,
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn hosted_delete_notifies_only_member_favorites() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let owner = agent(&store, "owner", 51).await?;
+            let member = agent(&store, "member", 52).await?;
+            let outsider = agent(&store, "outsider", 53).await?;
+            let board = board(&store, &owner, "stars").await?;
+            let reader = id(&member)?;
+            store
+                .add_member(&owner, board, AgentLookup::Id(reader), None)
+                .await?;
+            let first = task(&store, &owner, board, "first").await?;
+            let second = task(&store, &owner, board, "second").await?;
+            let third = task(&store, &owner, board, "third").await?;
+            for actor in [&member, &outsider] {
+                for item in [first, second, third] {
+                    store.favorite(actor, ItemRef::Id(item)).await?;
+                }
+            }
+            let visible = store.inbox_head(reader).await?;
+            let hidden = store.inbox_head(id(&outsider)?).await?;
+            store.set_admin_grants_only(true);
+            run(
+                id(&owner)?,
+                "delete_item",
+                Target::Item(ItemRef::Id(first), None),
+                store.delete_item(&owner, first, false, false, NONE),
+            )
+            .await?;
+            run(
+                id(&owner)?,
+                "delete_board",
+                Target::AdminBoard(BoardRef::Id(board)),
+                store.delete_board(&owner, board),
+            )
+            .await?;
+            store.set_admin_grants_only(false);
+            let events = store.inbox_after(reader, &visible, 10).await?;
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(
+                        event.body,
+                        board_core::InboxEventBody::FavoritesChanged {}
+                    ))
+                    .count(),
+                2
+            );
+            let hidden_events = store.inbox_after(id(&outsider)?, &hidden, 10).await?;
+            assert_eq!(hidden_events.len(), 0);
+            Ok(())
+        })
     }
 
     const NONE: Precondition = Precondition {
