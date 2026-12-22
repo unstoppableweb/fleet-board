@@ -1044,6 +1044,17 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     });
     onCleanup(() => observer.disconnect());
   });
+  const revealTab = (tab: HTMLAnchorElement, focus: boolean): void => {
+    const strip = tab.parentElement;
+    if (!strip) return;
+    const { left, right } = tab.getBoundingClientRect();
+    const start = strip.getBoundingClientRect().left + strip.clientLeft;
+    const end = start + strip.clientWidth;
+    if (left < start) strip.scrollLeft += left - start;
+    else if (right > end) strip.scrollLeft += right - end;
+    if (focus) tab.focus({ preventScroll: true });
+  };
+
   let tabMove: { from: Element | null; to: HTMLAnchorElement } | undefined;
   createEffect(() => {
     const active = section();
@@ -1054,15 +1065,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     const tab = strip.querySelector<HTMLAnchorElement>(`[data-section="${active}"]`);
     if (!tab) return;
 
-    const { left, right } = tab.getBoundingClientRect();
-    const start = strip.getBoundingClientRect().left + strip.clientLeft;
-    const end = start + strip.clientWidth;
-    if (left < start) strip.scrollLeft += left - start;
-    else if (right > end) strip.scrollLeft += right - end;
-
-    if (move?.to === tab && (document.activeElement === move.from || document.activeElement === document.body)) {
-      tab.focus({ preventScroll: true });
-    }
+    const focused = document.activeElement;
+    revealTab(tab, strip.contains(focused) || (move?.to === tab && (focused === move.from || focused === document.body)));
   });
 
   const activateTab = (tab: HTMLAnchorElement): void => {
@@ -1075,7 +1079,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
       navigateAnyway(tab.hash);
     };
     const focusOnCancel = (): void => {
-      tabStrip()?.querySelector<HTMLAnchorElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
+      const selected = tabStrip()?.querySelector<HTMLAnchorElement>('[aria-selected="true"]');
+      if (selected) revealTab(selected, true);
     };
     if (!navigationBlocked(tab.hash, go, focusOnCancel)) go();
   };
@@ -1091,7 +1096,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
     if (next < 0) return;
     e.preventDefault();
     const tab = tabs[next];
-    if (tab?.getAttribute("aria-selected") === "true") tab.focus({ preventScroll: true });
+    if (tab?.getAttribute("aria-selected") === "true") revealTab(tab, true);
     else if (tab) activateTab(tab);
   };
 

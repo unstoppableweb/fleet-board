@@ -330,13 +330,8 @@
   min-width: 0;
 }
 
-.settings-member-identity .member-name {
-  flex: none;
-  max-width: 50%;
-}
-
 .settings-member-identity .member-status {
-  flex: 0 1 auto;
+  flex: 1 1 0;
   overflow-wrap: anywhere;
 }
 
