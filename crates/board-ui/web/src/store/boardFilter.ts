@@ -2,7 +2,7 @@
 // When the manifest advertises the `query` feature, active filters go to
 // `query_items` (50 per group) and `parse_filter` supplies the resolved
 // filter for live.ts SSE event gating. Framework-agnostic.
-import { queryStopRetryDelay } from "../api/client";
+import { isApiError, queryStopRetryDelay } from "../api/client";
 import { redactText } from "../safeLinks";
 import type { Cursor, EventEnvelope, ItemCard, ItemKind, ParseFilterResult, QueryGroupsPage, QueryItemsParams, Rpc, StatusId } from "../api/types";
 import type { CardFilters } from "../filters";
@@ -14,12 +14,14 @@ const MAX_REFRESH_PAGES = 4;
 const FILTER_ERROR_FALLBACK = "Could not filter tasks.";
 
 /**
- * Formats an error for controller storage and toast notices: keeps only the
- * first line (dropping stack frames), strips tokens via `redactText`, scrubs
- * URLs and header/credential values, and falls back to a safe generic string.
+ * Formats an error for controller storage and toast notices. Only an
+ * `ApiError` keeps its message: first line only (dropping stack frames),
+ * tokens stripped via `redactText`, URLs and header/credential values
+ * scrubbed. Any other failure (transport or runtime) gets the fixed generic
+ * string, never its own text.
  */
 export function safeFilterError(err: unknown): string {
-  const raw = err instanceof Error ? err.message : typeof err === "string" ? err : "";
+  const raw = isApiError(err) ? err.message : "";
   const firstLine = raw.split(/\r?\n/, 1)[0]?.trim() ?? "";
   if (!firstLine) return FILTER_ERROR_FALLBACK;
   const cleaned = redactText(firstLine)

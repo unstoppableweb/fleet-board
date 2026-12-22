@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Board, BoardView, Cursor, EventEnvelope, ItemCard, ItemId, MethodName, ParamsOf, Priority, Rpc, Status, StatusCategory, StatusId } from "../api/types";
+import { ApiError } from "../api/client";
 import { BoardController } from "./controller";
 import { safeFilterError } from "./boardFilter";
 import { UnifiedFilterController, unifiedFiltersToServerText, type UnifiedFilterState } from "./unifiedFilter";
@@ -536,7 +537,7 @@ describe("UnifiedFilterController", () => {
     const ctrl = new UnifiedFilterController(rpc, () => undefined, () => undefined);
     await ctrl.setFilter("label:bug", { all_boards: true });
     await ctrl.loadMoreFiltered("active");
-    expect(ctrl.groupError("active")).toBe("boom");
+    expect(ctrl.groupError("active")).toBe("Could not filter tasks.");
     // Non-forced call stays blocked while groupError is set.
     await ctrl.loadMoreFiltered("active", false);
     expect(pageCalls).toBe(1);
@@ -571,7 +572,7 @@ describe("UnifiedFilterController", () => {
     const ctrl = new UnifiedFilterController(rpc, () => undefined, () => { loadingAtChange = ctrl.loading; });
     await ctrl.setFilter("label:bug", { all_boards: true });
     expect(loadingAtChange).toBe(false);
-    expect(ctrl.error).toBe("network error");
+    expect(ctrl.error).toBe("Could not filter tasks.");
     ctrl.dispose();
   });
 
@@ -657,7 +658,7 @@ describe("UnifiedFilterController", () => {
     const { rpc } = makeRpc((method) =>
       method === "parse_filter"
         ? Promise.resolve({ canonical: "", filter: null, classes: [] })
-        : Promise.reject(new Error(`filter failed: ${synthetic}`)),
+        : Promise.reject(new ApiError({ code: "unavailable", message: `filter failed: ${synthetic}`, retryable: true }, 503)),
     );
     const ctrl = new UnifiedFilterController(
       rpc,
@@ -807,6 +808,12 @@ describe("UnifiedFilterController", () => {
     await vi.waitFor(() => expect(ctrl.error).toBeNull());
     expect(ctrl.loaded).toBe(true);
     expect(safeFilterError({ opaque: "secret" })).toBe("Could not filter tasks.");
+    // A non-ApiError failure never keeps its own text, only the fixed fallback.
+    expect(safeFilterError(new Error("connect ECONNREFUSED 10.0.0.1:4740"))).toBe("Could not filter tasks.");
+    expect(safeFilterError(new TypeError("Failed to fetch https://host.example/rpc"))).toBe("Could not filter tasks.");
+    expect(safeFilterError("plain string failure")).toBe("Could not filter tasks.");
+    // An ApiError keeps its first line, redacted.
+    expect(safeFilterError(new ApiError({ code: "unavailable", message: "query is busy\nsecond line", retryable: true }, 503))).toBe("query is busy");
     ctrl.dispose();
   });
 });
