@@ -2,8 +2,7 @@
 //! a write becomes the messages of its recipients in the same transaction:
 //! the recipients follow from the event and from the state that the write
 //! left, and a recipient whose inbox is full gets one overflow digest in
-//! place of the notice. Push delivery of a message is not part of this
-//! backend: no outbox row is written.
+//! place of the notice.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -1186,7 +1185,9 @@ fn fold(m: &mut Mutation<'_, '_>, mut message: Message) -> Result<()> {
     )?;
     if let Some(row) = old {
         let id: MessageId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        super::delivery::cancel_message(&mut m.c, id, m.ctx.now)?;
         m.c.exec("DELETE FROM @.messages WHERE id=$1", &[&id.to_string()])?;
+        super::delivery::cancel_agent(&mut m.c, agent, m.ctx.now)?;
         m.c.exec(
             "UPDATE @.agents SET unread_count=unread_count-1 WHERE id=$1",
             &[&recipient],

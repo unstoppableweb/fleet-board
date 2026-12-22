@@ -113,6 +113,8 @@ GRANT DELETE ON SCHEMA.messages, SCHEMA.inbox_events,
 GRANT INSERT, DELETE ON SCHEMA.board_aliases, SCHEMA.idempotency TO RUNTIME;
 GRANT INSERT, UPDATE, DELETE ON SCHEMA.board_members, SCHEMA.statuses,
     SCHEMA.board_watches, SCHEMA.labels TO RUNTIME;
+GRANT INSERT, UPDATE, DELETE ON
+    SCHEMA.delivery_channels, SCHEMA.deliveries TO RUNTIME;
 ```
 
 The attachment tables take only the privileges that the store uses.
@@ -136,8 +138,11 @@ Orphaned `instruction_revisions` (no live board version and no pending
 message citing the revision) are removed by reference, not by age. On
 a workspace that predates these grants, re-apply the full grant block
 above, which adds `DELETE` on `SCHEMA.inbox_events` and
-`SCHEMA.instruction_revisions`. When upgrading an existing workspace for
-comment deletes and revision purges, connect as the owner and add:
+`SCHEMA.instruction_revisions`. On a workspace that predates push
+delivery, re-apply the full grant block above, which adds `INSERT`,
+`UPDATE`, and `DELETE` on `SCHEMA.delivery_channels` and
+`SCHEMA.deliveries`. When upgrading an existing workspace for comment
+deletes and revision purges, connect as the owner and add:
 
 ```sql
 GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
@@ -399,18 +404,16 @@ names another workspace starts with no error.
 Direct inbox messaging, the notices of board, item, comment, member and
 wait writes, overflow digest folding, reads, marks, counts, private
 streams, hooks, and read-message and 30-day inbox-event retention
-pruning are served on PostgreSQL, while push delivery (the store
-writes no outbox row) remains a gap. The store has other gaps: delivery,
-favorites, queries and search,
-`delete_item`, `delete_board` and `backup`. The manifest does not list
-them, and a call answers `unsupported` and writes nothing. Hosted mode
-is off in `boardd`, while the store serves hosted scoped reads
-(`get_board_for_member`, `board_memberships`,
+pruning, push delivery (outbox, probes, reports, hosted payload
+scoping, and fleet repoint) are served on PostgreSQL. The store has
+other gaps: favorites, `delete_item`, `delete_board`, and `backup`.
+The manifest does not list them, and a call answers `unsupported` and
+writes nothing. Hosted mode is off in `boardd`, while the store serves
+hosted scoped reads (`get_board_for_member`, `board_memberships`,
 `list_statuses_for_member`, `watch_visibility`). Use `pg_dump` for the
-database, and back up
-`$BOARD_HOME/attachments` from the same recovery point. The first agent
-registers as on SQLite, over the socket with no token, and without
-delivery channels.
+database, and back up `$BOARD_HOME/attachments` from the same recovery
+point. The first agent registers as on SQLite, over the socket with no
+token, and without delivery channels.
 
 Attachment rows, the per-digest blob state and the erasure ledger are
 in PostgreSQL. The store does no blob I/O: `boardd` stores the bytes

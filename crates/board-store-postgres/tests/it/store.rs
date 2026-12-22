@@ -168,6 +168,31 @@ mod items {
         inbox_keyed_replay_and_settings_patch_contract,
         delivery_hook_contract,
         delivery_hook_ack_race_contract,
+        // Push delivery: outbox, channels, probes, health and repoint.
+        delivery_batch_cap_contract,
+        delivery_degrade_escalation_contract,
+        delivery_escalate_to_validation_contract,
+        delivery_exclusion_contract,
+        delivery_exclusion_lift_contract,
+        delivery_last_delivery_contract,
+        delivery_last_error_contract,
+        delivery_lease_reclaim_notice_contract,
+        delivery_lease_renewal_contract,
+        delivery_one_pass_reclaims_two_expired_batches,
+        delivery_outbox_contract,
+        delivery_probe_claim_race_contract,
+        delivery_probe_schedule_contract,
+        delivery_quiet_window_contract,
+        delivery_reclaim_disable_contract,
+        delivery_recovery_drain_contract,
+        delivery_recovery_rearm_contract,
+        delivery_repoint_contract,
+        delivery_urgency_contract,
+        delivery_wait_accounting_contract,
+        // Hosted delivery scoping on claim and retry (hosted_delivery_scope_contract
+        // and hosted_delivery_watch_contract await delete_item and watch_visibility).
+        hosted_delivery_retry_scope_contract,
+        hosted_wait_delivery_retry_contract,
         // Attachments. Not here: the usage, quota, blob erasure and
         // hosted delete replay cases (they delete comments, items or
         // boards) and the quota race case (it needs a backup).
@@ -5268,6 +5293,387 @@ mod query_groups_sub_pair_cap {
             "outsider WriteReply item dependency must stay open"
         );
 
+        Ok(())
+    }
+}
+
+/// PostgreSQL delivery regression tests covering registration with channels,
+/// superseded overflow-digest cancellation, malformed channel JSON during
+/// maintenance, and NULLS FIRST probe ordering.
+mod delivery_r2 {
+    use board_core::{
+        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent,
+        MessageBody, Timestamp, TokenDigest,
+    };
+    use board_store::{
+        ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
+    };
+    use board_store_postgres::{PgStore, migrate};
+    use postgres::NoTls;
+
+    use super::items::runtime;
+    use crate::{fixture::Workspace, harness::TestResult};
+
+    fn exec_channel(tag: &str) -> DeliveryChannelRegistration {
+        DeliveryChannelRegistration::Exec {
+            argv: vec![format!("/unused/{tag}")],
+            cwd: None,
+            timeout_secs: 30,
+            env: vec![],
+            content: DeliveryContent::Notice,
+            escalate_to: None,
+        }
+    }
+
+    fn admin_ctx(now: i64) -> WriteCtx {
+        WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(now),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        }
+    }
+
+    #[test]
+    fn register_agent_with_delivery_channels() -> TestResult {
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let rt = runtime()?;
+
+        let mut new_agent: board_core::NewAgent = serde_json::from_value(serde_json::json!({
+            "name": "reg-with-chan",
+            "kind": "agent"
+        }))?;
+        new_agent.delivery_channels = vec![exec_channel("reg-chan")];
+        let created = rt.block_on(store.register_agent(
+            &admin_ctx(100),
+            new_agent,
+            TokenDigest::new([71; 32]),
+        ))?;
+        assert_eq!(created.value.delivery_channels.len(), 1);
+        let fetched = rt.block_on(store.get_agent(&AgentLookup::Id(created.value.id)))?;
+        assert_eq!(fetched.delivery_channels.len(), 1);
+        assert_eq!(
+            fetched.delivery_channels[0].id,
+            created.value.delivery_channels[0].id
+        );
+
+        // Non-admin registration with delivery channels must be refused.
+        let non_admin = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&created.value),
+                token_digest: TokenDigest::new([71; 32]),
+            },
+            ..admin_ctx(101)
+        };
+        let mut forbidden_agent: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({
+                "name": "reg-chan-non-admin",
+                "kind": "agent"
+            }))?;
+        forbidden_agent.delivery_channels = vec![exec_channel("denied")];
+        let refused = rt.block_on(store.register_agent(
+            &non_admin,
+            forbidden_agent,
+            TokenDigest::new([72; 32]),
+        ));
+        assert!(
+            matches!(refused, Err(StoreError::Invalid(_))),
+            "non-admin registration with channels must fail: {refused:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn overflow_digest_supersede_cancels_retrying_delivery() -> TestResult {
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let rt = runtime()?;
+
+        let sender = rt
+            .block_on(store.register_agent(
+                &admin_ctx(10),
+                serde_json::from_value(serde_json::json!({"name": "ov-sender", "kind": "agent"}))?,
+                TokenDigest::new([73; 32]),
+            ))?
+            .value;
+        let recip = rt
+            .block_on(store.register_agent(
+                &admin_ctx(11),
+                serde_json::from_value(serde_json::json!({"name": "ov-recip", "kind": "agent"}))?,
+                TokenDigest::new([74; 32]),
+            ))?
+            .value;
+        let sender_ctx = |now: i64| WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&sender),
+                token_digest: TokenDigest::new([73; 32]),
+            },
+            ..admin_ctx(now)
+        };
+        let board = rt
+            .block_on(store.create_board(
+                &sender_ctx(12),
+                serde_json::from_value(serde_json::json!({"slug": "ov-board", "name": "OV"}))?,
+            ))?
+            .value
+            .board
+            .id;
+        rt.block_on(store.add_member(
+            &sender_ctx(13),
+            board,
+            AgentLookup::Id(recip.id),
+            Some(board_core::BoardRole::Member),
+        ))?;
+
+        // Reach the 10,000-message regular unread limit so the next notices fold into overflow digests.
+        workspace.admin()?.execute(
+            &format!(
+                "UPDATE {}.agents SET unread_count=10000 WHERE id=$1",
+                workspace.schema
+            ),
+            &[&recip.id.to_string()],
+        )?;
+        // Configure a delivery channel so only the overflow digests enqueue deliveries.
+        rt.block_on(store.update_agent(
+            &admin_ctx(100),
+            recip.id,
+            AgentPatch {
+                delivery_channels: Some(vec![exec_channel("ov-ch")]),
+                ..AgentPatch::default()
+            },
+        ))?;
+
+        // First overflow notice creates digest #1 and enqueues its delivery.
+        let item1 = rt
+            .block_on(store.create_item(
+                &sender_ctx(110),
+                serde_json::from_value(serde_json::json!({
+                    "board": board, "kind": "task", "title": "ov1", "creator_level": "none"
+                }))?,
+                None,
+            ))?
+            .value
+            .item
+            .id;
+        rt.block_on(store.set_owner(
+            &sender_ctx(111),
+            item1,
+            board_core::SetOwner {
+                owner: Some(recip.id),
+                ..board_core::SetOwner::default()
+            },
+            board_core::input::Precondition::default(),
+        ))?;
+        let first_batch = rt
+            .block_on(store.claim_delivery(Timestamp(120), &ChannelExclusion::default()))?
+            .ok_or("first overflow digest delivery missing")?;
+        assert_eq!(
+            first_batch.payload.messages[0].topic,
+            Some(board_core::Topic::Overflow),
+            "first batch must carry an overflow digest"
+        );
+        // Park digest #1's frozen batch in retrying far in the future.
+        rt.block_on(store.finish_delivery(
+            &first_batch,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(9_000_000),
+            },
+            Timestamp(125),
+        ))?;
+
+        // Second overflow notice supersedes digest #1; its retrying batch must be
+        // cancelled so digest #2 is claimable right away without waiting for 9_000_000.
+        let item2 = rt
+            .block_on(store.create_item(
+                &sender_ctx(130),
+                serde_json::from_value(serde_json::json!({
+                    "board": board, "kind": "task", "title": "ov2", "creator_level": "none"
+                }))?,
+                None,
+            ))?
+            .value
+            .item
+            .id;
+        rt.block_on(store.set_owner(
+            &sender_ctx(131),
+            item2,
+            board_core::SetOwner {
+                owner: Some(recip.id),
+                ..board_core::SetOwner::default()
+            },
+            board_core::input::Precondition::default(),
+        ))?;
+        let second_batch = rt
+            .block_on(store.claim_delivery(Timestamp(140), &ChannelExclusion::default()))?
+            .ok_or("superseding overflow digest blocked by old retrying batch")?;
+        assert_ne!(
+            second_batch.key, first_batch.key,
+            "old retrying batch must be cancelled, not reclaimed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn maintain_deliveries_survives_malformed_channel_json() -> TestResult {
+        maintain_survives_damaged_channel("{bad-json")
+    }
+
+    #[test]
+    fn maintain_deliveries_survives_an_oversized_channel_timeout() -> TestResult {
+        // 18 digits fits bigint, but the lease arithmetic (x 1000) does not.
+        maintain_survives_damaged_channel(
+            r#"{"kind":"exec","argv":["x"],"timeout_secs":999999999999999999}"#,
+        )?;
+        // Out of the 1-60 range but small: fall back to the default too.
+        maintain_survives_damaged_channel(
+            r#"{"kind":"exec","argv":["x"],"timeout_secs":4000000000}"#,
+        )
+    }
+
+    fn maintain_survives_damaged_channel(payload: &str) -> TestResult {
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let rt = runtime()?;
+
+        let mut damaged_new: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({"name": "bad-ch-agent", "kind": "agent"}))?;
+        damaged_new.delivery_channels = vec![exec_channel("bad-ch")];
+        let damaged = rt
+            .block_on(store.register_agent(
+                &admin_ctx(10),
+                damaged_new,
+                TokenDigest::new([75; 32]),
+            ))?
+            .value;
+        let mut healthy_new: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({"name": "ok-ch-agent", "kind": "agent"}))?;
+        healthy_new.delivery_channels = vec![exec_channel("ok-ch")];
+        let healthy = rt
+            .block_on(store.register_agent(
+                &admin_ctx(11),
+                healthy_new,
+                TokenDigest::new([76; 32]),
+            ))?
+            .value;
+
+        let healthy_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&healthy),
+                token_digest: TokenDigest::new([76; 32]),
+            },
+            ..admin_ctx(12)
+        };
+        let damaged_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: board_core::AgentRef::from(&damaged),
+                token_digest: TokenDigest::new([75; 32]),
+            },
+            ..admin_ctx(13)
+        };
+        rt.block_on(store.send_message(
+            &healthy_ctx,
+            SendMessage {
+                recipients: vec![healthy.id],
+                subject: None,
+                body: MessageBody::parse("healthy lease")?,
+                reference: None,
+                urgent: false,
+            },
+        ))?;
+        rt.block_on(store.send_message(
+            &damaged_ctx,
+            SendMessage {
+                recipients: vec![damaged.id],
+                subject: None,
+                body: MessageBody::parse("damaged lease")?,
+                reference: None,
+                urgent: false,
+            },
+        ))?;
+        // Claim both batches so both are in_flight.
+        let b1 = rt
+            .block_on(store.claim_delivery(Timestamp(100), &ChannelExclusion::default()))?
+            .ok_or("first batch missing")?;
+        let ex = ChannelExclusion::from([b1.channel.id.clone()]);
+        let b2 = rt
+            .block_on(store.claim_delivery(Timestamp(100), &ex))?
+            .ok_or("second batch missing")?;
+        let healthy_batch = if b1.agent.id == healthy.id { b1 } else { b2 };
+
+        // Corrupt the damaged channel's JSON payload.
+        let sql = format!(
+            "UPDATE {}.delivery_channels SET data=$2 WHERE id=$1",
+            workspace.schema
+        );
+        workspace
+            .admin()?
+            .execute(&sql, &[&damaged.delivery_channels[0].id, &payload])?;
+
+        // Maintenance past lease expiry (30s timeout + 60s grace = 90s; +120s for bad-json fallback)
+        // must succeed without SQLSTATE 22P02 and reclaim the healthy batch.
+        rt.block_on(store.maintain_deliveries(Timestamp(200_000)))?;
+        let reclaimed = rt
+            .block_on(store.claim_delivery(Timestamp(200_000), &ChannelExclusion::default()))?
+            .ok_or("healthy expired batch was not reclaimed")?;
+        assert_eq!(reclaimed.key, healthy_batch.key);
+        assert_eq!(reclaimed.agent.id, healthy.id);
+        Ok(())
+    }
+
+    #[test]
+    fn claim_probes_orders_null_next_probe_at_first() -> TestResult {
+        let workspace = Workspace::new()?;
+        migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
+        workspace.grant_store_access()?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let rt = runtime()?;
+
+        let mut dated_new: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({"name": "probe-dated", "kind": "agent"}))?;
+        dated_new.delivery_channels = vec![exec_channel("dated")];
+        let dated = rt
+            .block_on(store.register_agent(&admin_ctx(10), dated_new, TokenDigest::new([77; 32])))?
+            .value;
+
+        let mut null_new: board_core::NewAgent =
+            serde_json::from_value(serde_json::json!({"name": "probe-null", "kind": "agent"}))?;
+        null_new.delivery_channels = vec![exec_channel("null")];
+        let null_agent = rt
+            .block_on(store.register_agent(&admin_ctx(11), null_new, TokenDigest::new([78; 32])))?
+            .value;
+
+        let dated_ch = &dated.delivery_channels[0].id;
+        let null_ch = &null_agent.delivery_channels[0].id;
+        let mut admin = workspace.admin()?;
+        admin.execute(
+            &format!(
+                "UPDATE {}.delivery_channels SET state='degraded', next_probe_at=50 WHERE id=$1",
+                workspace.schema
+            ),
+            &[dated_ch],
+        )?;
+        admin.execute(
+            &format!(
+                "UPDATE {}.delivery_channels SET state='degraded', next_probe_at=NULL WHERE id=$1",
+                workspace.schema
+            ),
+            &[null_ch],
+        )?;
+
+        let claimed = rt.block_on(store.claim_channel_probes(Timestamp(100), None, 1))?;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(
+            claimed[0].channel.id, *null_ch,
+            "NULL next_probe_at must be claimed before dated due channels (SQLite NULLS FIRST parity)"
+        );
         Ok(())
     }
 }
