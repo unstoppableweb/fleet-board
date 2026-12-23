@@ -291,6 +291,139 @@ mod fixtures {
     }
 }
 
+mod child_rows {
+    use board_core::{SubscriptionLevel, input::Precondition};
+    use board_store_postgres::store_tests::capturing_store;
+    use serde_json::{Value, json};
+
+    use super::{
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    enum Edit {
+        AssignWatcher,
+        RaiseLevel,
+        Patch(Value),
+    }
+
+    fn edits(table: &str, query: &str, steps: [Edit; 3], expected: [&str; 2]) -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let runtime = runtime()?;
+        let ctx = runtime.block_on(agent(&store, "author", 61))?;
+        let watcher = runtime.block_on(agent(&store, "watcher", 62))?.actor.id();
+        let reader = runtime.block_on(agent(&store, "reader", 63))?;
+        let reader = reader.actor.id().ok_or("reader")?;
+        let board = input(json!({"slug":"children", "name":"Children"}))?;
+        let board = runtime.block_on(store.create_board(&ctx, board))?.value;
+        let task = input(json!({
+            "board":board.board.id, "kind":"task", "title":"First", "creator_level":"none",
+            "labels":["first"], "create_missing":true, "pull_requests":["org/repo#1"],
+            "links":[{"kind":"url", "target":"https://example.invalid"}],
+            "fields":{"team":"one"}, "subscribers":[watcher]
+        }))?;
+        let created = runtime.block_on(store.create_item(&ctx, task, None))?;
+        let id = created.value.item.id;
+        let mut admin = workspace.admin()?;
+        let sql = query.replace('@', &workspace.schema);
+        let mut read = || -> Result<Vec<String>, postgres::Error> {
+            let rows = admin.query(&sql, &[&id.to_string()])?;
+            Ok(rows.iter().map(|row| row.get(0)).collect())
+        };
+        let pre = Precondition::default();
+        assert_eq!(read()?.len(), 1);
+        let after = [&expected[..0], &expected[..1], &expected[1..]];
+        for (step, rows) in steps.into_iter().zip(after) {
+            match step {
+                Edit::AssignWatcher => {
+                    let owner = input(json!({"owner":watcher}))?;
+                    runtime.block_on(store.set_owner(&ctx, id, owner, pre))?;
+                }
+                Edit::RaiseLevel => {
+                    let level = SubscriptionLevel::All;
+                    let change = store.set_subscription_level(&ctx, id, reader, level, pre);
+                    runtime.block_on(change)?;
+                }
+                Edit::Patch(patch) => {
+                    runtime.block_on(store.update_item(&ctx, id, input(patch)?, pre))?;
+                }
+            }
+            assert_eq!(read()?, rows);
+        }
+        let recording = capture.start("DELETE FROM");
+        let title = input(json!({"title":"Last"}))?;
+        runtime.block_on(store.update_item(&ctx, id, title, pre))?;
+        let deletes = recording.take()?;
+        assert!(deletes.iter().any(|sql| sql.contains(".mentions")));
+        let removed = deletes.iter().any(|sql| sql.contains(table));
+        assert!(!removed, "{deletes:?}");
+        assert_eq!(read()?, &expected[1..]);
+        Ok(())
+    }
+
+    #[test]
+    fn edits_keep_unchanged_labels() -> TestResult {
+        let sql = "SELECT name FROM @.item_labels JOIN @.labels ON id=label_id WHERE item_id=$1";
+        let patches = [
+            json!({"remove_labels":["first"]}),
+            json!({"add_labels":["second"], "create_missing":true}),
+            json!({"remove_labels":["second"], "add_labels":["first"]}),
+        ];
+        let steps = patches.map(Edit::Patch);
+        edits("item_labels", sql, steps, ["second", "first"])
+    }
+
+    #[test]
+    fn edits_keep_unchanged_pull_requests() -> TestResult {
+        let sql = "SELECT owner||'/'||repo||'#'||number FROM @.item_pull_requests WHERE item=$1";
+        let patches = [
+            json!({"remove_pull_requests":["org/repo#1"]}),
+            json!({"add_pull_requests":["org/repo#2"]}),
+            json!({"remove_pull_requests":["org/repo#2"], "add_pull_requests":["org/repo#3"]}),
+        ];
+        let steps = patches.map(Edit::Patch);
+        let expected = ["org/repo#2", "org/repo#3"];
+        edits("item_pull_requests", sql, steps, expected)
+    }
+
+    #[test]
+    fn edits_keep_unchanged_links() -> TestResult {
+        let mut link = json!({"kind":"url", "target":"https://example.invalid"});
+        let remove = json!({"remove_links":[link]});
+        link["title"] = json!("Two");
+        let add = json!({"add_links":[link]});
+        link["title"] = json!("Three");
+        let sql = "SELECT coalesce(data::jsonb->>'title','') FROM @.item_links WHERE item_id=$1";
+        let patches = [remove, add, json!({"add_links":[link]})];
+        let steps = patches.map(Edit::Patch);
+        edits("item_links", sql, steps, ["Two", "Three"])
+    }
+
+    #[test]
+    fn edits_keep_unchanged_fields() -> TestResult {
+        let sql = "SELECT key||':'||value FROM @.item_fields WHERE item=$1";
+        let patches = [
+            json!({"unset_fields":["team"]}),
+            json!({"set_fields":{"team":"two"}}),
+            json!({"set_fields":{"team":"three"}}),
+        ];
+        let steps = patches.map(Edit::Patch);
+        edits("item_fields", sql, steps, ["team:two", "team:three"])
+    }
+
+    #[test]
+    fn edits_keep_unchanged_subscribers() -> TestResult {
+        let sql = "SELECT name||':'||level FROM @.item_subscribers \
+                   JOIN @.agents ON id=agent WHERE item=$1";
+        let mention = Edit::Patch(json!({"title":"Ask @reader"}));
+        let steps = [Edit::AssignWatcher, mention, Edit::RaiseLevel];
+        let expected = ["reader:status", "reader:all"];
+        edits("item_subscribers", sql, steps, expected)
+    }
+}
+
 /// Re-spacing a column writes each card's rank and stored copies in one
 /// statement and leaves the child rows of every card untouched.
 mod rerank {

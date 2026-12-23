@@ -43,17 +43,27 @@ fn save_revision(m: &mut Mutation<'_, '_>, item: ItemId, text: &Description) -> 
         0,
     )?;
     let revision = unsigned(current)? + 1;
-    let (author, number) = (m.ctx.actor.id().map(|a| a.to_string()), integer(revision)?);
-    m.c.exec(
-        "INSERT INTO @.item_description_revisions(item,revision,text,author,at) VALUES($1,$2,$3,$4,$5)",
-        &[&id, &number, &text.as_str(), &author, &m.ctx.now.0],
-    )?;
+    insert_revision(m, &id, text, revision)?;
     m.c.exec(
         "DELETE FROM @.item_description_revisions WHERE item=$1 AND revision NOT IN \
          (SELECT revision FROM @.item_description_revisions WHERE item=$1 ORDER BY revision DESC LIMIT 20)",
         &[&id],
     )?;
     Ok(revision)
+}
+
+fn insert_revision(
+    m: &mut Mutation<'_, '_>,
+    id: &str,
+    text: &Description,
+    revision: u64,
+) -> Result<()> {
+    let (author, number) = (m.ctx.actor.id().map(|a| a.to_string()), integer(revision)?);
+    m.c.exec(
+        "INSERT INTO @.item_description_revisions(item,revision,text,author,at) VALUES($1,$2,$3,$4,$5)",
+        &[&id, &number, &text.as_str(), &author, &m.ctx.now.0],
+    )?;
+    Ok(())
 }
 
 /// Refuses an estimate that the board's scale does not accept.
@@ -154,6 +164,18 @@ fn apply_labels(
         let group = col::<Option<&str>>(&row, 1)?.map(parse).transpose()?;
         groups.insert(parse(col(&row, 0)?)?, group);
     }
+    add_labels(m, board, kind, current, groups, add, create_missing)
+}
+
+fn add_labels(
+    m: &mut Mutation<'_, '_>,
+    board: BoardId,
+    kind: ItemKind,
+    mut current: Vec<LabelId>,
+    mut groups: std::collections::HashMap<LabelId, Option<LabelId>>,
+    add: &[LabelRef],
+    create_missing: bool,
+) -> Result<Vec<LabelId>> {
     for reference in add {
         let id = match (labels::resolve_label(&mut m.c, board, reference), reference) {
             (Ok(id), _) => id,
@@ -352,13 +374,13 @@ pub(in crate::store) fn create_item(
             initial.sort_by_key(|subscription| subscription.agent.id);
         }
     }
-    let labels = apply_labels(
+    let labels = add_labels(
         m,
         new.board,
         new.kind,
         vec![],
+        std::collections::HashMap::new(),
         &new.labels,
-        &[],
         new.create_missing,
     )?;
     let number: i64 = col(
@@ -409,16 +431,17 @@ pub(in crate::store) fn create_item(
     };
     #[rustfmt::skip]
     let mut detail = ItemDetail {
-        card: card.clone(), description: new.description, mentions: Vec::new(), links: new.links,
+        card, description: new.description, mentions: Vec::new(), links: new.links,
         subscribers: initial, dependencies: Vec::new(), dependents: Vec::new(),
         relations: board_core::ItemRelations::default(),
         active_waits: Vec::new(),
     };
-    save(&mut m.c, &detail, fingerprint.as_ref())?;
+    save(&mut m.c, None, &detail, fingerprint.as_ref())?;
     for dependency in &dependencies {
         deps::link(&mut m.c, id, *dependency, true)?;
     }
-    save_revision(m, id, &detail.description)?;
+    let source_id = id.to_string();
+    insert_revision(m, &source_id, &detail.description, 1)?;
     // The mentions of the title, then of the description: the stored
     // occurrences, the saver, the subscription of each mentioned agent and
     // the change that the event records.
@@ -435,17 +458,22 @@ pub(in crate::store) fn create_item(
             detail.description.as_str().to_owned(),
         ),
     ];
+    let mut before = None;
     for (kind, source, text) in sources {
         let reconciled = comments::reconcile_mentions(m, &text, &[])?;
-        let source_id = id.to_string();
-        comments::persist_source_mentions(m, (id, kind, &source_id), &reconciled.occurrences)?;
+        comments::insert_source_mentions(m, (id, kind, &source_id), &reconciled.occurrences)?;
         record_saver(m, id, &[kind])?;
         comments::merge_mention_outcome(&mut outcome, &reconciled);
+        if !reconciled.added.is_empty() {
+            before.get_or_insert_with(|| detail.clone());
+        }
         comments::apply_mention_subscriptions(m, &mut detail, &reconciled.added, &mut outcome)?;
         mention_changes.extend(comments::mention_change(source, &reconciled));
     }
-    if detail.card.subscriber_ids != card.subscriber_ids {
-        save(&mut m.c, &detail, fingerprint.as_ref())?;
+    if let Some(old) = before
+        && detail.card.subscriber_ids != old.card.subscriber_ids
+    {
+        save(&mut m.c, Some(&old), &detail, fingerprint.as_ref())?;
     }
     let card = detail.card.clone();
     let mut fields: Vec<String> = Vec::new();
@@ -838,7 +866,7 @@ pub(in crate::store) fn update_item(
             changes.push(ItemChange::Dependencies { added: added.clone(), removed: removed.clone() });
             ids
         });
-        changed(m, &mut t, true)?;
+        changed(m, &old, &mut t, true)?;
         #[rustfmt::skip]
         let body = EventBody::ItemUpdated {
             item: t.card.clone(), fields, changes: Some(changes), dependency_recount_boards: Vec::new(),
