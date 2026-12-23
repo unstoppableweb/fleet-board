@@ -959,7 +959,7 @@ pub(in crate::store) fn answer_wait(
 ) -> Result<WaitAnswered> {
     let expected = answer
         .wait
-        .ok_or_else(|| invalid("wait is required: pass the wait_id from the item card"))?;
+        .ok_or_else(|| invalid("wait is required: pass your active or eligible ended wait_id"))?;
     let t = item(m, id, false)?;
     let member_id = hosted(m);
     let hosted_board = member_id.map(|_| t.card.board_id);

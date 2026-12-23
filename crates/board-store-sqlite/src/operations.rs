@@ -9510,7 +9510,7 @@ fn answer_wait(
     pre: Precondition,
 ) -> Result<WaitAnswered> {
     let expected_wait = answer.wait.ok_or_else(|| {
-        StoreError::Invalid("wait is required: pass the wait_id from the item card".into())
+        StoreError::Invalid("wait is required: pass your active or eligible ended wait_id".into())
     })?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.mentions = db::item_mentions(m.conn, id)?;

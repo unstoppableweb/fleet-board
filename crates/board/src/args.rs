@@ -1038,7 +1038,8 @@ pub(crate) enum Item {
         #[arg(long, requires = "agent", conflicts_with_all = ["clear", "reactivate", "wait"])]
         replace: bool,
         /// Clear as the recipient without answering, or withdraw as the asker.
-        /// Other members and administrators must specify `--wait WAIT_ID --force`.
+        /// Other members, including board administrators, must specify `--wait WAIT_ID --force`.
+        /// A local administrator without an agent cannot clear, even with force.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
         /// Deliberately clear another member's question. Requires `--clear --wait WAIT_ID`.
@@ -1049,8 +1050,9 @@ pub(crate) enum Item {
         )]
         force: bool,
         /// Reactivate a wait after a recipient clear, a comment or reopening
-        /// a duplicate. Only the asker or a local administrator can reactivate
-        /// a withdrawal. Forced clears need the ID and the asker, clearer or local administrator.
+        /// a duplicate. In the CLI only the asker can undo a withdrawal. Only the asker
+        /// or forcing member can undo a forced clear with `--wait ID`.
+        /// A local administrator restores by ID through local RPC/HTTP only.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
         reactivate: bool,
         /// Select the recipient by `agent.id` in `item.waits[]` and use its `wait_id`, not the oldest ID.

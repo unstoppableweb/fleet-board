@@ -582,7 +582,7 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
                         println!("{}", text(wait, "question"));
                     }
                 }
-            } else if matches!(verb, "show" | "asked") {
+            } else if matches!(verb, "show" | "asked" | "restored") {
                 render_wait_questions(card);
             }
             if verb == "answered"

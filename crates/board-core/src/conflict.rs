@@ -75,7 +75,7 @@ pub enum ConflictReason {
         asker: Option<Box<AgentRef>>,
     },
     /// Multiple active waits matched an untargeted operation.
-    #[error("{count} active waits match; {}", .hint.as_deref().unwrap_or("specify wait, agent or asker"))]
+    #[error("{count} active waits match; {}", .hint.as_deref().unwrap_or("specify a wait ID"))]
     AmbiguousWait {
         #[serde(skip)]
         hint: Option<String>,

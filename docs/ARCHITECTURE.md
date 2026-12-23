@@ -644,13 +644,15 @@ that duplicate's board.
     distinguish a reply from a withdrawal. The recipient can answer
     (`answered`), comment (`commented`) or explicitly clear (`cleared`).
     An asker who is not the recipient withdraws the wait (`withdrawn`).
-    A wait ID alone only guards identity. All others, including board and
-    local administrators, must send both `wait` and `force: true`
+    A wait ID alone only guards identity. Other members, including board
+    administrators, must send both `wait` and `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
     the CLI sends both only for `--clear --wait ID --force`. MCP requires
     `wait` with explicit `force: true` for the same action. The web never sends
     `force`. The event records the actor and, for a third party,
-    `forced: true` and `clear_kind: "forced"`.
+    `forced: true` and `clear_kind: "forced"`. A local administrator without
+    an agent cannot clear, even with force. That administrator can restore
+    only through local RPC/HTTP with an explicit `wait` ID, not CLI or MCP.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker

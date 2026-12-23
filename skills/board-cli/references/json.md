@@ -243,15 +243,15 @@ answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
 The handshake manifest lists these bounds. The recipient can clear without
-answering. The asker withdraws the wait. Others, including administrators,
+answering. The asker withdraws the wait. Other members, including board administrators,
 must specify `--wait WAIT_ID --force` (`forbidden/wait_clear_requires_force`, exit 7).
 The ID alone checks identity. A third-party clear records the
 actor, `forced: true` and `clear_kind: "forced"` in the event.
 An active structured wait accepts answers. For `state: cleared`,
 check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
-allow late answers and reactivation. Only the asker or local administrator
-can reactivate `withdrawn`. Only the asker, forcing member or local administrator
-can restore `forced`, with `--wait ID`, before an answer. A replaced, answered or unknown end
+allow late answers and reactivation. In the CLI only the asker can undo a withdrawal.
+Only the asker or forcing member can restore `forced` with `--wait ID` before an answer.
+A local administrator cannot clear and restores by ID via local RPC/HTTP only. A replaced, answered or unknown end
 allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI sends `--wait` or your active ID.
 Only if no waits are active can it select the latest visible end if eligible.

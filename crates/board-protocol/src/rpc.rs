@@ -1611,7 +1611,8 @@ pub struct AnswerWaitParams {
     /// Expected item kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ItemKind>,
-    /// Expected active wait group from the task card; omission is `invalid_request`.
+    /// Match your `agent.id` in `item.waits[]` and pass that entry’s `wait_id`,
+    /// or the ID of your eligible ended wait. Omission is `invalid_request`.
     /// Optional in the serialized shape for protocol compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,
@@ -1631,10 +1632,9 @@ pub struct ClearWaitingParams {
     /// Expected item kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ItemKind>,
-    /// Clear only this wait (feature `wait.identity`): the `wait_id` from the
-    /// card that the caller read. A non-null `wait` turns on the identity
-    /// check: another wait, or no wait, is `conflict/wait_cleared` and writes
-    /// nothing. Only the recipient or asker may omit `wait` or send null.
+    /// Match the intended `agent.id` in `item.waits[]` and pass that entry’s
+    /// `wait_id` (`wait.identity`). An inactive ID gives `conflict/wait_cleared`.
+    /// Omitting `wait` with multiple active waits gives `conflict/ambiguous_wait`.
     /// Other members must name the wait and request force (`wait.guard`).
     /// `if_version` works with or without `wait`, and a replacement wait
     /// changes the version. Every wait set after the change has a `wait_id`,
@@ -1684,8 +1684,8 @@ pub struct ReactivateWaitParams {
     pub kind: Option<ItemKind>,
     /// The wait to re-activate: the `wait_id` that the caller read (from
     /// `get_wait`, a notice or an event). An active match changes nothing.
-    /// Omitted: select the active wait or the latest end. Only the asker or
-    /// a local administrator can reactivate a withdrawal. A missing or
+    /// Omit only for a sole active wait or, if none, the latest visible end.
+    /// Forced ends and local administrators require an explicit ID. A missing or
     /// ineligible wait returns `conflict/wait_cleared` and writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,

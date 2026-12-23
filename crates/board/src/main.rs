@@ -3012,7 +3012,7 @@ async fn item_command(
                     )
                     .into());
                 }
-                let reactivated = client
+                let mut reactivated = client
                     .call::<ReactivateWaitMethod>(ReactivateWaitParams {
                         item,
                         kind: Some(kind),
@@ -3021,7 +3021,31 @@ async fn item_command(
                         if_owner: None,
                     })
                     .await?;
-                (serde_json::to_value(reactivated)?, "waiting")
+                let card = &mut reactivated.item;
+                if let Some(id) = wait.filter(|_| !app.json) {
+                    card.waits.retain(|entry| entry.wait_id == id);
+                    if card.wait_id != wait {
+                        card.waiting_questions = None;
+                        let count = card.waits.first().and_then(|row| row.question_count);
+                        if count.is_some() {
+                            let params = rpc::GetWaitParams {
+                                item: ItemRef::Id(card.id),
+                                kind: Some(kind),
+                                wait,
+                                agent: None,
+                                asker: None,
+                            };
+                            let read = client.call::<rpc::GetWaitMethod>(params).await;
+                            if let Some(group) = read.ok().and_then(|result| result.wait)
+                                && group.wait_id == id
+                                && group.state == board_core::WaitState::Active
+                            {
+                                card.waiting_questions = group.questions;
+                            }
+                        }
+                    }
+                }
+                (serde_json::to_value(reactivated)?, "restored")
             } else if clear {
                 let manifest = &client.welcome().manifest;
                 let params = ClearWaitingParams {
@@ -3071,12 +3095,14 @@ async fn item_command(
                         if_owner: None,
                     })
                     .await?;
-                if !app.json {
+                if !app.json && !written.item.deleted {
                     written.item.waits.retain(|entry| match &agent {
                         AgentLookup::Id(id) => entry.agent.id == *id,
                         AgentLookup::Name(name) => entry.agent.name == *name,
                     });
-                    written.item.waiting_questions = questions;
+                    if !written.item.waits.is_empty() {
+                        written.item.waiting_questions = questions;
+                    }
                 }
                 (serde_json::to_value(written)?, "asked")
             }

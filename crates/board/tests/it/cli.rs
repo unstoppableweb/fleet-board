@@ -3053,12 +3053,20 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     let older = board.json(&["task", "ask", tid, "wait-member", "Unrelated?"])?;
     let source = questions_path.as_str();
     let ask = ["task", "ask", tid, "wait-owner", "--questions", source];
-    let shown = board.output(&ask, 0)?;
+    let keyed = [&["--idempotency-key", "group"][..], &ask].concat();
+    let shown = board.output(&keyed, 0)?;
     let shown = String::from_utf8(shown.stdout)?;
     assert!(!shown.contains("Unrelated?") && shown.contains("choose multiple options"));
     let detail = String::from_utf8(board.output(&["task", "show", tid], 0)?.stdout)?;
     assert!(detail.contains("\n    2. GraphQL\n    choose multiple options"));
     let old = older["item"]["wait_id"].as_str().context("older wait")?;
+    let group = board.json(&keyed)?;
+    let waits = &group["item"]["waits"];
+    let named = waits[1]["wait_id"].as_str().context("ID")?;
+    board.json(&["task", "ask", tid, "--clear", "--wait", named])?;
+    let restore = ["task", "ask", tid, "--reactivate", "--wait", named];
+    let restored = String::from_utf8(board.output(&restore, 0)?.stdout)?;
+    assert!(restored.contains("2. GraphQL") && !restored.contains("Unrelated?"));
     let redirect = board.output(&["task", "ask", tid, "wait-member", "?", "--replace"], 4)?;
     let message = String::from_utf8(redirect.stderr)?;
     assert!(message.contains(old) && message.matches("wqt_").count() == 2);
@@ -3671,6 +3679,8 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         .contains("Planned (0)")
     );
     board.json(&["-b", "web", "task", "delete", tid, "--detach", "--yes"])?;
+    let replay = String::from_utf8(board.output(&keyed, 0)?.stdout)?;
+    assert!(!replay.contains("Which API") && !replay.contains("GraphQL"));
     let deleted_item_replay =
         board
             .cli()

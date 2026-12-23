@@ -103,7 +103,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "count": 2,
         "reason": "ambiguous_wait"
       },
-      "message": "2 active waits match; specify wait, agent or asker",
+      "message": "2 active waits match; specify a wait ID",
       "retryable": false
     },
     "comment_deleted": {
