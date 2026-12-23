@@ -6670,7 +6670,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   (164,109 B measured plus 100 B of room). The measurement includes the
   change that clears shell lists when access changes.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 365,460 B (about 356.9 KB)
+  and the total JS and CSS stays at or below 365,879 B (about 357.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
