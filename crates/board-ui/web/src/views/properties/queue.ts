@@ -107,7 +107,7 @@ function versionConflict(error: unknown): boolean {
  * conflict); it answers the written item when it has it, and rejects on a
  * refusal. `value` is a one-value pick (shown at once); undefined for labels.
  */
-export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: number, fresh: ItemCard | undefined) => Promise<ItemCard | void>, value?: Value): Promise<boolean> {
+export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: number, fresh: ItemCard | undefined, stopped: () => boolean) => Promise<ItemCard | void>, value?: Value): Promise<boolean> {
   if (target.unavailable?.()) return Promise.resolve(false);
   const key = keyOf(target);
   const queue = queueOf(key);
@@ -115,7 +115,9 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
   const base = value === undefined ? undefined : shown(target, prop);
   const board = target.card()?.board_id ?? target.boardId;
   queue.board = board;
-  const unavailable = (): boolean => queues.get(key) !== queue || target.unavailable?.() === true;
+  // Taken at the pick: none of its requests is sent after an access end.
+  const since = target.rpc.access?.generation;
+  const stopped = (): boolean => queues.get(key) !== queue || target.rpc.access?.generation !== since || target.unavailable?.() === true;
   let mine: Pick | undefined;
   if (value !== undefined) {
     mine = { value };
@@ -138,13 +140,13 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
     await caughtUp(() => target.card(), queue.version);
     let fresh: ItemCard | undefined;
     for (let attempt = 0; ; attempt += 1) {
-      if (unavailable()) return { ok: false };
+      if (stopped()) return { ok: false };
       let card = fresh ?? target.card();
       try {
         // Not shown, or older than what the queue knows (its board may be out of date): read it.
         if (card === undefined || card.version < queue.version) card = (await target.rpc("get_item", { item: target.id })).item;
       } catch (error) {
-        if (!unavailable()) target.report(error, prop);
+        if (!stopped()) target.report(error, prop);
         return { ok: false };
       }
       if (card.board_id !== board) {
@@ -152,13 +154,13 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
         return { ok: false };
       }
       const ifVersion = Math.max(card.version, queue.version);
-      if (unavailable()) return { ok: false };
+      if (stopped()) return { ok: false };
       try {
-        const written = await send(ifVersion, fresh);
+        const written = await send(ifVersion, fresh, stopped);
         if (written) queue.version = Math.max(queue.version, written.version);
         return { ok: true, version: written ? written.version : undefined };
       } catch (error) {
-        if (unavailable()) return { ok: false };
+        if (stopped()) return { ok: false };
         if (!versionConflict(error) || attempt > 0) {
           target.report(error, prop);
           if (versionConflict(error)) target.refresh?.();

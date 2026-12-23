@@ -470,12 +470,18 @@ function Members(props: {
     if (agent === "" || busy() !== null || admin === null) return;
     setBusy(agent);
     setError(null);
+    const since = props.ctx.access.generation;
     try {
       // Never an add_member for a member (one beyond the loaded page included):
       // at another role it would change theirs.
       if (props.list.rows.some((row) => row.agent.id === agent) || (await admin.isMember(agent))) {
         const name = agents()?.find((a) => a.id === agent)?.name;
         setError(redactText(`${name ? `@${name}` : "That agent"} is already a member: change their role in the list.`));
+        return;
+      }
+      // Nothing is added after an access end.
+      if (props.ctx.access.generation !== since) {
+        setError("Access changed: try again.");
         return;
       }
       // A member is added without a role: the daemon's default never demotes.

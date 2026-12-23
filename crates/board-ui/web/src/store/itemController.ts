@@ -2,7 +2,7 @@
 // history pages, the board's statuses (for names), and the writes the panel
 // offers. Events come from the board view's stream (`applyEvent`).
 // Framework-agnostic and unit-tested.
-import { type AgentRef, type Attachment, type AttachmentWritten, type BoardId, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
+import { type AgentRef, type Attachment, type AttachmentWritten, type BoardId, type ClearedRelation, type Comment, type CommentWritten, cursorSeq, cursorStoreId, type DescriptionRevision, type DescriptionRevisionResult, type EventEnvelope, type IfOwner, type ItemCard, type ItemCard as Card, type ItemDetail, type Link, type MarkDuplicateResult, type MentionOutcome, type MethodName, type MoveItemBoardResult, type ParamsOf, type Priority, type RelatedItem, type RelationWritten, type ResultOf, type Call, type Rpc, type Status, type StatusCategory, type SubscriptionLevel, type UploadMeta, type WaitAnswer } from "../api/types";
 import { errorCode, errorReason, type AttachmentReader } from "../api/client";
 import { ItemStore } from "./item";
 import type { ThreadReader } from "./threadReader";
@@ -396,7 +396,7 @@ export class ItemController {
    * @param board the board (its `brd_…` id), for status names.
    */
   constructor(
-    private readonly rpc: Rpc,
+    readonly rpc: Rpc,
     private readonly ref: string,
     private readonly board: string,
     options: ItemControllerOptions = {},
@@ -901,11 +901,14 @@ export class ItemController {
     const transport = this.transport;
     if (transport === undefined) throw new Error("this daemon does not take attachments");
     const id = this.requireId();
+    const since = this.rpc.access?.generation;
     const outcome: UploadOutcome = { attached: [], failed: [] };
     this.uploading += files.length;
     for (const file of files) {
       const timeline = this.timelineCount;
       try {
+        // The batch sends no further file after an access end.
+        if (this.rpc.access?.generation !== since) throw new Error("access changed");
         this.requireId(true);
         const result = await transport.upload(
           { item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) },
@@ -1699,7 +1702,7 @@ export class ItemController {
     }
   }
 
-  private call: Rpc = (method, params, _signal, meta) => {
+  private call: Call = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the item panel is closed"));
     return this.rpc(method, params, this.abort.signal, meta);
   };

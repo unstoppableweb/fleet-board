@@ -15,10 +15,10 @@ import {
   type Position,
   type Priority,
   type ResultOf,
+  type Call,
   type Rpc,
   type StatusId,
 } from "../api/types";
-import type { Access } from "./access";
 import { BoardStore, type MoveTicket } from "./board";
 
 export interface ControllerOptions {
@@ -35,8 +35,6 @@ export interface ControllerOptions {
   projectList?: boolean;
   /** Hosted board reads use the same not_found for a missing board and a missing grant. */
   onUnavailable?: () => void;
-  /** Told when the board's access ends (`suspendGrant`). */
-  access?: Access;
   /** Clock and timers, injectable for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -148,7 +146,6 @@ export class BoardController {
   readonly kind: ItemKind;
   private readonly projectList: boolean;
   private readonly onUnavailable: (() => void) | undefined;
-  private readonly access: Access | undefined;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -172,7 +169,6 @@ export class BoardController {
     this.kind = options.kind ?? "task";
     this.projectList = (options.projectList ?? false) && this.kind === "task";
     this.onUnavailable = options.onUnavailable;
-    this.access = options.access;
     this.perStatus = options.perStatus ?? 50;
     this.pageSize = options.pageSize ?? 100;
     this.store = new BoardStore(options.mapLimit ?? 50_000, this.kind, options.self ?? null, options.roles ?? false);
@@ -220,7 +216,7 @@ export class BoardController {
     this.rewound = "unavailable";
     if (this.store.boardUnavailable) return this.store.setReloading(false);
     // Before the store is cleared. The id is unknown until a first snapshot: the end has no name then.
-    this.access?.end(this.store.board()?.id);
+    this.rpc.access?.end(this.store.board()?.id);
     this.store.markBoardUnavailable();
     this.onUnavailable?.();
   }
@@ -544,7 +540,7 @@ export class BoardController {
   }
 
   /** Sends an RPC that `dispose` aborts. */
-  private call: Rpc = (method, params, _signal, meta) => {
+  private call: Call = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the board view is closed"));
     return this.rpc(method, params, this.abort.signal, meta);
   };

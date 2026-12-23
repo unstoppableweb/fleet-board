@@ -4,7 +4,6 @@ import type { BoardSummary } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash } from "../route";
-import { onEnd } from "../store/access";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { Identity } from "../session";
@@ -17,11 +16,11 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc"> & Partial<Pick<ApiClient, "access">>, signal?: AbortSignal, complete?: () => void): Promise<BoardSummary[]> {
+export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal, complete?: () => void): Promise<BoardSummary[]> {
   // The pages are joined: a scan that an access end fell into is not returned, and starts again.
   for (;;) {
-    const generation = client.access?.generation;
-    const ended = (): boolean => client.access?.generation !== generation;
+    const generation = client.rpc.access?.generation;
+    const ended = (): boolean => client.rpc.access?.generation !== generation;
     const boards: BoardSummary[] = [];
     let after: string | undefined;
     let last = false;
@@ -52,7 +51,7 @@ function noteInventory(client: ApiClient, boards: readonly BoardSummary[]): void
     const ids = (known = new Set<string>());
     listed.set(client, ids);
     // A board whose end is known already is not ended again here.
-    onEnd((board) => { if (board) ids.delete(board); });
+    client.access.onEnd((board) => { if (board) ids.delete(board); });
   }
   const now = new Set(boards.map((board) => board.id));
   const gone = [...known].filter((id) => !now.has(id));

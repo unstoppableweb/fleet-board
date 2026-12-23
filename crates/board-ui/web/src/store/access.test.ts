@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
-import { Access, onEnd } from "./access";
+import { Access } from "./access";
 import { onBoardEnd } from "./onBoardEnd";
 
 afterEach(() => {
@@ -11,7 +11,7 @@ describe("Access", () => {
   it("raises its generation at each end and tells each listener which board ended", () => {
     const access = new Access();
     const heard: (string | undefined)[] = [];
-    const off = onEnd((board) => heard.push(board));
+    const off = access.onEnd((board) => heard.push(board));
     access.end("brd_a");
     access.end();
     off();

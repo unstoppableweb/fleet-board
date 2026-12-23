@@ -74,8 +74,6 @@ export interface ThreadUi {
   focusComposer: boolean;
   /** The item's board, for the clearing that loads with the card (`Threads.tsx`). */
   board?: string;
-  /** Access to the board ended: the draft was cleared, and nothing brings it back. */
-  ended?: boolean;
   /** The thread has shown its card: it stays a card, so a closing composer or a sent reply never swaps it back. */
   carded: boolean;
 }
@@ -184,7 +182,7 @@ let loadedCard: CardComponent | undefined;
 let pendingCard: Promise<CardComponent> | undefined;
 let drain: typeof import("./Threads").payOwed | undefined;
 
-export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi): Promise<void> {
+export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi, since?: number): Promise<void> {
   // The card loads first, also while writes are frozen: what a thread keeps is cleared from there.
   if (drain === undefined) {
     try {
@@ -194,7 +192,7 @@ export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi): Promise<void>
       return;
     }
   }
-  if (!env.frozen()) await drain?.(env, ui);
+  if (!env.frozen()) await drain?.(env, ui, since);
 }
 
 export function resumeReplies(env: ThreadEnv, threads: Iterable<ThreadUi>): void {

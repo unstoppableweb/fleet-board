@@ -16,7 +16,6 @@ import { markdownText } from "../markdownText";
 import { redactText } from "../safeLinks";
 import { itemHash } from "../route";
 import { allBoards } from "./BoardPicker";
-import { onEnd } from "../store/access";
 import "./panelStyles";
 
 const EXCERPT = 280;
@@ -197,7 +196,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
       if (pending?.signal === signal) pending = undefined;
     }
   };
-  onCleanup(onEnd((ended) => {
+  onCleanup(props.rpc.access!.onEnd((ended) => {
     // The feed drops its events and references and reads them again.
     if (!mine) return void feed.reload();
     pending?.abort();

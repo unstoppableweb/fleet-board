@@ -92,7 +92,7 @@ export function favoritesLoading<Board>(pending: ReadonlySet<Board>, selected?: 
 export function favoritePanel(request: Rpc, ref: string, close: () => void, unavailable: () => void) {
   let missing = false;
   let read = 0;
-  const rpc: Rpc = (method, params, signal, meta) => {
+  const rpc = ((method, params, signal, meta) => {
     const result = request(method, params, signal, meta);
     if (method === "get_item" && "item" in params && params.item === ref) {
       const current = ++read;
@@ -103,7 +103,8 @@ export function favoritePanel(request: Rpc, ref: string, close: () => void, unav
       }, (error) => { if (current === read) missing = errorCode(error) === "not_found"; });
     }
     return result;
-  };
+  }) as Rpc;
+  rpc.access = request.access;
   return { rpc, close: () => missing ? unavailable() : close() };
 }
 
@@ -306,7 +307,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
     const controller = new BoardController(props.client.rpc, summary.id, {
-      kind, self: props.client.agent?.id ?? null, roles, access: props.client.access,
+      kind, self: props.client.agent?.id ?? null, roles,
       onUnavailable: selfJoinAllowed ? undefined : () => {
         props.client.onBoardsChanged?.();
         stream.queueRestart();
@@ -1673,7 +1674,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         )}
       </Show>
       <Show when={paletteOpen()}>
-        <Palette providers={paletteProviders} placeholder={`Find a ${kind} or board`} onClose={() => setPaletteOpen(false)} />
+        <Palette providers={paletteProviders} placeholder={`Find a ${kind} or board`} onClose={() => setPaletteOpen(false)} access={props.client.access} />
       </Show>
       {picker.menu()}
       {toast()}

@@ -69,7 +69,7 @@ export function refusalText(error: unknown, what: string, ref: string, selfJoinA
  * at most an unused label. The menu runs it as one write in the item's queue,
  * the catalog writes included, so a later pick never overtakes it.
  */
-export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVersion: number, fresh?: ItemCard): Promise<ItemCard | void> {
+export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVersion: number, fresh: ItemCard | undefined, stopped: () => boolean): Promise<ItemCard | void> {
   const send = target.write.labels;
   if (parsed.group === undefined) return send({ add: [parsed.name], remove: [], createMissing: true }, ifVersion, fresh);
   // A name is unique on the board: one found elsewhere (another group, or a group's label as the group) is refused, never reused.
@@ -78,13 +78,14 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
     return label;
   };
   const ensure = async (name: string, group?: LabelId): Promise<Label> => {
-    if (target.unavailable?.()) throw new Error("The board is unavailable.");
+    if (stopped()) throw new Error("The board is unavailable.");
     const known = labelByName(target.labels(), name);
     if (known) return fits(known, group);
     try {
       return (await target.rpc("create_label", { board: target.boardId, name, ...(group ? { group } : {}) })).label;
     } catch (error) {
       // Created meanwhile (by another session): read the catalog back.
+      if (stopped()) throw error;
       const listed = await target.rpc("list_labels", { board: target.boardId, limit: 500 });
       const found = labelByName(listed.items, name);
       if (found) return fits(found, group);
@@ -93,7 +94,7 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
   };
   const group = await ensure(parsed.group);
   const label = await ensure(parsed.name, group.id);
-  if (target.unavailable?.()) return;
+  if (stopped()) return;
   return send({ add: [label.id], remove: [] }, ifVersion, fresh);
 }
 

@@ -171,7 +171,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       readFor = null;
     }
     setPagesTick(0);
-  }, () => untrack(waitingState).latest, props.client.access);
+  }, () => untrack(waitingState).latest);
   if (props.inbox !== null) {
     onCleanup(
       props.inbox.onReset(() => {
@@ -638,7 +638,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   const entryFor = (id: string): BoardEntry =>
     entries.open(id, () => {
       const controller = new BoardController(props.client.rpc, id, {
-        kind: "task", self: props.client.agent?.id ?? null, roles, access: props.client.access,
+        kind: "task", self: props.client.agent?.id ?? null, roles,
         onUnavailable: selfJoinAllowed ? undefined : () => {
           props.client.onBoardsChanged?.();
           stream.queueRestart();
@@ -701,6 +701,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     }
     return result;
   }) as Rpc;
+  paneRpc.access = props.client.access;
 
   return (
     <div class="app waiting-app">

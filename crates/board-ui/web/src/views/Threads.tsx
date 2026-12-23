@@ -33,15 +33,14 @@ import { keptUis, Meta, openComposer, REPLY_KEY, resolveThread, type OwedFile, t
 import "../ui/field.css";
 import "../styles/threads.css";
 
-// A thread whose board ended is cleared in place, since an open panel holds the same state.
+// A thread whose board ended is cleared in place, since an open panel holds the same state. Its
+// `owed` list is replaced, not emptied: an action that holds the old list adds nothing to the thread.
 onBoardEnd(keptUis, (ui) => ui.board, (ui) => {
-  ui.ended = true;
   ui.setDraft("");
   ui.setFiles([]);
   ui.setComposing(false);
   ui.setSending(false);
-  for (const owed of ui.owed) owed.files = [];
-  ui.owed.length = 0;
+  ui.owed = [];
   ui.keys.settle();
 });
 
@@ -335,6 +334,10 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
     if (text.trim() === "" || blocked() || ui.sending() || commentBytes(text) > MAX_COMMENT_BYTES) return;
     const chosen = env.attach === undefined ? [] : ui.files();
     const key = ui.keys.for(text);
+    // Taken at the start: the files follow only while access has not ended since, and after a known
+    // loss of the board neither they nor the draft return to the thread.
+    const since = env.controller.rpc.access?.generation;
+    const owed = ui.owed;
     // Shown at once (pending in the thread); the box closes, no new draft starts while it is in flight,
     // and a refusal brings the text back.
     ui.setDraft("");
@@ -344,12 +347,12 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
       .write("reply", ui.setSending, async () => {
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
-        if (chosen.length === 0 || env.attach === undefined || ui.ended) return;
-        ui.owed.push({ reply: written.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
-        await payOwed(env, ui);
+        if (chosen.length === 0 || env.attach === undefined) return;
+        owed.push({ reply: written.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        await payOwed(env, ui, since);
       })
       .then((ok) => {
-        if (ok || ui.ended) return;
+        if (ok || ui.owed !== owed) return;
         // Refused: no ghost reply stays (the store dropped it); the text and files come back (no newer
         // draft can exist: the box stayed closed), and a retry of the same text reuses its key.
         ui.setDraft(text);
@@ -432,12 +435,12 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
  * owed to the reply (`ThreadUi.owed`), so the next panel sends them again or reports them, and a close
  * never loses a file with no word.
  */
-async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[]): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
+async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFile[], stopped: () => boolean): Promise<{ left: OwedFile[]; refusal?: UploadOutcome["failed"][number] }> {
   const controller = env.controller;
   const outcome: UploadOutcome = { attached: [], failed: [] };
   const missed: OwedFile[] = [];
   for (const [index, owed] of files.entries()) {
-    if (controller.isDisposed || env.frozen()) return { left: [...missed, ...files.slice(index)] };
+    if (stopped() || controller.isDisposed || env.frozen()) return { left: [...missed, ...files.slice(index)] };
     const file = owed.file;
     let one: UploadOutcome;
     try {
@@ -453,7 +456,7 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
     outcome.attached.push(...one.attached);
     outcome.failed.push(...one.failed);
   }
-  if (controller.isDisposed || env.frozen()) return { left: missed };
+  if (stopped() || controller.isDisposed || env.frozen()) return { left: missed };
   if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the comment. ");
   return { left: [] };
 }
@@ -465,13 +468,16 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
  * files of the same name and size stay two files. What this panel cannot send either (it closed too)
  * stays owed.
  */
-export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
+export async function payOwed(env: ThreadEnv, ui: ThreadUi, since = env.controller.rpc.access?.generation): Promise<void> {
   if (env.attach === undefined) return;
-  for (const owed of [...ui.owed]) {
+  const list = ui.owed;
+  // No further file is sent after an access end; what was not sent stays owed for a later action.
+  const stopped = (): boolean => ui.owed !== list || env.controller.rpc.access?.generation !== since;
+  for (const owed of [...list]) {
     if (owed.busy === true) continue;
     owed.busy = true;
-    while (owed.files.length > 0 && !ui.ended && !env.frozen() && !env.controller.isDisposed) {
-      const result = await attachFiles(env, owed.reply, owed.files);
+    while (owed.files.length > 0 && !stopped() && !env.frozen() && !env.controller.isDisposed) {
+      const result = await attachFiles(env, owed.reply, owed.files, stopped);
       owed.files = result.left;
       if (result.refusal !== undefined) {
         owed.busy = false;
@@ -480,8 +486,9 @@ export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
       }
     }
     owed.busy = false;
-    if (owed.files.length === 0) ui.owed.splice(ui.owed.indexOf(owed), 1);
+    if (owed.files.length === 0) list.splice(list.indexOf(owed), 1);
   }
+  if (stopped() && ui.owed === list && list.length > 0) env.attach.setNotice("Access changed, so not every file was sent. The rest are kept.");
 }
 
 /**

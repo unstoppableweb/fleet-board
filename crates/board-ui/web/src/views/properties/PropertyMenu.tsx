@@ -151,7 +151,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const create = (query: string): void => {
     const parsed = parseNewLabel(query);
     if (parsed === null) return p.target.notify("A label name is 1 to 64 characters, without commas: Name, or Group/Name.");
-    void pick(p.target, "labels", (version, fresh) => createLabel(p.target, parsed, version, fresh));
+    void pick(p.target, "labels", (version, fresh, stopped) => createLabel(p.target, parsed, version, fresh, stopped));
   };
 
   const statusRows = (): MenuItem[] =>

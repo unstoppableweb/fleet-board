@@ -2172,6 +2172,9 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     if (text.trim() === "" || busy() || frozen() || !threadEnv.mayWrite() || commentBytes(text) > MAX_COMMENT_BYTES) return;
     const chosen = p.attach === undefined ? [] : files();
     const uploads = chosen.length === 0 ? undefined : commentUploads();
+    // The files follow the comment only while access has not ended since this.
+    const owed = uploads?.owed;
+    const since = p.props.rpc.access?.generation;
     let written: Awaited<ReturnType<ItemController["addComment"]>> | undefined;
     setNotes([]);
     // One idempotency key per draft: a retry of the same text after a lost answer replays the first
@@ -2189,8 +2192,8 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         setBody("");
         setFiles([]);
         if (uploads === undefined) return;
-        uploads.owed.push({ reply: result.comment.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
-        await sendOwedFiles(threadEnv, uploads);
+        owed?.push({ reply: result.comment.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
+        await sendOwedFiles(threadEnv, uploads, since);
       })
       .then((ok) => {
         // The notes' code loads only when there is something to say.

@@ -314,7 +314,7 @@ export class ApiClient {
    * A read's answer is not published if access ended (`access`) after it was
    * sent: the read is sent once more, and fails if access ended again.
    */
-  readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
+  readonly rpc: Rpc = Object.assign(async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = async (again?: boolean): Promise<ResultOf<M>> => {
@@ -334,7 +334,7 @@ export class ApiClient {
         await wait(delay, signal);
       }
     }
-  };
+  }, { access: this.access });
 
   /**
    * Uploads one file (`PUT /api/v1/attachments`, the raw bytes as the body)

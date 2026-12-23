@@ -44,6 +44,7 @@ export function quickReplyReadOnly(frozen: boolean, sending: boolean, posted: bo
 export async function sendQuickReply(controller: ItemController, draft: ReplyDraft, agent: string | null, features: readonly string[] | undefined): Promise<CommentWritten> {
   if (!features?.includes("comment.if_version")) throw new Error(needsVersionCheck);
   const timeline = controller.timeline;
+  const since = controller.rpc?.access?.generation;
   const preflight = async () => {
     const read = await controller.repull(true);
     if (!read || controller.timeline !== timeline) throw new ReloadPendingError();
@@ -65,6 +66,8 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
     draft.key.settle(key);
     throw new Error(itemChanged);
   }
+  // The reply is not posted after an access end; the draft stays.
+  if (controller.rpc?.access?.generation !== since) throw new ReloadPendingError();
   const result = await controller.addComment(draft.text, "comment", key, version).catch(async (error: unknown) => {
     if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
     draft.key.settle(key);

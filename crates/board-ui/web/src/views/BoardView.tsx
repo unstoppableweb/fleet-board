@@ -190,7 +190,6 @@ export function BoardView(props: {
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
-    access: props.client.access,
     onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
       props.client.onBoardsChanged?.();
       closeStream();

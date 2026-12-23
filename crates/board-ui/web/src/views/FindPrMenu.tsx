@@ -3,11 +3,11 @@ import { isApiError } from "../api/client";
 import type { ItemCard, PageToken, Rpc, Status } from "../api/types";
 import { itemHash } from "../route";
 import type { FindMemory } from "./FindPr";
+import { rememberUntilEnd } from "./findMemory";
 import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import "../styles/find-pr-menu.css";
-import { onEnd } from "../store/access";
 
 const FIND_PAGE = 50;
 
@@ -49,13 +49,14 @@ export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close:
   const boards = new Map<string, Promise<BoardRead>>();
   let abort = new AbortController();
   // The results join several reads: an access end closes the menu, which drops them and aborts the reads.
-  onCleanup(onEnd(() => props.close()));
+  onCleanup(props.rpc.access!.onEnd(() => props.close()));
   let field: HTMLInputElement | undefined;
+  const remember = memory && rememberUntilEnd(memory, props.rpc.access!);
   onCleanup(() => {
     abort.abort();
     if (!memory) return;
     memory.query = query();
-    memory.state = state().phase === "loading" ? { phase: "idle" } : state();
+    remember?.(state());
   });
 
   onMount(() => field?.focus());

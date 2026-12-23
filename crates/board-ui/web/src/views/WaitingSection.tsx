@@ -6,15 +6,15 @@
 // A structured wait shows the waited-on agent its question
 // form (`QuestionGroupForm`, a lazy chunk) in place of the quick reply, and
 // everyone else its questions, read-only.
-import { batch, createEffect, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { batch, createEffect, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX, type Signal } from "solid-js";
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
-import { onEnd } from "../store/access";
 import { onBoardEnd } from "../store/onBoardEnd";
+import { createReadKey } from "./readKey";
 import { blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
@@ -60,18 +60,7 @@ function askRefusal(error: unknown): string | undefined {
   return undefined;
 }
 
-/**
- * The item panel's "Waiting on" section: the current question (who is
- * waited on, who asked and when, the question as text) with Clear
- * (`clear_waiting`), and "Ask…" (an agent and a question, `set_waiting`;
- * asking again replaces the wait). A comment by the waited-on agent clears
- * it; the event updates the card. Writes follow the panel's rules.
- *
- * Not signed in (`account` other than `signed-in`), it is read-only: the
- * wait alone, if there is one, with who can answer it, and no Ask, Clear or
- * reply.
- */
-export function WaitingSection(p: {
+type SectionProps = {
   controller: ItemController;
   track: () => void;
   write: Write;
@@ -87,15 +76,66 @@ export function WaitingSection(p: {
   features?: readonly string[];
   /** Opens the Ask form at once: the viewer chose "Ask…" in the panel's light section (`WaitingShell.tsx`). */
   startAsking?: boolean;
-}): JSX.Element {
-  const [busy, setBusy] = createSignal(false);
-  const [asking, setAsking] = createSignal(p.startAsking ?? false);
-  let replaceWait: string | undefined;
-  const [agent, setAgent] = createSignal("");
-  const [question, setQuestion] = createSignal("");
-  const [refused, setRefused] = createSignal<string | null>(null);
+};
+
+/** The Ask form as typed: outside the view of read data, which an access end builds again. */
+interface Ask {
+  asking: Signal<boolean>;
+  agent: Signal<string>;
+  question: Signal<string>;
+}
+
+/**
+ * The item panel's "Waiting on" section: the current question (who is
+ * waited on, who asked and when, the question as text) with Clear
+ * (`clear_waiting`), and "Ask…" (an agent and a question, `set_waiting`;
+ * asking again replaces the wait). A comment by the waited-on agent clears
+ * it; the event updates the card. Writes follow the panel's rules.
+ *
+ * Not signed in (`account` other than `signed-in`), it is read-only: the
+ * wait alone, if there is one, with who can answer it, and no Ask, Clear or
+ * reply.
+ */
+export function WaitingSection(p: SectionProps): JSX.Element {
+  const typed: Ask = { asking: createSignal(p.startAsking ?? false), agent: createSignal(""), question: createSignal("") };
   // A question typed in the open Ask form asks before a move or a session switch drops it (`navGuard.ts`).
-  onCleanup(registerDraft("a question to ask", () => asking() && question().trim() !== ""));
+  onCleanup(registerDraft("a question to ask", () => typed.asking[0]() && typed.question[0]().trim() !== ""));
+  let board: string | undefined;
+  const key = createReadKey(
+    p.controller.rpc.access!,
+    () => (board = p.controller.store.card?.board_id ?? board),
+    // Moves at each read of the item as a whole (`ItemController.load`).
+    () => (p.track(), p.controller.timeline),
+    (named) => {
+      if (named !== undefined) {
+        batch(() => {
+          typed.asking[1](false);
+          typed.agent[1]("");
+          typed.question[1]("");
+        });
+      }
+      void p.controller.load().catch(() => undefined);
+    },
+  );
+  createEffect(() => {
+    // Read while the card is held, so an end after it is gone still knows the board.
+    p.track();
+    board = p.controller.store.card?.board_id ?? board;
+  });
+  return (
+    <Show when={key()} keyed>
+      {(_key: number) => Waits(p, typed)}
+    </Show>
+  );
+}
+
+function Waits(p: SectionProps, typed: Ask): JSX.Element {
+  const [busy, setBusy] = createSignal(false);
+  const [asking, setAsking] = typed.asking;
+  let replaceWait: string | undefined;
+  const [agent, setAgent] = typed.agent;
+  const [question, setQuestion] = typed.question;
+  const [refused, setRefused] = createSignal<string | null>(null);
   const card = (): ItemCard | null => {
     p.track();
     return p.controller.store.card;
@@ -156,26 +196,11 @@ export function WaitingSection(p: {
   const [replaced, setReplaced] = createSignal<readonly { held: Held; why: string }[]>([]);
   const [answered, setAnswered] = createSignal<string | null>(null);
   const formsKey = (): string => `${p.self ?? ""}\n${card()?.id ?? ""}`;
-  // The board shown here, noted for what is kept by item. After a known loss of it, the
-  // section shows nothing of that board and keeps nothing typed for it.
-  let board: string | undefined;
+  // The board of the item, noted for what is kept by item (`formBoards`).
   createEffect(() => {
-    board = card()?.board_id ?? board;
+    const board = card()?.board_id;
     if (board) formBoards.set(formsKey(), board);
   });
-  const [endedBoard, setEndedBoard] = createSignal<string>();
-  const gone = (): boolean => endedBoard() !== undefined && card()?.board_id === endedBoard();
-  onCleanup(onEnd((ended) => {
-    if (ended === undefined || ended !== board) return;
-    batch(() => {
-      setEndedBoard(ended);
-      setHeld(null);
-      setReplaced([]);
-      setAnswered(null);
-      setQuestion("");
-      setAsking(false);
-    });
-  }));
   // Restored once the item is known (before the effect below adopts the card's group), then
   // written back on every change.
   let restored = false;
@@ -196,7 +221,7 @@ export function WaitingSection(p: {
   });
   createEffect(() => {
     const q = questions();
-    if (gone() || q === undefined || !mineToAnswer()) return;
+    if (q === undefined || !mineToAnswer()) return;
     const waitId = card()?.wait_id;
     const before = held();
     if (before !== null && before.waitId === waitId) return;
@@ -244,7 +269,7 @@ export function WaitingSection(p: {
     return out;
   };
   return (
-    <Show when={!gone() && (!readOnly() || card()?.waiting_on)}>
+    <Show when={!readOnly() || card()?.waiting_on}>
     <section class="item-section" aria-labelledby="item-waiting-head" data-testid="waiting-section" data-waiting={card()?.waiting_on ? "true" : "false"}>
       <div class="section-head">
         <h3 id="item-waiting-head">Waiting on</h3>

@@ -290,9 +290,10 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
     const parent = parentId();
     setBusy(true);
     let made = 0;
+    const since = p.rpc.access?.generation;
     try {
       for (const one of creates) {
-        if (!alive || p.frozen()) break;
+        if (!alive || p.frozen() || p.rpc.access?.generation !== since) break;
         await p.rpc(
           "create_item",
           { board: p.boardId, kind: "task", title: one.title, parent, ...(one.project ? { project: one.project } : {}), priority: one.priority },

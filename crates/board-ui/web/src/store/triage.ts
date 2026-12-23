@@ -78,7 +78,6 @@ export class WaitingPages<Before = undefined> {
     /** Told after each read (not after `dispose`): `ok` is false when it failed (the items stay as they were). */
     private readonly changed: (ok: boolean, before: Before | undefined) => void,
     private readonly starting?: () => Before,
-    private readonly access: { readonly generation: number } = { generation: 0 },
   ) {}
 
   onInboxReset = (): void => {
@@ -125,7 +124,7 @@ export class WaitingPages<Before = undefined> {
     const mine = ++this.started;
     const before = this.starting?.();
     const epoch = this.epoch;
-    const generation = this.access.generation;
+    const generation = this.rpc.access?.generation;
     let ok = false;
     try {
       // By id: a card that moved across a page boundary between two requests is listed once.
@@ -142,7 +141,7 @@ export class WaitingPages<Before = undefined> {
         if (epoch !== this.epoch) return;
         more ||= after !== undefined;
       }
-      if (generation !== this.access.generation) return;
+      if (generation !== this.rpc.access?.generation) return;
       for (const [id, at] of this.deleted) {
         if (at >= mine) items.delete(id);
         else this.deleted.delete(id);
@@ -157,7 +156,7 @@ export class WaitingPages<Before = undefined> {
     } finally {
       // Set by calls made while this read was in flight (TypeScript cannot see across the await).
       // An access end during the read: its pages are not joined, and are read again.
-      const ended = generation !== this.access.generation;
+      const ended = generation !== this.rpc.access?.generation;
       const again = ended || (this.state as WaitingPages["state"]) === "again";
       this.state = "idle";
       if (!this.abort.signal.aborted) {

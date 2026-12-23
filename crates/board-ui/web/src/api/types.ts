@@ -3,6 +3,8 @@
 // golden file `crates/board-protocol/src/snapshots/*wire_contract.snap` is
 // the reference. Optional fields are absent (never null) when empty.
 
+import type { Access } from "../store/access";
+
 export type BoardId = string; // brd_…
 export type StatusId = string; // sts_…
 export type TaskId = string; // tsk_…
@@ -1665,7 +1667,12 @@ export interface RequestMeta {
   idempotency_key?: string;
 }
 
-export type Rpc = <M extends MethodName>(
+export type Rpc = Call & {
+  /** The signed-in client's "access ended" signal (`store/access.ts`). `ApiClient.rpc` carries it, and each wrapper passes it on. */
+  access?: Access;
+};
+
+export type Call = <M extends MethodName>(
   method: M,
   params: ParamsOf<M>,
   /** Aborts the request (the promise then rejects); used when a view is disposed. */
