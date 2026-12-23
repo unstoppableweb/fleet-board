@@ -358,11 +358,14 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   const table = body.getByRole("table");
   await expect(body.getByTestId("preview-cut")).toBeVisible();
   await expect(table).toHaveCount(0);
+  const sheet = /\/assets\/CsvPreview-[^/]+\.css$/;
+  await page.route(sheet, route => route.abort(), { times: 1 });
   await body.getByTestId("preview-show-all").click();
+  await body.getByTestId("lazy-retry").click();
   await expect(table).toHaveAttribute("aria-rowcount", "5001");
   await expect(table.getByRole("cell", { name: "West, region" }).first()).toBeVisible();
   expect(await table.locator("tr").count()).toBeLessThan(100);
-  await body.focus();
+  await expect(body).toBeFocused();
   await page.keyboard.press("Control+f");
   const find = body.getByRole("searchbox", { name: "Find in CSV" });
   await expect(find).toBeFocused();
@@ -379,12 +382,16 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
   await page.setViewportSize({ width: 390, height: 420 });
   await expect(panel(page)).toHaveAttribute("data-split", "stack");
+  const divider = panel(page).getByRole("separator", { name: "Resize preview" });
+  await divider.press("Home");
+  await expect(divider).toHaveAttribute("aria-valuenow", (await divider.getAttribute("aria-valuemin"))!);
   await find.press("Enter");
   await expect(body.getByRole("status")).toHaveText("2 of 2 cells");
   await expect.poll(() => body.evaluate(element => {
     const cell = element.querySelector("td.found")?.getBoundingClientRect();
     const top = Math.max(element.querySelector(".csv-tools")!.getBoundingClientRect().bottom, element.querySelector("thead")!.getBoundingClientRect().bottom);
-    return !!cell && cell.top >= top && cell.bottom <= element.getBoundingClientRect().top + element.clientHeight;
+    const pane = element.closest('[data-testid="attachment-preview"]')!.getBoundingClientRect();
+    return !!cell && cell.top >= Math.max(top, pane.top) && cell.bottom <= Math.min(pane.bottom, element.getBoundingClientRect().top + element.clientHeight);
   })).toBe(true);
   await page.setViewportSize({ width: 1200, height: 720 });
   await expect(table.getByRole("columnheader", { name: "Notes" })).toBeInViewport();
@@ -416,8 +423,17 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await file.getByTestId("attachment-open").click();
   await expect(body.getByTestId("preview-cut")).toBeVisible();
   await page.reload();
+  await page.route(sheet, route => route.abort(), { times: 1 });
   await body.getByTestId("preview-show-all").click();
+  await expect(body.getByTestId("lazy-retry")).toBeVisible();
+  const tab = page.getByRole("tab", { name: "export.csv" });
+  await page.route(sheet, async route => {
+    await tab.focus();
+    await route.continue();
+  }, { times: 1 });
+  await body.getByTestId("lazy-retry").click();
   await expect(table).toBeVisible();
+  await expect(tab).toBeFocused();
   await file.getByTestId("attachment-remove").click();
   await expect(table).toHaveCount(0);
 });

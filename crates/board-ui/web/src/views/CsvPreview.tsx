@@ -26,6 +26,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
   });
   const [source, setSource] = props.tab.mode;
   const raw = () => <pre class="preview-text" data-testid="preview-text">{props.text}</pre>;
+  if (props.panel.querySelector('[data-testid="lazy-retry"]:focus')) props.panel.focus({ preventScroll: true });
   onMount(() => props.panel.scrollTo(props.tab.left, props.tab.top));
   return (
     <Show when={parsed().table} fallback={<>
@@ -89,9 +90,11 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
 
         function Table(): JSX.Element {
           let table!: HTMLTableElement;
+          const pane = panel.parentElement!;
           const [height, setHeight] = createSignal(28);
           const [toolbar, setToolbar] = createSignal(0);
           const [viewport, setViewport] = createSignal(0);
+          const [paneHeight, setPaneHeight] = createSignal(0);
           const [width, setWidth] = createSignal(0);
           const [top, setTop] = createSignal(0);
           const start = () => Math.min(rows().length, Math.max(first(), Math.floor(top() / height()) - OVERSCAN));
@@ -104,11 +107,13 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
               tools.style.maxHeight = `${Math.max(0, panel.clientHeight - (first() + 1) * Math.ceil(height()) - 2)}px`;
               setToolbar(tools.offsetHeight);
               setViewport(panel.clientHeight);
+              setPaneHeight(pane.clientHeight);
               setWidth(panel.clientWidth);
             };
             measure();
             const observer = new ResizeObserver(measure);
             observer.observe(panel);
+            observer.observe(pane);
             observer.observe(tools);
             observer.observe(table);
             panel.addEventListener("scroll", scroll);
@@ -127,6 +132,8 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
             const columnWidth = table.offsetWidth / columns();
             panel.scrollTo((cell % columns() + 0.5) * columnWidth - width() / 2,
               line * height() - (viewport() - toolbar() - (1 - first()) * height()) / 2);
+            const bottom = panel.getBoundingClientRect().top + toolbar() + (line + 1) * height() - panel.scrollTop;
+            pane.scrollTop = Math.ceil(pane.scrollTop + bottom - pane.getBoundingClientRect().top - paneHeight());
             scroll();
           });
           const spacer = (count: number) => (
