@@ -555,6 +555,7 @@ if [ "$*" = 'daemon status' ]; then
 fi
 if [ "$1" = --no-start ]; then
   shift
+  if [ -f "$FLEET_HOME/stdout" ]; then /bin/cat "$FLEET_HOME/stdout"; fi
   if [ -f "$FLEET_HOME/legacy" ]; then
     printf '%s\n' "$*" >> "$FLEET_HOME/rejected"
     /bin/cat "$FLEET_HOME/legacy" >&2
@@ -747,6 +748,7 @@ impl super::channels::FleetRunner for FleetStatus {
         Ok(process::ProcessOutput {
             code: Some(self.0?),
             stdout: Vec::new(),
+            stdout_complete: true,
             stderr: Vec::new(),
             cut: false,
         })
@@ -1711,6 +1713,9 @@ async fn fleet_no_start_waits_only_on_a_complete_daemon_reply() -> TestResult {
             assert!(matches!(result, Attempt::Retry { .. }));
         }
     }
+    tokio::fs::write(home.join("stdout"), vec![0; 65537]).await?;
+    let (result, _, sent) = fleet_attempt(&fleet, home, "running", None).await?;
+    assert!(matches!(result, Attempt::Retry { .. }) && !sent);
     Ok(())
 }
 
@@ -1718,6 +1723,7 @@ async fn fleet_no_start_waits_only_on_a_complete_daemon_reply() -> TestResult {
 async fn fleet_replays_only_the_exact_no_start_usage_error() -> TestResult {
     let diagnostic = "error: unexpected argument '--no-start' found\n";
     let oversized = format!("{diagnostic}{}\n", "x".repeat(8192));
+    let unrelated = format!("{diagnostic}\nother error\n\nFor more information, try '--help'.\n");
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     for reply in [
@@ -1725,6 +1731,7 @@ async fn fleet_replays_only_the_exact_no_start_usage_error() -> TestResult {
         diagnostic.trim_end(),
         "error: unexpected argument '--no-start' found elsewhere\n",
         &oversized,
+        &unrelated,
         diagnostic,
     ] {
         let fleet = fake_fleet(home).await?;
@@ -1743,6 +1750,10 @@ async fn fleet_replays_only_the_exact_no_start_usage_error() -> TestResult {
             assert!(!sent && args.is_empty());
         }
     }
+    let fleet = fake_fleet(home).await?;
+    tokio::fs::write(home.join("stdout"), vec![0; 65537]).await?;
+    let (result, args, sent) = fleet_attempt(&fleet, home, "running", None).await?;
+    assert!(matches!(result, Attempt::Retry { .. }) && !sent && args.is_empty());
     Ok(())
 }
 
@@ -3569,6 +3580,7 @@ impl super::channels::ExecRunner for RecordedExec {
             Ok(super::process::ProcessOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stdout_complete: true,
                 stderr: Vec::new(),
                 cut: false,
             }),
@@ -3690,6 +3702,7 @@ impl super::channels::FleetRunner for ScriptedFleet {
         let output = |code: i32, stdout: &[u8]| ProcessOutput {
             code: Some(code),
             stdout: stdout.to_vec(),
+            stdout_complete: true,
             stderr: Vec::new(),
             cut: false,
         };
@@ -3750,6 +3763,7 @@ impl super::channels::FleetRunner for ScriptedFleet {
                 Some(Ok(status)) => Ok(ProcessOutput {
                     code: status.code(),
                     stdout: Vec::new(),
+                    stdout_complete: true,
                     stderr: Vec::new(),
                     cut: false,
                 }),
@@ -5089,6 +5103,7 @@ impl super::channels::FleetRunner for MaybeStartedFleet {
             return Ok(process::ProcessOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stdout_complete: true,
                 stderr: Vec::new(),
                 cut: false,
             });

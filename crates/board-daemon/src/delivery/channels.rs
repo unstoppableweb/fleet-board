@@ -701,6 +701,7 @@ const FLEET_FAILURE: i32 = 1;
 
 fn fleet_daemon_down(output: &process::ProcessOutput) -> bool {
     output.code == Some(3)
+        && output.stdout_complete
         && output.stdout.is_empty()
         && serde_json::from_slice::<serde_json::Value>(&output.stderr)
             .is_ok_and(|error| error["code"] == "daemon_not_running")
@@ -708,14 +709,16 @@ fn fleet_daemon_down(output: &process::ProcessOutput) -> bool {
 
 fn rejects_no_start(output: &process::ProcessOutput) -> bool {
     const ERROR: &[u8] = b"error: unexpected argument '--no-start' found\n";
+    const USAGE: &[u8] =
+        b"\nUsage: fleet [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n";
     output.code == Some(FLEET_USAGE_ERROR)
         && !output.cut
+        && output.stdout_complete
         && output.stdout.is_empty()
-        && output.stderr.strip_prefix(ERROR).is_some_and(|rest| {
-            rest.is_empty()
-                || (rest.starts_with(b"\n")
-                    && rest.ends_with(b"\nFor more information, try '--help'.\n"))
-        })
+        && output
+            .stderr
+            .strip_prefix(ERROR)
+            .is_some_and(|rest| rest.is_empty() || rest == USAGE)
 }
 
 /// A fleet command that exited without delivering. It is `unauthorized_caller`
