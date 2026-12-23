@@ -31,12 +31,29 @@ Size an icon in CSS on the element that holds it, at one of these steps:
 | --- | --- |
 | 12 | Glyphs in badges and chips, small chevrons, card meta counts |
 | 14 | The default: buttons, menu rows, list rows, icons in text |
-| 16 | A compact icon button's glyph (close), status and priority glyphs in rows |
+| 16 | Left navigation, compact icon buttons, status and priority glyphs in rows |
 | 20 | Top-bar icons |
 
 Keep the glyph size independent of its hit area: a 14 px glyph in a 28 px
 button. Never size an icon with `width`/`height` attributes on the `<svg>`
 at the call site, or an inline style.
+
+## Left navigation
+
+The rail and phone drawer share the local SVG components in `src/ui/icons.tsx`.
+The three board destination drawings load with `src/views/LeftNav.tsx`.
+The drawings use the repository's MIT license. Destination icons use a
+16 × 16 view box, a 1.4 stroke and `--fg-secondary`.
+
+Inbox uses a tray, My tasks a person with a check, Waiting on me a clock,
+and All tasks stacked lists. Favorites uses a star and Find PR uses a
+magnifier. Within a board, Tasks uses a checklist, Projects a box, and
+Settings a gear. Preferences uses sliders, My Activity a pulse on the
+identity button, and sign-in help an arrow into a door.
+
+The Boards heading and board rows put their chevron at the right edge.
+Use the full row to toggle each disclosure. Only the chevron rotates.
+Tasks, Projects and Settings have a 12 px inset under their board row.
 
 ## One concept, one component
 

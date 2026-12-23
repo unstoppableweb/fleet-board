@@ -18,10 +18,21 @@
 }
 
 #nav-boards ul ul {
-  padding-left: var(--space-section);
+  padding-inline-start: var(--space-item);
 }
 
-.nav-row[aria-expanded="false"][aria-controls^="nav-"] svg {
+#nav-boards span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.nav-row[aria-controls^="nav-"] > .ui-icon:last-child {
+  margin-inline-start: auto;
+}
+
+.nav-row[aria-expanded="false"][aria-controls^="nav-"] > .ui-icon:last-child {
   transform: rotate(-90deg);
 }
 

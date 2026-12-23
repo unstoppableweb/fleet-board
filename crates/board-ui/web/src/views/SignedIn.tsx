@@ -1,6 +1,7 @@
 import { Show, type JSX } from "solid-js";
 import type { Agent } from "../api/types";
 import { redactText } from "../safeLinks";
+import { ActivityIcon } from "../ui/icons";
 /** Up to two letters for a name: the first of its first two words (`e2e-human` → `EH`). */
 export function initials(name: string): string {
   const words = name.split(/[^\p{L}\p{N}]+/u).filter(Boolean);
@@ -28,7 +29,7 @@ export function SignedIn(props: { agent: Agent; activity?: boolean; toggle: () =
           e.stopPropagation();
           props.toggle();
         }}>
-        {content()}
+        {content()}<ActivityIcon />
       </button>
     </Show>
   );

@@ -5,7 +5,7 @@ import type { Identity } from "../session";
 import { allowsBoardSelfJoin, hasFavorites, hasFavoritesView, hasFindItems } from "../features";
 import { readPreference, writePreference } from "../settings";
 import { IconButton } from "../ui/Button";
-import { BoardsIcon, CloseIcon } from "../ui/icons";
+import { AllTasksIcon, BoardsIcon, CloseIcon, MyTasksIcon, StarIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
 import { registerShortcut } from "../ui/shortcuts";
 import { FindPr } from "./FindPr";
@@ -79,8 +79,8 @@ export function Shell(props: {
   const loadBoards = () => request(true);
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (requested() || (props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
   const view = () => !(pageOpen() && props.route.unifiedItem) && props.route.view?.split("/")[0];
-  const viewLink = (scope: "mine" | "unified" | "favorites", label: string) => (
-    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{label}</a>
+  const viewLink = (scope: "mine" | "unified" | "favorites", label: string, icon: () => JSX.Element) => (
+    <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{icon()}{label}</a>
   );
   let nav!: HTMLElement;
   let opener: HTMLButtonElement | undefined;
@@ -177,14 +177,14 @@ export function Shell(props: {
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
             {inbox && <InboxButton inbox={inbox} />}
-            {agent && viewLink("mine", "My tasks")}
+            {agent && viewLink("mine", "My tasks", MyTasksIcon)}
             <WaitingEntry waiting={waiting} identity={identity} manifest={manifest} current={view() === "waiting"} />
-            {viewLink("unified", "All tasks")}
+            {viewLink("unified", "All tasks", AllTasksIcon)}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchKey()} keyed>
               {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
             </Show>
-            {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites")}
+            {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites", () => StarIcon(false))}
             <Show when={loaded()}>
               <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
                 connection={account()?.connection} setSearchScope={setSearchScope}

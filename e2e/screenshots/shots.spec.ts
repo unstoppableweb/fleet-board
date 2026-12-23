@@ -1488,17 +1488,16 @@ test("captures the persistent rail and navigation drawer in light and dark", asy
       try {
         const page = await context.newPage();
         await openBoard(page, state, board);
-        const toggle = page.getByTestId("nav-open");
-        const row = page.locator(`[data-testid="nav-board"][data-slug="${board}"]`);
-        const capture = (mode: string) => page.screenshot({ path: join(output, `left-nav-${mode}-${width}${suffix}.png`), animations: "disabled" });
-        if (width < 900) {
-          await toggle.click();
-          await expect(row).toBeVisible();
-          await capture("drawer");
-        } else {
-          await expect(row).toBeVisible();
-          await capture("docked");
-        }
+        const drawer = width < 900;
+        if (drawer) await page.getByTestId("nav-open").click();
+        const nav = page.getByTestId("left-nav");
+        const row = nav.locator(`[data-testid="nav-board"][data-slug="${board}"]`);
+        const tasks = row.locator("..").getByRole("link", { name: "Tasks", exact: true });
+        await expect(nav.getByRole("link", { name: "My tasks", exact: true }).locator("svg")).toBeVisible();
+        await expect(tasks.locator("svg")).toBeVisible();
+        await tasks.scrollIntoViewIfNeeded();
+        const mode = drawer ? "drawer" : "docked";
+        await page.screenshot({ path: join(output, `left-nav-${mode}-${width}${suffix}.png`), animations: "disabled" });
       } finally {
         await context.close();
       }
