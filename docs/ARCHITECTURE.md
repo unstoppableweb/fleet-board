@@ -3360,7 +3360,7 @@ generation right before they send:
   and the fallback after `session show` on an older fleet. Both process
   channels check again before each write to stdin. If a check fails, the
   worker closes stdin without writing any more bytes.
-  When no byte of the payload went out, the worker
+  When a payload change stops the first byte, the worker
   reloads and tries again at once, also when the child then runs past its
   deadline. Before each such retry it renews the batch's lease and checks
   that the batch is still in flight on an active channel of an active
@@ -3372,8 +3372,7 @@ generation right before they send:
   claim). The last check before each handoff uses the redaction generation
   for a batch, the receiver's epoch, and the expiry clock. A passing check
   authorizes that write or frame only; the next check applies to the later
-  bytes. When the check stops a write before its first byte, the batch is
-  retried in full while it is current. When it stops a process input after
+  bytes. When the check stops a process input after
   a prefix and the child exits with zero, the attempt ends as
   `maybe_started` (§8.5): the worker records it and retries with the usual
   backoff. A nonzero exit or timeout keeps its failure outcome.
@@ -3388,14 +3387,17 @@ generation right before they send:
   After an authorization wait or a preparation retry, the worker sends only
   on the active receiver's claimed channel with the same registration, no
   pending repoint and a current claim.
-  On timeout the worker records `Wait` on the current claim and starts no
+  On preparation timeout the worker records `Wait` on the current claim and starts no
   transport. A retry keeps the batch key and message IDs.
 
   `SendCheck` makes a synchronous decision before each start, stdin write
   and webhook frame. A pending or ended grant, a changed disable epoch or
-  redaction generation, credential expiry or a transport or command deadline
-  stops the attempt. The worker waits outside the transport and prepares
-  the payload again after a rollback. Shutdown stops new starts. A manual
+  redaction generation, or credential expiry stops the attempt. The worker
+  waits outside the transport and prepares the payload again after a rollback.
+  A transport or command deadline before the first byte records `Timeout`.
+  A batch uses its failure budget and retry delay. A probe updates the
+  channel error. Shutdown stops new starts. A probe that stops for shutdown
+  or authorization keeps the channel's previous error. A manual
   probe also requires a connected caller and time for the command and cleanup.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current

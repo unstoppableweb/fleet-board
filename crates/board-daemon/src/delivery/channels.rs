@@ -12,12 +12,13 @@ use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use tokio::process::Command;
 use url::Url;
 
-use super::process;
+use super::{SendStop, process};
 
 /// Outcome of one transport attempt. A failure carries its reason and exit
 /// code or HTTP status, never stderr text; only fleet's caller refusal gets
@@ -59,11 +60,6 @@ impl Attempt {
         }
     }
 }
-
-/// The payload changed after the worker checked it (a comment delete or
-/// purge began): the attempt sent nothing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct Stale;
 
 /// A failure with only its reason, at the current time.
 pub(super) fn failure(reason: DeliveryFailureReason) -> DeliveryFailure {
@@ -175,7 +171,7 @@ impl DeliveryChannel for ExecChannel {
     ) -> Attempt {
         self.deliver_checked(registration, agent, payload, &super::SendCheck::ALWAYS)
             .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+            .unwrap_or_else(|_| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 impl ExecChannel {
@@ -187,7 +183,7 @@ impl ExecChannel {
         agent: &AgentRef,
         payload: &DeliveryPayload,
         check: &super::SendCheck<'_>,
-    ) -> Result<Attempt, Stale> {
+    ) -> Result<Attempt, SendStop> {
         let DeliveryChannelRegistration::Exec {
             argv,
             cwd,
@@ -262,7 +258,7 @@ impl ExecChannel {
         Ok(match ran {
             Ok(output) if output.code == Some(0) => Attempt::Delivered,
             Ok(output) => Attempt::retry(exit_failure(&output)),
-            Err(process::RunError::Stale) => return Err(Stale),
+            Err(process::RunError::Stale) => return Err(SendStop::Stale),
             Err(error) => Attempt::retry(run_failure(error)),
         })
     }
@@ -412,7 +408,7 @@ impl DeliveryChannel for WebhookChannel {
     ) -> Attempt {
         self.deliver_checked(registration, agent, payload, key, &super::SendCheck::ALWAYS)
             .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+            .unwrap_or_else(|_| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 impl WebhookChannel {
@@ -425,7 +421,7 @@ impl WebhookChannel {
         payload: &DeliveryPayload,
         key: &str,
         check: &super::SendCheck<'_>,
-    ) -> Result<Attempt, Stale> {
+    ) -> Result<Attempt, SendStop> {
         let DeliveryChannelRegistration::Webhook { url, .. } = registration else {
             return Ok(Attempt::refused());
         };
@@ -467,7 +463,7 @@ impl WebhookChannel {
             &super::SendCheck::ALWAYS,
         )
         .await
-        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        .unwrap_or_else(|_| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 
     async fn deliver_resolved_checked(
@@ -478,7 +474,7 @@ impl WebhookChannel {
         key: &str,
         addresses: Vec<SocketAddr>,
         check: &super::SendCheck<'_>,
-    ) -> Result<Attempt, Stale> {
+    ) -> Result<Attempt, SendStop> {
         let DeliveryChannelRegistration::Webhook {
             url,
             format,
@@ -549,12 +545,14 @@ impl WebhookChannel {
         check.hold(super::PauseAt::AfterTheCheck).await;
         // The connect and a TLS handshake can wait: the body checks again
         // when hyper polls it, with no await before its bytes go out.
-        let (mut body, stale) = CheckedBody::new(body, check.owned());
+        let (mut body, stopped) = CheckedBody::new(body, check.owned());
         body.hold = check.body_hold().map(|(due, resume)| (Some(due), resume));
         let response = match request.body(reqwest::Body::wrap(body)).send().await {
             Ok(response) => response,
-            Err(_) if stale.load(std::sync::atomic::Ordering::SeqCst) => return Err(Stale),
             Err(error) => {
+                if let Some(&stop) = stopped.get() {
+                    return Err(stop);
+                }
                 return Ok(Attempt::retry(failure(if error.is_timeout() {
                     DeliveryFailureReason::Timeout
                 } else {
@@ -594,14 +592,12 @@ impl WebhookChannel {
     }
 }
 
-/// A webhook request body that runs the redaction check when hyper polls
-/// it for the bytes, right before they go to the connection. A stale body
-/// fails the request with no byte of the payload sent, and sets `stale`.
+/// The webhook body sends one checked frame or records the reason it stopped.
 /// Its exact size keeps the `Content-Length` header.
 struct CheckedBody<F> {
     bytes: Option<bytes::Bytes>,
     current: F,
-    stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stopped: Arc<OnceLock<SendStop>>,
     /// A test's hold before the check (`SendPause::at_the_body`): it
     /// reports the poll, then waits until the test lets it go.
     hold: Option<(
@@ -611,26 +607,25 @@ struct CheckedBody<F> {
 }
 
 impl<F> CheckedBody<F> {
-    fn new(bytes: Vec<u8>, current: F) -> (Self, std::sync::Arc<std::sync::atomic::AtomicBool>) {
-        let stale = std::sync::Arc::default();
+    fn new(bytes: Vec<u8>, current: F) -> (Self, Arc<OnceLock<SendStop>>) {
+        let stopped = Arc::default();
         let body = Self {
             bytes: Some(bytes.into()),
             current,
-            stale: std::sync::Arc::clone(&stale),
+            stopped: Arc::clone(&stopped),
             hold: None,
         };
-        (body, stale)
+        (body, stopped)
     }
 }
 
-/// The payload changed after the check before the connect.
 #[derive(Debug, thiserror::Error)]
-#[error("the payload is stale")]
-struct StaleBody;
+#[error("the payload check stopped the request")]
+struct BodyStopped;
 
-impl<F: Fn() -> bool + Unpin> http_body::Body for CheckedBody<F> {
+impl<F: Fn() -> Result<(), SendStop> + Unpin> http_body::Body for CheckedBody<F> {
     type Data = bytes::Bytes;
-    type Error = StaleBody;
+    type Error = BodyStopped;
 
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
@@ -648,9 +643,9 @@ impl<F: Fn() -> bool + Unpin> http_body::Body for CheckedBody<F> {
         let Some(bytes) = self.bytes.take() else {
             return std::task::Poll::Ready(None);
         };
-        if !(self.current)() {
-            self.stale.store(true, std::sync::atomic::Ordering::SeqCst);
-            return std::task::Poll::Ready(Some(Err(StaleBody)));
+        if let Err(stop) = (self.current)() {
+            let _ = self.stopped.set(stop);
+            return std::task::Poll::Ready(Some(Err(BodyStopped)));
         }
         std::task::Poll::Ready(Some(Ok(http_body::Frame::data(bytes))))
     }
@@ -810,13 +805,13 @@ impl FleetChannel {
         command: Command,
         input: process::Input<'_>,
         timeout: Duration,
-    ) -> Result<Result<process::ProcessOutput, process::RunError>, Stale> {
+    ) -> Result<Result<process::ProcessOutput, process::RunError>, SendStop> {
         let output = match &self.runner {
             Some(runner) => runner.run(command, input, timeout).await,
             None => process::run("fleet", command, input, timeout).await,
         };
         match output {
-            Err(process::RunError::Stale) => Err(Stale),
+            Err(process::RunError::Stale) => Err(SendStop::Stale),
             output => Ok(output),
         }
     }
@@ -994,7 +989,7 @@ impl DeliveryChannel for FleetChannel {
             &super::SendCheck::ALWAYS,
         )
         .await
-        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        .unwrap_or_else(|_| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 
@@ -1011,7 +1006,7 @@ impl FleetChannel {
         payload: &DeliveryPayload,
         mention_source: Option<&str>,
         check: &super::SendCheck<'_>,
-    ) -> Result<Attempt, Stale> {
+    ) -> Result<Attempt, SendStop> {
         let DeliveryChannelRegistration::Fleet {
             session,
             fleet_home,

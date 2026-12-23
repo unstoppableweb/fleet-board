@@ -5,7 +5,6 @@ mod process;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use channels::Stale;
 pub use channels::{Attempt, DeliveryChannel, ExecChannel, FleetChannel, WebhookChannel};
 
 use board_core::{
@@ -138,6 +137,7 @@ async fn attempt(
     )
     .await
     .or_else(|halt| match halt {
+        Halt::Stale if check.hosted_deadline.is_some() => Ok(Attempt::Wait),
         Halt::Stale => Ok(Attempt::retry(channels::failure(
             DeliveryFailureReason::Network,
         ))),
@@ -159,10 +159,10 @@ enum Halt {
     Unreaped(process::Overdue),
 }
 
-impl From<Stale> for Halt {
-    fn from(Stale: Stale) -> Self {
-        Self::Stale
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendStop {
+    Stale,
+    Timeout,
 }
 
 /// One attempt, or why it has no outcome to record ([`Halt`]).
@@ -240,7 +240,11 @@ async fn attempt_checked(
         return Err(Halt::Unreaped(overdue));
     }
     match cut {
-        Ok(result) => result.map_err(Halt::from),
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(SendStop::Stale)) => Err(Halt::Stale),
+        Ok(Err(SendStop::Timeout)) => Ok(Attempt::retry(channels::failure(
+            DeliveryFailureReason::Timeout,
+        ))),
         Err(_) => Ok(Attempt::retry(channels::failure(if scope.spawned() {
             DeliveryFailureReason::MaybeStarted
         } else {
@@ -280,7 +284,7 @@ pub(crate) struct SendCheck<'a> {
     /// items, watched since before the attempt read its item names and its
     /// comment preview. An end of any of them makes the attempt stale.
     reads: Option<Arc<board_store::ReadWatch>>,
-    deadline: Option<Instant>,
+    hosted_deadline: Option<Instant>,
     shutdown: Option<&'a watch::Receiver<bool>>,
     pause: Option<&'a SendPause>,
 }
@@ -292,37 +296,42 @@ impl SendCheck<'_> {
         disable: None,
         expires_at: None,
         reads: None,
-        deadline: None,
+        hosted_deadline: None,
         shutdown: None,
         pause: None,
     };
 
-    pub(crate) fn current(&self) -> Result<(), Stale> {
-        if self.shutdown.is_some_and(|shutdown| *shutdown.borrow()) || !self.is_current() {
-            return Err(Stale);
+    fn current(&self) -> Result<(), SendStop> {
+        if self.shutdown.is_some_and(|shutdown| *shutdown.borrow()) {
+            return Err(SendStop::Stale);
         }
-        Ok(())
+        self.payload(self.disable, None)
     }
 
-    pub(crate) fn is_current(&self) -> bool {
-        self.is_current_with_disable(self.disable)
-    }
-
-    fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
-        self.store
+    fn payload(
+        &self,
+        disable: Option<(&Hold, u64)>,
+        command: Option<Instant>,
+    ) -> Result<(), SendStop> {
+        let current = self
+            .store
             .as_ref()
             .is_none_or(|store| store.redaction_generation().started == self.generation)
             && disable
                 .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
-            && self.reads.as_ref().is_none_or(|watch| watch.is_open())
-            && self.deadline.is_none_or(|by| Instant::now() < by)
+            && self.reads.as_ref().is_none_or(|watch| watch.is_open());
+        if let Some(by) = self.hosted_deadline
+            && Instant::now() >= command.map_or(by, |end| end.min(by))
+        {
+            return Err(SendStop::Timeout);
+        }
+        current.then_some(()).ok_or(SendStop::Stale)
     }
 
-    /// [`Self::is_current`], owned, for a request body that runs it when the
-    /// transport polls the body.
+    /// The webhook runs the payload check when the transport polls the body.
     /// The check keeps its agent's registry entry while it is alive.
-    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
+    fn owned(&self) -> impl Fn() -> Result<(), SendStop> + Send + Sync + 'static + use<> {
         let disable = self
             .disable
             .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
@@ -332,11 +341,11 @@ impl SendCheck<'_> {
             disable: None,
             expires_at: self.expires_at,
             reads: self.reads.clone(),
-            deadline: self.deadline,
+            hosted_deadline: self.hosted_deadline,
             shutdown: None,
             pause: None,
         };
-        move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
+        move || check.payload(disable.as_ref().map(|(hold, noted)| (hold, *noted)), None)
     }
 
     /// The pause's hold for the webhook body, when it holds there: the body
@@ -349,7 +358,8 @@ impl SendCheck<'_> {
 
     #[cfg(test)]
     async fn hold(&self, at: PauseAt) {
-        if let Some(pause) = self.pause
+        let probe = process::seams().probe_pause;
+        if let Some(pause) = self.pause.or(probe.as_deref())
             && pause.at == at
         {
             pause.hold().await;
@@ -855,7 +865,7 @@ async fn deliver_batch(
             disable: Some((&epochs.hold, prepared.epoch)),
             expires_at,
             reads: prepared.reads.clone(),
-            deadline: hosted_deadline(store.as_ref(), &batch.channel),
+            hosted_deadline: hosted_deadline(store.as_ref(), &batch.channel),
             shutdown: hosted.then_some(&epochs.shutdown),
             pause: pause.as_deref(),
         };
@@ -877,12 +887,7 @@ async fn deliver_batch(
         .await
         {
             Ok(result) => break result,
-            Err(Halt::Stale) => {
-                if check.deadline.is_some_and(|by| Instant::now() >= by) {
-                    break Attempt::Wait;
-                }
-                previous = Some(prepared);
-            }
+            Err(Halt::Stale) => previous = Some(prepared),
             // A child is not reaped: record nothing (no retry can overlap it).
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
@@ -1260,7 +1265,7 @@ async fn deliver_probe(
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
             reads: None,
-            deadline: hosted_deadline(store.as_ref(), &probe.channel),
+            hosted_deadline: hosted_deadline(store.as_ref(), &probe.channel),
             shutdown: store.admin_grants_only().then_some(&epochs.shutdown),
             pause: None,
         };
@@ -1382,7 +1387,7 @@ async fn deliver_channel_probe(
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
         reads: None,
-        deadline: hosted_deadline(store.as_ref(), &channel),
+        hosted_deadline: hosted_deadline(store.as_ref(), &channel),
         shutdown: store.admin_grants_only().then_some(&epochs.shutdown),
         pause: None,
     };
