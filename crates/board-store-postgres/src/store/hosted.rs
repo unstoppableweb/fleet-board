@@ -115,14 +115,14 @@ fn hidden(error: StoreError) -> StoreError {
 /// a missing item. A failed membership check (an aborted transaction too)
 /// hides the board as well.
 pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) -> StoreError {
-    // The usage of all boards is not the member's to read.
-    if let StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) = &error {
-        return StoreError::Conflict(ConflictReason::StorageFull {
-            used: None,
-            limit: *limit,
-        });
-    }
     let board = match &error {
+        StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) => {
+            // Hide the storage use across all boards.
+            return StoreError::Conflict(ConflictReason::StorageFull {
+                used: None,
+                limit: *limit,
+            });
+        }
         StoreError::Conflict(
             ConflictReason::SlugReserved { board }
             | ConflictReason::LastAdmin { board }
@@ -135,7 +135,64 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
             | ForbiddenReason::CommentDeleteRequired { board }
             | ForbiddenReason::ProposedOwnerNotMember { board },
         ) => *board,
-        _ => return error,
+        StoreError::Conflict(
+            ConflictReason::VersionMismatch { .. }
+            | ConflictReason::InstructionsVersionMismatch { .. }
+            | ConflictReason::StatusMismatch { .. }
+            | ConflictReason::AlreadyOwned { .. }
+            | ConflictReason::OwnerMismatch { .. }
+            | ConflictReason::ItemDone
+            | ConflictReason::InboxFull { .. }
+            | ConflictReason::WaitCleared
+            | ConflictReason::WaitExists { .. }
+            | ConflictReason::AmbiguousWait { .. }
+            | ConflictReason::TooManyWaits { .. }
+            | ConflictReason::IdempotencyKeyReused
+            | ConflictReason::KeyExists { .. }
+            | ConflictReason::DependencyCycle { .. }
+            | ConflictReason::DuplicateChain { .. }
+            | ConflictReason::DuplicateStatus
+            | ConflictReason::TooManyRelations { .. }
+            | ConflictReason::MarkDuplicateRequired { .. }
+            | ConflictReason::NotEmpty { .. }
+            | ConflictReason::QuotaExceeded { .. }
+            | ConflictReason::TooManyAttachments { .. }
+            | ConflictReason::LastStatus
+            | ConflictReason::HasChildren { .. }
+            | ConflictReason::NoStatusInCategory { .. }
+            | ConflictReason::HasTasks { .. }
+            | ConflictReason::SlugTaken
+            | ConflictReason::TooManyAliases { .. }
+            | ConflictReason::NameTaken
+            | ConflictReason::OwnerOnly { .. }
+            | ConflictReason::CommentDeleted
+            | ConflictReason::RevisionMismatch { .. }
+            | ConflictReason::WikiRevisionMismatch { .. }
+            | ConflictReason::WaitContextOtherItem
+            | ConflictReason::Unknown,
+        )
+        | StoreError::Forbidden(
+            ForbiddenReason::MembershipGrantRequired
+            | ForbiddenReason::WaitTargetOnly
+            | ForbiddenReason::WaitClearRequiresForce { .. }
+            | ForbiddenReason::MoveBoardSource { .. }
+            | ForbiddenReason::AuthorRequired
+            | ForbiddenReason::StructuredAnswer
+            | ForbiddenReason::UrgentSenderRequired
+            | ForbiddenReason::Unknown,
+        )
+        | StoreError::Unauthorized
+        | StoreError::NotFound { .. }
+        | StoreError::LocalAdminRequired
+        | StoreError::Invalid(_)
+        | StoreError::TokenInText { .. }
+        | StoreError::SnapshotRequired
+        | StoreError::Unavailable(_)
+        | StoreError::SchemaMismatch(_)
+        | StoreError::Unsupported(_)
+        | StoreError::QueryBudget(_)
+        | StoreError::QueryBusy(_)
+        | StoreError::Internal(_) => return error,
     };
     match (ops::require_member(c, board, member), error) {
         (Ok(()), error) => error,
@@ -620,11 +677,13 @@ pub(crate) fn replay(
         }
         ops::items::member_item(c, &ItemRef::Id(*item), member)?;
     }
+    if matched {
+        ops::items::check_replay(method, &saved.payload)?;
+    }
+    project(c, member, &mut saved.payload)?;
     if !matched {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
-    ops::items::check_replay(method, &saved.payload)?;
-    project(c, member, &mut saved.payload)?;
     Ok(Some(StoredResult {
         erasure: if method == "delete_item" {
             Some(board_store::ErasureSource::Item(
