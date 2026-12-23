@@ -3366,13 +3366,8 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   restarts from the new list's cursor. Replaying events after a reconnect
   does not itself reload the page. An overflow digest keeps the page open.
 - **Board access**: after a hosted grant ends, the server refuses every
-  read and write for that board in all cases. If the page misses the removal
-  notice, a board name can stay in a loaded list up to the next successful
-  list read. The navigation list reads again on focus, certain view changes,
-  board changes and stream recovery (`views/LeftNav.tsx`, `views/BoardPicker.tsx`).
-  The hosted unified view also checks every 15 seconds after the previous
-  check finishes (`views/multiBoard.tsx`). On an idle page, the name can stay
-  up to the next successful read.
+  read and write for that board in all cases. Lists read again on focus, on
+  board changes and after a stream reset.
 - Opening a message calls `read_messages`; its body (and, for
   `board_joined`/`instructions_changed`, the referenced instructions) is
   shown as plain text. Its `ref` links to the item's detail panel on its
