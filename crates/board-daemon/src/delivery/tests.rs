@@ -1135,12 +1135,30 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
         0
     );
     let job = fleet.start_job(&pending.registration).await.unwrap();
+    let current = scopes.join("ses_current");
+    let valid = tokio::fs::read_to_string(&current).await?;
+    let oversized = format!("{valid}{}x", " ".repeat(64 * 1024 - valid.len()));
+    for reply in ["", "{", "{}", &oversized] {
+        tokio::fs::write(&current, reply).await?;
+        let result = settle_pending_repoint(store.as_ref(), &job, agent_id, &mut pending).await;
+        assert!(matches!(
+            result,
+            RepointSettlement::Deferred(Attempt::Retry { .. })
+        ));
+        let stored = channel().await?;
+        assert_eq!(stored.pending_session.as_deref(), Some("ses_pending"));
+    }
+    tokio::fs::write(&current, valid).await?;
     let settled = settle_pending_repoint(store.as_ref(), &job, agent_id, &mut pending).await;
     assert!(matches!(settled, RepointSettlement::Ready(Some(session)) if session == "ses_pending"));
     assert!(pending.pending_session.is_none());
     assert_eq!(
         argv().await?.lines().collect::<Vec<_>>(),
         [
+            "--json session show ses_current",
+            "--json session show ses_current",
+            "--json session show ses_current",
+            "--json session show ses_current",
             "--json session show ses_current",
             "--json session show ses_current",
             "--json session show ses_pending"
@@ -2679,12 +2697,17 @@ async fn a_recovery_probe_started_by_the_worker_checks_the_receiver_before_hando
 
 #[tokio::test]
 async fn fleet_probes_check_after_status() -> TestResult {
+    let delayed = probe_case(false, false, ProbePath::Delayed);
+    process::SEAMS
+        .scope(process::Seams::default(), delayed)
+        .await?;
     probe_case(false, false, ProbePath::Cancelled).await?;
     probe_case(false, false, ProbePath::Status).await?;
     probe_case(true, false, ProbePath::Status).await
 }
 
 enum ProbePath {
+    Delayed,
     Direct,
     Worker,
     Status,
@@ -2810,9 +2833,11 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
     let (inside_show, showing) = oneshot::channel();
     let (leave_show, released) = oneshot::channel();
     let during_status = matches!(path, ProbePath::Status | ProbePath::Cancelled);
+    let delayed = matches!(path, ProbePath::Delayed);
     let scripted = Arc::new(ScriptedFleet {
         pause_status: during_status,
-        old: true,
+        status_elapsed_ms: if delayed { 10_000 } else { 0 },
+        old: !delayed,
         pipe: std::sync::Mutex::default(),
         hang: std::sync::atomic::AtomicBool::default(),
         inside_show: std::sync::Mutex::new(Some(inside_show)),
@@ -2824,7 +2849,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
     let channel = agent.delivery_channels[0].clone();
     let channel_id = channel.id.clone();
     let writer = Arc::clone(&store);
-    let (job, mut answer) = if matches!(path, ProbePath::Worker) {
+    let (job, mut answer) = if delayed || matches!(path, ProbePath::Worker) {
         let transports = Transports { webhook, fleet };
         let mut reservations = Reservations::new(Arc::default());
         let mut tasks = Jobs::new();
@@ -2849,6 +2874,9 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
         } else {
             let (mut probe, answer) = manual_probe(channel);
             probe.agent = AgentRef::from(&agent);
+            if delayed {
+                probe.deadline = tokio::time::Instant::now() + Duration::from_secs(75);
+            }
             let mut waiting = VecDeque::from([probe]);
             start_probes(
                 &store,
@@ -2906,7 +2934,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
                 .rotate_agent_token(&ctx, agent.id, TokenDigest::new([93; 32]))
                 .await?;
         }
-    } else if !expired {
+    } else if !expired && !delayed {
         tokio::time::timeout(Duration::from_secs(10), showing).await??;
         daemon
             .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
@@ -2919,6 +2947,13 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
             .is_none()
     );
     let _ = stop.send(());
+    if delayed {
+        let result = answer.unwrap().await??;
+        assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+        assert_eq!(scripted.sent.lock().unwrap().len(), 1);
+        assert_eq!(bytes.await??, 0);
+        return Ok(());
+    }
     if during_status && recovery {
         let current = writer.get_agent(&lookup).await?;
         assert_eq!(
@@ -3300,6 +3335,7 @@ const PIPE_BYTES: usize = 16;
 #[derive(Debug, Default)]
 struct ScriptedFleet {
     pause_status: bool,
+    status_elapsed_ms: u64,
     old: bool,
     /// When set, the first command writes its input here, a bounded pipe
     /// that the test reads, and exits when its input is done: 0, or 2 (an
@@ -3335,6 +3371,11 @@ impl super::channels::FleetRunner for ScriptedFleet {
             cut: false,
         };
         if args == ["daemon", "status"] {
+            if self.status_elapsed_ms != 0 {
+                process::seams()
+                    .probe_elapsed
+                    .store(self.status_elapsed_ms, Ordering::Relaxed);
+            }
             if self.pause_status {
                 let entered = self.inside_show.lock().unwrap().take().unwrap();
                 entered.send(()).unwrap();
@@ -3762,6 +3803,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     let (pipe, mut piped) = tokio::io::duplex(PIPE_BYTES);
     let scripted = Arc::new(ScriptedFleet {
         pause_status: false,
+        status_elapsed_ms: 0,
         old: matches!(
             at,
             DeleteAt::DuringTheFleetShow | DeleteAt::MidStdinWriteOnAnOlderFleet

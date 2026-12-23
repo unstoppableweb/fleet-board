@@ -7183,10 +7183,10 @@ pending | retrying → cancelled
   Before that channel's next send, the delivery worker runs
   `fleet --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
-  and `project_id`. A failed daemon check or a `show` process that cannot
-  start, times out or fails before returning a result leaves the repoint
-  pending. For a scope mismatch, nonzero `show` exit or missing scope in
-  the response, the channel keeps its session and records
+  and `project_id`. A failed daemon check, failed lookup or incomplete
+  or invalid scope reply leaves the repoint pending for retry. Only a
+  successful lookup with a complete scope can establish a mismatch.
+  On mismatch, the channel keeps its session and records
   `repoint_refused { at, reason: other_worktree | session_unknown }`. Either
   outcome writes `agent_updated` and notifies the escalation target on
   `delivery_repointed` or `delivery_repoint_refused` (`ref { agent,

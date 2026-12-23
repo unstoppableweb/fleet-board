@@ -106,6 +106,20 @@ fn attempt_timeout(registration: &DeliveryChannelRegistration) -> Duration {
         + Duration::from_secs(1)
 }
 
+fn remaining(
+    registration: &DeliveryChannelRegistration,
+    job: Option<&channels::FleetJob<'_>>,
+    now: tokio::time::Instant,
+) -> Duration {
+    match (registration, job) {
+        (DeliveryChannelRegistration::Fleet { .. }, Some(job)) => {
+            (job.deadline + process::DRAIN_GRACE + Duration::from_secs(1))
+                .saturating_duration_since(now)
+        }
+        _ => attempt_timeout(registration),
+    }
+}
+
 /// One attempt of a payload that holds no comment text (a channel probe).
 /// `Err`: a child of the attempt is not reaped within the bound, so the
 /// probe records nothing ([`Halt::Unreaped`]).
@@ -191,7 +205,7 @@ async fn attempt_checked(
     if registration.validate().is_err() {
         return Ok(Attempt::refused());
     }
-    let timeout = attempt_timeout(registration);
+    let timeout = remaining(registration, Some(fleet), tokio::time::Instant::now());
     #[cfg(test)]
     let timeout = if process::seams().hold_attempt_timeout {
         Duration::MAX
@@ -1096,14 +1110,12 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
 /// waiting, or the whole attempt (its backstop, not just the channel's
 /// timeout) and a reap past it ([`process::REAP_BOUND`]) cannot end before
 /// the caller's deadline.
-fn too_late(probe: &Probe) -> bool {
-    let limit = attempt_timeout(&probe.channel.registration) + process::REAP_BOUND;
-    #[cfg(test)]
-    let limit =
-        limit + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
+fn too_late(probe: &Probe, job: Option<&channels::FleetJob<'_>>) -> bool {
     let now = tokio::time::Instant::now();
     #[cfg(test)]
-    let now = process::seams().probe_now.unwrap_or(now);
+    let now = process::seams().probe_now.unwrap_or(now)
+        + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
+    let limit = remaining(&probe.channel.registration, job, now) + process::REAP_BOUND;
     probe.reply.is_closed() || now + limit > probe.deadline
 }
 
@@ -1175,7 +1187,7 @@ async fn deliver_probe(
             return Some(overdue);
         }
     };
-    let epoch = if too_late(&probe) {
+    let epoch = if too_late(&probe, Some(&fleet)) {
         None
     } else {
         epochs.settled().await
@@ -1204,7 +1216,7 @@ async fn deliver_probe(
     } else {
         None
     };
-    if receiver.is_some() && too_late(&probe) {
+    if receiver.is_some() && too_late(&probe, Some(&fleet)) {
         answer_retry(&store, probe, None).await;
         return None;
     }
@@ -1505,7 +1517,7 @@ fn start_probes(
             waiting.clear();
             break;
         }
-        if too_late(&probe) {
+        if too_late(&probe, None) {
             late.push(probe);
             continue;
         }
@@ -1562,7 +1574,7 @@ fn drop_late(waiting: &mut VecDeque<Probe>) -> Vec<Probe> {
         let Some(probe) = waiting.pop_front() else {
             break;
         };
-        if too_late(&probe) {
+        if too_late(&probe, None) {
             late.push(probe);
         } else {
             waiting.push_back(probe);
@@ -1597,7 +1609,7 @@ async fn drain_probes(
     let mut admitted = 0;
     for (offset, probe) in incoming.enumerate() {
         let inspected = offset + 1;
-        if too_late(&probe) {
+        if too_late(&probe, None) {
             late.push(probe);
         } else {
             admit(reservations, waiting, probe);

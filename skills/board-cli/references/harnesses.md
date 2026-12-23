@@ -162,10 +162,9 @@ status` once per delivery job or test, before any lookups or sends. If
 fleetd stops later in that job, a session command can still restart it.
 If fleetd is down at the check, the worker waits
 without counting a delivery failure. `agent test-delivery` reports `retrying`.
-Other status errors cause a retry. A failed status check or a lookup process
-that cannot start, times out or fails before returning a result leaves the
-repoint pending. If `session show` exits nonzero, omits the scope or shows
-a different worktree or project, the old session stays configured and the pending
+Other status errors cause a retry. A failed check, failed lookup or incomplete
+or invalid scope reply leaves the repoint pending. If the two complete replies
+show different worktrees or projects, the old session stays configured and the pending
 request is cleared. The agent's routing view exposes `pending_session` while
 the check is pending and `repoint_refused` with `other_worktree` or
 `session_unknown` on refusal. The escalation recipient receives

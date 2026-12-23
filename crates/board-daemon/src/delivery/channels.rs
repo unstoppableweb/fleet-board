@@ -1030,7 +1030,7 @@ impl DeliveryChannel for FleetChannel {
 
 pub(super) struct FleetJob<'a> {
     fleet: &'a FleetChannel,
-    deadline: tokio::time::Instant,
+    pub(super) deadline: tokio::time::Instant,
 }
 
 impl FleetJob<'_> {
@@ -1059,7 +1059,10 @@ impl FleetJob<'_> {
             .await
             .map_err(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))?
             .map_err(|error| Attempt::retry(run_failure(error)))?;
-        Ok(FleetChannel::session_scope(&output))
+        FleetChannel::session_scope(&output)
+            .filter(|(tree, project)| !tree.trim().is_empty() && !project.trim().is_empty())
+            .map(Some)
+            .ok_or_else(|| Attempt::retry(exit_failure(&output)))
     }
 
     /// [`DeliveryChannel::deliver`], with `check` run right before each
