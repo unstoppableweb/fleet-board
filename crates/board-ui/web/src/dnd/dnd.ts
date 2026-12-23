@@ -370,23 +370,19 @@ export function attachDnd(opts: DndOptions): () => void {
     }
   }
 
-  root.addEventListener("pointerdown", onPointerDown);
-  window.addEventListener("pointermove", onPointerMove, { passive: false });
-  window.addEventListener("pointerup", onPointerUp);
-  window.addEventListener("pointercancel", onPointerUp);
-  window.addEventListener("touchmove", onTouchMove, { passive: false });
-  root.addEventListener("keydown", onKeyDown);
-  root.addEventListener("scroll", onScroll, { capture: true, passive: true });
+  const listeners = new AbortController();
+  const { signal } = listeners;
+  const nonPassive = { signal, passive: false };
+  root.addEventListener("pointerdown", onPointerDown, { signal });
+  window.addEventListener("pointermove", onPointerMove, nonPassive);
+  window.addEventListener("pointerup", onPointerUp, { signal });
+  window.addEventListener("pointercancel", onPointerUp, { signal });
+  window.addEventListener("touchmove", onTouchMove, nonPassive);
+  root.addEventListener("keydown", onKeyDown, { signal });
+  root.addEventListener("scroll", onScroll, { signal, capture: true, passive: true });
   return () => {
+    listeners.abort();
     finish(false);
     clearPending();
-    root.removeEventListener("pointerdown", onPointerDown);
-    window.removeEventListener("pointermove", onPointerMove);
-    window.removeEventListener("pointerup", onPointerUp);
-    window.removeEventListener("pointercancel", onPointerUp);
-    window.removeEventListener("touchmove", onTouchMove);
-    root.removeEventListener("keydown", onKeyDown);
-    document.removeEventListener("keydown", onDragKey, true);
-    root.removeEventListener("scroll", onScroll, { capture: true });
   };
 }

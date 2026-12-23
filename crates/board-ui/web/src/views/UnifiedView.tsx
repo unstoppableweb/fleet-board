@@ -31,7 +31,7 @@ import { errorCode, errorReason, isApiError, wait, type ApiClient } from "../api
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasQueryFeature, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type Cursor, type EventEnvelope, type ItemCard, type ItemKind, type ItemQuery, type Rpc, type StatusCategory } from "../api/types";
-import { attachDnd } from "../dnd/dnd";
+import { attachLazyDnd } from "../dnd/lazy";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter, parsePrFilter } from "../pullRequests";
 import { hashQuery, itemHash, parseUnifiedRoute, withAttachment, withQuery, type ListedView, type UnifiedRoute } from "../route";
@@ -50,7 +50,8 @@ import { allBoards, boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { DropMessage, type PendingDrop } from "./BoardView";
+import { DropMessage } from "./dropMessageLazy";
+import type { PendingDrop } from "./DropMessage";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
@@ -1125,13 +1126,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   let suppressClick = false;
   onMount(() => {
     if (!root) return;
-    const detach = attachDnd({
+    const detach = attachLazyDnd({
       root,
       row: rowHeight,
       ids: (category) => categoryByName.get(category as Category)?.ids() ?? [],
       statuses: () => UNIFIED_CATEGORIES,
       canDrag: (task) => {
-        if (listView()) return false;
+        if (pendingDrop() || listView()) return false;
         const entry = entryOf(task);
         return entry !== undefined && !entry.store.isPending(task) && entry.store.member !== false;
       },
@@ -1654,6 +1655,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         {(pending) => (
           <DropMessage
             drop={pending().drop}
+            notify={notify}
             readOnly={(pending().entry.view.board(), pending().entry.store.member === false)}
             join={selfJoinAllowed ? async () => {
               try {

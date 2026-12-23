@@ -189,14 +189,16 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 369,202 B** (about 360.5 KB) covers all JS and CSS in
+- **Total at most 370,425 B** (about 361.7 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses main's measured total (368,528 B), plus 574 B for the
+  The cap uses the measured total (370,325 B) after deferring board drag and
+  the move-message dialog, plus 100 B of room.
+  The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
   plus 100 B of room. The cap before it (365,460 B) was main's
@@ -2463,12 +2465,17 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 
 ## Settings, drop messages, instructions editor
 
+- **Drag and drop**: the board and Unified views request the drag module
+  when they mount. Card clicks, Enter and item links work while it loads.
+  A grab before it loads does not move the card. The status catalogue
+  loads drag and drop with the catalogue.
 - **Settings** (header menu): "Ask for a message when I move a card to
   another column", **off by default**, stored per viewer in `localStorage`
   (`board.settings`); unavailable storage falls back to off and keeps a
   change for the open view only.
-- **Drop message**: with the setting on, a drop into another column opens a
-  dialog (optional markdown, at most 4 KiB) before the move;
+- **Drop message**: with the setting on, a drop into another column loads
+  and opens a dialog (optional markdown, at most 4 KiB) before the move.
+  If the dialog fails to load, the view shows an error and cancels the drop.
   `move_item { message }` keeps it in the status-change event (history,
   notifications). Cancel leaves the card. Reorders within a column never ask (under the
   activity sort they are off, see "Board filters and sort").
