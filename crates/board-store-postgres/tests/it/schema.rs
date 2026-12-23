@@ -1595,9 +1595,28 @@ fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
             .map_err(safe("roll back refused downgrade"))?;
         assert_eq!(markers(&mut migrator)?, before);
     }
+    let plain = r#"{"item":{"fields":{"id":"brd_fixture","icon":"folder","color":"blue"}}}"#;
+    let hosted = format!(r#"hosted:{{"payload":{plain}}}"#);
+    migrator.execute(
+        &format!("INSERT INTO {schema}.idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+                  VALUES ('agent_a','plain-item','create_item','fingerprint',$1,'cursor',1),
+                         ('agent_a','hosted-item','create_item','fingerprint',$2,'cursor',1)"),
+        &[&plain, &hosted],
+    ).map_err(safe("seed item replay fields"))?;
     migrator
         .batch_execute(&step)
         .map_err(safe("downgrade to version 12"))?;
+    let preserved = migrator
+        .query(
+            &format!(
+                "SELECT result FROM {schema}.idempotency WHERE method='create_item' ORDER BY key"
+            ),
+            &[],
+        )
+        .map_err(safe("read preserved item replays"))?;
+    assert_eq!(preserved.len(), 2);
+    assert_eq!(preserved[0].get::<_, String>(0), hosted);
+    assert_eq!(preserved[1].get::<_, String>(0), plain);
     assert_eq!(&markers(&mut migrator)?[..2], &["12", "49"]);
     assert!(migrator.batch_execute(&step).is_err());
     migrator

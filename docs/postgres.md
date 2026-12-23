@@ -303,9 +303,14 @@ BEGIN
             OR jsonb_path_exists(data::jsonb, '$.changes[*] ? (@.field == "icon" || @.field == "color")'))
     ) OR EXISTS (
         SELECT 1 FROM "__workspace__".idempotency
-        WHERE jsonb_path_exists(
-          (CASE WHEN starts_with(result, 'hosted:') THEN substr(result, 8) ELSE result END)::jsonb,
-          'strict $.** ? (@.id like_regex "^brd_" && (exists(@.icon) || exists(@.color)))', '{}', true)
+        CROSS JOIN LATERAL (
+            SELECT (CASE WHEN starts_with(result, 'hosted:') THEN substr(result, 8)
+                         ELSE result END)::jsonb AS value
+        ) AS replay
+        WHERE replay.value #> '{board,icon}' IS NOT NULL
+           OR replay.value #> '{board,color}' IS NOT NULL
+           OR replay.value #> '{payload,board,icon}' IS NOT NULL
+           OR replay.value #> '{payload,board,color}' IS NOT NULL
     ) THEN
         RAISE EXCEPTION 'board appearance data must be absent';
     END IF;

@@ -4919,11 +4919,11 @@ One database file `$BOARD_HOME/board.db`.
         OR EXISTS (SELECT 1 FROM json_each(data,'$.changes')
                    WHERE json_extract(value,'$.field') IN ('icon','color'))))
     AND NOT EXISTS (
-      SELECT 1 FROM idempotency, json_tree(result) AS node
-      WHERE CASE node.type WHEN 'object' THEN
-        json_extract(node.value,'$.id') GLOB 'brd_*'
-        AND (json_type(node.value,'$.icon') IS NOT NULL OR json_type(node.value,'$.color') IS NOT NULL)
-      END);
+      SELECT 1 FROM idempotency
+      WHERE json_type(result,'$.board.icon') IS NOT NULL
+         OR json_type(result,'$.board.color') IS NOT NULL
+         OR json_type(result,'$.payload.board.icon') IS NOT NULL
+         OR json_type(result,'$.payload.board.color') IS NOT NULL);
   PRAGMA user_version=49;
   DROP TABLE downgrade_appearance_guard;
   DROP TABLE downgrade_version_guard;

@@ -16335,8 +16335,21 @@ async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
             [path_in_json],
         )?;
     }
-    run_in_sqlite3_shell(&path, &step)?;
     let conn = Connection::open(&path)?;
+    let item_result = r#"{"item":{"fields":{"id":"brd_fixture","icon":"folder","color":"blue"}}}"#;
+    conn.execute(
+        "INSERT INTO idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+         SELECT agent,'item-key','create_item',fingerprint,?1,cursor,created_at
+         FROM idempotency WHERE method='create_board'",
+        [item_result],
+    )?;
+    run_in_sqlite3_shell(&path, &step)?;
+    let preserved: String = conn.query_row(
+        "SELECT result FROM idempotency WHERE key='item-key'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(preserved, item_result);
     conn.execute(
         "UPDATE boards SET data=json_set(data,'$.icon','folder')",
         [],
