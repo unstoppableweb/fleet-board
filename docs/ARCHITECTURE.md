@@ -3388,19 +3388,48 @@ generation right before they send:
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state. In hosted mode each
-  wait for the epoch, redaction, grant scope or mention read has a 5 s
-  limit. At the limit, the worker records `Wait` for the current claim
-  if no transport is outstanding and no bytes went out. The next attempt
-  uses the same batch key and messages. At each hosted handoff,
-  the worker waits up to 5 s for pending grants and disables, within the
-  transport deadline. After a wait that ends in a rollback, the worker
-  checks the active agent, channel, registration and absence of a pending
-  repoint. It checks the claim last. It then checks the epoch, grants,
-  redaction, expiry and deadline without an await before the handoff.
-  `process::write_checked` checks before it writes bytes to the pipe.
-  The webhook body checks in `poll_frame`, right before it returns the
-  frame to hyper.
+  restart, the worker reads the stored agent state.
+
+  **Hosted delivery handoff contract.** The worker renews the lease and
+  settles any pending fleet repoint before it prepares the payload. Repoint
+  settlement can wait for the channel, both session lookups, their reaps,
+  the store decision and the final channel read. Each attempt then uses
+  one absolute 5 s deadline for payload preparation. These waits share it:
+
+  1. On the first attempt, wait for the disable epoch. Read the receiver
+     and check the claim.
+  2. Wait for redaction to settle. Reload the frozen payload. Repeat both
+     steps while the generation differs.
+  3. Register the visibility watch. Scope the items and read any fleet
+     mention. On a retry, wait for the disable epoch. Renew the lease.
+     On a retry, check the destination and claim.
+
+  If preparation expires, the worker starts no transport. It records `Wait`
+  on the current claim. A retry keeps the batch key and message IDs.
+  A manual probe waits for the epoch, requester and receiver checks. A
+  recovery probe waits for the epoch, receiver and any repoint settlement.
+  Probes have no batch or stored message text.
+
+  | Transport and handoff | Possible waits after preparation, in order |
+  | --- | --- |
+  | Webhook, either format: `CheckedBody::poll_frame` returns one data frame to hyper | DNS, client setup, optional secret read, start gate, HTTP connection, TLS handshake, body poll, frame gate |
+  | Exec: `process::write_checked` calls `poll_write` on stdin | Start gate, then the write gate after spawn. A partial write or a pending pipe requires a new gate decision. |
+  | Fleet: the same stdin write for each `session send` | Start gate, then the same waits as exec. A retry without steering waits for the first command. The older CLI path can also wait for `session show`. Each command can wait for input, exit, output drain and cleanup. |
+
+  Spawn is synchronous. Exec arguments contain only registration data and
+  optional agent, count and session metadata. `session show` has empty input.
+  No other worker transport transfers payload bytes.
+
+  One `SendCheck` gate controls transport start and each write or frame.
+  Every hosted handoff checks the destination again, even if an earlier
+  check waited and then succeeded. The gate waits for pending disables and
+  grants. It checks the active receiver, channel, registration and absence
+  of a pending repoint. It checks the batch claim last. If another wait is
+  necessary, the gate repeats the checks. Each decision has at most 5 s,
+  within the absolute transport and command deadlines. The gate checks the
+  epoch, grants, redaction generation, expiry and deadline without an await
+  before each transfer. A decision permits only one transfer. Local mode
+  keeps its synchronous release checks and sets no hosted preparation deadline.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap

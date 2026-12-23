@@ -32,6 +32,7 @@ use std::{
 use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
+    time::Instant,
 };
 
 /// Daemon-only security configuration for worker transports.
@@ -255,14 +256,65 @@ async fn preparation<T>(hosted: bool, read: impl Future<Output = T>) -> Option<T
     (tokio::time::Instant::now() < by).then_some(result)
 }
 
-/// Checks, right before a channel hands a payload off, that no comment
-/// delete or purge began after the worker read or checked it: the
-/// webhook's DNS lookup, client set-up and secret load can take seconds, and
-/// a delete that commits meanwhile must not see its text sent after it.
-/// [`Self::current`] runs before the transport starts (no connect or process
-/// start for a stale payload); [`Self::is_current`] runs again when the
-/// transport takes the payload, with no await after it: in the webhook body
-/// when hyper polls it, and after a process starts, right before the write.
+enum Destination {
+    Batch(Arc<DeliveryBatch>),
+    Probe(AgentId, Box<board_core::DeliveryChannel>),
+}
+
+/// All polls of an attempt share its destination and transport deadline.
+struct HostedHandoff {
+    store: Arc<dyn Store>,
+    destination: Destination,
+    deadline: Instant,
+}
+
+impl HostedHandoff {
+    fn new(store: Arc<dyn Store>, destination: Destination) -> Arc<Self> {
+        let channel = match &destination {
+            Destination::Batch(batch) => &batch.channel,
+            Destination::Probe(_, channel) => channel,
+        };
+        let timeout = Duration::from_secs(u64::from(channel.registration.timeout_secs()));
+        Arc::new(Self {
+            store,
+            destination,
+            deadline: Instant::now() + timeout,
+        })
+    }
+
+    fn probe(
+        store: &Arc<dyn Store>,
+        agent: AgentId,
+        channel: &board_core::DeliveryChannel,
+    ) -> Option<Arc<Self>> {
+        store.admin_grants_only().then(|| {
+            Self::new(
+                Arc::clone(store),
+                Destination::Probe(agent, Box::new(channel.clone())),
+            )
+        })
+    }
+
+    async fn current(&self) -> bool {
+        match &self.destination {
+            Destination::Batch(batch) => {
+                current_destination(self.store.as_ref(), batch, None).await
+            }
+            Destination::Probe(agent, channel) => {
+                latest_delivery_channel(self.store.as_ref(), *agent, &channel.id)
+                    .await
+                    .is_some_and(|latest| {
+                        latest.state == channel.state
+                            && latest.registration == channel.registration
+                            && latest.pending_session.is_none()
+                    })
+            }
+        }
+    }
+}
+
+/// One decision permits one start, pipe write or HTTP frame. Each hosted
+/// decision reads the destination again, including after a rollback.
 pub(crate) struct SendCheck<'a> {
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
@@ -276,7 +328,7 @@ pub(crate) struct SendCheck<'a> {
     /// items, watched since before the attempt read its item names and its
     /// comment preview. An end of any of them makes the attempt stale.
     reads: Option<Arc<board_store::ReadWatch>>,
-    claim: Option<Arc<DeliveryBatch>>,
+    hosted: Option<Arc<HostedHandoff>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -287,28 +339,44 @@ impl SendCheck<'_> {
         disable: None,
         expires_at: None,
         reads: None,
-        claim: None,
+        hosted: None,
         pause: None,
     };
 
     pub(crate) async fn current(&self) -> Result<(), Stale> {
         self.hold(PauseAt::BeforeTheCheck).await;
-        if !self.is_current().await {
+        if !self.is_current(None).await {
             return Err(Stale);
         }
         self.hold(PauseAt::AfterTheCheck).await;
         Ok(())
     }
 
-    async fn is_current(&self) -> bool {
-        self.is_current_with_disable(self.disable).await
+    async fn is_current(&self, command_deadline: Option<Instant>) -> bool {
+        self.is_current_with_disable(self.disable, command_deadline)
+            .await
     }
 
-    async fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
-        let by = tokio::time::Instant::now() + DECISION_BUDGET;
-        let mut suspended = false;
+    fn decision_deadline(&self, command_deadline: Option<Instant>) -> Instant {
+        let mut by = Instant::now() + DECISION_BUDGET;
+        if let Some(hosted) = &self.hosted {
+            by = by.min(hosted.deadline);
+            if let Some(deadline) = command_deadline {
+                by = by.min(deadline);
+            }
+        }
+        by
+    }
+
+    async fn is_current_with_disable(
+        &self,
+        disable: Option<(&Hold, u64)>,
+        command_deadline: Option<Instant>,
+    ) -> bool {
+        let by = self.decision_deadline(command_deadline);
+        let mut destination_due = self.hosted.as_ref();
         loop {
-            if tokio::time::Instant::now() >= by {
+            if Instant::now() >= by {
                 return false;
             }
             if let Some((hold, noted)) = disable {
@@ -323,7 +391,7 @@ impl SendCheck<'_> {
                     if !matches!(tokio::time::timeout_at(by, settled).await, Ok(Ok(_))) {
                         return false;
                     }
-                    suspended = true;
+                    destination_due = self.hosted.as_ref();
                     continue;
                 }
             }
@@ -333,15 +401,13 @@ impl SendCheck<'_> {
                 if tokio::time::timeout_at(by, watch.revoked()).await != Ok(false) {
                     return false;
                 }
-                suspended = true;
+                destination_due = self.hosted.as_ref();
                 continue;
             }
-            if suspended && let (Some(store), Some(batch)) = (&self.store, &self.claim) {
-                let current = current_destination(store.as_ref(), batch, None);
-                if tokio::time::timeout_at(by, current).await != Ok(true) {
+            if let Some(hosted) = destination_due.take() {
+                if tokio::time::timeout_at(by, hosted.current()).await != Ok(true) {
                     return false;
                 }
-                suspended = false;
                 continue;
             }
             return self
@@ -349,7 +415,7 @@ impl SendCheck<'_> {
                 .as_ref()
                 .is_none_or(|store| store.redaction_generation().started == self.generation)
                 && self.expires_at.is_none_or(|at| Timestamp::now() < at)
-                && tokio::time::Instant::now() < by;
+                && Instant::now() < by;
         }
     }
 
@@ -366,12 +432,12 @@ impl SendCheck<'_> {
             disable: None,
             expires_at: self.expires_at,
             reads: self.reads.clone(),
-            claim: self.claim.clone(),
+            hosted: self.hosted.clone(),
             pause: None,
         };
         async move {
             check
-                .is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
+                .is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)), None)
                 .await
         }
     }
@@ -571,6 +637,8 @@ enum PauseAt {
     #[cfg(test)]
     Redaction,
     #[cfg(test)]
+    Reload,
+    #[cfg(test)]
     Scope,
     /// Right before the check that runs before the transport starts.
     BeforeTheCheck,
@@ -673,6 +741,105 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(rand::random_range(0..=cap))
 }
 
+struct PreparedPayload {
+    reads: Option<Arc<board_store::ReadWatch>>,
+    mention_source: Option<board_core::CommentBody>,
+}
+
+async fn prepare_payload(
+    store: &dyn Store,
+    batch: &mut Arc<DeliveryBatch>,
+    generation: &mut u64,
+    #[cfg(test)] pause: Option<&SendPause>,
+) -> Option<PreparedPayload> {
+    while store.redaction_generation().started != *generation {
+        #[cfg(test)]
+        if let Some(pause) = pause
+            && pause.at == PauseAt::Redaction
+        {
+            pause.hold().await;
+        }
+        *generation = crate::hub::settled_generation(store).await;
+        #[cfg(test)]
+        if let Some(pause) = pause
+            && pause.at == PauseAt::Reload
+        {
+            pause.hold().await;
+        }
+        let stored = store
+            .delivery_batch(&batch.channel.id, &batch.key)
+            .await
+            .ok()??;
+        if stored.channel.id != batch.channel.id
+            || stored.key != batch.key
+            || stored.attempt != batch.attempt
+            || stored.agent.id != batch.agent.id
+            || stored.payload.agent.id != batch.agent.id
+        {
+            return None;
+        }
+        let batch = Arc::make_mut(batch);
+        let session = std::mem::take(&mut batch.payload.session);
+        batch.payload = stored.payload;
+        batch.payload.session = session;
+    }
+    let reads = if store.admin_grants_only() {
+        #[cfg(test)]
+        if let Some(pause) = pause
+            && pause.at == PauseAt::Scope
+        {
+            pause.hold().await;
+        }
+        let mut items: Vec<_> = batch
+            .payload
+            .messages
+            .iter()
+            .filter_map(|message| message.reference.as_ref()?.item)
+            .collect();
+        items.sort_unstable();
+        items.dedup();
+        let scope =
+            VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
+        let watch = store.watch_visibility(scope).await.ok()?;
+        let content = batch.channel.registration.content();
+        let payload = store
+            .scope_delivery_items(batch.agent.id, batch.payload.clone(), content)
+            .await
+            .ok()?;
+        Arc::make_mut(batch).payload = payload;
+        Some(watch)
+    } else {
+        None
+    };
+    let mention_source = if matches!(
+        batch.channel.registration,
+        DeliveryChannelRegistration::Fleet {
+            content: DeliveryContent::Summary,
+            format_json: false,
+            ..
+        }
+    ) && let Some((_, comment)) =
+        batch.payload.newest_summary_comment(Topic::Mentioned)
+    {
+        if reads.is_some() {
+            store
+                .get_comment_for_member(comment, batch.agent.id)
+                .await
+                .ok()
+                .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                .map(|comment| comment.body)
+        } else {
+            store.get_live_comment_body(comment).await.ok().flatten()
+        }
+    } else {
+        None
+    };
+    Some(PreparedPayload {
+        reads,
+        mention_source,
+    })
+}
+
 /// One claimed batch: its attempts and its outcome. `Some`: a child of the
 /// channel is not reaped within the bound, so nothing is recorded and the
 /// scheduler keeps the channel `Held` until the reaps end.
@@ -718,166 +885,58 @@ async fn deliver_batch(
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
     }
-    // Noted before the store reads the agent's state (below and in
-    // `delivery_is_current`), so a disable that commits after them is seen
-    // at the hand-off. The expiry never changes after the registration.
-    #[cfg(test)]
-    if let Some(pause) = &pause
-        && pause.at == PauseAt::BeforeEpoch
-    {
-        pause.hold().await;
-    }
     let hosted = store.admin_grants_only();
-    let Some(epoch) = preparation(hosted, epochs.settled()).await else {
-        record_attempt(store.as_ref(), &batch, Attempt::Wait).await;
-        return None;
-    };
-    let mut epoch = epoch?;
-    let expires_at = match store
-        .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
-        .await
-    {
-        Ok(agent) if agent.state == board_core::AgentState::Active => agent.expires_at,
-        _ => return None,
-    };
-    if !store.delivery_is_current(&batch).await.unwrap_or(false) {
-        return None;
-    }
-    // A comment delete or purge that began to commit after the claim may
-    // have rewritten this frozen payload: never hand off the copy
-    // claimed before it. Reload the stored payload once the redaction
-    // settles, and keep the session that the repoint settlement chose.
-    // A stopped attempt is retried in full while the batch is current.
-    let mut retry = false;
     let mut batch = Arc::new(batch);
-    let result = 'attempt: loop {
-        while store.redaction_generation().started != generation {
-            let settled = async {
-                #[cfg(test)]
-                if let Some(pause) = &pause
-                    && pause.at == PauseAt::Redaction
-                {
-                    pause.hold().await;
-                }
-                crate::hub::settled_generation(store.as_ref()).await
-            };
-            let Some(current) = preparation(hosted, settled).await else {
-                break 'attempt Attempt::Wait;
-            };
-            generation = current;
-            match store.delivery_batch(&batch.channel.id, &batch.key).await {
-                Ok(Some(stored))
-                    if stored.channel.id == batch.channel.id
-                        && stored.key == batch.key
-                        && stored.attempt == batch.attempt
-                        && stored.agent.id == batch.agent.id
-                        && stored.payload.agent.id == batch.agent.id =>
-                {
-                    let batch = Arc::make_mut(&mut batch);
-                    let session = std::mem::take(&mut batch.payload.session);
-                    batch.payload = stored.payload;
-                    batch.payload.session = session;
-                }
-                Ok(Some(_) | None) | Err(_) => return None,
+    let mut expires_at = None;
+    let mut retry = false;
+    let result = loop {
+        let prepare = async {
+            #[cfg(test)]
+            if let Some(pause) = &pause
+                && pause.at == PauseAt::BeforeEpoch
+            {
+                pause.hold().await;
             }
-        }
-        // Hosted mode: the watch on the recipient's grants and on the
-        // boards of the payload's items is registered before the item names
-        // and the comment preview are read for this attempt. A grant end or
-        // an item move after these reads makes the attempt stale.
-        let reads = if hosted {
-            let mut items: Vec<_> = batch
-                .payload
-                .messages
-                .iter()
-                .filter_map(|message| message.reference.as_ref()?.item)
-                .collect();
-            items.sort_unstable();
-            items.dedup();
-            let scope =
-                VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
-            let read = async {
-                #[cfg(test)]
-                if let Some(pause) = &pause
-                    && pause.at == PauseAt::Scope
-                {
-                    pause.hold().await;
-                }
-                let watch = store.watch_visibility(scope).await.ok()?;
-                let content = batch.channel.registration.content();
-                let payload = store
-                    .scope_delivery_items(batch.agent.id, batch.payload.clone(), content)
+            let initial_epoch = if retry {
+                None
+            } else {
+                let epoch = epochs.settled().await?;
+                let receiver = store
+                    .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
                     .await
                     .ok()?;
-                Some((watch, payload))
+                if receiver.state != board_core::AgentState::Active
+                    || !store.delivery_is_current(&batch).await.ok()?
+                {
+                    return None;
+                }
+                expires_at = receiver.expires_at;
+                Some(epoch)
             };
-            let Some(scoped) = preparation(hosted, read).await else {
-                break Attempt::Wait;
+            let payload = prepare_payload(
+                store.as_ref(),
+                &mut batch,
+                &mut generation,
+                #[cfg(test)]
+                pause.as_deref(),
+            )
+            .await?;
+            let epoch = match initial_epoch {
+                Some(epoch) => epoch,
+                None => epochs.settled().await?,
             };
-            let (watch, payload) = scoped?;
-            Arc::make_mut(&mut batch).payload = payload;
-            Some(watch)
-        } else {
-            None
-        };
-        let mention_source = if matches!(
-            batch.channel.registration,
-            DeliveryChannelRegistration::Fleet {
-                content: DeliveryContent::Summary,
-                format_json: false,
-                ..
-            }
-        ) && let Some((_, comment)) =
-            batch.payload.newest_summary_comment(Topic::Mentioned)
-        {
-            // Hosted mode reads the body only through the recipient's
-            // current grant on the comment's board.
-            if reads.is_some() {
-                let read = store.get_comment_for_member(comment, batch.agent.id);
-                let Some(visible) = preparation(hosted, read).await else {
-                    break Attempt::Wait;
-                };
-                visible
-                    .ok()
-                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
-                    .map(|comment| comment.body)
-            } else {
-                store.get_live_comment_body(comment).await.ok().flatten()
-            }
-        } else {
-            None
-        };
-        // A stale attempt and the settle wait can outlast the claim: before
-        // each retry, renew the lease (the renewal also checks that the
-        // batch is still in flight on an active channel of an active agent)
-        // and check that the channel was not repointed meanwhile. A
-        // mark-read can cancel the batch during the channel lookup, so the
-        // claim check runs after it, and no other await follows that check
-        // before the attempt starts. Otherwise send nothing more: a
-        // cancelled batch is never sent, and a reclaimed one is sent only by
-        // its new claim.
-        if std::mem::replace(&mut retry, true) {
-            let Some(settled) = preparation(hosted, epochs.settled()).await else {
-                break Attempt::Wait;
-            };
-            epoch = settled?;
-            if !store
-                .renew_delivery(&batch, Timestamp::now())
-                .await
-                .unwrap_or(false)
-                || !current_destination(store.as_ref(), &batch, pause.as_deref()).await
+            if !store.renew_delivery(&batch, Timestamp::now()).await.ok()?
+                || (retry && !current_destination(store.as_ref(), &batch, pause.as_deref()).await)
             {
                 return None;
             }
-        } else if !store
-            .renew_delivery(&batch, Timestamp::now())
-            .await
-            .unwrap_or(false)
-        {
-            // The first attempt starts on a lease renewed after every wait
-            // above; a batch reclaimed meanwhile is not sent.
-            return None;
-        }
+            Some((epoch, payload))
+        };
+        let Some(prepared) = preparation(hosted, prepare).await else {
+            break Attempt::Wait;
+        };
+        let (epoch, payload) = prepared?;
+        retry = true;
         // An expired receiver gets nothing more. The expiry sweep cancels
         // its deliveries in its disable transaction, but only when it runs:
         // from `expires_at` on, this check and the send check stop it first.
@@ -889,11 +948,13 @@ async fn deliver_batch(
             generation,
             disable: Some((&epochs.hold, epoch)),
             expires_at,
-            reads: reads.clone(),
-            claim: hosted.then(|| Arc::clone(&batch)),
+            reads: payload.reads,
+            hosted: hosted.then(|| {
+                HostedHandoff::new(Arc::clone(&store), Destination::Batch(Arc::clone(&batch)))
+            }),
             pause: pause.as_deref(),
         };
-        let by = tokio::time::Instant::now() + DECISION_BUDGET;
+        let by = check.decision_deadline(None);
         match attempt_checked(
             &exec,
             &webhook,
@@ -903,14 +964,17 @@ async fn deliver_batch(
             &batch.agent,
             &batch.payload,
             &batch.key,
-            mention_source.as_ref().map(board_core::CommentBody::as_str),
+            payload
+                .mention_source
+                .as_ref()
+                .map(board_core::CommentBody::as_str),
             &check,
         )
         .await
         {
             Ok(result) => break result,
             Err(Halt::Stale) => {
-                if let Some(watch) = &reads
+                if let Some(watch) = &check.reads
                     && (tokio::time::timeout_at(by, watch.revoked()).await.is_err()
                         || tokio::time::Instant::now() >= by)
                 {
@@ -933,10 +997,13 @@ async fn current_destination(
     let unchanged = latest_delivery_channel(store, batch.agent.id, &batch.channel.id)
         .await
         .is_some_and(|latest| {
-            matches!(
-                latest.state,
-                board_core::DeliveryChannelState::Ok | board_core::DeliveryChannelState::Retrying
-            ) && latest.registration == batch.channel.registration
+            (!store.admin_grants_only()
+                || matches!(
+                    latest.state,
+                    board_core::DeliveryChannelState::Ok
+                        | board_core::DeliveryChannelState::Retrying
+                ))
+                && latest.registration == batch.channel.registration
                 && latest.pending_session.is_none()
         });
     if let Some(pause) = pause {
@@ -1294,7 +1361,7 @@ async fn deliver_probe(
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
             reads: None,
-            claim: None,
+            hosted: HostedHandoff::probe(&store, probe.agent.id, &probe.channel),
             pause: None,
         };
         match attempt(
@@ -1415,7 +1482,7 @@ async fn deliver_channel_probe(
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
         reads: None,
-        claim: None,
+        hosted: HostedHandoff::probe(&store, probe.agent.id, &channel),
         pause: None,
     };
     let result = match attempt(

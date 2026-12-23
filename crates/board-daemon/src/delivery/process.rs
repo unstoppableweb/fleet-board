@@ -286,6 +286,7 @@ pub(super) enum RunError {
 pub(super) struct Input<'a> {
     bytes: &'a [u8],
     current: Option<&'a super::SendCheck<'a>>,
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl<'a> Input<'a> {
@@ -294,6 +295,7 @@ impl<'a> Input<'a> {
         Self {
             bytes,
             current: None,
+            deadline: None,
         }
     }
 
@@ -302,12 +304,13 @@ impl<'a> Input<'a> {
         Self {
             bytes,
             current: Some(current),
+            deadline: None,
         }
     }
 
     async fn is_current(self) -> bool {
         match self.current {
-            Some(check) => check.is_current().await,
+            Some(check) => check.is_current(self.deadline).await,
             None => true,
         }
     }
@@ -344,8 +347,9 @@ pub(super) async fn write_checked(
                 };
                 return std::task::Poll::Ready(Ok(feed));
             }
+            let written = std::pin::Pin::new(&mut *writer).poll_write(cx, rest);
             decision.set(input.is_current());
-            match std::pin::Pin::new(&mut *writer).poll_write(cx, rest) {
+            match written {
                 std::task::Poll::Ready(Ok(0)) => {
                     return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                 }
@@ -790,7 +794,7 @@ impl Pipes {
 pub(super) async fn run(
     kind: &'static str,
     command: Command,
-    input: Input<'_>,
+    mut input: Input<'_>,
     timeout: Duration,
 ) -> Result<ProcessOutput, RunError> {
     #[cfg(test)]
@@ -801,6 +805,7 @@ pub(super) async fn run(
     // a slow spawn counts against the timeout, so the attempt
     // still ends before the worker's backstop.
     let deadline = tokio::time::Instant::now() + timeout;
+    input.deadline = Some(deadline);
     run_until(kind, command, input, async move {
         tokio::time::sleep_until(deadline).await;
     })

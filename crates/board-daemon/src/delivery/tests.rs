@@ -3124,7 +3124,7 @@ const PIPE_BYTES: usize = 16;
 /// waits until the test lets it go and then reports an idle session, and
 /// each other `send` records its input; on a current fleet the guarded
 /// `send` records its input.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ScriptedFleet {
     old: bool,
     /// When set, the first command writes its input here, a bounded pipe
@@ -4771,6 +4771,19 @@ async fn claimed_exec(
     path: &Path,
     pid_file: &Path,
 ) -> TestResult<(Arc<board_store_sqlite::SqliteStore>, DeliveryBatch)> {
+    claimed_channel(
+        dir,
+        registration(serde_json::json!({
+            "kind":"exec","argv":[path,pid_file],"timeout_secs":5
+        })),
+    )
+    .await
+}
+
+async fn claimed_channel(
+    dir: &Path,
+    channel: DeliveryChannelRegistration,
+) -> TestResult<(Arc<board_store_sqlite::SqliteStore>, DeliveryBatch)> {
     use board_core::{ActorRef, AgentKind, MessageBody, NewAgent, TokenDigest};
     use board_store::{SendMessage, WriteCtx};
     let db_path = dir.join("backstop.db");
@@ -4797,9 +4810,7 @@ async fn claimed_exec(
                 display_name: None,
                 harness: None,
                 harness_ref: None,
-                delivery_channels: vec![registration(serde_json::json!({
-                    "kind":"exec","argv":[path,pid_file],"timeout_secs":5
-                }))],
+                delivery_channels: vec![channel],
             },
             digest,
         )
@@ -4829,8 +4840,174 @@ async fn claimed_exec(
     let batch = store
         .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
         .await?
-        .ok_or("exec claim")?;
+        .ok_or("delivery claim")?;
     Ok((store, batch))
+}
+
+#[tokio::test]
+async fn hosted_handoff_checks_the_webhook_frame_after_a_disable_rollback() -> TestResult {
+    check_webhook_handoff(true).await
+}
+
+#[tokio::test]
+async fn hosted_handoff_checks_the_webhook_frame_after_connect() -> TestResult {
+    check_webhook_handoff(false).await
+}
+
+async fn check_webhook_handoff(suspend: bool) -> TestResult {
+    let (url, stop, counter) = body_counter().await?;
+    let channel = registration(serde_json::json!({"kind":"webhook","url":url,"timeout_secs":3}));
+    let result = check_resumed_handoff(channel, PauseAt::AtTheBody, suspend).await;
+    let _ = stop.send(());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), counter).await???,
+        0
+    );
+    result
+}
+
+#[tokio::test]
+async fn hosted_handoff_checks_exec_input_after_a_disable_rollback() -> TestResult {
+    let channel = registration(serde_json::json!({"kind":"exec","argv":["/record"]}));
+    check_resumed_handoff(channel, PauseAt::AfterTheCheck, true).await
+}
+
+#[tokio::test]
+async fn hosted_handoff_checks_fleet_input_after_a_disable_rollback() -> TestResult {
+    let channel = registration(serde_json::json!({"kind":"fleet","session":"ses_claimed"}));
+    check_resumed_handoff(channel, PauseAt::AfterTheCheck, true).await
+}
+
+async fn check_resumed_handoff(
+    channel: DeliveryChannelRegistration,
+    at: PauseAt,
+    suspend: bool,
+) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (store, batch) = claimed_channel(dir.path(), channel).await?;
+    store.set_admin_grants_only(true);
+    let agent = batch.agent.id;
+    let disables = Disables::default();
+    let hold = disables.hold(agent);
+    let (pause, due, resume) = SendPause::at(at);
+    let check = SendCheck {
+        store: Some(store.clone()),
+        generation: store.redaction_generation().finished,
+        disable: Some((&hold, 0)),
+        reads: Some(Arc::default()),
+        hosted: Some(HostedHandoff::new(
+            store.clone(),
+            Destination::Batch(Arc::new(batch.clone())),
+        )),
+        pause: Some(&pause),
+        ..SendCheck::ALWAYS
+    };
+    let recorded = Arc::new(RecordedExec::default());
+    let scripted = Arc::new(ScriptedFleet::default());
+    let exec = ExecChannel::with_runner(recorded.clone());
+    let fleet = FleetChannel::with_runner(scripted.clone());
+    let webhook = transports(dir.path()).webhook;
+    let mut attempt = std::pin::pin!(attempt_checked(
+        &exec,
+        &webhook,
+        &fleet,
+        &batch.channel.registration,
+        &batch.channel.id,
+        &batch.agent,
+        &batch.payload,
+        &batch.key,
+        None,
+        &check,
+    ));
+    let by = tokio::time::Instant::now() + Duration::from_secs(10);
+    if suspend {
+        let pending = disables.begin_hosted(agent);
+        let waiting = async {
+            while hold.epochs().state.receiver_count() == 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::select! {
+            result = tokio::time::timeout_at(by, waiting) => result?,
+            _ = &mut attempt => return Err("expected a pending disable".into()),
+        }
+        pending.refused();
+    }
+    tokio::select! {
+        result = tokio::time::timeout_at(by, due) => result??,
+        _ = &mut attempt => return Err("expected the handoff".into()),
+    }
+    store
+        .update_agent(
+            &board_store::WriteCtx {
+                actor: board_core::ActorRef::LocalAdmin,
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            agent,
+            board_core::AgentPatch {
+                delivery_channels: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(!store.delivery_is_current(&batch).await?);
+    resume.send(()).map_err(|()| "handoff")?;
+    let result = tokio::time::timeout_at(by, attempt).await?;
+    assert!(recorded.inputs.lock().unwrap().iter().all(Vec::is_empty));
+    assert!(scripted.sent.lock().unwrap().is_empty());
+    assert!(matches!(result, Err(Halt::Stale)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_handoff_requires_time_for_each_pipe_write() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let channel =
+        registration(serde_json::json!({"kind":"exec","argv":["/record"],"timeout_secs":1}));
+    let (store, batch) = claimed_channel(dir.path(), channel).await?;
+    store.set_admin_grants_only(true);
+    let disables = Disables::default();
+    let agent = batch.agent.id;
+    let recorded = Arc::new(RecordedExec::default());
+    let (pause, due, resume) = SendPause::after_the_check();
+    let transports = transports(dir.path());
+    let mut delivery = std::pin::pin!(deliver_batch(
+        store.clone(),
+        ExecChannel::with_runner(recorded.clone()),
+        transports.webhook,
+        transports.fleet,
+        batch,
+        store.redaction_generation().finished,
+        disables.watch(agent, inactive_shutdown()),
+        Some(Arc::new(pause)),
+    ));
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), due) => result??,
+        _ = &mut delivery => return Err("expected the write check".into()),
+    }
+    tokio::time::pause();
+    let pending = disables.begin_hosted(agent);
+    resume.send(()).map_err(|()| "write check")?;
+    assert!(futures::poll!(&mut delivery).is_pending());
+    assert_eq!(recorded.starts.load(Ordering::SeqCst), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    pending.refused();
+    tokio::time::resume();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), delivery)
+            .await?
+            .is_none()
+    );
+    assert!(recorded.inputs.lock().unwrap().iter().all(Vec::is_empty));
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_handoff_includes_the_frozen_reload_in_preparation() -> TestResult {
+    decision_retry(PauseAt::Reload, true).await
 }
 
 #[tokio::test]
@@ -4943,7 +5120,7 @@ async fn decision_retry(at: PauseAt, hosted: bool) -> TestResult {
         ))
     };
     let mut delivery = deliver(batch.clone(), Some(Arc::new(pause)));
-    if at == PauseAt::Redaction {
+    if matches!(at, PauseAt::Redaction | PauseAt::Reload) {
         board_store_sqlite::test_support::advance_redaction_generation(&store);
     }
     tokio::select! {
@@ -4961,8 +5138,13 @@ async fn decision_retry(at: PauseAt, hosted: bool) -> TestResult {
     if pending.is_some() {
         let _ = resume.send(());
         assert!(futures::poll!(&mut delivery).is_pending());
+        tokio::time::advance(DECISION_BUDGET).await;
+    } else {
+        tokio::time::advance(DECISION_BUDGET).await;
+        if at == PauseAt::Reload {
+            let _ = resume.send(());
+        }
     }
-    tokio::time::advance(Duration::from_secs(5)).await;
     if !hosted {
         assert!(
             futures::poll!(&mut delivery).is_pending(),
