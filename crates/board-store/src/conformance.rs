@@ -345,6 +345,8 @@ fn board_input(slug: &str, statuses: Option<Vec<NewStatus>>) -> CaseResult<NewBo
         slug: BoardSlug::parse(slug)?,
         name: slug.to_owned(),
         description: String::new(),
+        icon: None,
+        color: None,
         task_statuses: statuses,
         project_statuses: None,
         instructions: board_core::Instructions::empty(),

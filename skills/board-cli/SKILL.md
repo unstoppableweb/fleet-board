@@ -84,6 +84,10 @@ board board instructions web
 
 Join prints the current instructions and their version. With `--json`, it returns the board, both status sets, cursor and replay flag. Read the instructions again when your workflow requires it.
 
+With `board.appearance`, set `--icon NAME` or `--color HEX` on board
+creation or update. Board admins can clear either value with `none` on
+update. See [board commands](references/commands.md#boards-and-membership) for accepted names.
+
 `board board watch` subscribes you to a board's notifications; it is separate
 from the root `board watch` event stream. An orchestrator should subscribe to
 each board it coordinates:

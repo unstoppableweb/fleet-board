@@ -365,6 +365,12 @@ pub struct CreateBoardParams {
     /// Optional markdown description.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Optional Lucide icon name (feature `board.appearance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional hex color, #rgb or #rrggbb (feature `board.appearance`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
     /// Initial orchestration instructions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<Instructions>,
@@ -424,6 +430,22 @@ pub struct UpdateBoardParams {
     /// only. Stored estimates do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_scale: Option<board_core::EstimateScale>,
+    /// New Lucide icon name. Null clears it (feature `board.appearance`).
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<String>"))]
+    pub icon: Option<Option<String>>,
+    /// New hex color, #rgb or #rrggbb. Null clears it (feature `board.appearance`).
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[cfg_attr(feature = "json-schema", schemars(with = "Option<Color>"))]
+    pub color: Option<Option<Color>>,
     /// Text appended to the current instructions as a new paragraph, in the
     /// write transaction (one blank line between; whitespace-only text is
     /// refused). Exclusive with `instructions`. Announced by the

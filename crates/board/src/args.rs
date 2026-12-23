@@ -424,6 +424,12 @@ pub(crate) enum Board {
         name: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Lucide icon name.
+        #[arg(long)]
+        icon: Option<String>,
+        /// Hex color (#rgb or #rrggbb).
+        #[arg(long)]
+        color: Option<String>,
         /// Read orchestration instructions from a file or '-' for stdin.
         #[arg(long)]
         instructions: Option<String>,
@@ -453,6 +459,12 @@ pub(crate) enum Board {
         name: Option<String>,
         #[arg(long)]
         description: Option<String>,
+        /// Lucide icon name or "none" to clear it.
+        #[arg(long)]
+        icon: Option<String>,
+        /// Hex color (#rgb or #rrggbb) or "none" to clear it.
+        #[arg(long)]
+        color: Option<String>,
         /// Replace the instructions with a file's text, or '-' for stdin.
         #[arg(long, conflicts_with = "append_instructions")]
         instructions: Option<String>,

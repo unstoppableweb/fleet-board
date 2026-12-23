@@ -203,6 +203,7 @@ messages and enforces ownership.
 | `instructions_version` | +1 on every effective change to `instructions` |
 | `move_policy` | `any` (default) or `owner`; owner policy limits same-board status moves or releases of owned items, taking one over (steal or reopen) and reassigning or clearing its owner, to the item's owner and board admins. Moving an unowned item is admin-only. Cross-board moves use their separate source and target permissions. |
 | `estimate_scale` | `off` (default), `exponential` (1, 2, 4, 8, 16), `fibonacci` (1, 2, 3, 5, 8), `linear` (1, 2, 3, 4, 5) or `tshirt` (XS 1, S 2, M 3, L 5, XL 8), feature `item.estimate`. Which points an item's `estimate` may be set to, and their labels. Stored in the board's JSON data (a board from before reads `off`). Admin-only, through `update_board`; the change is a `board_updated` event with `BoardChange::EstimateScale`. A scale change never changes a stored estimate. |
+| `icon`, `color` | Optional board appearance (feature `board.appearance`). The board JSON stores a supported lowercase Lucide name and a lowercase six-digit hex color. An absent field has no stored default. |
 | `created_by` | agent |
 | `deleted` | `true` only on a tombstone: a keyed result's copy of a board that a board delete removed (§5 "What an item or board delete clears"); its name is `(deleted board)` and it holds no description or instructions. Omitted otherwise |
 
@@ -444,8 +445,13 @@ messages and enforces ownership.
   with `current_version` otherwise), for an editor's read-modify-write. Both
   are announced by the `board.instructions_edit` feature. Only admins
   may change `slug`, `name`, `description`, instructions, `move_policy` or
-  `estimate_scale`.
-  Admins also manage statuses, membership roles, board deletion and
+  `estimate_scale`. Only admins may supply `icon` or `color` in an update.
+  Omit either field to keep its value. Set it to JSON `null` to clear it.
+  Creation accepts optional initial values and keeps the existing provisioning rules.
+  Colors accept `#rgb` and `#rrggbb`. The store expands the short form.
+  An effective update writes one `board_updated` event with the changed fields
+  and their previous and new values, and increments only the board version.
+  An unchanged patch writes no event. Admins also manage statuses, membership roles, board deletion and
   description-revision purges. A member
   operation that needs an admin returns `forbidden` with
   `details: {"reason":"admin_required","board":"brd_…"}`; a non-member
@@ -3612,7 +3618,8 @@ wrote its own events, it clears every stored copy:
   the revision number); the cascade deletes them.
 - **A deleted board's text**: in every copy of the board (a `board_created`
   or `board_updated` payload, a keyed result), the name becomes
-  `(deleted board)` and the description and instructions go.
+  `(deleted board)` and the description, instructions, icon and color go.
+  The store removes the icon and color changes from the board's events.
 - **Where**: the events of each deleted item (`events_item`); the events
   of each item that stays linked to it, or that its own events name (the
   derived `dependents` and relation events record the other side, so a
@@ -4897,6 +4904,44 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
+  **50 → 49 downgrade (board appearance).** Stop the daemon and every agent
+  that can start it. Keep the schema 49 backup. Use the file-based procedure
+  above. Migration 0050 checks the board JSON without rewriting it.
+  This downgrade changes only the schema version. It refuses stored choices,
+  appearance changes in events, and replay results with appearance values.
+
+  ```sql
+  -- 50 → 49: remove the board appearance format marker.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 50" CHECK (v=50));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version();
+  CREATE TEMP TABLE downgrade_appearance_guard (
+    ok INTEGER NOT NULL CONSTRAINT "board appearance data must be absent" CHECK (ok=1));
+  INSERT INTO downgrade_appearance_guard
+    SELECT NOT EXISTS (
+      SELECT 1 FROM boards
+      WHERE json_type(data,'$.icon') IS NOT NULL OR json_type(data,'$.color') IS NOT NULL)
+    AND NOT EXISTS (
+      SELECT 1 FROM events
+      WHERE kind IN ('board_created', 'board_updated') AND (
+        json_type(data,'$.board.icon') IS NOT NULL OR json_type(data,'$.board.color') IS NOT NULL
+        OR EXISTS (SELECT 1 FROM json_each(data,'$.changes')
+                   WHERE json_extract(value,'$.field') IN ('icon','color'))))
+    AND NOT EXISTS (
+      SELECT 1 FROM idempotency
+      WHERE json_type(result,'$.board.icon') IS NOT NULL
+         OR json_type(result,'$.board.color') IS NOT NULL
+         OR json_type(result,'$.payload.board.icon') IS NOT NULL
+         OR json_type(result,'$.payload.board.color') IS NOT NULL);
+  PRAGMA user_version=49;
+  DROP TABLE downgrade_appearance_guard;
+  DROP TABLE downgrade_version_guard;
+  COMMIT;
+  ```
+
   **49 → 48 downgrade (event board index).** Stop the daemon and every agent
   that can start it. Keep the schema 48 backup. Use the file-based
   procedure above. This step removes only the derived index table. The
@@ -5444,7 +5489,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 49 → 48, 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 50 → 49, 49 → 48, 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use

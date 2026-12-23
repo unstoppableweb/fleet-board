@@ -2531,6 +2531,8 @@ mod tests {
     fn board() -> BoardSummary {
         BoardSummary {
             estimate_scale: crate::EstimateScale::default(),
+            icon: None,
+            color: None,
             id: BoardId::new(),
             slug: BoardSlug::parse("web").unwrap(),
             name: "Web".to_owned(),

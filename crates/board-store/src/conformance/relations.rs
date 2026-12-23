@@ -1461,6 +1461,8 @@ pub async fn related_items_contract(store: Arc<dyn Store>) -> CaseResult {
                 slug: "related-items-other".parse()?,
                 name: "related-items-other".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
                 instructions: board_core::Instructions::empty(),

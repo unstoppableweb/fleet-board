@@ -248,6 +248,8 @@ async fn reopen_preserves_store_and_data() -> TestResult {
                 slug: BoardSlug::parse("persist")?,
                 name: "Persist".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -1739,6 +1741,8 @@ async fn claim_after_malformed_wait_event(data: &str) -> TestResult {
                 name: "Wait delivery".to_owned(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -2023,6 +2027,8 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                 slug: BoardSlug::parse("presence-projection")?,
                 name: "Presence projection".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -2606,6 +2612,8 @@ async fn keyed_update_replays_a_result_stored_before_mentions() -> TestResult {
                 slug: BoardSlug::parse("legacy-update")?,
                 name: "Legacy update".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -2702,6 +2710,8 @@ async fn v13_upgrade_backfills_searchable_link_columns() -> TestResult {
                 slug: BoardSlug::parse("v10-links")?,
                 name: "V10 links".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -2830,6 +2840,8 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
                 slug: BoardSlug::parse("v14-mentions")?,
                 name: "v14 mentions".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -3052,6 +3064,8 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
                 slug: BoardSlug::parse("v19-savers")?,
                 name: "v19 savers".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -3175,6 +3189,8 @@ async fn v20_upgrade_adds_task_relations_without_seeding_statuses() -> TestResul
                 slug: BoardSlug::parse("v20-relations")?,
                 name: "v20 relations".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -3413,6 +3429,8 @@ async fn v21_upgrade_preserves_data_through_watch_unified_and_attribution_migrat
                 slug: BoardSlug::parse("v21-watches")?,
                 name: "v21 watches".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -3600,6 +3618,8 @@ async fn v24_upgrade_adds_board_aliases_preserving_data_and_store_id() -> TestRe
                 slug: BoardSlug::parse("v24-aliases")?,
                 name: "v24 aliases".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -3802,6 +3822,8 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
         slug: BoardSlug::parse(slug)?,
         name: slug.into(),
         description: String::new(),
+        icon: None,
+        color: None,
         task_statuses: None,
     })
 }
@@ -5609,6 +5631,8 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
                 slug: BoardSlug::parse("v23-attribution")?,
                 name: "v23 attribution".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -5697,6 +5721,8 @@ async fn v26_upgrade_adds_item_aliases_preserving_data_and_store_id() -> TestRes
                 slug: BoardSlug::parse("v26-aliases-a")?,
                 name: "v26 aliases".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -8894,6 +8920,8 @@ async fn failed_first_duplicate_mark_rolls_back_lazy_status_seed() -> TestResult
                 slug: BoardSlug::parse("failed-mark")?,
                 name: "failed mark".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -9015,6 +9043,8 @@ async fn v14_upgrade_adds_waiting_fields_and_keeps_history() -> TestResult {
                 name: "V13 waiting upgrade".into(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -9208,6 +9238,8 @@ async fn v10_owner_activity_migration_backfills_claimed_and_unclaimed_owners() -
                 slug: BoardSlug::parse("owner-activity-upgrade")?,
                 name: "Owner activity upgrade".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -9419,6 +9451,8 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
                         slug: BoardSlug::parse(&format!("board-{i}")).map_err(|e| e.to_string())?,
                         name: format!("{i}"),
                         description: String::new(),
+                        icon: None,
+                        color: None,
                         task_statuses: if i % 2 == 0 {
                             Some(vec![NewStatus {
                                 name: StatusName::parse("reject").map_err(|e| e.to_string())?,
@@ -9492,6 +9526,8 @@ async fn retention_uses_write_time_and_prunes_at_most_hourly() -> TestResult {
                 slug: BoardSlug::parse("retention")?,
                 name: "Retention".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -9558,6 +9594,8 @@ async fn commit_failure_publishes_nothing_and_writer_recovers() -> TestResult {
         slug: BoardSlug::parse("bad")?,
         name: "Bad".into(),
         description: String::new(),
+        icon: None,
+        color: None,
         task_statuses: Some(vec![NewStatus {
             name: StatusName::parse("poison")?,
             category: StatusCategory::Backlog,
@@ -9591,6 +9629,8 @@ async fn commit_failure_publishes_nothing_and_writer_recovers() -> TestResult {
                 slug: BoardSlug::parse("good")?,
                 name: "Good".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -9621,6 +9661,8 @@ async fn close_drains_accepted_commands_after_caller_cancellation() -> TestResul
             slug: BoardSlug::parse("accepted")?,
             name: "Accepted".into(),
             description: String::new(),
+            icon: None,
+            color: None,
             task_statuses: None,
         },
     );
@@ -9737,6 +9779,8 @@ async fn v11_board_roles_upgrade_backfills_creator_and_longest_standing_admin() 
             name: slug.to_owned(),
             description: String::new(),
             instructions: board_core::Instructions::empty(),
+            icon: None,
+            color: None,
             task_statuses: None,
             project_statuses: None,
         })
@@ -9965,6 +10009,8 @@ async fn status_transitions_record_display_changes_on_primary_events() -> TestRe
                 slug: BoardSlug::parse("status-history")?,
                 name: "Status history".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -10381,6 +10427,8 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
                 name: "Upgrade".into(),
                 description: String::new(),
                 instructions: Instructions::parse("initial")?,
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -10825,6 +10873,8 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
                 name: "Rename".into(),
                 description: String::new(),
                 instructions: Instructions::parse("subscribe")?,
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -11145,6 +11195,8 @@ async fn v6_upgrade_adds_pull_requests_and_keeps_data_and_timeline() -> TestResu
                 name: "PRs".into(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -11256,6 +11308,8 @@ async fn v8_upgrade_adds_dependencies_and_keeps_data_and_timeline() -> TestResul
                 name: "Dependency upgrade".into(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -11374,6 +11428,8 @@ async fn v12_upgrade_adds_default_subscription_levels_and_keeps_history() -> Tes
                 name: "V9 upgrade".into(),
                 description: String::new(),
                 instructions: Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -11517,6 +11573,8 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 slug: BoardSlug::parse("history-upgrade")?,
                 name: "History upgrade".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -11833,6 +11891,8 @@ async fn v16_attachment_upgrade_preserves_rows_and_initializes_counters() -> Tes
                 name: "Attachment upgrade".to_owned(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -14012,6 +14072,8 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
                 slug: BoardSlug::parse("item-delete-bytes")?,
                 name: BOARD_NAME.into(),
                 description: BOARD_DESCRIPTION.into(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -16193,6 +16255,113 @@ fn runbook_49_to_48() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 49 → 48: drop the event board index.")
 }
 
+fn runbook_50_to_49() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 50 → 49: remove the board appearance format marker.")
+}
+
+fn downgrade_to_event_actor(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_50_to_49()?)?;
+    run_in_sqlite3_shell(path, &runbook_49_to_48()?)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("appearance.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let write = WriteCtx {
+        actor,
+        now: Timestamp(42),
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse("appearance-create")?,
+            method: "create_board".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([5; 32]),
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let created = store
+        .create_board(&write, board_input("appearance")?)
+        .await?;
+    let store_id = store.store_id();
+    store.close().await?;
+
+    let step = runbook_50_to_49()?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 50", 49)?;
+    let reopened = SqliteStore::open(&path)?;
+    assert_eq!(reopened.store_id(), store_id);
+    assert_eq!(reopened.head().await?, created.cursor);
+    assert_eq!(
+        reopened.get_board(created.value.board.id).await?.value,
+        created.value
+    );
+    assert_eq!(
+        reopened
+            .list_members(created.value.board.id, PageRequest::first())
+            .await?
+            .items
+            .len(),
+        1
+    );
+    reopened.close().await?;
+
+    for (table, column, path_in_json, value, row) in [
+        ("boards", "data", "$.icon", r#""folder""#, "1=1"),
+        (
+            "events",
+            "data",
+            "$.changes",
+            r#"[{"field":"icon","from":"folder","to":null}]"#,
+            "kind='board_created'",
+        ),
+        (
+            "idempotency",
+            "result",
+            "$.board.color",
+            r##""#112233""##,
+            "1=1",
+        ),
+    ] {
+        let conn = Connection::open(&path)?;
+        conn.execute(
+            &format!("UPDATE {table} SET {column}=json_set({column},?1,json(?2)) WHERE {row}"),
+            [path_in_json, value],
+        )?;
+        refused_44_to_43(&path, &step, "board appearance data must be absent", 50)?;
+        conn.execute(
+            &format!("UPDATE {table} SET {column}=json_remove({column},?1) WHERE {row}"),
+            [path_in_json],
+        )?;
+    }
+    let conn = Connection::open(&path)?;
+    let item_result = r#"{"item":{"fields":{"id":"brd_fixture","icon":"folder","color":"blue"}}}"#;
+    conn.execute(
+        "INSERT INTO idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+         SELECT agent,'item-key','create_item',fingerprint,?1,cursor,created_at
+         FROM idempotency WHERE method='create_board'",
+        [item_result],
+    )?;
+    run_in_sqlite3_shell(&path, &step)?;
+    let preserved: String = conn.query_row(
+        "SELECT result FROM idempotency WHERE key='item-key'",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(preserved, item_result);
+    conn.execute(
+        "UPDATE boards SET data=json_set(data,'$.icon','folder')",
+        [],
+    )?;
+    assert!(SqliteStore::open(&path).is_err());
+    assert_eq!(
+        conn.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))?,
+        49
+    );
+    Ok(())
+}
+
 /// The board rows of the index, for each event with a scope.
 fn scope_rows(path: &std::path::Path) -> TestResult<std::collections::BTreeMap<i64, Vec<String>>> {
     let connection = Connection::open(path)?;
@@ -16245,6 +16414,7 @@ async fn event_scope_index_matches_each_event_and_upgrade_rebuilds_it() -> TestR
     assert!(events.iter().any(|event| event.board_scope().len() > 2));
     assert_eq!(scope_rows(&path)?, expected);
 
+    run_in_sqlite3_shell(&path, &runbook_50_to_49()?)?;
     let step = runbook_49_to_48()?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, "this step needs user_version 49", 48)?;
@@ -16278,7 +16448,7 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     let head = store.head().await?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
+    downgrade_to_event_actor(&path)?;
     let step = runbook_48_to_47()?;
     run_in_sqlite3_shell(&path, &step)?;
     refused_44_to_43(&path, &step, "this step needs user_version 48", 47)?;
@@ -16300,7 +16470,7 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
 }
 
 fn downgrade_to_waits(path: &std::path::Path) -> TestResult {
-    run_in_sqlite3_shell(path, &runbook_49_to_48()?)?;
+    downgrade_to_event_actor(path)?;
     run_in_sqlite3_shell(path, &runbook_48_to_47()?)?;
     run_in_sqlite3_shell(path, &favorites_downgrade()?)
 }
@@ -16324,7 +16494,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
     let private = store.inbox_head(agent).await?;
     store.close().await?;
     let step = favorites_downgrade()?;
-    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
+    downgrade_to_event_actor(&path)?;
     run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let version = 47_i64;
     let conn = Connection::open(&path)?;
@@ -16366,7 +16536,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
         .favorite(&keyed, board_core::ItemRef::Id(task.id))
         .await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_49_to_48()?)?;
+    downgrade_to_event_actor(&path)?;
     run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let conn = Connection::open(&path)?;
     conn.execute("DELETE FROM favorites", [])?;
@@ -16825,6 +16995,8 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
                 name: "Wiki upgrade fixture".into(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -16897,6 +17069,8 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
                 name: "Session upgrade fixture".into(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -17094,6 +17268,8 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
                 name: "Wiki downgrade fixture".into(),
                 description: String::new(),
                 instructions: board_core::Instructions::empty(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
             },
@@ -17970,6 +18146,8 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
             slug: BoardSlug::parse(slug)?,
             name: markers.text(doomed),
             description: markers.text(doomed),
+            icon: None,
+            color: None,
             task_statuses: None,
         };
         let ctx = if rng.chance(50) {
@@ -18391,6 +18569,8 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
                 slug: BoardSlug::parse(&slugs[renamed])?,
                 name: markers.text(reused_doomed),
                 description: markers.text(reused_doomed),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -20948,6 +21128,8 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
                 slug: BoardSlug::parse("answer-replay")?,
                 name: "Answer replay".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -21331,6 +21513,8 @@ async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
             name: slug.into(),
             description: String::new(),
             instructions: board_core::Instructions::empty(),
+            icon: None,
+            color: None,
             task_statuses: None,
             project_statuses: None,
         })
@@ -21569,6 +21753,8 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
                 slug: BoardSlug::parse("writer-clock")?,
                 name: "Writer clock".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -21790,6 +21976,8 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
                 slug: BoardSlug::parse("marker-title")?,
                 name: "Marker title".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -22006,6 +22194,8 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
                 slug: BoardSlug::parse("marker-reads")?,
                 name: "Marker reads".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -22249,6 +22439,8 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
                     slug: BoardSlug::parse(&format!("never-{name}"))?,
                     name: format!("Never {name}"),
                     description: String::new(),
+                    icon: None,
+                    color: None,
                     task_statuses: None,
                 },
             )
@@ -22316,6 +22508,8 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
                 slug: BoardSlug::parse("never-asker")?,
                 name: "Never asker".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
             },
         )
@@ -22502,6 +22696,8 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
             slug: BoardSlug::parse(slug)?,
             name: slug.into(),
             description: String::new(),
+            icon: None,
+            color: None,
             task_statuses: None,
         })
     };

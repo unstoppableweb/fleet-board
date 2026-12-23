@@ -1498,6 +1498,75 @@ fn mcp_tools_list_follows_the_connection_after_a_reconnect() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn board_appearance_cli_checks_the_daemon_that_runs_the_write() -> Result<()> {
+    let home = setup()?;
+    let older = OlderDaemon::replace(home.path())?;
+    for (method, args) in [
+        (
+            "create_board",
+            &["board", "create", "design", "--icon", "folder"][..],
+        ),
+        (
+            "update_board",
+            &[
+                "board", "update", "web", "--color", "none", "--name", "Changed",
+            ],
+        ),
+    ] {
+        older.pass_next(1);
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let out = home.run(Some("alice"), &full)?;
+        assert!(
+            !older
+                .requests()
+                .iter()
+                .any(|request| request.contains(method)),
+            "the older daemon received {method}"
+        );
+        assert_eq!(out.status.code(), Some(1));
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported");
+    }
+    Ok(())
+}
+
+#[test]
+fn board_appearance_mcp_checks_the_daemon_that_runs_the_write() -> Result<()> {
+    let home = setup()?;
+    let mut mcp = home.mcp_env(Some("alice"), &[], &["--toolsets", "core,board_admin"])?;
+    let older = OlderDaemon::replace(home.path())?;
+    for (tool, method, arguments) in [
+        (
+            "board_create",
+            "create_board",
+            json!({"slug":"design","color":"#abc"}),
+        ),
+        (
+            "board_update",
+            "update_board",
+            json!({"board":"web","icon":null,"name":"Changed"}),
+        ),
+    ] {
+        let reply = mcp.request("tools/call", json!({"name":tool,"arguments":arguments}))?;
+        assert!(
+            !older
+                .requests()
+                .iter()
+                .any(|request| request.contains(method)),
+            "the older daemon received {method}"
+        );
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(
+            reply["error"]["message"]
+                .as_str()
+                .is_some_and(|msg| msg.contains("board.appearance"))
+        );
+    }
+    Ok(())
+}
+
 /// An older daemon that replaces the
 /// running one while `board mcp` is idle gets no urgent send. The server
 /// checks `delivery.urgency` on the connection that carries the send, not
@@ -2358,6 +2427,7 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                         "wait.identity",
                         "wait.guard",
                         "delivery.lanes",
+                        "board.appearance",
                     ]
                     .contains(&feature.as_str().unwrap_or_default())
                 });

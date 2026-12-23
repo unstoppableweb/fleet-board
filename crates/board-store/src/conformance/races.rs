@@ -53,6 +53,8 @@ async fn board(store: &dyn Store, slug: &str) -> Result<board_core::BoardId> {
                 slug: BoardSlug::parse(slug)?,
                 name: slug.into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
                 instructions: board_core::Instructions::empty(),

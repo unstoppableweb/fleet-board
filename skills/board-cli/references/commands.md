@@ -105,12 +105,12 @@ See [the operator guide](../../../docs/macos-launchd.md).
 Only board admins may update `--slug`, `--name`, `--description`, instructions, move policy or estimate scale (`forbidden/admin_required`, exit 7 for a non-admin member). Renames keep former slugs resolving in every board and item reference. `get_board` exposes former aliases in case-insensitive order; `alias list` prints them. Alias listing and release require `board.alias_release`; when a daemon lacks it, the CLI returns `unsupported` (exit 1). Aliases reserve their slugs until released or the board is deleted; another board gets `conflict/slug_reserved` (exit 4, owning board id in details). A board can reclaim its own alias. Up to 32 aliases are retained; a rename past the cap returns `conflict/too_many_aliases` (exit 8), so an admin can release an old slug before retrying. `alias release` is admin-only (exit 7), removes that board's alias with one `board_updated` event, and frees the slug for any board. The event has `fields: ["aliases"]` and `released_alias: "<slug>"`; `changes` is omitted so protocol-4 clients can decode it.
 
 ```bash
-board board create <slug> [--name N] [--description D] [--instructions FILE|-] [--task-status NAME[:CAT]]... [--project-status NAME[:CAT]]...
+board board create <slug> [--name N] [--description D] [--icon NAME] [--color HEX] [--instructions FILE|-] [--task-status NAME[:CAT]]... [--project-status NAME[:CAT]]...
 board board list [--limit N] [--after TOKEN]
 board board alias list [<b>]
 board board alias release <alias> [-b <b>] [--yes]
 board board show <b>
-board board update <b> [--slug S] [--name N] [--description D] [--instructions FILE|- [--allow-empty] | --append-instructions FILE|-] [--move-policy any|owner] [--estimate-scale off|exponential|fibonacci|linear|tshirt]
+board board update <b> [--slug S] [--name N] [--description D] [--icon NAME|none] [--color HEX|none] [--instructions FILE|- [--allow-empty] | --append-instructions FILE|-] [--move-policy any|owner] [--estimate-scale off|exponential|fibonacci|linear|tshirt]
 board board delete <b> --yes
 board board join <b>
 board board leave <b>
@@ -125,6 +125,23 @@ board board instructions <b> [--raw]
 ```
 
 A board ref is a slug or `brd_…`. Create installs six task statuses (Backlog, Queued, In Progress, In Review, Blocked, Done) and five project statuses (Planned, Active, In Review, Blocked, Done). Repeated `--task-status` or `--project-status` replaces that kind's defaults; omitted categories default to backlog. Instructions are read from a file or stdin. `instructions` prints a `Instructions (vN):` header before the text; `--raw` prints only the stored text, so it can be edited and passed back to `update --instructions` (`--json` returns the board with `instructions` and `instructions_version`). `--append-instructions` adds a file's text, or stdin's, as a new paragraph after the current instructions (one blank line between, ending with a newline; leading and trailing blank lines of the addition are dropped). The daemon appends in its write transaction, so concurrent appends never lose each other and a retry with the same `--idempotency-key` replays. Text with nothing but whitespace is a usage error (exit 64). It needs a daemon with `board.instructions_edit` (otherwise `unsupported`, exit 1). Join prints the instructions; read and follow them before work. Only effective instruction changes bump their version. The creator is an admin; self-joins are members. `members` shows each role, presence (STATE and LAST SEEN in human output) and lists active members first, then by name; a member that shares a board with the reader also shows its delivery mark (`delivery: reachable, last delivered 5m ago`; see `agent list`); when an older protocol-4 daemon omits presence, the state is `unknown` and last seen is `never`. `role` changes a member's role. With no selected identity, saved credential or `BOARD_AGENT_TOKEN`, member-management commands use the local administrator and work on any board, which recovers an admin-less board; a single saved credential, `--as`, `BOARD_AGENT` or `BOARD_AGENT_TOKEN` makes them act as that agent. Only admins may change board slug, name, description, instructions or move policy, manage statuses or members, delete the board, or purge description revisions. `forbidden/admin_required` exits 7 with a hint to ask an admin listed by `board board members` or the local administrator. With `--move-policy owner`, moving or releasing an item, claiming one that someone else owns (`--steal` or `--reopen`) and reassigning or clearing its owner are limited to the item's owner, a board admin or the local administrator; moving an unowned item is admin-only. Claiming an unowned item and `task next` stay open. `conflict/owner_only` names the owner, and `conflict/last_admin` names the board; both exit 4 with the explanation. The last active admin cannot leave, be removed or be demoted. Delete removes the board and its items, and their text (see `board task delete` below).
+
+The icon and color flags require `board.appearance` (`unsupported`, exit 1 on
+older daemons). Only a board admin can set or clear them on an existing board.
+Use `none` on update to clear either choice. Omit a flag to keep its value.
+Colors accept `#rgb` or `#rrggbb` and are stored as lowercase `#rrggbb`.
+Invalid colors and icon names return `invalid_request` (exit 64).
+
+Allowed icon names are `kanban`, `folder`, `box`, `flag`, `target`,
+`briefcase`, `calendar`, `clipboard-list`, `book-open`, `bookmark`,
+`library`, `files`, `pencil`, `archive`, `notebook`, `code`,
+`terminal`, `database`, `cpu`, `cloud`, `settings`, `monitor`,
+`laptop`, `radio`, `server`, `git-branch`, `workflow`, `braces`,
+`bug`, `circuit-board`, `tree-pine`, `leaf`, `sun`, `moon`,
+`mountain`, `flame`, `waves`, `snowflake`, `flower-2`, `sprout`,
+`wind`, `bird`, `fish`, `shell`, `cloud-rain`, `star`, `heart`,
+`zap`, `rocket`, `shield`, `compass`, `anchor`, `gem`, `lightbulb`,
+`trophy`, `puzzle`, `key`, `music`, `camera` and `map`.
 
 For `board board update`, `--instructions` refuses empty or whitespace-only input before authentication (`invalid_request`, exit 64). To clear instructions intentionally, pass `--allow-empty` with `--instructions`. By itself, `--allow-empty` is a usage error (exit 64). A single leading UTF-8 byte-order mark is ignored when checking for blank input and counting characters for warnings.
 

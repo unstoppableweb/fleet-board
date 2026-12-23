@@ -72,8 +72,10 @@ const EVENTS_ACTOR_SCHEMA_VERSION: u32 = 48;
 /// Migration 0049 adds `event_scope_boards`, the boards of each event.
 pub(crate) const EVENT_SCOPE_BOARDS_SCHEMA_VERSION: u32 = 49;
 
+const BOARD_APPEARANCE_SCHEMA_VERSION: u32 = 50;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = EVENT_SCOPE_BOARDS_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = BOARD_APPEARANCE_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1067,6 +1069,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
             .map_err(error)?;
         crate::event_scope::backfill(conn)?;
         conn.pragma_update(None, "user_version", EVENT_SCOPE_BOARDS_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < BOARD_APPEARANCE_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0050_board_appearance.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", BOARD_APPEARANCE_SCHEMA_VERSION)
             .map_err(error)?;
     }
     Ok(())

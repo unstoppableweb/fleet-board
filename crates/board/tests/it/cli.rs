@@ -2306,6 +2306,77 @@ fn board_update_instruction_retry_stays_on_original_board() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn board_appearance_json_text_and_exit_codes() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let empty = board.json(&["board", "show", "web"])?;
+    assert!(empty["board"].get("icon").is_none() && empty["board"].get("color").is_none());
+    let created = board.json(&[
+        "board",
+        "create",
+        "icons",
+        "--icon",
+        "tree-pine",
+        "--color",
+        "#AbC",
+    ])?;
+    assert_eq!(created["board"]["icon"], "tree-pine");
+    assert_eq!(created["board"]["color"], "#aabbcc");
+    let show = String::from_utf8(board.output(&["board", "show", "icons"], 0)?.stdout)?;
+    assert!(show.contains("icon tree-pine") && show.contains("color #aabbcc"));
+    for (flag, value) in [
+        ("--icon", "<svg>"),
+        ("--icon", "https://example.test/icon"),
+        ("--color", "#1234"),
+    ] {
+        let refused = board.output(&["--json", "board", "update", "icons", flag, value], 64)?;
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+    }
+    let partial = board.json(&["board", "update", "icons", "--icon", "none"])?;
+    assert!(partial["board"].get("icon").is_none());
+    assert_eq!(partial["board"]["color"], "#aabbcc");
+    let instructions = board.home.path().join("instructions.md");
+    std::fs::write(&instructions, "Check the board before changing it.")?;
+    let cleared = board.json(&[
+        "board",
+        "update",
+        "icons",
+        "--color",
+        "none",
+        "--name",
+        "Design",
+        "--instructions",
+        instructions.to_str().context("instructions path")?,
+    ])?;
+    assert!(cleared["board"].get("color").is_none());
+    let history = String::from_utf8(board.output(&["activity", "-b", "icons"], 0)?.stdout)?;
+    assert!(history.contains("icon tree-pine → none"));
+    let mixed = history
+        .lines()
+        .find(|line| line.contains("color #aabbcc → none"))
+        .context("activity line for the color clear")?;
+    assert!(
+        mixed.ends_with("color #aabbcc → none, name, instructions"),
+        "{mixed}"
+    );
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::NoBoardAppearance)?;
+    for args in [
+        &["--json", "board", "create", "older", "--icon", "folder"][..],
+        &["--json", "board", "update", "icons", "--color", "none"],
+    ] {
+        let out = board.output(args, 1)?;
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported");
+    }
+    assert_eq!(
+        board.json(&["board", "show", "icons"])?["board"]["slug"],
+        "icons"
+    );
+    Ok(())
+}
+
 /// `--estimate-scale`, `--estimate`, their `--json`
 /// output and exit codes, and the text labels: `est M` while the scale is
 /// on, the points for a value off the scale, nothing while it is off.
@@ -8719,6 +8790,7 @@ enum ProxyMode {
     /// Removes the `comment.if_version` feature from the hello, as a boardd
     /// older than the feature does.
     NoCommentIfVersion,
+    NoBoardAppearance,
     /// Removes the `list.newest_first` feature from the hello.
     NoNewestFirst,
     /// Removes `activity.filters` from the request connection's hello.
@@ -8847,6 +8919,7 @@ impl TestProxy {
         let socket = home.join(match &mode {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
+            ProxyMode::NoBoardAppearance => "run/no-board-appearance.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
             ProxyMode::HostedActivity(_) => "run/hosted-activity.sock",
@@ -9242,6 +9315,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
+        ProxyMode::NoBoardAppearance => Some(board_protocol::feature::BOARD_APPEARANCE),
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
             .then_some(board_protocol::feature::ACTIVITY_FILTERS),

@@ -3,11 +3,12 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentRef;
+use crate::appearance::validate_icon;
 use crate::error::CoreError;
 use crate::id::BoardId;
-use crate::input::NewStatus;
+use crate::input::{NewStatus, double_option};
 use crate::limits;
-use crate::status::Status;
+use crate::status::{Color, Status};
 use crate::text::{multi_line, single_line, validated_string};
 use crate::time::Timestamp;
 
@@ -151,6 +152,16 @@ pub enum BoardChange {
         from: EstimateScale,
         to: EstimateScale,
     },
+    /// The selected icon changed.
+    Icon {
+        from: Option<String>,
+        to: Option<String>,
+    },
+    /// The selected color changed.
+    Color {
+        from: Option<Color>,
+        to: Option<Color>,
+    },
     /// A change field added by a newer protocol version; its values are
     /// dropped, so a client shows a generic board edit instead of failing.
     #[serde(other)]
@@ -258,6 +269,12 @@ pub struct Board {
     /// Which estimates items may have; `off` by default.
     #[serde(default)]
     pub estimate_scale: EstimateScale,
+    /// Optional icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
     /// Increments when instructions change effectively.
     pub instructions_version: u64,
     /// Increments on every effective board-row change.
@@ -279,6 +296,20 @@ pub struct Board {
 }
 
 impl Board {
+    /// Fields initialized in the board creation event.
+    pub fn creation_fields(&self) -> Vec<String> {
+        let mut fields = ["slug", "name", "description", "instructions", "move_policy"]
+            .map(String::from)
+            .to_vec();
+        if self.icon.is_some() {
+            fields.push("icon".into());
+        }
+        if self.color.is_some() {
+            fields.push("color".into());
+        }
+        fields
+    }
+
     /// Returns the event-safe board projection, which never contains the
     /// potentially large orchestration instructions text.
     pub fn summary(&self) -> BoardSummary {
@@ -289,6 +320,8 @@ impl Board {
             description: self.description.clone(),
             move_policy: self.move_policy,
             estimate_scale: self.estimate_scale,
+            icon: self.icon.clone(),
+            color: self.color.clone(),
             instructions_version: self.instructions_version,
             version: self.version,
             created_by: self.created_by.clone(),
@@ -316,6 +349,12 @@ pub struct BoardSummary {
     /// Which estimates items may have; `off` by default.
     #[serde(default)]
     pub estimate_scale: EstimateScale,
+    /// Optional icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
     /// Current instructions revision.
     pub instructions_version: u64,
     /// Increments on every effective board-row change.
@@ -417,6 +456,12 @@ pub struct NewBoard {
     pub slug: BoardSlug,
     /// Display name.
     pub name: String,
+    /// Optional icon name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<String>,
+    /// Optional color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<Color>,
     /// Optional markdown description.
     #[serde(default)]
     pub description: String,
@@ -435,6 +480,9 @@ impl NewBoard {
     /// Validates all supplied board fields and status lists.
     pub fn validate(&self) -> Result<(), CoreError> {
         validate_board_name(&self.name)?;
+        if let Some(icon) = &self.icon {
+            validate_icon(icon)?;
+        }
         validate_board_description(&self.description)?;
         validate_statuses("task_statuses", self.task_statuses.as_deref())?;
         validate_statuses("project_statuses", self.project_statuses.as_deref())
@@ -462,6 +510,20 @@ pub struct BoardPatch {
     /// New estimate scale. Stored estimates do not change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_scale: Option<EstimateScale>,
+    /// New icon. Null clears it.
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<Option<String>>,
+    /// New color. Null clears it.
+    #[serde(
+        default,
+        with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub color: Option<Option<Color>>,
     /// Text to append to the current instructions as a new paragraph, in
     /// the write transaction (see [`Instructions::appended`]). Exclusive with
     /// `instructions`.
@@ -519,6 +581,9 @@ impl BoardPatch {
                 "estimate_scale",
                 "must be off, exponential, fibonacci, linear or tshirt",
             ));
+        }
+        if let Some(Some(icon)) = &self.icon {
+            validate_icon(icon)?;
         }
         Ok(())
     }
@@ -600,6 +665,8 @@ mod tests {
     fn summary_never_contains_instructions() {
         let board = Board {
             estimate_scale: crate::EstimateScale::default(),
+            icon: None,
+            color: None,
             id: BoardId::new(),
             slug: BoardSlug::parse("web").unwrap(),
             name: "Web".to_owned(),
