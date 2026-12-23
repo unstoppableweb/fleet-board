@@ -810,11 +810,6 @@ expression: listed
               "const": "activity",
               "description": "Least recently active owners first, with unowned items last.",
               "type": "string"
-            },
-            {
-              "const": "waiting",
-              "description": "Oldest wait for waiting_on first.",
-              "type": "string"
             }
           ]
         },
@@ -1033,6 +1028,11 @@ expression: listed
             {
               "const": "activity",
               "description": "Least recently active owners first, with unowned items last.",
+              "type": "string"
+            },
+            {
+              "const": "waiting",
+              "description": "Oldest wait for waiting_on first.",
               "type": "string"
             }
           ]
