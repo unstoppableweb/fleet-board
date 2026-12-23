@@ -5,7 +5,7 @@
 //
 // Must agree with `board_core::filter::eval`: both run the shared vectors in
 // crates/board-core/tests/vectors/filter-eval.json (evaluate.test.ts).
-import type { ItemCard } from "../api/types";
+import { recipientIds, type ItemCard } from "../api/types";
 import type { DueValue, ResolvedCondition, ResolvedFilter } from "./filter";
 
 const PRIORITY_ORDER = ["unknown", "none", "low", "medium", "high", "urgent"];
@@ -80,7 +80,7 @@ function holds(condition: ResolvedCondition, card: ItemCard): boolean | null {
     case "subscriber":
       return many(op, card.subscriber_ids ?? [], values);
     case "waiting_on":
-      return single(op, card.waiting_on?.id, values);
+      return many(op, recipientIds(card), values);
     case "project":
       return single(op, card.project_id, values);
     case "parent":

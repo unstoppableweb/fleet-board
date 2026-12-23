@@ -2,13 +2,26 @@ import { errorCode, errorReason } from "../api/client";
 import type { CommentWritten, ItemCard } from "../api/types";
 import { DraftKey } from "../draftKey";
 import { ReloadPendingError, type ItemController } from "./itemController";
+import { forRecipient } from "./selectedWait";
 
 const questionChanged = "The question changed. Read the new question first.";
 const itemChanged = "The item changed. Check it, then send again.";
 const needsVersionCheck = "This reply needs a daemon that checks the item version. Use the comment box.";
 
 export const waitIdentity = (card: ItemCard | null | undefined): string =>
-  [card?.wait_id, card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].map((part) => part ?? "").join("\n");
+  card?.wait_id ?? [card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].join("\n");
+
+export async function askQuestion(controller: ItemController, agent: string, question: string, expected?: string, multi?: { self: string; redirect?: string }) {
+  const card = controller.store.card;
+  const target = card?.waits?.find((wait) => wait.agent.id === agent);
+  const wait = multi ? target?.wait_id : card?.wait_id;
+  if (multi?.redirect) {
+    const own = card?.waits?.filter((entry) => entry.asker?.id === multi.self);
+    if (target || own?.length !== 1 || own[0]?.wait_id !== multi.redirect) throw new Error("Cannot redirect. Check the questions and choose a free recipient.");
+  } else if (multi && target && target.asker?.id !== multi.self) throw new Error("Someone else already asked this person.");
+  else if (wait && wait !== expected) return wait;
+  return controller.setWaiting(agent, question, multi ? (multi.redirect ? true : undefined) : !!wait);
+}
 
 export interface ReplyDraft {
   wait: string;
@@ -52,7 +65,10 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
   const newer = (version: number): boolean => (controller.store.card?.version ?? version) > version;
   let read = await preflight();
   if (newer(read.version)) read = await preflight();
-  const matches = (card: ItemCard): boolean => agent !== null && card.waiting_on?.id === agent && !card.waiting_questions?.length && waitIdentity(card) === draft.wait;
+  const matches = (item: ItemCard): boolean => {
+    const card = forRecipient(item, agent ?? "");
+    return card.waiting_on?.id === agent && !card.question_count && !card.waiting_questions?.length && waitIdentity(card) === draft.wait;
+  };
   // A read still behind the panel decides nothing (checked first); only a fresh read that shows another question settles the key.
   if (newer(read.version)) throw new Error(itemChanged);
   if (!matches(read)) {
@@ -65,7 +81,7 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
     draft.key.settle(key);
     throw new Error(itemChanged);
   }
-  const result = await controller.addComment(draft.text, "comment", key, version).catch(async (error: unknown) => {
+  const result = await controller.addComment(draft.text, "comment", key, version, features.includes("wait.multi") ? draft.wait : undefined).catch(async (error: unknown) => {
     if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
     draft.key.settle(key);
     const fresh = await controller.repull();

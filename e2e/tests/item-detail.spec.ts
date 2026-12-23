@@ -287,6 +287,24 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
   await rpc(state, "set_waiting", params);
   await expect(clear).toBeVisible();
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name, question: "Keep me?" }, asker);
+  await expect(clear).toHaveCount(2);
+  await panel.getByTestId("waiting-redirect").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Redirected?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText(params.question);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Redirected?", "Keep me?"]);
+  const chip = page.getByTestId("waiting-chip");
+  await expect(chip).toHaveAttribute("aria-label", `Waiting on @${state.agent.name} +1: Keep me?`);
+  await panel.getByTestId("waiting-ask").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Rewritten?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-error")).toContainText("Redirected?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText("Redirected?");
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Rewritten?", "Keep me?"]);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
@@ -318,7 +336,7 @@ test("a question waiting on the viewer: the feed shows it like a comment, the qu
   const posted = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string })?.method === "add_comment");
   await reply.press("Control+Enter");
   const body = (await posted).postDataJSON() as { params: { body: string; kind: string }; meta?: { idempotency_key?: string } };
-  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment" });
+  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment", clear_wait: expect.stringMatching(/^wqt_/) });
   expect(body.meta?.idempotency_key).toMatch(/^ui-/);
 
   // The clearing event removes the highlight and the reply; the reply is a normal comment.

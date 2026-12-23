@@ -27,6 +27,18 @@ function harness() {
 }
 
 describe("waiting rows by item version", () => {
+  it("keeps my row when an older sibling changes and ignores stale clears", () => {
+    const { send, row, state } = harness();
+    const mine = { wait_id: "wait_a", agent: active.waiting_on!, since: 12, question_preview: "Mine?", question_count: 2 };
+    const sibling = { ...mine, agent: { id: other, name: "other" }, since: 1, wait_id: "other" };
+    const both = { ...active, wait_id: sibling.wait_id, waiting_on: sibling.agent, waits: [sibling, mine] };
+    send({ kind: "feed", cards: [both] });
+    expect(row()?.card).toMatchObject({ wait_id: "wait_a", waiting_since: 12, waiting_question: "Mine?", question_count: 2 });
+    expect(send({ kind: "event", cards: [{ ...both, version: 6, waits: [{ ...sibling, wait_id: "another" }, mine] }, absent] })).toEqual([]);
+    expect(row()?.card.wait_id).toBe("wait_a");
+    expect(state().own).toBeUndefined();
+  });
+
   it.each(["feed", "address", "event"] as const)("takes an active %s card while Refresh is pending", (source) => {
     const { send, row } = harness();
     send({ kind: "feed", cards: [active] });

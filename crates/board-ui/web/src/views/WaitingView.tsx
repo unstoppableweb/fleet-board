@@ -171,7 +171,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       readFor = null;
     }
     setPagesTick(0);
-  }, () => untrack(waitingState).latest);
+  }, () => untrack(waitingState).latest, feed.self);
   if (props.inbox !== null) {
     onCleanup(
       props.inbox.onReset(() => {
@@ -327,7 +327,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     void feed.load();
   };
   // Opening the view reads again, as the quick view does, and reads its own pages.
-  feed.panelOpened();
+  void feed.load();
   pages.refresh();
   onCleanup(() => pages.dispose());
 
@@ -684,13 +684,13 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const p = untrack(pane);
     const key = untrack(paneKey);
     // The exact wait it acts on: its own `wait`, else the item's live card on its board, else its row.
-    const target = params as { wait?: string; if_version?: number };
+    const target = params as { wait?: string; clear_wait?: string; if_version?: number };
     const row = p === null ? undefined : untrack(rowById).get(p.id)?.card;
     const current = p === null ? undefined : untrack(waitingState).latest.get(p.id);
-    const wait = target.wait ?? current?.wait_id ?? row?.wait_id;
+    const wait = target.wait ?? target.clear_wait ?? current?.wait_id ?? row?.wait_id;
     const card = current?.waiting_on?.id === feed.self && current.wait_id === wait ? current : row;
     const legacy = method === "add_comment" && card?.waiting_on?.id === feed.self;
-    if (ends && p !== null && key !== null && (wait !== undefined || legacy) && row !== undefined && card !== undefined) {
+    if (ends && p !== null && key !== null && (wait !== undefined || legacy) && row !== undefined && card !== undefined && card.wait_id === wait) {
       const write = { card, key, if_version: target.if_version };
       after = null;
       dispatch({ kind: "write", write });
@@ -765,7 +765,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                     const row = (): TriageRow => (last = rowById().get(id) ?? last);
                     const mark = () => endedOf(row().card)?.mark?.label;
                     const metadata = (): string | undefined => {
-                      const questions = row().card.waiting_questions?.length ?? 0;
+                      const questions = row().card.question_count ?? row().card.waiting_questions?.length ?? 0;
                       return mark() ?? (questions > 0 ? questionCount(questions) : undefined);
                     };
                     const slug = createMemo(() => redactText(slugOf(row().card.board_id) ?? ""));
@@ -794,6 +794,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                           </span>
                         </span>
                         {"\n\n"}
+                        <span class="waiting-row-title muted">{redactText(row().card.waiting_question ?? "")}</span>
                         <span class="waiting-row-line">
                           <span class="waiting-row-meta">
                             <span class="waiting-row-asker">{askedBy(row().card) === null ? "asked" : redactText(`@${askedBy(row().card)}`)}</span>

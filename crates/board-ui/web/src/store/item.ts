@@ -113,7 +113,7 @@ function before(a: Comment, b: Comment): boolean {
  * description, links and dependency list (a dependency's done state moves
  * the counters).
  */
-const DETAIL_FIELDS: ReadonlySet<string> = new Set(["description", "links", "dependencies", "dependents", "open_deps", "dep_count"]);
+const DETAIL_FIELDS: ReadonlySet<string> = new Set(["description", "links", "dependencies", "dependents", "open_deps", "dep_count", "waiting_on"]);
 
 /** Events about a dependency that can change its row (title, status, done state, existence). */
 // A move to another board (phase 17) too: the row's board and number change, and the re-read row (now cross-board) is then kept fresh by the cross-board re-reads.
@@ -285,6 +285,7 @@ export interface ItemEventEffect {
 
 export class ItemStore {
   private currentCard: ItemCard | null = null;
+  activeWaits: ItemDetail["active_waits"];
   private currentStoreId: StoreId | null = null;
   private text = "";
   private currentLinks: Link[] = [];
@@ -404,6 +405,7 @@ export class ItemStore {
     if (this.currentDeleted) return;
     if (this.currentCard !== null && item.id !== this.currentCard.id) return;
     this.currentCard = cardOf(item);
+    this.activeWaits = item.active_waits;
     this.text = item.description ?? "";
     this.currentLinks = item.links ? [...item.links] : [];
     this.adoptDeps(item, cursorSeq(cursor), true);
@@ -445,6 +447,7 @@ export class ItemStore {
     this.currentStoreId ??= cursorStoreId(cursor);
     this.mergeCard(cardOf(item), cursorSeq(cursor));
     if (item.version > this.textVersion) {
+      this.activeWaits = item.active_waits;
       this.text = item.description ?? "";
       this.currentLinks = item.links ? [...item.links] : [];
       this.textVersion = item.version;

@@ -7,7 +7,7 @@
 // still opens the quick view.
 import { test, expect } from "../backstop";
 import type { Page } from "@playwright/test";
-import { authorize, boardUrl, createBoard, createTask, frames, joinBoard, newAgent, readState, rpc } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, joinBoard, newAgent, readState, rpc } from "../helpers";
 
 test("the Waiting on you view: newest first, keys, answering in the panel, and the quick view", async ({ page }) => {
   const state = readState();
@@ -20,8 +20,9 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await joinBoard(state, board, asker);
   await joinBoard(state, board, viewer);
   const ask = async (title: string, structured: boolean): Promise<string> => {
-    const created = await createTask(state, board, title);
+    const created = await (structured ? createProjectItem : createTask)(state, board, title);
     const ref = `${board}#${created.item.number}`;
+    if (structured) await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Other recipient?" }, asker);
     const questions = [{ id: "db", header: "Database", question: "Which one?", options: [{ label: "SQLite" }, { label: "Postgres" }] }];
     await rpc(state, "set_waiting", { item: ref, agent: viewer.agent.name, question: structured ? "One question" : "Is Thursday still the window?", ...(structured ? { questions } : {}) }, asker);
     return ref;
@@ -33,7 +34,7 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   const middle = await ask("Pick the database", true);
   const newest = await ask("Choose the cache", true);
   const number = (ref: string): string => ref.slice(ref.indexOf("#") + 1);
-  const waitId = async (ref: string): Promise<string> => (await rpc(state, "get_item", { item: ref })).item.wait_id;
+  const waitId = async (ref: string): Promise<string> => (await rpc(state, "get_item", { item: ref })).item.waits.find((wait: { agent: { id: string } }) => wait.agent.id === viewer.agent.id).wait_id;
   const answerWait = await waitId(middle);
 
   // A short window, so the list scrolls.
@@ -89,6 +90,10 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   });
   const form = panel.locator('[data-testid="waiting-questions-form"]');
   await form.getByLabel("SQLite").check();
+  await rpc(state, "set_waiting", { item: middle, agent: state.agent.name, question: "New sibling?" }, asker);
+  await expect(panel.getByTestId("waiting-text")).toHaveText("New sibling?");
+  await expect(form.getByLabel("SQLite")).toBeChecked();
+  await expect(selected).toHaveAttribute("data-ref", middle);
   await form.locator('[data-testid="question-form-submit"]').click();
   const row = (ref: string) => page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
   await expect(row(middle)).toHaveAttribute("data-mark", "Answered");
@@ -99,7 +104,7 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   expect(answerWait).toMatch(/^wqt_/);
   expect(answers[0]?.params?.wait).toBe(answerWait);
   expect(await list.evaluate((el) => el.scrollTop)).toBe(scrolled);
-  await expect.poll(async () => ((await rpc(state, "get_item", { item: middle })).item as { waiting_on?: unknown }).waiting_on).toBeUndefined();
+  await expect.poll(async () => (await rpc(state, "get_item", { item: middle })).item.waits.map((wait: { agent: { id: string } }) => wait.agent.id)).toEqual([state.agent.id]);
   await expect(rows).toHaveCount(5);
 
   // The chevron opens the quick view, and the address stays.
@@ -107,6 +112,10 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await page.getByTestId("waiting-toggle").click();
   await expect(page.getByTestId("waiting-panel")).toBeVisible();
   expect(page.url()).toBe(before);
+  const quick = page.getByTestId("waiting-panel").locator("li").filter({ hasText: "Choose the cache" });
+  await expect(quick.getByTestId("waiting-question")).toContainText("1 question");
+  await quick.getByTestId("waiting-answer").click();
+  await expect(quick.getByLabel("SQLite")).toBeVisible();
   await page.getByTestId("waiting-toggle").click();
 
   await rpc(state, "clear_waiting", { item: newest, wait: await waitId(newest) }, asker);

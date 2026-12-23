@@ -57,23 +57,6 @@ export function BlockedBadge(props: { open: number | undefined }): JSX.Element {
 }
 
 /**
- * "waiting on @x" on an item whose question waits on someone; the question
- * (agent-written) only in its tooltip and accessible label, as text.
- */
-export function WaitingChip(props: { card: ItemCard }): JSX.Element {
-  const label = (): string => redactText(`Waiting on @${props.card.waiting_on?.name ?? ""}: ${props.card.waiting_question ?? ""}`);
-  return (
-    <Show when={props.card.waiting_on}>
-      {(on) => (
-        <span class="waiting-chip" data-testid="waiting-chip" data-agent={on().id} role="img" aria-label={label()} title={label()}>
-          {redactText(`waiting on @${on().name}`)}
-        </span>
-      )}
-    </Show>
-  );
-}
-
-/**
  * "Duplicate of #7" on a task closed as a duplicate (phase 16), linking to
  * its canonical task's panel, on that task's board when it is elsewhere
  * (`board#7`). A click follows the link: it neither opens this card nor drags.
@@ -151,11 +134,17 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
     const parent = props.ctx.store.card(c.parent_id);
     return parent ? `#${parent.number}` : "parent";
   };
-  /** The card's accessible name names a block too (the badge alone is inside it). */
+  const mine = () => card()?.waits?.find((wait) => wait.agent.id === props.ctx.store.self);
+  const recipient = () => mine()?.agent ?? card()?.waiting_on;
+  const waiting = () => {
+    const count = card()?.waits?.length ?? 1;
+    return `Waiting on @${recipient()?.name}${count > 1 ? ` +${count - 1}` : ""}`;
+  };
+  const tooltip = () => redactText(`${waiting()}: ${mine()?.question_preview ?? card()?.waiting_question ?? ""}`);
   const blocked = (c: ItemCard): string =>
     (c.duplicate_of ? `, duplicate of #${c.duplicate_of.number}` : "") +
     ((c.open_deps ?? 0) > 0 ? `, blocked by ${c.open_deps} open ${c.open_deps === 1 ? "dependency" : "dependencies"}` : "") +
-    (c.waiting_on ? `, waiting on @${c.waiting_on.name}` : "") +
+    (c.waiting_on ? `, ${waiting()}` : "") +
     (c.priority !== "none" && c.priority !== "unknown" ? `, ${priorityName(c.priority)} priority` : "");
   const progress = (c: ItemCard): JSX.CSSProperties => {
     const total = c.task_count ?? 0;
@@ -246,7 +235,9 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
             </Show>
             <DuplicateChip card={c()} ctx={props.ctx} />
             <BlockedBadge open={c().open_deps} />
-            <WaitingChip card={c()} />
+            <Show when={recipient()}>
+              {(on) => <span class="waiting-chip" data-testid="waiting-chip" data-agent={on().id} role="img" aria-label={tooltip()} title={tooltip()}>{redactText(waiting())}</span>}
+            </Show>
             <Show when={c().owner}>
               {(owner) => (
                 <>

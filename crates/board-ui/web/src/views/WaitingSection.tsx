@@ -6,14 +6,15 @@
 // A structured wait shows the waited-on agent its question
 // form (`QuestionGroupForm`, a lazy chunk) in place of the quick reply, and
 // everyone else its questions, read-only.
-import { batch, createEffect, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode } from "../api/client";
-import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
+import { MAX_WAITING_QUESTION, recipientIds, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
-import { blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
+import { askQuestion, blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
+import { withWait } from "../store/selectedWait";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
@@ -52,17 +53,13 @@ function askRefusal(error: unknown): string | undefined {
 }
 
 /**
- * The item panel's "Waiting on" section: the current question (who is
- * waited on, who asked and when, the question as text) with Clear
- * (`clear_waiting`), and "Ask…" (an agent and a question, `set_waiting`;
- * asking again replaces the wait). A comment by the waited-on agent clears
- * it; the event updates the card. Writes follow the panel's rules.
+ * The item panel's "Waiting on" section. Writes follow the panel's rules.
  *
  * Not signed in (`account` other than `signed-in`), it is read-only: the
  * wait alone, if there is one, with who can answer it, and no Ask, Clear or
  * reply.
  */
-export function WaitingSection(p: {
+export type WaitingProps = {
   controller: ItemController;
   track: () => void;
   write: Write;
@@ -76,20 +73,40 @@ export function WaitingSection(p: {
   /** Opens one of the item's attachments in the panel's preview (a question's context); false when not found. */
   openAttachment?: (id: string) => boolean;
   features?: readonly string[];
-  /** Opens the Ask form at once: the viewer chose "Ask…" in the panel's light section (`WaitingShell.tsx`). */
-  startAsking?: boolean;
-}): JSX.Element {
+};
+
+export function WaitingSection(props: { panel: WaitingProps; startAsking: boolean }): JSX.Element {
+  const p = props.panel;
   const [busy, setBusy] = createSignal(false);
-  const [asking, setAsking] = createSignal(p.startAsking ?? false);
+  const [asking, setAsking] = createSignal(props.startAsking);
   let replaceWait: string | undefined;
+  const multi = p.features?.includes("wait.multi");
+  const [redirect, setRedirect] = createSignal<string>();
+  const [receipt, setReceipt] = createSignal<string>();
   const [agent, setAgent] = createSignal("");
   const [question, setQuestion] = createSignal("");
   const [refused, setRefused] = createSignal<string | null>(null);
   // A question typed in the open Ask form asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a question to ask", () => asking() && question().trim() !== ""));
-  const card = (): ItemCard | null => {
+  const item = (): ItemCard | null => {
     p.track();
     return p.controller.store.card;
+  };
+  const rows = createMemo(() => {
+    const current = item();
+    if (!current?.waiting_on) return [];
+    if (!multi || !current.waits) return [current];
+    return current.waits.map((wait) => withWait(current, wait, p.controller.store.activeWaits))
+      .sort((left, right) => Number(left.waiting_on?.id === p.self) - Number(right.waiting_on?.id === p.self));
+  });
+  const card = () => rows().find((row) => row.waiting_on?.id === p.self);
+  const own = createMemo(() => rows().filter((row) => row.waiting_by?.id === p.self));
+  const begin = (id?: string) => {
+    replaceWait = multi ? undefined : item()?.wait_id;
+    setRedirect(id);
+    setReceipt(undefined);
+    setRefused(null);
+    setAsking(true);
   };
   const frozen = (): boolean => {
     p.track();
@@ -97,11 +114,15 @@ export function WaitingSection(p: {
   };
   /** Which question waits: a re-ask (even of the same agent) is another one. */
   const waitId = (): string => waitIdentity(card());
-  const candidates = (): Agent[] => (p.agents() ?? []).filter((a) => a.state === "active" && a.id !== p.self);
+  const candidates = createMemo(() => {
+    const taken = new Set(multi ? rows().filter((row) => redirect() || row.waiting_by?.id !== p.self).map((row) => row.waiting_on?.id) : []);
+    return (p.agents() ?? []).filter((entry) => entry.state === "active" && entry.id !== p.self && !taken.has(entry.id));
+  });
+  const canAsk = () => !busy() && !frozen() && !!question().trim() && candidates().some((candidate) => candidate.id === agent());
   const ask = (e: SubmitEvent): void => {
     e.preventDefault();
     const text = question().trim();
-    if (busy() || agent() === "" || text === "") return;
+    if (!canAsk()) return;
     if (commentBytes(text) > MAX_WAITING_QUESTION) {
       setRefused("The question is too long (at most 2 KiB).");
       return;
@@ -109,13 +130,19 @@ export function WaitingSection(p: {
     setRefused(null);
     void p.write("ask the question", setBusy, async () => {
       try {
-        const changed = await p.controller.setWaiting(agent(), text, replaceWait);
-        if (changed) {
+        const changed = await askQuestion(p.controller, agent(), text, replaceWait, multi && p.self ? { self: p.self, redirect: redirect() } : undefined);
+        if (typeof changed === "string") {
           replaceWait = changed;
-          setRefused("Question changed. Ask again to replace it.");
+          const preview = rows().find((row) => row.wait_id === changed)?.waiting_question;
+          setRefused(`Ask again to replace ${changed}: ${preview ?? ""}`);
           return;
         }
+        if (changed) setReceipt(`Replaced ${changed.wait_id}: ${changed.question_preview}`);
       } catch (error) {
+        if (multi && errorCode(error) === "conflict") {
+          replaceWait = undefined;
+          await p.controller.repull();
+        }
         const why = askRefusal(error);
         if (why === undefined) throw error;
         setRefused(why);
@@ -129,7 +156,7 @@ export function WaitingSection(p: {
   /** Clears the rendered wait: its id (`wait.identity`) and the version at the press; a replacement question is refused. */
   const clear = (wait: string | undefined): void => {
     setRefused(null);
-    const target = { ...(wait !== undefined && p.features?.includes("wait.identity") ? { wait } : {}), version: card()?.version };
+    const target = { wait: multi || p.features?.includes("wait.identity") ? wait : undefined, version: item()?.version };
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
   const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
@@ -137,7 +164,7 @@ export function WaitingSection(p: {
     const q = card()?.waiting_questions;
     return q !== undefined && q.length > 0 ? q : undefined;
   };
-  const mineToAnswer = (): boolean => !readOnly() && p.self !== null && card()?.waiting_on?.id === p.self;
+  const mineToAnswer = (): boolean => !readOnly() && !!card();
   // The structured wait whose form is shown. It is held after the wait leaves the card,
   // so a viewer whose wait another tab answered (or the asker replaced or cleared) reads
   // why its form closed instead of losing the form mid-answer.
@@ -146,12 +173,12 @@ export function WaitingSection(p: {
   // drafted answer is never lost; the new group's form shows below it until dismissed.
   const [replaced, setReplaced] = createSignal<readonly { held: Held; why: string }[]>([]);
   const [answered, setAnswered] = createSignal<string | null>(null);
-  const formsKey = (): string => `${p.self ?? ""}\n${card()?.id ?? ""}`;
+  const formsKey = (): string => `${p.self ?? ""}\n${item()?.id ?? ""}`;
   // Restored once the item is known (before the effect below adopts the card's group), then
   // written back on every change.
   let restored = false;
   createEffect(() => {
-    if (restored || card()?.id === undefined || p.self === null) return;
+    if (restored || item()?.id === undefined || p.self === null) return;
     restored = true;
     const saved = panelForms.get(formsKey());
     if (saved === undefined) return;
@@ -192,7 +219,7 @@ export function WaitingSection(p: {
     if (c?.waiting_on?.id === p.self && c?.wait_id === h.waitId && questions() !== undefined) return null;
     const by = answeredBy(h.waitId);
     if (by !== undefined) return `Answered by @${by}.`;
-    if (c?.waiting_on?.id === p.self && questions() === undefined) return "The questions were replaced by a plain question.";
+    if (c && !c.question_count && questions() === undefined) return "The questions were replaced by a plain question.";
     if (c?.wait_id !== undefined && c.wait_id !== h.waitId) return "The questions were replaced.";
     return "This wait was answered or cleared.";
   };
@@ -204,7 +231,7 @@ export function WaitingSection(p: {
   const [draftTick, setDraftTick] = createSignal(0);
   const showReply = (): boolean => {
     draftTick();
-    return !readOnly() && (replyDrafts.has(formsKey()) || (mineToAnswer() && questions() === undefined));
+    return !readOnly() && (replyDrafts.has(formsKey()) || (mineToAnswer() && !card()?.question_count && questions() === undefined));
   };
   /** The forms on screen, in order: a replaced group's (closed), then the current one. */
   const forms = (): Held[] => {
@@ -215,30 +242,33 @@ export function WaitingSection(p: {
     return out;
   };
   return (
-    <Show when={!readOnly() || card()?.waiting_on}>
-    <section class="item-section" aria-labelledby="item-waiting-head" data-testid="waiting-section" data-waiting={card()?.waiting_on ? "true" : "false"}>
+    <Show when={!readOnly() || rows().length}>
+    <section class="item-section" aria-labelledby="item-waiting-head" data-testid="waiting-section" data-waiting={rows().length ? "true" : "false"}>
       <div class="section-head">
         <h3 id="item-waiting-head">Waiting on</h3>
         <span class="spacer" />
         <Show when={!asking() && !readOnly()}>
-          <Button variant="secondary" size="sm" testid="waiting-ask" disabled={frozen()} onClick={() => {
-            replaceWait = card()?.wait_id;
-            setAsking(true);
-          }}>
-            {card()?.waiting_on ? "Ask someone else…" : "Ask…"}
+          <Button variant="secondary" size="sm" testid="waiting-ask" disabled={frozen()} onClick={() => begin()}>
+            {!multi && rows().length ? "Ask someone else…" : "Ask…"}
           </Button>
         </Show>
       </div>
       {/* Not waiting: the heading and "Ask…" alone, one quiet line. */}
-      <Show when={card()?.waiting_on}>
-        {(on) => (
-          <div class="waiting-block" data-testid="waiting-block" data-agent={on().id}>
+      <For each={rows().map(waitIdentity)}>
+        {(key) => {
+          const row = () => rows().find((entry) => waitIdentity(entry) === key);
+          const on = () => row()?.waiting_on;
+          const questions = () => row()?.waiting_questions;
+          const count = () => row()?.question_count ?? questions()?.length ?? 0;
+          const mine = () => on()?.id === p.self;
+          return (
+          <div class="waiting-block" data-testid="waiting-block" data-agent={on()?.id} data-wait={row()?.wait_id}>
             <p class="waiting-who">
-              Waiting on <strong data-testid="waiting-on">{redactText(`@${on().name}`)}</strong>
+              Waiting on <strong data-testid="waiting-on">{redactText(`@${on()?.name}`)}</strong>
               <span class="muted">
                 {" "}
-                <Show when={card()?.waiting_by}>{(by) => redactText(`· asked by @${by().name}`)}</Show>
-                <Show when={card()?.waiting_since}>{(since) => ` · ${ago(since(), p.now())}`}</Show>
+                <Show when={row()?.waiting_by}>{(by) => redactText(`· asked by @${by().name}`)}</Show>
+                <Show when={row()?.waiting_since}>{(since) => ` · ${ago(since(), p.now())}`}</Show>
               </span>
             </p>
             {/* Agent-written: a text node, never HTML or markdown, with access links redacted. A structured wait shows its
@@ -247,12 +277,12 @@ export function WaitingSection(p: {
               when={questions()}
               fallback={
                 <p class="waiting-text" data-testid="waiting-text">
-                  {redactText(card()?.waiting_question ?? "")}
+                  {redactText(row()?.waiting_question ?? "")}
                 </p>
               }
             >
               {(q) => (
-                <Show when={!mineToAnswer()}>
+                <Show when={readOnly() || !mine()}>
                   <ul class="qg-summary" data-testid="waiting-questions">
                     <For each={q()}>
                       {(one) => (
@@ -270,32 +300,28 @@ export function WaitingSection(p: {
               fallback={
                 <Show when={p.account !== "signed-in"}>
                   <p class="muted" data-testid="waiting-sign-in">
-                    {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on().name}, it can answer here.` : `Sign in as @${on().name} to answer.`)}
+                    {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on()?.name}, it can answer here.` : `Sign in as @${on()?.name} to answer.`)}
                   </p>
                 </Show>
               }
             >
               <div class="editor-actions">
                 <span class="muted">
-                  {redactText(questions() !== undefined ? `${questionCount(questions()?.length ?? 0)}: @${on().name} answers them all at once.` : `A comment by @${on().name} answers and clears it.`)}
+                  {redactText(count() ? `${questionCount(count())}: @${on()?.name} answers them all at once.` : `A comment by @${on()?.name} answers and clears it.`)}
                 </span>
                 <span class="spacer" />
-                {/* Keyed by the wait: a replacement question mounts a new button, so a press begun on the old one clicks nothing. */}
-                <Show when={(mineToAnswer() || card()?.waiting_by?.id === p.self) && waitId()} keyed>
-                  {(_wait: string) => {
-                    const wait = untrack(() => card()?.wait_id);
-                    return (
-                      <Button variant="secondary" size="sm" testid="waiting-clear" disabled={busy() || frozen()} onClick={() => clear(wait)}>
-                        Clear
-                      </Button>
-                    );
-                  }}
+                <Show when={multi && p.features?.includes("wait.guard") && !asking() && own().length === 1 && own()[0]?.wait_id === key}>
+                  <Button size="sm" testid="waiting-redirect" disabled={busy() || frozen()} onClick={() => begin(key)}>Redirect…</Button>
+                </Show>
+                <Show when={(mine() || row()?.waiting_by?.id === p.self) && (!multi || row()?.wait_id)}>
+                  <Button variant="secondary" size="sm" testid="waiting-clear" disabled={busy() || frozen()} onClick={() => clear(multi ? key : row()?.wait_id)}>Clear</Button>
                 </Show>
               </div>
             </Show>
           </div>
-        )}
-      </Show>
+          );
+        }}
+      </For>
       {/* Directly below the highlight when the question waits on the viewer; it goes with the wait. */}
       {/* Keyed by the held group itself: a replaced group keeps its form (and its draft). */}
       <For each={forms()}>
@@ -310,9 +336,9 @@ export function WaitingSection(p: {
                 waitId={h.waitId}
                 asker={h.asker}
                 directory={p.directory}
-                waitingOn={() => card()?.waiting_on?.id}
+                waitingOn={() => recipientIds(item())}
                 // `draftKey(agent, "panel", item, wait)` in questions.ts, spelled out here.
-                storeKey={`${p.self ?? ""}\npanel\n${card()?.id ?? ""}\n${h.waitId ?? ""}`}
+                storeKey={`${p.self ?? ""}\npanel\n${item()?.id ?? ""}\n${h.waitId ?? ""}`}
                 openAttachment={p.openAttachment}
                 closed={() => entry()?.why ?? closedWhy()}
                 compactClosed
@@ -356,9 +382,9 @@ export function WaitingSection(p: {
             asker={card()?.waiting_by?.name}
             wait={waitId}
             directory={p.directory}
-            waitingOn={() => card()?.waiting_on?.id}
+            waitingOn={() => recipientIds(item())}
             draftKey={key}
-            superseded={() => questions() !== undefined}
+            superseded={() => !!card()?.question_count || questions() !== undefined}
             closed={() => !mineToAnswer()}
             draftsChanged={() => setDraftTick((tick) => tick + 1)}
             features={p.features}
@@ -367,7 +393,12 @@ export function WaitingSection(p: {
       </Show>
       <Show when={asking() && !readOnly()}>
         <form ref={countEdits} class="waiting-form" data-testid="waiting-form" onSubmit={ask}>
-          <select class="picker-select" data-testid="waiting-agent" aria-label="Ask whom" value={agent()} onChange={(e) => setAgent(e.currentTarget.value)} disabled={p.agents() === undefined}>
+          <Show when={redirect()}>{(id) => <p class="waiting-text">{redactText(`Redirect ${id()}: ${own().find((row) => row.wait_id === id())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
+          <select class="picker-select" data-testid="waiting-agent" aria-label="Ask whom" value={agent()} onChange={(event) => {
+            if (multi) replaceWait = undefined;
+            setRefused(null);
+            setAgent(event.currentTarget.value);
+          }} disabled={p.agents() === undefined}>
             <option value="">Ask whom…</option>
             <For each={candidates()}>{(a) => <option value={a.id}>{agentLabel(a)}</option>}</For>
           </select>
@@ -380,6 +411,7 @@ export function WaitingSection(p: {
             maxLength={MAX_WAITING_QUESTION}
             value={question()}
             onInput={(e) => {
+              if (multi) replaceWait = undefined;
               setQuestion(e.currentTarget.value);
               setRefused(null);
             }}
@@ -393,12 +425,13 @@ export function WaitingSection(p: {
               }}>
               Cancel
             </Button>
-            <Button variant="primary" size="sm" type="submit" testid="waiting-submit" disabled={busy() || frozen() || agent() === "" || question().trim() === ""}>
-              {busy() ? "Asking…" : "Ask"}
+            <Button variant="primary" size="sm" type="submit" testid="waiting-submit" disabled={!canAsk()}>
+              {busy() ? "Asking…" : redirect() ? "Redirect" : "Ask"}
             </Button>
           </div>
         </form>
       </Show>
+      <Show when={receipt()}>{(text) => <p class="waiting-text" role="status" data-testid="waiting-replaced">{redactText(text())}</p>}</Show>
       <Show when={refused()}>
         {(message) => (
           <p class="notice error pr-invalid" role="alert" data-testid="waiting-error">
@@ -419,7 +452,7 @@ function QuickReply(p: {
   asker: string | undefined;
   wait: () => string;
   directory?: MentionDirectory;
-  waitingOn: () => string | undefined;
+  waitingOn: () => string[];
   draftKey: string;
   superseded: () => boolean;
   closed: () => boolean;

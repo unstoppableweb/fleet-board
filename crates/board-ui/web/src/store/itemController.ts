@@ -1253,8 +1253,8 @@ export class ItemController {
    * carries it as its idempotency key, so a retry of the same draft (a lost
    * answer) posts one comment and replays the first answer.
    */
-  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
-    const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
+  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number, clear_wait?: string): Promise<CommentWritten> {
+    const params = { item: this.requireId(), body, kind, if_version: ifVersion, clear_wait };
     const timeline = this.timelineCount;
     const result = await (key === undefined ? this.call("add_comment", params) : this.call("add_comment", params, undefined, { idempotency_key: key }));
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
@@ -1341,19 +1341,12 @@ export class ItemController {
     if (level !== undefined && this.current(timeline)) for (const agent of agents) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
-  /**
-   * Asks `agent` a question about the item (`set_waiting`; manifest
-   * `item.waiting`): return a different active wait for confirmation. The daemon refuses asking
-   * oneself or an inactive agent (`invalid_request`, rejected for the panel
-   * to show).
-   */
-  async setWaiting(agent: string, question: string, expected?: string): Promise<string | undefined> {
+  async setWaiting(agent: string, question: string, replace?: boolean) {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const card = this.store.card;
-    const wait = card?.wait_id;
-    if (wait && wait !== expected) return wait;
-    this.written((await this.call("set_waiting", { item: id, agent, question, replace: !!wait, if_version: card?.version })).item, timeline);
+    const result = await this.call("set_waiting", { item: id, agent, question, replace, if_version: this.store.card?.version });
+    this.written(result.item, timeline);
+    return result.replaced_wait;
   }
 
   /**
@@ -1378,7 +1371,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const version = target === undefined ? this.store.card?.version : target.version;
-    this.written((await this.call("clear_waiting", { item: id, ...(target?.wait === undefined ? {} : { wait: target.wait }), ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
+    this.written((await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */

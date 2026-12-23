@@ -2410,23 +2410,27 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   open board's events that
   change a wait on the agent or touch a listed item (cleared, re-asked,
   renamed, deleted).
-  Who asked comes from the card (`waiting_by`), so nothing else is read.
+  With `wait.multi`, select the viewer's `waits` entry before sorting or
+  reconciling rows. Use its asker, age, preview and question count, not
+  the oldest wait's. Load full questions on demand, not once per row.
   A wait on the agent that changes on a board it does not have open
   reaches the view only through that notice (one is sent when someone else
   clears or re-asks it; an answer by the agent's own comment happens in an
   open board, whose event refreshes the view).
-- **Card**: "waiting on @x" (`waiting-chip`) in the meta row; the question
-  only in its tooltip and accessible label; the card's own label names the
-  wait too.
+- **Card**: one `waiting-chip` for the viewer's question or the oldest,
+  with `+N` for other recipients, also in the accessible name. Local
+  filters and board move previews include every recipient.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
-  kinds): who is waited on, who asked (`waiting_by`), when, the question;
+  kinds): show each open question by ID, who asked whom and when.
   Clear appears only for the asker and recipient
   (`clear_waiting` with the shown wait's id under `wait.identity` and the item
   version at the press; the button belongs to the shown question, so a press
   begun before a replacement clears nothing); "Ask…" (an agent picker
-  without the signed-in human, a question, `set_waiting`). Only the asker
-  can replace the displayed wait with "Ask someone else…". If the question
-  changed, the panel asks for confirmation before replacement. A question
+  without the signed-in human, a question, `set_waiting`). With `wait.multi`,
+  Ask adds a recipient. Confirm rewriting your question for the same
+  recipient by ID. Only Redirect sends `replace`, for your sole question.
+  Guard both with `if_version` and show the `replaced_wait` ID and preview.
+  Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
@@ -2440,7 +2444,8 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   posts a text-only comment through the lazy `store/quickReply.ts`. Use
   the normal comment box to reply with files. Quick reply requires the
   daemon's `comment.if_version` feature and sends the exact version of
-  the item read that verified the draft's wait. If the panel already
+  the item read that verified the draft's wait, plus that question's ID
+  in `clear_wait` with `wait.multi`. If the panel already
   holds a newer version, it reads the item again first. A changed question
   or confirmed version conflict keeps the draft and settles its key;
   the panel applies the full item read and returns focus to the editor.
