@@ -155,13 +155,14 @@ pending. If profile fields are updated in the same command and
 `--idempotency-key` is set, the repoint uses a deterministic derived key
 (`<key>:repoint`, or a compact digest key for a key near the length limit),
 so retrying the whole command replays both operations. The delivery worker
-shows both sessions with `fleet --json
-session show` and compares their `worktree_id` and `project_id`. Matching
+uses Fleet's `session show` to compare `worktree_id` and `project_id`. Matching
 sessions switch the channel to the new session. The worker runs `fleet daemon
-status` once per delivery job or test, before any lookups or sends. If
-fleetd stops later in that job, a session command can still restart it.
-If fleetd is down at the check, the worker waits
-without counting a delivery failure. `agent test-delivery` reports `retrying`.
+status` once per delivery job or test, before any lookups or sends. Each
+session command uses Fleet's --no-start flag. If an older CLI rejects it, the
+worker repeats the command without it. Only that fallback can restart fleetd
+if it stops after the check and before the job deadline. A down status or
+a `daemon_not_running` reply keeps the notice and any pending repoint without
+counting a delivery failure. `agent test-delivery` reports `retrying`.
 Other status errors cause a retry. The worker refuses a repoint on a complete
 `NotFound` reply or a worktree or project mismatch. Other errors and incomplete
 or invalid replies leave it pending. A refusal clears the request but keeps
