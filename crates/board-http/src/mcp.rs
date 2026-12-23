@@ -735,9 +735,9 @@ enum Verdict {
 /// - The credential state became unknown after the response started (a
 ///   change failed after its commit, or panicked): the response ends, and
 ///   the client reconnects.
-/// - A delete or a purge started after the request began: the response
-///   ends at its next frame, as the SSE egress does (ARCHITECTURE "Buffered
-///   copies"); the client resumes from its last cursor (R2-D01, R3-D01).
+/// - A delete or purge since the request began: the frame continues only
+///   after a confirmed rollback within its budget (ARCHITECTURE "Buffered
+///   copies"). Otherwise the client resumes from its last cursor.
 /// - The token is revoked, or the credential has expired by time (checked
 ///   against the clock at each frame, without waiting for the sweeper):
 ///   only the end of the stream leaves (`notifications/events/terminated`
@@ -831,9 +831,10 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
-                    // A hosted frame shares one budget across grant watch
-                    // registration, credential decisions and pending grant waits.
-                    let hosted = calls.is_some();
+                    // Grant checks, credential decisions and pending deletes
+                    // share one deadline, also when the frame needs a new decision.
+                    let mut bounded = calls.is_some();
+                    let mut checked = noted;
                     let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
@@ -860,7 +861,7 @@ impl EgressGate {
                         .and_then(|(calls, _)| calls.stream_watch.get())
                         .and_then(Option::as_ref);
                     let _decision = loop {
-                        let left = if hosted {
+                        let left = if bounded {
                             let left =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
                             if left.is_zero() {
@@ -876,7 +877,7 @@ impl EgressGate {
                         if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
                         }
-                        if hosted && tokio::time::Instant::now() >= deadline {
+                        if bounded && tokio::time::Instant::now() >= deadline {
                             return (frame, Verdict::End);
                         }
                         if credential.unknowns() != unknowns {
@@ -886,10 +887,20 @@ impl EgressGate {
                         // copies"): no await from here (the redaction and the
                         // credential checks) to the hand-off to hyper, so the
                         // frame leaves in the poll that checked it.
-                        if store.redaction_generation().started != noted {
-                            #[cfg(feature = "test-support")]
-                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return (frame, Verdict::End);
+                        if store.redaction_generation().started != checked {
+                            drop(decision);
+                            let Some(after) =
+                                crate::unredacted_since(store.as_ref(), checked, deadline, false)
+                                    .await
+                            else {
+                                #[cfg(feature = "test-support")]
+                                ENDED_BY_REDACTION
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return (frame, Verdict::End);
+                            };
+                            checked = after;
+                            bounded = true;
+                            continue;
                         }
                         let Some(watch) = [membership.as_ref(), stream_watch]
                             .into_iter()

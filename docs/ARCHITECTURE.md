@@ -3052,10 +3052,18 @@ a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
 the transport hand-off. So each send path checks `started` right before
 each send, with no await after the check. When it changed, the path
-reloads the data from the store (it never runs a mutation again) or ends
-the response. Send paths re-check the redaction
+confirms a rollback, reloads the data from the store (it never runs a
+mutation again) or ends the response. Send paths re-check the redaction
 generation right before they send:
 
+- **Event stream continuity.** Local and hosted board SSE, inbox SSE and
+  HTTP MCP streams keep the queued frame when all deletes and purges since
+  its generation rolled back. They check the frame again and continue on
+  the same stream without skipping or repeating an event. The wait uses
+  the frame's decision budget (5 s for SSE, 10 s by default for MCP).
+  If a delete or purge committed, or the outcome is still unknown at the
+  deadline, the stream ends before it sends the frame. No deleted text
+  leaves. The client resumes from its last cursor.
 - **SSE subscription.** It notes `finished` before it subscribes to the
   live feed, and again only when it reloads. Its replay page and its feed
   queue share that note: a replay read does not note it again, because the
@@ -3071,10 +3079,9 @@ generation right before they send:
   100 more: the chunks of one page of a hosted inbox stream, one chunk on
   any other stream. It also keeps one hub item in the held slot: the
   item that ended the page. When a chunk leaves the queue, the handler
-  compares the tag with
-  `started` again: when they differ, the stream ends there and drops the
-  queue, and the client resumes with `Last-Event-ID` and gets the redacted
-  replay.
+  compares the tag with `started` again and applies the continuity rule.
+  If the stream ends, the client resumes with `Last-Event-ID` and gets
+  the redacted replay.
 - **HTTP RPC reply.** The handler notes `finished` before the dispatch. A
   read checks `started` after its credential check and runs again when it
   changed. A keyed replay reads its stored result again
@@ -6944,7 +6951,8 @@ its 250 ms budget is left out of that reply).
   that waits for the lock behind a held change can delay a second change
   for at most its 10 s wait cap, then it ends its response): it drops
   queued frames after a revocation or the credential's expiry time, and
-  ends the response after a delete or when a change's outcome is unknown.
+  applies the event stream continuity rule (§5) to deletes and purges
+  since the gate noted `finished` before the handler ran.
   A revoked or expired token, or a shutdown, ends every stream; on stdio
   `board mcp` reads its credential's expiry once at the connect, and a
   failed revocation watch ends the stream with a retryable error (ADR
