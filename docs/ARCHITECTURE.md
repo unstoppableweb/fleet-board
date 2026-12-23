@@ -6803,14 +6803,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   stylesheets, including the first load, stay within 164,408 B together
   (164,308 B measured with the navigation icons, plus 100 B of room).
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 369,202 B (about 360.5 KB)
+  and the total JS and CSS stays at or below 370,952 B (about 362.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses main's measured total (368,528 B), plus 574 B for the
-  navigation icons, plus 100 B of room. The previous cap (368,615 B) used
+  The cap uses main's measured total (369,102 B), plus 1,750 B for multiple
+  waits, plus 100 B of room. An earlier cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
   plus 100 B of room. The cap before it (365,460 B) was main's
   measured total (364,699 B), plus 661 B for navigation on every page,
