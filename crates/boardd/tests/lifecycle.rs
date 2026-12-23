@@ -591,6 +591,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
             "FLEET_SESSION_CREDENTIAL=",
             "FLEET_SESSION_ID=",
             "CLAUDE_CODE_TOKEN=",
+            "BOARD_AGENT_TOKEN=",
             SECRET,
         ]
         .iter()
