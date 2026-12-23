@@ -237,6 +237,7 @@ pub mod feature {
     /// old wait in its change. `clear_waiting` takes an optional expected
     /// `wait`: another wait or no wait is `conflict/wait_cleared`.
     pub const WAIT_IDENTITY: &str = "wait.identity";
+    /// Explicit consent to change a wait's recipient or force a named clear.
     pub const WAIT_GUARD: &str = "wait.guard";
     /// `query_items` lists the cards that match a filter across boards, in
     /// one of its orders, keyset-paged, optionally grouped; `facet_counts`

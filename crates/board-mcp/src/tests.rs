@@ -282,6 +282,30 @@ fn answer_wait_requires_wait() {
 }
 
 #[test]
+fn wait_guard_arguments_explain_how_to_refresh_the_manifest() {
+    let mut older = Manifest::current();
+    older.features.retain(|feature| feature != "wait.guard");
+    for (name, argument) in [
+        ("board_item_clear_waiting", "force"),
+        ("board_item_set_waiting", "replace"),
+    ] {
+        let spec = tools::all().iter().find(|spec| spec.name == name).unwrap();
+        let args = json!({argument: true});
+        let error = spec
+            .check_features(args.as_object().unwrap(), &older)
+            .unwrap_err();
+        for part in [
+            argument,
+            "wait.guard",
+            "board daemon status",
+            "restart `board mcp`",
+        ] {
+            assert!(error.message.contains(part), "{}", error.message);
+        }
+    }
+}
+
+#[test]
 fn reply_to_needs_the_comment_threads_feature() {
     let spec = tools::all()
         .iter()

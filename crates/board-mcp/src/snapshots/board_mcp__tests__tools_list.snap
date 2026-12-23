@@ -3226,7 +3226,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "The recipient can clear without answering. The asker withdraws the wait. Other members and administrators must set `wait` to the card's `wait_id` and supply `force: true`. Use `force` only with `wait`. A different or absent named wait returns `conflict/wait_cleared`.",
+    "description": "The recipient can clear without answering. The asker withdraws the wait. Other members and administrators must set `wait` to the card's `wait_id` and supply `force: true`. A wait ID alone checks identity. Use `force` only with `wait`. A different or absent named wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `clear_waiting`.",

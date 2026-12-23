@@ -3697,7 +3697,7 @@ pub enum ForbiddenReason {
     /// Only the agent currently being waited on may submit structured answers.
     #[error("only the agent being waited on may answer this wait")]
     WaitTargetOnly,
-    /// Clearing another user's wait requires `force: true` (feature `wait.multi`).
+    /// A third-party clear requires a wait ID and `force: true` (feature `wait.guard`).
     #[error("clearing the wait on {agent} ({wait_id}) requires force")]
     WaitClearRequiresForce {
         /// Wait id that requires a deliberate clear.

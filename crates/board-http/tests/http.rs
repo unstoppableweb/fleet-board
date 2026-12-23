@@ -14368,7 +14368,7 @@ async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestR
         .await?;
     let message = denied["error"]["message"].as_str().unwrap_or_default();
     let id = wait.as_str().ok_or("wait id")?;
-    let command = format!("board task ask {item} --clear --wait {id}");
+    let command = format!("board task ask {item} --clear --wait {id} --force");
     assert!(message.contains("current board CLI"), "{message}");
     assert!(message.contains(&command), "{message}");
     let clear = |args: Value| mcp_call(1, "board_item_clear_waiting", &args);

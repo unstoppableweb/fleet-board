@@ -240,8 +240,8 @@ rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
 The handshake manifest lists these bounds. The recipient can clear without
 answering. The asker withdraws the wait. Others, including administrators,
-must specify `--wait WAIT_ID` (`forbidden/wait_clear_requires_force`, exit 7).
-Any board member can clear a named wait. A third-party clear records the
+must specify `--wait WAIT_ID --force` (`forbidden/wait_clear_requires_force`, exit 7).
+The ID alone checks identity. A third-party clear records the
 actor, `forced: true` and `clear_kind: "forced"` in the event.
 An active structured wait accepts answers. For `state: cleared`,
 check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
@@ -567,7 +567,7 @@ or if the server returns one of these errors:
   to a wait.
 - `forbidden/comment_delete_required`: Only the author, a board admin
   or the local administrator can delete a comment or purge revisions.
-- `forbidden/wait_clear_requires_force`: Check the wait. To clear it, use `--clear --wait WAIT_ID`.
+- `forbidden/wait_clear_requires_force`: Check the wait. To force a clear, use `--clear --wait WAIT_ID --force`.
 - `forbidden/urgent_sender_required`: Only `delivery.urgent_senders`
   can use `inbox send --urgent`. Omit `--urgent` or ask a local
   administrator to add the sender.

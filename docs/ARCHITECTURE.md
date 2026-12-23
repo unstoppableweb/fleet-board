@@ -595,7 +595,7 @@ that duplicate's board.
     This prevents an older daemon from committing a keyed replacement
     without `replace` in its fingerprint. A retry of such a request
     after an upgrade would conflict. Plain asks retain legacy behavior
-    until the daemon upgrades.
+    until the daemon upgrades. The CLI and daemon are installed together.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
@@ -644,8 +644,8 @@ that duplicate's board.
     A wait ID alone only guards identity. All others, including board and
     local administrators, must send both `wait` and `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
-    the CLI sends both for `--clear --wait ID`. MCP accepts `force` only
-    with `wait` and never sets it for the caller. The web never sends
+    the CLI sends both only for `--clear --wait ID --force`. MCP requires
+    `wait` with explicit `force: true` for the same action. The web never sends
     `force`. The event records the actor and, for a third party,
     `forced: true` and `clear_kind: "forced"`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
@@ -6299,7 +6299,7 @@ board status list [--projects] | create <name> [--projects] [--category C] [--af
 board status update <s> [...] | reorder <s>... | delete <s> [--move-to S]
 board task create <title> [--key K] [--status S] [--description D|-] [--owner A] [--subscriber A]...
                   [--creator-level all|status|none] [--project P] [--parent T] [--priority P] [--label L]... [--link KIND=TARGET]... [--pr REF]...
-board task ask <t> <agent> <question|-> | ask <t> --clear
+board task ask <t> <agent> <question|-> [--replace] | ask <t> --clear [--wait ID [--force]]
 board task list [--status S] [--owner A|--unowned|--mine] [--subscribed] [--project P] [--label L] [--parent T] [--pr REF] [--repo OWNER/REPO] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity]
 board task find [--pr REF|--repo OWNER/REPO] [--field KEY=VALUE]... [--link KIND=TARGET] [--mine|--owner AGENT] [--subscribed] [--waiting-on AGENT|me] [--category CATEGORY] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity] [--limit N] [--after TOKEN]
 board task heartbeat <t>     # owner only: refresh owner_active_at

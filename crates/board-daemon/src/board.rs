@@ -6460,43 +6460,44 @@ fn map_wait_error(
     ask: Option<(AgentId, bool)>,
 ) -> ApiError {
     let command = format!("board {} ask {item}", item.kind().as_str());
-    let (wait, message) = match &error {
+    let message = match &error {
         StoreError::Conflict(board_core::ConflictReason::WaitExists {
             wait_id,
             agent,
             asker,
         }) => {
-            let message = if let Some((target, structured)) = ask
+            if let Some((target, structured)) = ask
                 && asker.as_ref().map(|who| who.id) == ctx.actor.id()
             {
                 if structured && item.kind() == ItemKind::Project {
                     format!(
-                        "You already have a question for {agent}. To change the recipient, send `replace: true` with `set_waiting`."
+                        "Your wait {wait_id} on {item} is for {agent}. To change the recipient, send `replace: true` with `set_waiting`."
                     )
                 } else {
                     let input = if structured { "--questions -" } else { "-" };
                     format!(
-                        "You already have a question for {agent}. To change the recipient, supply the question on stdin: `{command} {target} --replace {input}`."
+                        "Your wait {wait_id} is for {agent}. To change the recipient, supply the question on stdin: `{command} {target} --replace {input}`."
                     )
                 }
             } else {
-                format!("Another asker has a question for {agent}. You cannot replace it.")
-            };
-            (*wait_id, message)
+                let who = asker
+                    .as_ref()
+                    .map_or_else(|| "The local administrator".to_owned(), ToString::to_string);
+                format!(
+                    "Wait {wait_id} on {item} is for {agent}. {who} asked the question. Please ask them or wait."
+                )
+            }
         }
         StoreError::Forbidden(board_store::ForbiddenReason::WaitClearRequiresForce {
             wait_id,
             ..
-        }) => (
-            *wait_id,
-            "Only the asker or recipient can clear without force.".to_owned(),
+        }) => format!(
+            "Only the asker or recipient can clear without force. To force a clear, use a current board CLI. Run `{command} --clear --wait {wait_id} --force`."
         ),
         _ => return map_store_error(error),
     };
     let mut refusal = map_store_error(error);
-    refusal.message = format!(
-        "{message} To clear this wait, use a current board CLI. Run `{command} --clear --wait {wait}`."
-    );
+    refusal.message = message;
     refusal
 }
 

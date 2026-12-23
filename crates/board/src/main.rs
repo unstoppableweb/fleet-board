@@ -2960,6 +2960,7 @@ async fn item_command(
             item,
             replace,
             clear,
+            force,
             reactivate,
             wait,
             if_version,
@@ -2998,8 +2999,7 @@ async fn item_command(
                     wait,
                     agent: None,
                     asker: None,
-                    force: wait.is_some()
-                        && manifest.has_feature(board_protocol::feature::WAIT_GUARD),
+                    force,
                     reason: None,
                     if_version,
                     if_owner: None,
