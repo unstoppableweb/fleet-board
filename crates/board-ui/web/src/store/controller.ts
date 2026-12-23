@@ -215,7 +215,7 @@ export class BoardController {
     this.bufferedEvents = [];
     this.rewound = "unavailable";
     if (this.store.boardUnavailable) return this.store.setReloading(false);
-    reloadOnAccessEnd(this.onUnavailable !== undefined && this.store.board() !== null);
+    if (this.store.board()) reloadOnAccessEnd(this.rpc);
     this.store.markBoardUnavailable();
     this.onUnavailable?.();
   }

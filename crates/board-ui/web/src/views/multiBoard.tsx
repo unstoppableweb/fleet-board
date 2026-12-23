@@ -24,7 +24,7 @@ import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLe
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
-import { allBoards } from "./BoardPicker";
+import { allBoards, boardAccessEnded } from "./BoardPicker";
 import type { View } from "./bridge";
 import type { PageWalk } from "./itemOpener";
 import type { PresenceUi } from "./Presence";
@@ -296,9 +296,11 @@ export class MultiBoardStream<E extends BoardEntry> {
       const inventory = new Set(boards.map((board) => board.id));
       const previous = this.inventory ?? new Set(entries.map((entry) => entry.id));
       const lost = [...previous].some((id) => !inventory.has(id));
-      reloadOnAccessEnd(complete && lost);
       const changed = lost || inventory.size !== previous.size;
       if (changed || this.inventory === undefined) this.inventory = inventory;
+      if (complete && lost) void boardAccessEnded(this.opts.client, previous, inventory).then((ended) => {
+        if (ended && !this.disposed && this.inventory === inventory) reloadOnAccessEnd(this.opts.client.rpc);
+      });
       if (changed) {
         this.opts.client.onBoardsChanged?.();
         this.opts.onBoards?.(boards);
@@ -377,7 +379,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     };
     void this.opts.client.rpc("get_board", { board: entry.id }).then(
       () => confirmed(true),
-      (error: unknown) => confirmed(errorCode(error) === "not_found" ? false : undefined),
+      (error: unknown) => confirmed(errorCode(error) === "not_found" && (!isApiError(error) || error.status === 404) ? false : undefined),
     );
   }
 }

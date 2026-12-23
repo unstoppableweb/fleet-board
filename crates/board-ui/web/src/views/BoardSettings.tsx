@@ -439,6 +439,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
 
 function Members(props: {
   ctx: SettingsCtx;
+  rpc: ApiClient["rpc"];
   list: MembersList;
   tick: () => void;
   presence: PresenceUi | null;
@@ -503,7 +504,7 @@ function Members(props: {
         // A successful self-removal ends a hosted grant.
         if (id === props.self) {
           props.ctx.store.applyMembership(false, cursorSeq(result.cursor));
-          reloadOnAccessEnd(!props.ctx.selfJoinAllowed);
+          reloadOnAccessEnd(props.rpc);
         }
       }
       if (removing()?.agent.id === id) setRemoving(null);
@@ -1201,6 +1202,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
                 <Match when={section() === "members"}>
                   <Members
                     ctx={ctx}
+                    rpc={props.client.rpc}
                     list={members}
                     tick={tick}
                     presence={props.presence}

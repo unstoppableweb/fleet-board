@@ -987,7 +987,7 @@ test("a board that requires an administrator grant does not offer self-join", as
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
 });
 
-test("a confirmed loss of access reloads the page and a failed connection keeps the draft", async ({ page }) => {
+test("a confirmed loss of access reloads the page and Back shows no private search", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "access-end");
   const title = "Text from the open task";
@@ -1011,7 +1011,11 @@ test("a confirmed loss of access reloads the page and a failed connection keeps 
     await route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
   });
   await authorize(page, state, visitor);
-  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.goto(boardUrl(state, board));
+  const search = page.getByTestId("board-search");
+  await search.fill(title);
+  await expect(search).toHaveValue(title);
+  await card(page, `${board}#${item.number}`).locator(".card-title").click();
   const panel = page.getByTestId("item-panel");
   const draft = panel.getByTestId("comment-text");
   await expect(panel.getByTestId("item-title")).toHaveText(title);
@@ -1038,6 +1042,8 @@ test("a confirmed loss of access reloads the page and a failed connection keeps 
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
   await expect(draft).toHaveCount(0);
   expect(reloads).toBe(1);
+  await page.goBack();
+  await expect(page).toHaveURL(boardUrl(state, board));
 });
 
 test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {

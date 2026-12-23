@@ -3004,10 +3004,11 @@ follows Linear's in-view filter and `⌘K`:
   prefix, substring, subsequence (3+ letters, not spread out), one typo (4+
   letters; two from 8), each word scored and averaged; it returns the
   matched spans for highlighting. `src/search/cards.ts` applies it to a card.
-- **The address:** the query is `?q=` on the view's hash (`#/b/web?q=login`,
+- **The address:** in local mode, the query is `?q=` on the view's hash (`#/b/web?q=login`,
   `#/unified?q=login`, kept when an item opens or closes), one free-text
   criterion that the filter text can carry later (the free-text
-  chip). `route.ts` strips it before matching a route.
+  chip). `route.ts` strips it before matching a route. Hosted mode keeps
+  the query in page memory.
 - **Quick open:** `⌘K` / `Ctrl+K` (from anywhere in the view, a field too)
   opens the palette (`src/search/Palette.tsx`, a lazy chunk): a modal
   combobox over providers (`src/search/providers.ts`). The board view's are

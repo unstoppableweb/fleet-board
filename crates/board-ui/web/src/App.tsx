@@ -1,10 +1,10 @@
 import { batch, createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type LinkToken } from "./api/client";
-import { showAccessEndAfterHello } from "./accessEnd";
+import { setHostedRpc, showAccessEndAfterHello } from "./accessEnd";
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
-import { hasFavoritesView } from "./features";
+import { allowsBoardSelfJoin, hasFavoritesView } from "./features";
 import { parseListedRoute, parseRoute, routeKey, type BoardRoute, type ListedView } from "./route";
 import { loadBoardsOnFailure, Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
@@ -202,6 +202,7 @@ export function App(): JSX.Element {
       return created;
     },
     (next, state) => {
+      setHostedRpc(next && !allowsBoardSelfJoin(next.manifest?.features) && next.rpc);
       // Every session, from any source (a link, the stored token, a reload),
       // signs in as a human agent or not at all (`board web` issues human
       // links only; an older build stored any agent's token): once its hello
@@ -423,6 +424,7 @@ export function App(): JSX.Element {
   onCleanup(() => {
     window.removeEventListener("focus", onFocus);
     sessions.dispose();
+    setHostedRpc();
   });
 
   /**

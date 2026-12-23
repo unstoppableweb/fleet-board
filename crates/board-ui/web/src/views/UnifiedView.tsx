@@ -287,7 +287,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const [prText, setPrText] = createSignal("");
   const [staleMs, setStaleMs] = createSignal(0);
   const prFilter = createMemo(() => (prFeature ? parsePrFilter(prText()) : null));
-  /** The omni-search's text: filters every column in place, kept in the address as `?q=`. */
+  /** The omni-search filters every column in place. Local mode keeps `?q=` in the address. */
   const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch();
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;

@@ -6521,7 +6521,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   overscan are in the DOM) and load further pages on scroll.
 - **Omni-search**: a search field on the board and unified
   views filters the cards in place with a client-side fuzzy matcher
-  (`src/search/fuzzy.ts`), kept in the address as `?q=`; `⌘K` opens a lazy
+  (`src/search/fuzzy.ts`). Local mode keeps `?q=` in the address. Hosted
+  mode keeps the search in page memory. `⌘K` opens a lazy
   quick-open palette over providers: the loaded cards, then `find_items {
   title }` for items not loaded yet, then boards from `list_boards` and
   the Unified view once the other providers settle (`docs/agents/web.md`,

@@ -426,6 +426,36 @@ async function hostedBoard(page: Page) {
   return { state, board, viewer, url: boardUrl(state, other) };
 }
 
+test("a rename between inventory pages keeps the page open", async ({ page }) => {
+  const { state, board, url } = await hostedBoard(page);
+  const { board: { id } } = await rpc(state, "get_board", { board });
+  await page.goto(url);
+  const nav = page.getByTestId("left-nav");
+  const row = nav.locator(`[data-slug="${board}"]`);
+  await expect(row).toBeVisible();
+  let reloads = 0;
+  let renamed = false;
+  let checked = false;
+  page.on("request", (request) => { if (request.isNavigationRequest()) reloads++; });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const call = route.request().postDataJSON();
+    if (call.method === "get_board" && call.params.board === id) checked = true;
+    if (call.method !== "list_boards" || renamed) return route.fallback();
+    if (call.params.after) {
+      await rpc(state, "update_board", { board, slug: uniqueSlug("0-paged-rename") });
+      renamed = true;
+      return route.fallback();
+    }
+    const response = await route.fetch({ postData: { ...call, params: { ...call.params, limit: 1 } } });
+    await route.fulfill({ response });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(row).toHaveCount(0);
+  await expect(nav).toBeVisible();
+  expect(reloads).toBe(0);
+  expect(checked).toBe(true);
+});
+
 async function expectAccessReload(page: Page, endAccess: () => Promise<unknown>, oldText: string[]) {
   await page.evaluate(() => { document.documentElement.dataset.beforeAccessReload = "true"; });
   let reloads = 0;
@@ -545,15 +575,23 @@ test("access loss reloads an open task and removes old Find PR results and navig
   let release!: () => void;
   const firstInbox = new Promise<void>((resolve) => { release = resolve; });
   const excluded = new Set<string>();
+  const excludedIds = new Set<string>();
   let inventoryReads = 0;
   await page.route("**/api/v1/rpc", async (route) => {
-    const method = route.request().postDataJSON()?.method;
+    const { method, params } = route.request().postDataJSON();
     if (method === "list_inbox") await firstInbox;
+    if (method === "get_board" && excludedIds.has(params.board)) {
+      return route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable" } } });
+    }
     if (method !== "list_boards" || !excluded.size) return route.fallback();
     inventoryReads++;
     const response = await route.fetch();
     const json = await response.json();
-    json.result.items = json.result.items.filter((entry: { slug: string }) => !excluded.has(entry.slug));
+    json.result.items = json.result.items.filter((entry: { id: string; slug: string }) => {
+      if (!excluded.has(entry.slug)) return true;
+      excludedIds.add(entry.id);
+      return false;
+    });
     await route.fulfill({ response, json });
   });
   let now = Date.now();

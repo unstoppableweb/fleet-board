@@ -43,7 +43,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
   });
   // Notices, and snapshot recoveries (which replay no notices).
   const offInbox = inbox ? connectInbox(feed, { onEvent: inbox.onEvent, onReloaded: (fn) => inbox.controller.onReloaded(() => fn()) }) : undefined;
-  if (inbox) onCleanup(inbox.onReset((board) => feed.reset(board)));
+  if (inbox) onCleanup(inbox.onReset(() => feed.reset()));
   void feed.load();
   onCleanup(() => {
     offFeed();

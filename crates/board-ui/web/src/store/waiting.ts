@@ -70,7 +70,6 @@ export class WaitingFeed {
   private readonly slugReads = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
   private abort = new AbortController();
-  forgetBoard?: (board: string) => void;
 
   constructor(
     /** Also the lazily loaded list's (its answer form's `answer_wait` and `@` autocomplete). */
@@ -89,7 +88,7 @@ export class WaitingFeed {
     this.abort.abort();
   }
 
-  reset(board?: string): void {
+  reset(): void {
     this.abort.abort();
     this.abort = new AbortController();
     this.refresh = "idle";
@@ -98,7 +97,6 @@ export class WaitingFeed {
     this.error = null;
     this.slugs.clear();
     this.slugReads.clear();
-    if (board) this.forgetBoard?.(board);
     this.notify();
   }
 

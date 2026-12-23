@@ -27,7 +27,7 @@ export interface ViewSearch {
 }
 
 /**
- * The view's search, kept in the address as `?q=`: typing rewrites it in
+ * In local mode, typing in the view's search rewrites `?q=` in
  * place (an over-long one is respelled capped on opening). An address that
  * names a search (Back, Forward, one edited by hand) brings it; one without
  * (a link to another item, `?q=` deleted by hand) gets the current search
