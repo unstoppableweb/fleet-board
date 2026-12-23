@@ -210,6 +210,9 @@ pub mod feature {
     /// `update_board` honours `append_instructions` and
     /// `if_instructions_version`.
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
+    /// Optional board icon and color on creates, updates, reads and events.
+    pub const BOARD_APPEARANCE: &str = "board.appearance";
+
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
     pub const ATTACHMENT_PATHS: &str = "attachment.paths";
@@ -466,6 +469,7 @@ impl Manifest {
                 feature::ITEM_CREATOR_SUBSCRIPTION,
                 feature::ITEM_MOVE_BOARD,
                 feature::BOARD_INSTRUCTIONS_EDIT,
+                feature::BOARD_APPEARANCE,
                 feature::BOARD_UNIFIED_COLUMN,
                 feature::ITEM_TITLE_SEARCH,
                 feature::WAIT_QUESTIONS,

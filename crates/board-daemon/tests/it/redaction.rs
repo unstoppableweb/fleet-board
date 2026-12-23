@@ -74,6 +74,8 @@ async fn fixture() -> TestResult<(
                 slug: BoardSlug::parse("redaction")?,
                 name: "redaction".to_owned(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
                 instructions: board_core::Instructions::empty(),

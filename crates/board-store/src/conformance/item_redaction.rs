@@ -723,7 +723,7 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
     const SECOND: &str = "sk-live-112BoardItemTwoMarker0123456";
     const COMMENT: &str = "sk-live-112BoardCommentMarker0123456";
     const LEAVER: &str = "sk-live-112MemberRemovedMarker012345";
-    const MARKERS: [&str; 8] = [
+    const MARKERS: [&str; 12] = [
         NAME,
         DESCRIPTION,
         INSTRUCTIONS,
@@ -732,6 +732,10 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
         SECOND,
         COMMENT,
         LEAVER,
+        "tree-pine",
+        "#112233",
+        "circuit-board",
+        "#aaccff",
     ];
     let admin = context_as(store.as_ref(), "board-redaction-admin", 100).await?;
     let member = context_as(store.as_ref(), "board-redaction-member", 100).await?;
@@ -740,6 +744,8 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
         slug: BoardSlug::parse("board-redaction")?,
         name: NAME.to_owned(),
         description: DESCRIPTION.to_owned(),
+        icon: Some("tree-pine".into()),
+        color: Some(board_core::Color::parse("#123")?),
         task_statuses: None,
         project_statuses: None,
         instructions: Instructions::parse(INSTRUCTIONS)?,
@@ -750,16 +756,21 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
         .value
         .board;
     store.join_board(&member, board.id).await?;
-    store
-        .update_board(
-            &at(admin.clone(), 102),
-            board.id,
-            BoardPatch {
-                instructions: Some(Instructions::parse(NEW_INSTRUCTIONS)?),
-                ..BoardPatch::default()
-            },
-        )
+    let keyed_update = keyed(at(admin.clone(), 102), "board-update", "update_board", 6)?;
+    let patch = BoardPatch {
+        instructions: Some(Instructions::parse(NEW_INSTRUCTIONS)?),
+        icon: Some(Some("circuit-board".into())),
+        color: Some(Some(board_core::Color::parse("#AcF")?)),
+        ..BoardPatch::default()
+    };
+    let updated = store
+        .update_board(&keyed_update, board.id, patch.clone())
         .await?;
+    let replay = store
+        .update_board(&keyed_update, board.id, patch.clone())
+        .await?;
+    assert!(replay.replayed && replay.events.is_empty());
+    assert_eq!(replay.value.board, updated.value.board);
     let other = store
         .create_board(&admin, super::board_input("board-redaction-other", None)?)
         .await?
@@ -999,6 +1010,9 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
         "a keyed board replay is a tombstone (R4-D05)"
     );
     assert!(!contains_any(&text_of(&replay.value)?, &MARKERS));
+    let replay = store.update_board(&keyed_update, board.id, patch).await?;
+    assert!(replay.replayed && replay.value.board.deleted);
+    assert!(replay.value.board.icon.is_none() && replay.value.board.color.is_none());
     // The item on the other board stays, and its relation snapshot keeps
     // the deleted item's id with no title text.
     let kept_now = store.get_item(kept.id).await?.value;

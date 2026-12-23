@@ -720,8 +720,8 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc::<UnwatchBoardMethod>(Items, "board_watch_remove", "Stop watching a board."),
         ToolSpec::rpc::<ListBoardWatchesMethod>(Items, "board_watch_list", "List the boards you watch."),
         // board_admin
-        ToolSpec::rpc::<CreateBoardMethod>(BoardAdmin, "board_create", "Create a board, optionally with its statuses and instructions."),
-        ToolSpec::rpc::<UpdateBoardMethod>(BoardAdmin, "board_update", "Change a board's name, slug, description, instructions, move policy or estimate scale (board admins). A scale change keeps stored estimates.").gate(&[("estimate_scale", board_protocol::feature::ITEM_ESTIMATE)]),
+        ToolSpec::rpc::<CreateBoardMethod>(BoardAdmin, "board_create", "Create a board, optionally with its statuses, instructions, icon and color.").gate_any(BOARD_APPEARANCE_ARGS),
+        ToolSpec::rpc::<UpdateBoardMethod>(BoardAdmin, "board_update", "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates.").gate(&[("estimate_scale", board_protocol::feature::ITEM_ESTIMATE)]).gate_any(BOARD_APPEARANCE_ARGS),
         ToolSpec::rpc::<DeleteBoardMethod>(BoardAdmin, "board_delete", "Delete a board (board admins).").destructive(),
         ToolSpec::rpc::<AddMemberMethod>(BoardAdmin, "board_member_add", "Add an agent to a board (board admins)."),
         ToolSpec::rpc::<RemoveMemberMethod>(BoardAdmin, "board_member_remove", "Remove an agent from a board (board admins).").destructive(),
@@ -753,6 +753,11 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc::<DaemonStatusMethod>(Agents, "board_daemon_status", "Show the daemon's version, store and current event cursor."),
     ]
 });
+
+const BOARD_APPEARANCE_ARGS: &[(&str, &str)] = &[
+    ("icon", board_protocol::feature::BOARD_APPEARANCE),
+    ("color", board_protocol::feature::BOARD_APPEARANCE),
+];
 
 /// Every tool, in listing order.
 pub(crate) fn all() -> &'static [ToolSpec] {

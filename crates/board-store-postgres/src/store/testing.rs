@@ -251,6 +251,8 @@ fn board(slug: &str) -> Result<NewBoard, StoreError> {
         name: slug.into(),
         description: String::new(),
         instructions: board_core::Instructions::empty(),
+        icon: None,
+        color: None,
         task_statuses: None,
         project_statuses: None,
     })

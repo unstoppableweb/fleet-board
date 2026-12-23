@@ -299,6 +299,17 @@ impl Removal {
                     changed |= set_string(map, "name", DELETED_BOARD_NAME);
                     changed |= clear_string(map, "description");
                     changed |= clear_string(map, "instructions");
+                    changed |= map.remove("icon").is_some();
+                    changed |= map.remove("color").is_some();
+                }
+                if self.is_board(map.get("board").and_then(|board| board.get("id")))
+                    && let Some(Value::Array(changes)) = map.get_mut("changes")
+                {
+                    let before = changes.len();
+                    changes.retain(|change| {
+                        !matches!(change["field"].as_str(), Some("icon" | "color"))
+                    });
+                    changed |= changes.len() != before;
                 }
                 if map.contains_key("sha256")
                     && (self.is_item(map.get("item_id")) || self.is_comment(map.get("comment_id")))

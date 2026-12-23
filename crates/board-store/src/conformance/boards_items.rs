@@ -1457,6 +1457,111 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
                     to: board_core::MovePolicy::Owner,
                 }]
     )));
+    let icon = BoardPatch {
+        icon: Some(Some("folder".into())),
+        ..Default::default()
+    };
+    let color = BoardPatch {
+        color: Some(Some(board_core::Color::parse("#AbC")?)),
+        ..Default::default()
+    };
+    let clear = BoardPatch {
+        icon: Some(None),
+        color: Some(None),
+        ..Default::default()
+    };
+    assert_admin_required(
+        &store.update_board(&member, board_id, clear.clone()).await,
+        board_id,
+    );
+    assert_admin_required(
+        &store.update_board(&member, board_id, icon.clone()).await,
+        board_id,
+    );
+    assert!(matches!(
+        store.update_board(&outsider, board_id, color.clone()).await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { board })) if board == board_id
+    ));
+    assert!(matches!(
+        store
+            .update_board(
+                &admin,
+                board_id,
+                BoardPatch {
+                    icon: Some(Some("Folder".into())),
+                    ..Default::default()
+                }
+            )
+            .await,
+        Err(StoreError::Invalid(_))
+    ));
+
+    let (icon_write, color_write) = tokio::join!(
+        store.update_board(&admin, board_id, icon),
+        store.update_board(&admin, board_id, color.clone())
+    );
+    let normalized = board_core::Color::parse("#aabbcc")?;
+    let icon_change = board_core::BoardChange::Icon {
+        from: None,
+        to: Some("folder".into()),
+    };
+    let color_change = board_core::BoardChange::Color {
+        from: None,
+        to: Some(normalized.clone()),
+    };
+    for (write, field, change) in [
+        (icon_write?, "icon", icon_change),
+        (color_write?, "color", color_change),
+    ] {
+        assert!(matches!(
+            write.events.as_slice(),
+            [event] if matches!(
+                &event.body, EventBody::BoardUpdated { fields, changes, .. }
+                if fields == &[field] && changes == &[change]
+            )
+        ));
+    }
+    let unchanged = store.update_board(&admin, board_id, color).await?;
+    assert_eq!(unchanged.events, []);
+    assert_eq!(unchanged.value.board.icon.as_deref(), Some("folder"));
+    assert_eq!(unchanged.value.board.color, Some(normalized));
+    assert_eq!(
+        unchanged.value.board.version,
+        updated.value.board.version + 2
+    );
+    assert_eq!(
+        unchanged.value.board.instructions_version,
+        updated.value.board.instructions_version
+    );
+    store.set_admin_grants_only(true);
+    let board_ref = BoardRef::Id(board_id);
+    let scoped = store.get_board_scoped(&board_ref, member_id).await?;
+    assert_eq!(scoped.value.board.icon, unchanged.value.board.icon);
+    assert_eq!(scoped.value.board.color, unchanged.value.board.color);
+    assert!(
+        store
+            .get_board_scoped(&board_ref, outsider_id)
+            .await
+            .is_err()
+    );
+    let denied = crate::write_scope::run(
+        member_id,
+        "update_board",
+        crate::write_scope::Target::Board(board_ref),
+        store.update_board(&member, board_id, clear.clone()),
+    )
+    .await;
+    assert_admin_required(&denied, board_id);
+    store.set_admin_grants_only(false);
+
+    let cleared = store.update_board(&admin, board_id, clear).await?;
+    assert_eq!(cleared.events.len(), 1);
+    assert!(cleared.value.board.icon.is_none() && cleared.value.board.color.is_none());
+    assert_eq!(
+        cleared.value.board.version,
+        unchanged.value.board.version + 1
+    );
+
     assert_eq!(
         store
             .update_status(

@@ -1147,6 +1147,20 @@ fn require_item_estimate(client: &Client) -> Result<()> {
     }
 }
 
+fn require_board_appearance(client: &Client, supplied: bool) -> Result<()> {
+    if supplied
+        && !client
+            .welcome()
+            .manifest
+            .has_feature(board_protocol::feature::BOARD_APPEARANCE)
+    {
+        return Err(
+            ClientError::Unsupported("daemon does not support board.appearance".into()).into(),
+        );
+    }
+    Ok(())
+}
+
 /// Due dates need a daemon that announces `item.due`; an older one
 /// would not store them.
 fn require_item_due(client: &Client) -> Result<()> {
@@ -1271,24 +1285,31 @@ async fn dispatch(
                 slug,
                 name,
                 description,
+                icon,
+                color,
                 instructions: source,
                 task_statuses,
                 project_statuses,
-            } => (
-                value::<CreateBoardMethod>(
-                    client,
-                    CreateBoardParams {
-                        slug,
-                        name,
-                        description,
-                        instructions: instructions(source, true).await?,
-                        task_statuses: new_statuses(task_statuses)?,
-                        project_statuses: new_statuses(project_statuses)?,
-                    },
+            } => {
+                require_board_appearance(client, icon.is_some() || color.is_some())?;
+                (
+                    value::<CreateBoardMethod>(
+                        client,
+                        CreateBoardParams {
+                            slug,
+                            name,
+                            description,
+                            icon,
+                            color: color.as_deref().map(board_core::Color::parse).transpose()?,
+                            instructions: instructions(source, true).await?,
+                            task_statuses: new_statuses(task_statuses)?,
+                            project_statuses: new_statuses(project_statuses)?,
+                        },
+                    )
+                    .await?,
+                    "created",
                 )
-                .await?,
-                "created",
-            ),
+            }
             Board::List { page } => (
                 value::<ListBoardsMethod>(
                     client,
@@ -1337,8 +1358,22 @@ async fn dispatch(
                 append_instructions,
                 move_policy,
                 estimate_scale,
+                icon,
+                color,
                 ..
             } => {
+                require_board_appearance(client, icon.is_some() || color.is_some())?;
+                let icon = icon.map(|name| (name != "none").then_some(name));
+                let color = color
+                    .as_deref()
+                    .map(|hex| {
+                        if hex == "none" {
+                            Ok(None)
+                        } else {
+                            board_core::Color::parse(hex).map(Some)
+                        }
+                    })
+                    .transpose()?;
                 // The daemon appends in its write transaction, so the request
                 // doesn't depend on what this client read, and a keyed retry
                 // replays the same request.
@@ -1373,6 +1408,8 @@ async fn dispatch(
                 });
                 let mut params = UpdateBoardParams {
                     estimate_scale: estimate_scale.map(Into::into),
+                    icon,
+                    color,
                     board,
                     slug,
                     name,

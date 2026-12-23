@@ -6102,13 +6102,27 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Create a board, optionally with its statuses and instructions.",
+    "description": "Create a board, optionally with its statuses, instructions, icon and color.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `create_board`.",
       "properties": {
+        "color": {
+          "description": "Optional hex color, #rgb or #rrggbb (feature `board.appearance`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "description": {
           "description": "Optional markdown description.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "icon": {
+          "description": "Optional Lucide icon name (feature `board.appearance`).",
           "type": [
             "string",
             "null"
@@ -6279,7 +6293,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Change a board's name, slug, description, instructions, move policy or estimate scale (board admins). A scale change keeps stored estimates.",
+    "description": "Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). Null clears the icon or color. A scale change keeps stored estimates.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `update_board`.",
@@ -6294,6 +6308,13 @@ expression: listed
         "board": {
           "description": "Board id or slug.",
           "type": "string"
+        },
+        "color": {
+          "description": "New hex color, #rgb or #rrggbb. Null clears it (feature `board.appearance`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "description": {
           "description": "New markdown description.",
@@ -6339,6 +6360,13 @@ expression: listed
             }
           ],
           "description": "New estimate scale (feature `item.estimate`). Board admins\nonly. Stored estimates do not change."
+        },
+        "icon": {
+          "description": "New Lucide icon name. Null clears it (feature `board.appearance`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "idempotency_key": {
           "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",

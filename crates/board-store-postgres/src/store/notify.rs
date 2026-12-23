@@ -726,6 +726,8 @@ fn notify_expiry_marker(m: &mut Mutation<'_, '_>, event: &Event, board_id: Board
         description: String::new(),
         move_policy: board_core::MovePolicy::default(),
         estimate_scale: board_core::EstimateScale::default(),
+        icon: None,
+        color: None,
         instructions_version: 0,
         version: 0,
         created_by: asker.clone(),

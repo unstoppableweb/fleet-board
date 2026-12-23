@@ -192,6 +192,10 @@ every server locale (including `LC_CTYPE=C`). No new grant is required;
 the runtime role's existing `SELECT`, `INSERT`, and `UPDATE` on `items`
 cover it.
 
+**Version 13 (board appearance).** Migration `0013` checks the board JSON
+for the reserved `icon` and `color` keys. It preserves all board rows.
+The migration needs no additional grant.
+
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
 creates or upgrades the schema. A run on a current schema changes
@@ -207,7 +211,7 @@ The command prints these lines on stdout:
 ```text
 schema: SCHEMA
 store_id: dbs_...
-version: 0 -> 12 (created)       # or "11 -> 12 (upgraded)", or "12 -> 12 (already current)"
+version: 0 -> 13 (created)       # or "12 -> 13 (upgraded)", or "13 -> 13 (already current)"
 ```
 
 The `store_id` stays the same on every next run.
@@ -269,6 +273,47 @@ if the check returns the same store ID.
 
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
+
+### Downgrade from version 13 to version 12
+
+Stop all workspace daemons and migration jobs. Keep a verified version 12
+backup. Replace `__workspace__` with the workspace schema in this script.
+Run the script as the migrator with `psql -X -v ON_ERROR_STOP=1 -f FILE`.
+The script requires PostgreSQL schema 13 and SQLite format 50. It aborts
+if a stored choice, event, or replay result contains appearance data.
+Start the version 12 binaries after a successful commit.
+
+```sql
+BEGIN;
+SET LOCAL search_path TO pg_catalog, pg_temp;
+LOCK TABLE "__workspace__".meta, "__workspace__".boards, "__workspace__".events,
+    "__workspace__".idempotency IN SHARE ROW EXCLUSIVE MODE;
+DO $$
+BEGIN
+    IF (SELECT value FROM "__workspace__".meta WHERE key = 'postgres_schema') IS DISTINCT FROM '13'
+       OR (SELECT value FROM "__workspace__".meta WHERE key = 'sqlite_schema') IS DISTINCT FROM '50' THEN
+        RAISE EXCEPTION 'this step needs postgres_schema 13 and sqlite_schema 50';
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM "__workspace__".boards WHERE data::jsonb ?| ARRAY['icon', 'color']
+    ) OR EXISTS (
+        SELECT 1 FROM "__workspace__".events
+        WHERE kind IN ('board_created', 'board_updated') AND (
+            (data::jsonb -> 'board') ?| ARRAY['icon', 'color']
+            OR jsonb_path_exists(data::jsonb, '$.changes[*] ? (@.field == "icon" || @.field == "color")'))
+    ) OR EXISTS (
+        SELECT 1 FROM "__workspace__".idempotency
+        WHERE jsonb_path_exists(
+          (CASE WHEN starts_with(result, 'hosted:') THEN substr(result, 8) ELSE result END)::jsonb,
+          'strict $.** ? (@.id like_regex "^brd_" && (exists(@.icon) || exists(@.color)))', '{}', true)
+    ) THEN
+        RAISE EXCEPTION 'board appearance data must be absent';
+    END IF;
+END $$;
+UPDATE "__workspace__".meta SET value = '12' WHERE key = 'postgres_schema';
+UPDATE "__workspace__".meta SET value = '49' WHERE key = 'sqlite_schema';
+COMMIT;
+```
 
 ## The workspace lock
 

@@ -5,6 +5,7 @@
 //! stores accept validated inputs from this crate.
 
 pub mod agent;
+pub mod appearance;
 pub mod attachment;
 pub mod board;
 pub mod comment;

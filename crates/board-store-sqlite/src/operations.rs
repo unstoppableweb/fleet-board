@@ -4739,6 +4739,8 @@ impl Store for SqliteStore {
             new.validate().map_err(db::invalid)?;
             let board = Board {
                 estimate_scale: board_core::EstimateScale::default(),
+                icon: new.icon,
+                color: new.color.map(board_core::Color::into_rgb),
                 id: BoardId::new(),
                 slug: new.slug,
                 name: new.name,
@@ -4839,6 +4841,8 @@ impl Store for SqliteStore {
             if changes_instructions
                 || changes_move_policy
                 || changes_estimate_scale
+                || patch.icon.is_some()
+                || patch.color.is_some()
                 || patch.slug.is_some()
                 || patch.name.is_some()
                 || patch.description.is_some()
@@ -4879,6 +4883,12 @@ impl Store for SqliteStore {
             if let Some(scale) = patch.estimate_scale {
                 p.estimate_scale = scale;
             }
+            if let Some(icon) = patch.icon {
+                p.icon = icon;
+            }
+            if let Some(color) = patch.color {
+                p.color = color.map(board_core::Color::into_rgb);
+            }
             if p != old {
                 let mut fields = Vec::new();
                 if p.slug != old.slug {
@@ -4908,6 +4918,14 @@ impl Store for SqliteStore {
                         from: old.estimate_scale,
                         to: p.estimate_scale,
                     });
+                }
+                if p.icon != old.icon {
+                    fields.push("icon".into());
+                    changes.push(BoardChange::Icon { from: old.icon, to: p.icon.clone() });
+                }
+                if p.color != old.color {
+                    fields.push("color".into());
+                    changes.push(BoardChange::Color { from: old.color, to: p.color.clone() });
                 }
                 p.version += 1;
                 p.updated_at = m.ctx.now;

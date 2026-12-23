@@ -113,6 +113,8 @@ even on a short page. Keep the same identity, scope and filters.
 
 - If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
 - With `board.join_requires_grant`, only a board administrator can enroll a non-member through an item write. If you get `forbidden` with `details.reason: "admin_required"` for an enrollment, ask a board administrator to grant membership before retrying. You can still subscribe existing board members.
+- With `board.appearance`, `board_create` and `board_update` accept optional
+  `icon` and `color`. Board admins can clear either value with `null` on update.
 - When `board.join_requires_grant` is set, the server also omits `board_leave` and `board_create`. Ask a board administrator to remove a grant or a local administrator to provision a board. A hosted item read or write can return `not_found` for a missing or ungranted item.
 - Hosted searches return only items on your boards. Hosted activity, history
   and event streams show only events covered by your current board grants.

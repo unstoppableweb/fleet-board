@@ -2982,6 +2982,8 @@ impl Board {
                     slug: params.slug,
                     name,
                     description: params.description.unwrap_or_default(),
+                    icon: params.icon,
+                    color: params.color,
                     task_statuses: status_inputs(params.task_statuses)?,
                     project_statuses: status_inputs(params.project_statuses)?,
                     instructions: params.instructions.unwrap_or_default(),
@@ -3064,6 +3066,8 @@ impl Board {
                     .map_err(map_store_error)?;
                 let patch = BoardPatch {
                     estimate_scale: params.estimate_scale,
+                    icon: params.icon,
+                    color: params.color,
                     slug: params.slug,
                     name: params.name,
                     description: params.description,

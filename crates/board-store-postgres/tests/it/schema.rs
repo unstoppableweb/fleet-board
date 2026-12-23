@@ -1533,6 +1533,91 @@ fn a_version_eleven_workspace_upgrades_and_title_fold_exists() -> TestResult {
 }
 
 #[test]
+fn board_appearance_upgrade_and_downgrade_guards() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    seed_slug_owner(&mut migrator, schema)?;
+    let step = include_str!("../../../../docs/postgres.md")
+        .split_once("### Downgrade from version 13 to version 12")
+        .and_then(|(_, after)| after.split_once("```sql\n"))
+        .and_then(|(_, after)| after.split_once("```"))
+        .ok_or("documented downgrade SQL")?
+        .0
+        .replace(r#""__workspace__""#, &format!(r#""{schema}""#));
+    let markers = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query(
+                &format!("SELECT value FROM {schema}.meta ORDER BY key"),
+                &[],
+            )
+            .map_err(safe("read schema markers"))?
+            .iter()
+            .map(|row| row.try_get(0).map_err(safe("extract schema marker")))
+            .collect()
+    };
+    migrator.batch_execute(&format!(
+        r#"INSERT INTO {schema}.idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+           VALUES ('agent_a','hosted','create_board','fingerprint',
+                   'hosted:{{"payload":{{"board":{{"id":"brd_test"}}}}}}','cursor',1)"#
+    )).map_err(safe("seed hosted replay without appearance"))?;
+    let before = markers(&mut migrator)?;
+    for sql in [
+        format!(r##"UPDATE {schema}.boards SET data='{{"color":"#112233"}}'"##),
+        format!(
+            r#"INSERT INTO {schema}.events (seq, tag, at, actor_name, kind, data) VALUES
+            (1, 1, 1, 'Alice', 'board_updated', '{{"changes":[{{"field":"color"}}]}}')"#
+        ),
+        format!(
+            r#"INSERT INTO {schema}.idempotency (agent,key,method,fingerprint,result,cursor,created_at)
+            VALUES ('agent_a','key','create_board','fingerprint','{{"board":{{"id":"brd_test","icon":"folder"}}}}','cursor',1)"#
+        ),
+        format!(
+            r#"UPDATE {schema}.idempotency
+            SET result='hosted:{{"payload":{{"board":{{"id":"brd_test","icon":"folder"}}}}}}'
+            WHERE key='hosted'"#
+        ),
+    ] {
+        migrator
+            .batch_execute(&format!("BEGIN; {sql}"))
+            .map_err(safe("seed appearance data"))?;
+        // Run the documented checks in the transaction containing the fixture.
+        let error = migrator
+            .batch_execute(step.trim_start().strip_prefix("BEGIN;").ok_or("BEGIN")?)
+            .err()
+            .ok_or("downgrade accepted appearance data")?;
+        assert_eq!(
+            error.as_db_error().map(postgres::error::DbError::message),
+            Some("board appearance data must be absent")
+        );
+        migrator
+            .batch_execute("ROLLBACK")
+            .map_err(safe("roll back refused downgrade"))?;
+        assert_eq!(markers(&mut migrator)?, before);
+    }
+    migrator
+        .batch_execute(&step)
+        .map_err(safe("downgrade to version 12"))?;
+    assert_eq!(&markers(&mut migrator)?[..2], &["12", "49"]);
+    assert!(migrator.batch_execute(&step).is_err());
+    migrator
+        .batch_execute("ROLLBACK")
+        .map_err(safe("roll back wrong-version downgrade"))?;
+    for expected in [12, 13] {
+        let outcome = migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert_eq!(outcome.from_version, expected);
+    }
+    assert_eq!(markers(&mut migrator)?, before);
+    let data: String = migrator
+        .query_one(&format!("SELECT data FROM {schema}.boards"), &[])
+        .map_err(safe("read preserved board"))?
+        .try_get(0)
+        .map_err(safe("extract board JSON"))?;
+    assert_eq!(data, "{}");
+    Ok(())
+}
+
+#[test]
 fn trgm_verify_schema_rejects_missing_trgm_index() -> TestResult {
     let workspace = migrated()?;
     let schema = &workspace.schema;
