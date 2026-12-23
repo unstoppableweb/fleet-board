@@ -74,6 +74,11 @@ board daemon restart
 
 Start waits for readiness by the daemon's startup progress: it fails when boardd exits, when boardd reports no new startup phase for 10 s, or after 60 s, and the error names the last phase. `--foreground` waits the same way (its exit code is boardd's own when boardd exits first, for example 3 when one is already running) and stays attached until shutdown. Status and stop do not auto-start the daemon.
 
+The CLI starts boardd without `BOARD_AGENT_TOKEN`, the database URLs or
+their file variables. If you set `BOARD_DATABASE_STORE_ID`, use a valid
+store ID. The CLI checks its format before it starts either store.
+Help shows environment variable names without their values.
+
 A `$BOARD_HOME/launchd.json` marker blocks `daemon start` when no daemon
 runs, and `daemon start --foreground`. `daemon start` still reports a running
 daemon. `daemon restart` refuses before it stops the daemon.
