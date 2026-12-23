@@ -153,10 +153,10 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 160 KB**: what a typical task open loads (the first load,
+- **Task content ≤ 164,140 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
-  at most 160 KB …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  at most 164,140 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
   and asset requests stop for two frames. It reports content, shell and sum.
@@ -164,8 +164,10 @@ everywhere; it fails above a checked limit:
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the original
-  163,840 B content cap. The script also prints the task panel's static
+  build hash in each name. Count all other files against the 164,140 B
+  content cap. The approved increase was 300 B. Task content measured
+  164,109 B with the change that clears shell lists when access changes.
+  The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
   `dist/.vite/manifest.json`, `scripts/ui-graph.mjs`) and its full reach
@@ -555,7 +557,7 @@ with `thread-root.css`); the thread store is a shared chunk of the panel
 and the card (`threads`, 962 B). `ItemPanel` 36,351 B -> **38,690 B**;
 first load 69,391 B -> **69,418 B**; total 238,240 B -> **245,571 B**; the
 typical task open (the e2e case, which does not load the card)
-**159,370 B** (cap 163,840 B).
+**159,370 B** (cap at the time: 163,840 B).
 
 ItemPanel headroom (measured against main at cc35d641):
 the Dependencies and Fields sections are lazy chunks behind light shells
