@@ -6662,18 +6662,23 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily). The Members list is lazy while the
-  presence dots and cache stay in the entry. Two budgets
-  guard what a user loads: the first load (80 KB, the maintainers' cap) and a
-  typical task open (160 KB: the first load, the board view, the task panel,
-  its lazy sections and the comment box, measured by a Playwright case in
-  CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 364,813 B (about 356.3 KB)
+  presence dots and cache stay in the entry. The first load stays within
+  80 KB. Playwright measures a typical task open in CI. All views share
+  the navigation shell, so only its named files have a separate limit
+  (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
+  stylesheets, including the first load, stay within 164,209 B together
+  (164,109 B measured plus 100 B of room). The measurement includes the
+  change that clears shell lists when access changes.
+  Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
+  and the total JS and CSS stays at or below 365,460 B (about 356.9 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The previous cap (357,865 B) was main's measured total with the board settings changes
+  The cap uses main's measured total (364,699 B), plus 661 B for navigation
+  on every page, plus 100 B of room. The previous cap was 364,813 B.
+  The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716

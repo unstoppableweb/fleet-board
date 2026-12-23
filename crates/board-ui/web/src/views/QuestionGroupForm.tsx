@@ -83,6 +83,11 @@ class AnswerKey {
 }
 const draftKeys = new Map<string, AnswerKey>();
 
+export function dropDraft(key: string): void {
+  draftStore.drop(key);
+  draftKeys.delete(key);
+}
+
 export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Element {
   const base = uid("qg");
   const [draft, setDraft] = createSignal<GroupDraft>((p.storeKey !== undefined ? draftStore.get(p.storeKey) : undefined) ?? initialDraft(p.questions));
@@ -139,10 +144,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
     p.submit(answers, key).then(
       () => {
         keys.settle();
-        if (p.storeKey !== undefined) {
-          draftStore.drop(p.storeKey);
-          draftKeys.delete(p.storeKey);
-        }
+        if (p.storeKey !== undefined) dropDraft(p.storeKey);
         setBusy(false);
         setSent(true);
       },

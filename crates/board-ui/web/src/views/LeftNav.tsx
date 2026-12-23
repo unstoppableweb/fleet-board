@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, hasFavoritesView, hasFindItems } from "../features";
+import { allowsBoardSelfJoin } from "../features";
 import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
@@ -8,24 +8,21 @@ import { Button } from "../ui/Button";
 import { ChevronDownIcon } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
-import { FindPr } from "./FindPr";
 import type { InboxUi } from "./Inbox";
-import { SettingsMenu, SignedOut } from "./NavAccount";
-import { hasPullRequests } from "./PullRequests";
+import { SECTIONS } from "./Navigation";
 import "../styles/left-nav.css";
 
 const destinations = ["task", "project", "settings"] as const;
-const SECTIONS = "board.nav.sections.v1";
 
 export default function LeftNav(props: {
   client: ApiClient;
   inbox: InboxUi | null;
   view: string | null;
-  route: { board?: { id?: string }; settings: string | null };
+  route: { board?: { id?: string }; settings: string | null; item: number | null; unifiedItem: { slug: string } | null };
   pageOpen?: boolean;
   wide: boolean;
   connection?: string;
-  reconnecting: boolean;
+  setSearchScope(scope: number): void;
   onUnauthorized: () => void;
 }): JSX.Element {
   const saved = readPreference(SECTIONS);
@@ -34,6 +31,9 @@ export default function LeftNav(props: {
     ? new Set(saved.expandedIds.slice(0, 10000).filter((id): id is string => typeof id === "string")) : undefined);
   const route = createMemo((): BoardRoute | null => {
     const key = props.view;
+    if (props.pageOpen && props.route.unifiedItem) {
+      return { kind: key === "favorites/projects" ? "project" : "task", slug: props.route.unifiedItem.slug };
+    }
     if (!key) return null;
     const space = key.indexOf(" ");
     if (space < 0) return null;
@@ -42,18 +42,24 @@ export default function LeftNav(props: {
   const client = props.client;
   const hosted = !allowsBoardSelfJoin(client.manifest?.features);
   const destination = createMemo((previous: string | null | undefined) => {
-    if (props.pageOpen) return previous;
+    if (props.pageOpen && previous !== undefined) return previous;
     const board = route();
     return board ? boardHash(board.slug, "task") : props.view;
   });
-  const enabled = createMemo(() => destination() !== undefined && (hosted || open()));
+  const enabled = createMemo(() => hosted || open());
   const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
+  createEffect(() => props.setSearchScope(searchScope()));
   const { list, byId, ids } = boardRows(boards);
-  if (hosted) createEffect(on(ids, (_ids, previous) => {
-    if (previous?.some((id) => !byId().has(id))) resetSearch();
-  }));
   const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
+  createEffect(on(current, (id, previous) => {
+    if (previous && id && props.route.item && !expanded()) setExpanded(new Set([previous, id]));
+  }));
+  createEffect(on(() => props.pageOpen && current(), (id) => {
+    if (!props.pageOpen) return;
+    setOpen(true);
+    if (id && !expanded()?.has(id)) setExpanded(new Set(expanded()).add(id));
+  }));
   let refresh: ReturnType<typeof setTimeout>;
   const reload = (): void => {
     clearTimeout(refresh);
@@ -85,6 +91,14 @@ export default function LeftNav(props: {
     const selected = expanded();
     writePreference(SECTIONS, { boardsOpen: open(), expandedIds: selected && (list() ? ids().filter(active) : [...selected]) });
   };
+  if (hosted) createEffect(on(ids, (next, previous) => {
+    if (previous?.some((id) => !byId().has(id))) resetSearch();
+    const selected = expanded();
+    if (list() && selected && [...selected].some((id) => !byId().has(id))) {
+      setExpanded(new Set(next.filter(active)));
+      store();
+    }
+  }));
   const toggle = (id: string): void => {
     const next = new Set(ids().filter(active));
     if (next.has(id)) next.delete(id);
@@ -95,12 +109,6 @@ export default function LeftNav(props: {
   const kind = () => props.route.settings !== null ? "settings" : route()?.kind;
   return (
     <>
-      <Show when={hasPullRequests(client.manifest) && hasFindItems(client.manifest) && searchScope()} keyed>
-        {(_scope) => <FindPr rpc={client.rpc} remember={!hosted} onUnauthorized={props.onUnauthorized} />}
-      </Show>
-      <Show when={client.agent && props.inbox && hasFavoritesView(client.manifest)}>
-        <a class="nav-row" href="#/favorites" aria-current={props.view === "favorites" || props.view === "favorites/projects" ? "page" : undefined}>Favorites</a>
-      </Show>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}
           onClick={() => { setOpen(!open()); store(); }}>Boards <ChevronDownIcon /></button>
@@ -118,7 +126,7 @@ export default function LeftNav(props: {
                   return (
                     <li>
                       <button type="button" class="nav-row" aria-expanded={active(id)} aria-controls={`nav-${id}`}
-                        data-current={current() === id && !active(id) ? "" : undefined} aria-label={label()}
+                        data-current={current() === id && (props.pageOpen || !active(id)) ? "" : undefined} aria-label={label()}
                         data-testid="nav-board" data-slug={slug()} onClick={() => toggle(id)}>
                         <ChevronDownIcon /><span title={label()}>{name()}</span>
                       </button>
@@ -139,8 +147,6 @@ export default function LeftNav(props: {
           </Show>
         </Show>
       </div>
-      <SettingsMenu />
-      <Show when={!client.agent}><SignedOut reconnecting={props.reconnecting} /></Show>
       <Show when={props.wide}><Divider controls="left-nav" rail /></Show>
     </>
   );

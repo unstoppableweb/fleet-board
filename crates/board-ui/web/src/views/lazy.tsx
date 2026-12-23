@@ -7,11 +7,7 @@
 // Once a retry has failed too, the error also offers Reload: a tab left open
 // across a boardd upgrade asks for chunk names the new build no longer
 // serves, and only reloading the page fetches the new entry.
-//
-// A chunk's stylesheets load with it; a retry links a failed one again
-// first (`withStyles`, `lazyStyles.ts`).
 import { createSignal, Match, onCleanup, Switch, untrack, type Component, type JSX } from "solid-js";
-import { withStyles } from "../lazyStyles";
 
 /**
  * A component whose code is `load()`ed the first time it renders; later
@@ -19,11 +15,11 @@ import { withStyles } from "../lazyStyles";
  * and the error ("Loading the board activity…"). `preload()` starts the load
  * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string): ((props: P) => JSX.Element) & { preload: () => void } {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
-    pending ??= withStyles(load).then(
+    pending ??= load().then(
       (component) => {
         loaded = component;
         return component;
@@ -38,7 +34,6 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
   };
   const panel = (props: P): JSX.Element => {
     const [component, setComponent] = createSignal<Component<P> | undefined>(loaded);
-    const [failed, setFailed] = createSignal(false);
     const [shown, setShown] = createSignal(false);
     // Failed attempts in this panel; from the second on, Reload is offered.
     const [failures, setFailures] = createSignal(0);
@@ -54,9 +49,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
           if (alive) setComponent(() => c);
         },
         () => {
-          if (!alive) return;
-          setFailures((n) => n + 1);
-          setFailed(true);
+          if (alive) setFailures((n) => n + 1);
         },
       );
     };
@@ -67,13 +60,17 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
       attempt();
     }
     return (
-      <Switch>
+      <Switch fallback={
+        <p class="muted lazy-loading" role="status" data-testid={shown() ? "lazy-loading" : undefined}>
+          {shown() ? `Loading ${label}…` : ""}
+        </p>
+      }>
         {/* Called as Solid's createComponent does (untracked, the same props
             object): `Dynamic` and a props spread would pull more of the
             runtime into the first-load bundle than these panels weigh. */}
         <Match when={component()}>{(c) => untrack(() => c()(props))}</Match>
-        <Match when={failed()}>
-          <p class="notice error lazy-error" role="alert" data-testid="lazy-error">
+        <Match when={failures() > 0}>
+          <p ref={() => onFailure?.()} class="notice error lazy-error" role="alert" data-testid="lazy-error">
             Could not load {label}.{" "}
             <button type="button" class="tool" data-testid="lazy-retry" onClick={attempt}>
               Retry
@@ -86,11 +83,6 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
                 </button>
               </>
             ) : null}
-          </p>
-        </Match>
-        <Match when={!failed()}>
-          <p class="muted lazy-loading" role="status" data-testid={shown() ? "lazy-loading" : undefined}>
-            {shown() ? `Loading ${label}…` : ""}
           </p>
         </Match>
       </Switch>

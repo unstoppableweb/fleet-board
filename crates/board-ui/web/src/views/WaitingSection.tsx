@@ -28,7 +28,7 @@ import { panelForms, replyDrafts, type Held, type PanelForms } from "./waitingSt
 import "./questions.css";
 
 /**
- * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`'s `withStyles`)
+ * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`)
  * only where a wait has questions. Each host declares its own (dynamic imports only), so no
  * module is shared between the item panel and Waiting on you: a shared chunk would be another
  * name in the entry's preload map.

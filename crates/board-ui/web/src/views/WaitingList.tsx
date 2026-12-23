@@ -22,12 +22,16 @@ import type { WaitingUi } from "./Waiting";
 import { redactText } from "../safeLinks";
 
 /**
- * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`'s `withStyles`)
+ * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`)
  * only where a wait has questions; declared here (dynamic imports only) so this chunk shares
  * no module with the item panel's: a shared chunk would be another name in the entry's
  * preload map.
  */
-const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionGroupForm").then((m) => m.default), "the questions");
+let dropDraft: ((key: string) => void) | undefined;
+const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionGroupForm").then((module) => {
+  dropDraft = module.dropDraft;
+  return module.default;
+}), "the questions");
 const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
 
 /** An open answer form: its group as it was when opened, and its item's last card (to keep the row when the wait goes). */
@@ -182,6 +186,15 @@ export default function WaitingList(props: { waiting: WaitingUi; now: Accessor<n
   // typed draft (nothing to keep otherwise: an untouched form just goes) and the list is
   // complete (an item past the page shown may still be waiting).
   const self = (): string => props.waiting.feed.self;
+  const owner = self();
+  props.waiting.feed.forgetBoard = (board) => {
+    for (const [key, form] of openForms()) {
+      if (form.card.board_id !== board || key !== formKey(owner, form.card.id)) continue;
+      keepForm(key, null);
+      markTyped(key, false);
+      dropDraft?.(`${owner}\nlist\n${form.card.id}\n${form.waitId ?? ""}`);
+    }
+  };
   const live = createMemo(() => new Map(feed().items.map((item) => [item.id, item])));
   const kept = createMemo(() => {
     const out = new Map<string, OpenForm>();
