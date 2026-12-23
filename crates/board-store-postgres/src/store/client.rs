@@ -4,6 +4,7 @@
 //! authentication too.
 
 use std::{
+    collections::HashMap,
     future::poll_fn,
     net::{IpAddr, ToSocketAddrs},
     sync::{Condvar, Mutex, mpsc},
@@ -13,7 +14,7 @@ use std::{
 };
 
 use postgres::{
-    Config, IsolationLevel, Row, Socket,
+    Config, IsolationLevel, Row, Socket, Statement,
     config::{Host, LoadBalanceHosts, TargetSessionAttrs},
     tls::{MakeTlsConnect, TlsConnect},
     types::ToSql,
@@ -250,6 +251,7 @@ fn limit(window: Instant, duration: Duration) -> Instant {
 /// closes the socket.
 pub(crate) struct PgClient {
     client: Client,
+    statements: HashMap<String, Statement>,
     watchdog: JoinHandle<()>,
     driver: Driver,
 }
@@ -447,6 +449,7 @@ impl PgClient {
         let watchdog = watchdog(&runtime, &task, until);
         Ok(Self {
             client,
+            statements: HashMap::new(),
             watchdog,
             driver: Driver {
                 runtime: Some(runtime),
@@ -553,6 +556,7 @@ impl PgClient {
         let tx = runtime.block_on(start)?;
         Ok(Tx {
             runtime,
+            statements: &mut self.statements,
             driver: task,
             inner: Some(tx),
         })
@@ -571,6 +575,7 @@ fn watchdog(runtime: &Runtime, task: &JoinHandle<()>, deadline: Instant) -> Join
 /// A transaction of a [`PgClient`]. Dropped without a commit, it rolls back.
 pub(crate) struct Tx<'a> {
     runtime: &'a Runtime,
+    statements: &'a mut HashMap<String, Statement>,
     driver: &'a mut JoinHandle<()>,
     inner: Option<Transaction<'a>>,
 }
@@ -580,13 +585,44 @@ fn active<T>(tx: Option<T>) -> T {
 }
 
 impl Tx<'_> {
+    fn prepared<T>(
+        &mut self,
+        sql: &str,
+        run: impl FnOnce(&Runtime, &Transaction<'_>, &Statement) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        const MAX_STATEMENTS: usize = 256;
+        let tx = active(self.inner.as_ref());
+        let statement = if let Some(statement) = self.statements.get(sql) {
+            statement
+        } else {
+            let statement = self.runtime.block_on(tx.prepare(sql))?;
+            if self.statements.len() >= MAX_STATEMENTS {
+                self.statements.clear();
+            }
+            self.statements.entry(sql.to_owned()).or_insert(statement)
+        };
+        let result = run(self.runtime, tx, statement);
+        if let Err(error) = &result {
+            if matches!(
+                error.code(),
+                Some(&(SqlState::FEATURE_NOT_SUPPORTED | SqlState::INVALID_SQL_STATEMENT_NAME))
+            ) {
+                self.statements.clear();
+            } else {
+                self.statements.remove(sql);
+            }
+        }
+        result
+    }
+
     pub(crate) fn execute(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<u64, Error> {
-        self.runtime
-            .block_on(active(self.inner.as_mut()).execute(sql, params))
+        self.prepared(sql, |runtime, tx, statement| {
+            runtime.block_on(tx.execute(statement, params))
+        })
     }
 
     pub(crate) fn savepoint(&mut self, name: &str) -> Result<Tx<'_>, Error> {
@@ -595,6 +631,7 @@ impl Tx<'_> {
             .block_on(active(self.inner.as_mut()).savepoint(name))?;
         Ok(Tx {
             runtime: self.runtime,
+            statements: self.statements,
             driver: self.driver,
             inner: Some(tx),
         })
@@ -611,20 +648,23 @@ impl Sql for Tx<'_> {
             .block_on(active(self.inner.as_mut()).batch_execute(sql))
     }
     fn query(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Vec<Row>, Error> {
-        self.runtime
-            .block_on(active(self.inner.as_mut()).query(sql, params))
+        self.prepared(sql, |runtime, tx, statement| {
+            runtime.block_on(tx.query(statement, params))
+        })
     }
     fn query_one(&mut self, sql: &str, params: &[&(dyn ToSql + Sync)]) -> Result<Row, Error> {
-        self.runtime
-            .block_on(active(self.inner.as_mut()).query_one(sql, params))
+        self.prepared(sql, |runtime, tx, statement| {
+            runtime.block_on(tx.query_one(statement, params))
+        })
     }
     fn query_opt(
         &mut self,
         sql: &str,
         params: &[&(dyn ToSql + Sync)],
     ) -> Result<Option<Row>, Error> {
-        self.runtime
-            .block_on(active(self.inner.as_mut()).query_opt(sql, params))
+        self.prepared(sql, |runtime, tx, statement| {
+            runtime.block_on(tx.query_opt(statement, params))
+        })
     }
     fn commit(mut self) -> Result<(), Error> {
         self.runtime.block_on(active(self.inner.take()).commit())

@@ -41,6 +41,7 @@ cases! {
     hosted_event_scan_continuation_contract, concurrent_event_order_contract, idempotent_board_replay_contract,
     slug_conflicts_digests_and_statuses,
     workspaces_are_isolated, two_writers_keep_one_event_order,
+    writer_recovers_after_plan_invalidation_and_reconnect,
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
