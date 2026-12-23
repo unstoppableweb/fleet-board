@@ -19,6 +19,7 @@ import {
   type StatusId,
 } from "../api/types";
 import { BoardStore, type MoveTicket } from "./board";
+import { reloadOnAccessEnd } from "../accessEnd";
 
 export interface ControllerOptions {
   perStatus?: number;
@@ -214,6 +215,7 @@ export class BoardController {
     this.bufferedEvents = [];
     this.rewound = "unavailable";
     if (this.store.boardUnavailable) return this.store.setReloading(false);
+    reloadOnAccessEnd(this.onUnavailable !== undefined && this.store.board() !== null);
     this.store.markBoardUnavailable();
     this.onUnavailable?.();
   }

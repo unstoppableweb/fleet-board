@@ -11,6 +11,7 @@ import {
   dragCard,
   frames,
   getItem,
+  holdBoardStream,
   joinBoard,
   moveItem,
   newAgent,
@@ -984,6 +985,59 @@ test("a board that requires an administrator grant does not offer self-join", as
   const prompt = page.locator('[data-testid="join-prompt"]');
   await expect(prompt).toContainText("Ask a board administrator for access.");
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
+});
+
+test("a confirmed loss of access reloads the page and a failed connection keeps the draft", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "access-end");
+  const title = "Text from the open task";
+  const { item } = await createTask(state, board, title);
+  const visitor = await newAgent(state, "access-end-visitor", "human");
+  await joinBoard(state, board, visitor);
+  let access = "open";
+  let releaseHello!: () => void;
+  const hello = new Promise<void>((resolve) => { releaseHello = resolve; });
+  await page.route("**/api/v1/hello", async (route) => {
+    if (access === "ended") await hello;
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { features: string[] } };
+    welcome.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json: welcome });
+  });
+  const stream = await holdBoardStream(page);
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (access === "open" || route.request().postDataJSON()?.method !== "get_board_view") return route.fallback();
+    if (access === "offline") return route.abort();
+    await route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
+  });
+  await authorize(page, state, visitor);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  const panel = page.getByTestId("item-panel");
+  const draft = panel.getByTestId("comment-text");
+  await expect(panel.getByTestId("item-title")).toHaveText(title);
+  await draft.click();
+  await draft.pressSequentially("A draft that quotes the open task");
+  let reloads = 0;
+  page.on("request", (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) reloads++;
+  });
+
+  access = "offline";
+  stream.end();
+  await expect(page.getByTestId("out-of-sync")).toBeAttached();
+  await expect(draft).toHaveText("A draft that quotes the open task");
+  expect(reloads).toBe(0);
+
+  await rpc(state, "leave_board", { board }, visitor);
+  access = "ended";
+  await expect.poll(() => reloads, { timeout: 10_000 }).toBe(1);
+  await expect(page.getByTestId("connecting")).toBeVisible();
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  releaseHello();
+  await expect(page.getByText("You no longer have access.", { exact: false })).toBeVisible();
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(draft).toHaveCount(0);
+  expect(reloads).toBe(1);
 });
 
 test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {

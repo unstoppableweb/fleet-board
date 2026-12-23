@@ -1,5 +1,6 @@
 import { batch, createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, type JSX } from "solid-js";
 import { ApiClient, forgetToken, keepTokenIf, storedToken, stripToken, type LinkToken } from "./api/client";
+import { showAccessEndAfterHello } from "./accessEnd";
 import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
@@ -249,6 +250,7 @@ export function App(): JSX.Element {
         // another tab stored meanwhile is never overwritten.
         keepTokenIf(vettingFrom, next.token);
       }
+      if (showAccessEndAfterHello(next !== null)) return;
       // A heal remounts the same client's views: keep where the viewer had scrolled.
       const healing = state === "ready" && next !== null && mounted()?.client === next;
       const scrolled = healing ? captureScroll(document.documentElement) : [];

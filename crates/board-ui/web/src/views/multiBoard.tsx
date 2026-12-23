@@ -2,6 +2,7 @@
 // (`MultiBoardStream`) and the hosted item panel (`MultiBoardItemPanel`).
 import { createMemo, createSignal, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, type ApiClient } from "../api/client";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import {
   cursorSeq,
@@ -285,7 +286,8 @@ export class MultiBoardStream<E extends BoardEntry> {
   private scheduleGrantCheck(): void {
     this.grantCheck ??= setTimeout(async () => {
       const check = this.grantCheck;
-      const boards = await allBoards(this.opts.client).catch(() => undefined);
+      let complete = false;
+      const boards = await allBoards(this.opts.client, undefined, () => { complete = true; }).catch(() => undefined);
       if (this.grantCheck !== check) return;
       this.grantCheck = undefined;
       this.scheduleGrantCheck();
@@ -294,6 +296,7 @@ export class MultiBoardStream<E extends BoardEntry> {
       const inventory = new Set(boards.map((board) => board.id));
       const previous = this.inventory ?? new Set(entries.map((entry) => entry.id));
       const lost = [...previous].some((id) => !inventory.has(id));
+      reloadOnAccessEnd(complete && lost);
       const changed = lost || inventory.size !== previous.size;
       if (changed || this.inventory === undefined) this.inventory = inventory;
       if (changed) {

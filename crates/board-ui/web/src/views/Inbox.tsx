@@ -4,6 +4,7 @@
 // per session, shared by the board picker and every board view.
 import { createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import type { InboxEventEnvelope, Rpc } from "../api/types";
 import { allowsBoardSelfJoin } from "../features";
@@ -43,9 +44,9 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   };
   const eventListeners = new Set<(event: InboxEventEnvelope) => void>();
   const resetListeners = new Set<(board?: string) => void>();
-  const reset = (board?: string) => {
+  const reset = () => {
     for (const fn of [...resetListeners]) {
-      try { fn(board); } catch { /* A listener cannot interrupt the inbox stream. */ }
+      try { fn(); } catch { /* A listener cannot interrupt the inbox stream. */ }
     }
     presence?.cache.resync();
     void controller.load().catch(fail);
@@ -62,10 +63,11 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
       presence: presence !== null,
       handlers: {
         event: (envelope) => {
-          const message = envelope.kind === "message_received" && inboxEventMessage(envelope.data);
-          if (message && (message.topic === "member_removed" || message.topic === "overflow") && !allowsBoardSelfJoin(client.manifest?.features)) {
+          const topic = envelope.kind === "message_received" && inboxEventMessage(envelope.data)?.topic;
+          if ((topic === "member_removed" || topic === "overflow") && !allowsBoardSelfJoin(client.manifest?.features)) {
+            if (topic === "member_removed") return reloadOnAccessEnd(true);
             controller.store.reset(envelope.cursor);
-            reset(message.ref?.board);
+            reset();
           } else controller.applyEvent(envelope);
           for (const fn of eventListeners) {
             try { fn(envelope); } catch { /* A listener cannot interrupt the inbox stream. */ }
