@@ -274,7 +274,8 @@ messages and enforces ownership.
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
-  `member_removed` notice naming the admin and listing up to ten open claims;
+  `member_removed` notice naming the admin and listing up to ten open claims
+  (hosted mode: their number only, see the read rules below);
   membership removal also deletes the member's board watch in the same
   transaction.
 - Creating, changing, claiming or commenting on items of a board requires
@@ -315,7 +316,15 @@ messages and enforces ownership.
   `ref.board` is the item's current board. Otherwise the message has no item
   and board reference, a board-generated notice has no subject, and a direct
   message keeps its subject. A deleted item counts as a board without a
-  grant. A notice that is not a direct message and stored a board that the
+  grant. A message that names a board and no item (a join, instructions or
+  role notice) follows the grant on that board in the same way. The removal
+  notice (`member_removed`) keeps its board reference and subject. In hosted
+  mode the store writes its text with the number of all the recipient's open
+  claims on the board and no task key or title. A notice stored with a cut
+  list reads as "more than" the number of its lines. Every hosted read and every hosted delivery
+  summary gives a stored text in that form, also while the recipient holds a
+  grant on the board. The unread count includes these rows. A notice that is
+  not a direct message and stored a board that the
   caller cannot read keeps the readable item but has no subject, no answers
   and a fixed body line; a duplicate or move notice with such a board is
   hidden. A duplicate or move notice is also hidden when its event (read at
@@ -408,7 +417,9 @@ messages and enforces ownership.
   Each hosted delivery claim and each attempt sets the payload's item names
   from the items' current boards and titles, or leaves them out without a
   grant, and reads a summary from the newest message's inbox row only with
-  a grant on its item's current board and on the board it names. A
+  a grant on its item's current board and on the board it names. A removal
+  notice needs no grant: its summary gives the board and the number of the
+  claims, with no task key or title. A
   duplicate notice, a move notice and an overflow digest, whose text can
   name a second board, have no hosted summary. A watch on the recipient's grants and
   on the boards of those items, registered before these reads and the
@@ -1367,8 +1378,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - an agent is auto-joined or added by an admin → `board_joined`, referencing
     the current instruction revision;
   - an agent is removed by an admin → `member_removed` to that agent, naming
-    the admin and listing up to ten open claims on the board; `remove_member
-    { release: true }` also releases those claims with reason `member_removed`;
+    the admin and listing up to ten open claims on the board (hosted mode:
+    their number only); `remove_member { release: true }` also releases those
+    claims with reason `member_removed`;
   - the instructions change → `instructions_changed`, to every member,
     referencing the new revision;
   - a task's last open dependency is done, deleted or removed →

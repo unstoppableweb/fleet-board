@@ -1129,7 +1129,9 @@ fn read_message_record(
     .transpose()
 }
 
-/// Sets the names of a hosted payload from current grants for `member`.
+/// Sets the names of a hosted payload from current grants for `member`. The
+/// summary of a removal notice needs no grant and gives the number of the
+/// claims.
 pub(super) fn scope_item_names(
     c: &mut Conn<'_, '_>,
     payload: &mut DeliveryPayload,
@@ -1195,9 +1197,11 @@ fn scope_item_names_checked(
         Some(board) => is_board_member(c, board, member).map_err(HeadFailure::Store)?,
         None => true,
     };
-    if item_granted && board_granted {
+    // A removed member holds no grant on the board, and the hosted summary of
+    // a removal notice gives the board and the number of the claims only.
+    if newest.topic == Some(Topic::MemberRemoved) || (item_granted && board_granted) {
         payload.summary = read_message_record(c, newest.id)?
-            .map(|source| board_core::DeliverySummary::of(&source));
+            .map(|source| board_core::DeliverySummary::of_hosted(&source));
     }
     Ok(())
 }

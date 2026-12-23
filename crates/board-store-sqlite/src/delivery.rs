@@ -468,8 +468,9 @@ fn read_message_record(
 /// also requires a grant on the source board. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
-/// the message names, and is left out otherwise. A notice whose text names
-/// a second board (`NAMES_TWO_BOARDS`) has no summary.
+/// the message names, and is left out otherwise; a removal notice needs no
+/// grant, and its summary gives the number of the claims. A notice whose
+/// text names a second board (`NAMES_TWO_BOARDS`) has no summary.
 /// The notice topics whose text can name a task or board other than the
 /// one in the message reference: a duplicate notice names its counterpart,
 /// a move notice its source and target boards, and an overflow digest the
@@ -540,17 +541,24 @@ fn scope_item_names_checked(
         Some(board) => db::is_board_member(conn, board, member)?,
         None => true,
     };
-    if item_granted && board_granted {
+    // A removed member holds no grant on the board, and the hosted summary of
+    // a removal notice gives the board and the number of the claims only.
+    if newest.topic == Some(Topic::MemberRemoved) || (item_granted && board_granted) {
         payload.summary = read_message_record(conn, newest.id)?
-            .map(|source| board_core::DeliverySummary::of(&source));
+            .map(|source| board_core::DeliverySummary::of_hosted(&source));
     }
     Ok(())
 }
 
-/// Sets the item names of hosted inbox messages from the current state for
-/// `member`. A message that references an item keeps its item reference when
-/// `member` holds a grant on the item's current board; `ref.board` is then
-/// that board. A duplicate or move notice must also come from an event of a
+/// Sets the item and board names of hosted inbox messages from the current
+/// state for `member`. A message that names a board and no item keeps the
+/// board when `member` holds a grant on it. Otherwise it has no board
+/// reference, and a notice has no subject and no answers and has
+/// `text_hidden`. The removal notice stays as it is.
+///
+/// A message that references an item keeps its item reference when `member`
+/// holds a grant on the item's current board; `ref.board` is then that
+/// board. A duplicate or move notice must also come from an event of a
 /// kind that fits its topic, read at its `ref.seq`; a missing or ill-fitting
 /// event hides the notice. When the event names a task or board that
 /// `member` cannot read, the notice keeps its readable task and sets
@@ -573,6 +581,20 @@ pub(crate) fn scope_inbox_names(
             continue;
         };
         let Some(item) = reference.item else {
+            // A notice that names a board and no item follows the grant on
+            // that board. The removal notice keeps its board and subject,
+            // which the web shell shows; the board converts its text.
+            if message.topic != Some(Topic::MemberRemoved)
+                && let Some(board) = reference.board
+                && !db::is_board_member(conn, board, member)?
+            {
+                reference.board = None;
+                if message.kind != MessageKind::Direct {
+                    message.subject = None;
+                    message.answers = None;
+                    message.text_hidden = true;
+                }
+            }
             continue;
         };
         let current = item_readable(conn, &mut readable, item, member)?;

@@ -1025,6 +1025,18 @@ impl DeliverySummary {
             body_excerpt: text[..end].to_owned(),
         }
     }
+
+    /// [`Self::of`] for a hosted delivery: a removal notice gives the number
+    /// of its claims, with no task key or title.
+    #[must_use]
+    pub fn of_hosted(message: &Message) -> Self {
+        let mut summary = Self::of(message);
+        if message.topic == Some(Topic::MemberRemoved) {
+            summary.body_excerpt =
+                crate::inbox::removal_notice_without_claims(message.body.as_str());
+        }
+        summary
+    }
 }
 
 /// Shared push envelope; a notice contains no message-written text.

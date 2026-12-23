@@ -1611,6 +1611,24 @@ fn member_removed_notification(
             });
         }
     }
+    // The removed member holds no grant on the board: a hosted notice gives
+    // the number of all the claims, not the tasks. A cut list is counted.
+    if m.admin_grants_only {
+        body = if more_claims {
+            let total = m
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM items i JOIN statuses s ON s.id=i.status_id \
+                     WHERE i.board_id=? AND i.owner=? AND s.category<>'done'",
+                    params![board.id.to_string(), recipient.to_string()],
+                    |row| db::unsigned(row, 0),
+                )
+                .map_err(db::error)?;
+            board_core::removal_notice_with_claim_count(&body, total)
+        } else {
+            board_core::removal_notice_without_claims(&body)
+        };
+    }
     Ok(Notification {
         recipient,
         topic: Topic::MemberRemoved,
