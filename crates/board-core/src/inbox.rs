@@ -2372,7 +2372,10 @@ mod tests {
         let head = "@a removed you from board web.\nYour open claims on this board";
         for (claims, count) in [
             ("\n- web#1 One", "1"),
-            ("\n- web#1 One\n- web/k Two\n- And more open claims.", "more than 2"),
+            (
+                "\n- web#1 One\n- web/k Two\n- And more open claims.",
+                "more than 2",
+            ),
         ] {
             let body = removal_notice_without_claims(&format!("{head}:{claims}"));
             assert_eq!(body, format!("{head}: {count}."));
