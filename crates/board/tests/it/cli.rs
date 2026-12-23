@@ -3065,11 +3065,15 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     let named = waits[1]["wait_id"].as_str().context("ID")?;
     board.json(&["task", "ask", tid, "--clear", "--wait", named])?;
     let restore = ["task", "ask", tid, "--reactivate", "--wait", named];
+    let restore = [&["--idempotency-key", "restore"][..], &restore].concat();
     let restored = String::from_utf8(board.output(&restore, 0)?.stdout)?;
     assert!(restored.contains("2. GraphQL") && !restored.contains("Unrelated?"));
     let redirect = board.output(&["task", "ask", tid, "wait-member", "?", "--replace"], 4)?;
     let message = String::from_utf8(redirect.stderr)?;
     assert!(message.contains(old) && message.matches("wqt_").count() == 2);
+    board.json(&["task", "ask", tid, "--clear", "--wait", named])?;
+    let replay = String::from_utf8(board.output(&restore, 0)?.stdout)?;
+    assert!(replay.contains("2. GraphQL") && !replay.contains("Unrelated?"));
     board.json(&["task", "ask", tid, "--clear", "--wait", old])?;
     let structured_wait = board.json(&[
         "-b",

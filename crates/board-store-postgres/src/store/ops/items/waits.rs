@@ -823,7 +823,7 @@ pub(in crate::store) fn reactivate_wait(
         return Err(gone());
     }
     let member_id = hosted(m);
-    let hosted_board = member_id.map(|_| t.card.board_id);
+    let hosted_board = m.admin_grants_only.then_some(t.card.board_id);
     let active_rows = active_for_item(&mut m.c, id)?;
 
     let (stored_row, fallback_ended) = if let Some(wid) = expected {

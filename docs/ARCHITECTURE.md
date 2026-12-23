@@ -599,6 +599,7 @@ that duplicate's board.
     without `replace` in its fingerprint. A retry of such a request
     after an upgrade would conflict. Without `wait.multi`, a guarded daemon
     refuses a second recipient without explicit replacement.
+    After rollback, `--replace` can end your own wait even if the destination is occupied.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
@@ -650,9 +651,9 @@ that duplicate's board.
     the CLI sends both only for `--clear --wait ID --force`. MCP requires
     `wait` with explicit `force: true` for the same action. The web never sends
     `force`. The event records the actor and, for a third party,
-    `forced: true` and `clear_kind: "forced"`. A local administrator without
-    an agent cannot clear, even with force. That administrator can restore
-    only through local RPC/HTTP with an explicit `wait` ID, not CLI or MCP.
+    `forced: true` and `clear_kind: "forced"`. A local administrator without an agent
+    cannot clear and restores by ID only via local RPC/HTTP, not CLI or MCP.
+    In hosted mode nobody can restore a wait that ended on another board.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker

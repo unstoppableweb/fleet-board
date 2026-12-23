@@ -22696,6 +22696,7 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult {
+    use board_core::ConflictReason::WaitCleared;
     use board_core::WaitClearKind::{Cleared, Commented, Unknown, Withdrawn};
     use board_store::write_scope::{Target, run};
     let dir = tempfile::tempdir()?;
@@ -23308,6 +23309,9 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .await?;
         let head = upgraded.head().await?;
         let card = upgraded.get_item(item).await?.value.card;
+        let local = ctx(ActorRef::LocalAdmin, 45);
+        let back = upgraded.reactivate_wait(&local, item, id, Precondition::default());
+        assert!(matches!(back.await, Err(StoreError::Conflict(WaitCleared))));
         for wait in [None, id] {
             let filter = board_store::WaitFilter {
                 wait,
@@ -23360,9 +23364,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         },
         45,
     );
+    upgraded.set_admin_grants_only(false);
     upgraded
         .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
         .await?;
+    upgraded.set_admin_grants_only(true);
     assert_eq!(ranked()?, 2);
     pages(recipient_id, Some(dest), &[task_plain.id, proj.id]).await?;
     upgraded

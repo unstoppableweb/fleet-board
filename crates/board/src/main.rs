@@ -3038,7 +3038,6 @@ async fn item_command(
                             let read = client.call::<rpc::GetWaitMethod>(params).await;
                             if let Some(group) = read.ok().and_then(|result| result.wait)
                                 && group.wait_id == id
-                                && group.state == board_core::WaitState::Active
                             {
                                 card.waiting_questions = group.questions;
                             }

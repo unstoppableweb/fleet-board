@@ -9721,8 +9721,7 @@ fn reactivate_wait(
     if item.card.duplicate_of.is_some() {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
-    let hosted_board =
-        (m.admin_grants_only && !m.ctx.actor.is_local_admin()).then_some(item.card.board_id);
+    let hosted_board = m.admin_grants_only.then_some(item.card.board_id);
     let active = crate::waits::active_for_item(m.conn, id)?;
 
     let (stored_row, fallback_ended) = if let Some(wid) = expected {
@@ -9766,6 +9765,8 @@ fn reactivate_wait(
         }
     };
 
+    let fallback_ended =
+        fallback_ended.filter(|end| hosted_board.is_none_or(|board| end.origin == Some(board)));
     let ended_by = stored_row
         .as_ref()
         .and_then(|row| row.ended_by)
