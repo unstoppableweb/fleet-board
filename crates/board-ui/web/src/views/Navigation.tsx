@@ -1,18 +1,24 @@
-import { createContext, createEffect, createMemo, createSignal, on, onCleanup, Show, type JSX } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, on, onCleanup, Show, useContext, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
-import { hasFavorites } from "../features";
+import { allowsBoardSelfJoin, hasFavorites, hasFavoritesView, hasFindItems } from "../features";
+import { readPreference, writePreference } from "../settings";
 import { IconButton } from "../ui/Button";
-import { AllTasksIcon, BoardsIcon, CloseIcon, MyTasksIcon } from "../ui/icons";
+import { AllTasksIcon, BoardsIcon, CloseIcon, MyTasksIcon, StarIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
 import { registerShortcut } from "../ui/shortcuts";
+import { FindPr } from "./FindPr";
 import { InboxButton, type InboxUi } from "./Inbox";
+import { SettingsMenu, SignedOut } from "./NavAccount";
+import { hasPullRequests } from "./PullRequests";
 import { SignedIn } from "./SignedIn";
 import { WaitingEntry, type WaitingUi } from "./Waiting";
 import { lazyPanel } from "./lazy";
+import { navWidth, WIDTH_KEY } from "./navWidth";
 
-const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation");
+const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the board tree");
+export const SECTIONS = "board.nav.sections.v1";
 
 interface Account {
   pageOpen?: () => boolean;
@@ -24,9 +30,11 @@ interface Account {
 
 export const Navigation = createContext<{
   favoritesInbox: InboxUi | null;
+  loadBoards(): void;
   bind(next?: Account, previous?: Account): void;
-  opener(): JSX.Element;
 }>();
+
+export const loadBoardsOnFailure = () => useContext(Navigation)?.loadBoards();
 
 const STATE_LABEL: Record<ConnectionState, string> = {
   connecting: "Connecting…",
@@ -40,7 +48,7 @@ export function Shell(props: {
   identity: Identity;
   inbox: InboxUi | null;
   waiting: WaitingUi | null;
-  route: { view: string | null; board?: { id?: string }; settings: string | null; item: number | null };
+  route: { view: string | null; board?: { id?: string }; settings: string | null; item: number | null; unifiedItem: { slug: string } | null };
   listedItem: boolean;
   isCurrent: (hash: string) => boolean;
   alias?: string;
@@ -51,10 +59,27 @@ export function Shell(props: {
   const [wide, setWide] = createSignal(desktop.matches);
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
+  const [searchScope, setSearchScope] = createSignal(1);
+  const { client, inbox, identity, waiting, onUnauthorized } = props;
+  const { agent, manifest } = client;
+  if (inbox) onCleanup(inbox.onReset((board) => {
+    if (!board) return;
+    const saved = readPreference(SECTIONS);
+    if (Array.isArray(saved.expandedIds)) {
+      saved.expandedIds = saved.expandedIds.filter((id) => id !== board);
+      writePreference(SECTIONS, saved);
+    }
+  }));
+  const searchKey = () => {
+    inbox?.tick();
+    return searchScope() + (inbox?.controller.accessEpoch ?? 0);
+  };
   const pageOpen = () => account()?.pageOpen?.();
-  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && ((props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
-  const view = () => props.route.view;
-  const taskLink = (scope: "mine" | "unified", label: string, icon: () => JSX.Element) => (
+  const [requested, request] = createSignal(false);
+  const loadBoards = () => request(true);
+  const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (requested() || (props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
+  const view = () => !(pageOpen() && props.route.unifiedItem) && props.route.view?.split("/")[0];
+  const viewLink = (scope: "mine" | "unified" | "favorites", label: string, icon: () => JSX.Element) => (
     <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{icon()}{label}</a>
   );
   let nav!: HTMLElement;
@@ -70,13 +95,13 @@ export function Shell(props: {
   };
   const enter = (): void => {
     if (!wide()) {
-      props.inbox?.setOpen(false);
+      inbox?.setOpen(false);
       if (account()?.activity) account()?.toggle();
       setDrawer(true);
     }
     queueMicrotask(() => {
       if (!wide() && !drawer()) return;
-      const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current]');
+      const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current][aria-expanded="false"]');
       (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
   };
@@ -86,10 +111,7 @@ export function Shell(props: {
     setWide(desktop.matches);
     setDrawer(false);
     if (!wide() && inside) close();
-    if (wide() && (active === opener || (inside && !active?.isConnected))) {
-      if (loaded()) enter();
-      else skip();
-    }
+    if (wide() && (active === opener || (inside && !active?.isConnected))) enter();
   };
   desktop.addEventListener("change", resize);
   onCleanup(() => desktop.removeEventListener("change", resize));
@@ -97,21 +119,23 @@ export function Shell(props: {
     .some((node) => !node.closest("[inert], [hidden]") && node.getClientRects().length);
   onCleanup(registerShortcut({
     id: "nav.focus", key: "[", scope: "global", label: "Focus navigation",
-    when: () => !drawer() && !nav.contains(document.activeElement) && !!(wide() ? nav : opener)?.getClientRects().length &&
-      !overlay() && !document.querySelector(".is-dragging"),
+    when: () => !drawer() && !nav.contains(document.activeElement) && !overlay() && !document.querySelector(".is-dragging"),
     run: enter,
   }));
   createEffect(on(() => props.route, () => {
     if (drawer() || nav.contains(document.activeElement)) {
-      props.inbox?.setOpen(false);
+      inbox?.setOpen(false);
       skip();
     }
   }, { defer: true }));
-  createEffect(() => {
-    if (drawer() && pageOpen()) {
+  createEffect(on(pageOpen, (open) => {
+    if (drawer() && open) {
       if (document.activeElement === document.body || nav.contains(document.activeElement)) skip();
       else setDrawer(false);
-    } else if (props.inbox?.open() || account()?.activity) setDrawer(false);
+    }
+  }));
+  createEffect(() => {
+    if (inbox?.open() || account()?.activity) setDrawer(false);
   });
   const keyboard = (event: KeyboardEvent): void => {
     if (!drawer() || event.defaultPrevented || event.cancelBubble) return;
@@ -134,39 +158,41 @@ export function Shell(props: {
   onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
-      favoritesInbox: props.client.agent && hasFavorites(props.client.manifest) ? props.inbox : null,
+      favoritesInbox: agent && hasFavorites(manifest) ? inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
-      opener: () => <Show when={!wide() && !pageOpen()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
-        icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
+      loadBoards,
     }}>
       <div class="shell">
-        <div class="nav-slot" hidden={pageOpen() || (!drawer() && (!wide() || !loaded()))} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={!drawer() && !wide()} role={drawer() ? "dialog" : undefined}
+          ref={(slot) => slot.style.setProperty("--nav-width", `${navWidth(readPreference(WIDTH_KEY).widthPx, Infinity)}px`)}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
-          onClick={(event) => {
-            if (event.target === event.currentTarget && drawer()) close();
+          onClick={({ target, currentTarget }) => {
+            if (!drawer()) return;
+            const link = target instanceof Element && target.closest("a");
+            if (target === currentTarget || (link && props.isCurrent(link.hash))) close();
           }}>
-          <nav ref={nav} id="left-nav" class="left-nav" aria-label="Boards and views" data-testid="left-nav"
-            onClick={(event) => {
-              const link = event.target instanceof Element && event.target.closest("a");
-              if (drawer() && link && props.isCurrent(link.hash)) close();
-            }}>
+          <nav ref={nav} id="left-nav" class="left-nav" aria-label="Boards and views" data-testid="left-nav">
             <div class="nav-head">
               <a class="brand" href="#/" aria-label="Board list" title="All boards"><BoardsIcon />fleet-board</a>
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
-            <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-            {props.client.agent && taskLink("mine", "My tasks", MyTasksIcon)}
-            <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
-            {taskLink("unified", "All tasks", AllTasksIcon)}
+            {inbox && <InboxButton inbox={inbox} />}
+            {agent && viewLink("mine", "My tasks", MyTasksIcon)}
+            <WaitingEntry waiting={waiting} identity={identity} manifest={manifest} current={view() === "waiting"} />
+            {viewLink("unified", "All tasks", AllTasksIcon)}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
+            <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchKey()} keyed>
+              {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
+            </Show>
+            {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites", () => StarIcon(false))}
             <Show when={loaded()}>
-              <LeftNav client={props.client} inbox={props.inbox} view={props.alias ?? view()} route={props.route} wide={wide()} pageOpen={pageOpen()}
-                connection={account()?.connection} reconnecting={props.identity === "reconnecting"}
-                onUnauthorized={props.onUnauthorized} />
+              <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
+                connection={account()?.connection} setSearchScope={setSearchScope}
+                onUnauthorized={onUnauthorized} />
             </Show>
-            <Show when={props.client.agent}>
-              {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}
-            </Show>
+            <SettingsMenu />
+            {agent ? <SignedIn agent={agent} activity={account()?.activity} toggle={() => account()?.toggle()} />
+              : <SignedOut reconnecting={identity === "reconnecting"} />}
             <Show when={account()?.connection}>
               {(state) => (
                 <span class="nav-row conn" data-testid="connection" data-state={state()} role="status" title={STATE_LABEL[state()]}>
@@ -176,7 +202,11 @@ export function Shell(props: {
             </Show>
           </nav>
         </div>
-        <div class="nav-content" tabindex="-1" ref={content} inert={drawer()}>{props.children}</div>
+        <div class="nav-content" tabindex="-1" ref={content} inert={drawer()}>
+          <Show when={!wide()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
+            icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>
+          {props.children}
+        </div>
       </div>
     </Navigation.Provider>
   );

@@ -4,7 +4,6 @@
 // upgrade), the box is a plain textarea on the same value instead of an error, so nobody is
 // kept from commenting; Retry tries the rich editor again (#56 gate, Low).
 import { createSignal, onCleanup, Show, untrack, type JSX } from "solid-js";
-import { withStyles } from "../lazyStyles";
 import type { RichInputProps } from "./RichInput";
 import { redactText } from "../safeLinks";
 
@@ -19,8 +18,7 @@ export function LazyRichInput(props: RichInputProps): JSX.Element {
   let compositionEnded = Number.NEGATIVE_INFINITY;
   const attempt = (): void => {
     setFailed(false);
-    // Through `withStyles`: a retry first relinks a stylesheet that failed (per-chunk CSS).
-    withStyles(() => import("./RichInput")).then(
+    import("./RichInput").then(
       (m) => {
         loaded = m.default;
         if (alive) setComponent(() => m.default);

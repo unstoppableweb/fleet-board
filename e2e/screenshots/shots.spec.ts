@@ -1192,6 +1192,17 @@ test("captures the shell, header and cards at 360, 390, 768 and 1280 px, light a
   }
 });
 
+async function captureItemPage(page: Page, width: number, output: string, name: string, suffix: string) {
+  const current = page.getByTestId("left-nav").locator('[aria-current="page"]');
+  if (width >= 900) await current.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(output, `${name}-${width}${suffix}.png`), animations: "disabled" });
+  if (width !== 390) return;
+  await page.getByTestId("nav-open").click();
+  await current.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(output, `${name}-drawer-${width}${suffix}.png`), animations: "disabled" });
+  await page.getByRole("button", { name: "Close navigation" }).click();
+}
+
 test("captures the task page, its feed and comment input, and the peek at 360, 390, 768 and 1280 px, light and dark", async ({ browser }) => {
   const output = process.env.UI_SHOTS_DIR;
   if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
@@ -1230,7 +1241,7 @@ test("captures the task page, its feed and comment input, and the peek at 360, 3
         const panel = page.locator('[data-testid="item-panel"]');
         await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
         await expect(panel.locator('[data-testid="comment"]')).toHaveCount(2);
-        await page.screenshot({ path: join(output, `panel-${width}${suffix}.png`), animations: "disabled" });
+        await captureItemPage(page, width, output, "panel", suffix);
         // The feed and the comment input, scrolled into view.
         await panel.locator('[data-testid="comment-form"]').scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(output, `panel-feed-${width}${suffix}.png`), animations: "disabled" });
@@ -1395,7 +1406,7 @@ test("captures the project page's Overview, Activity and Tasks at 1440 and 390 p
         const projectPage = page.locator('[data-testid="project-page"]');
         await expect(projectPage).toHaveAttribute("data-tab", "overview", { timeout: 15_000 });
         await expect(page.locator('[data-testid="burndown"]')).toBeVisible();
-        await page.screenshot({ path: join(output, `project-overview-${width}${suffix}.png`), animations: "disabled" });
+        await captureItemPage(page, width, output, "project-overview", suffix);
         await page.getByRole("tab", { name: "Activity" }).click();
         await expect(page.locator('[data-testid="project-activity"]')).toHaveAttribute("data-loaded", "true");
         await page.screenshot({ path: join(output, `project-activity-${width}${suffix}.png`), animations: "disabled" });

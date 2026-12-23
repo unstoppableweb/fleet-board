@@ -53,9 +53,12 @@ the keyboard can do, and the frequent things take one key.
   its folded parent or the first available destination. Below 900 px it
   opens the drawer. Tab and Shift+Tab stay in the drawer. Esc, Close or
   the scrim returns focus to Open navigation. A route change dismisses the
-  drawer. Respect typing, dialogs, menus, drags and the full item page.
-  Enter follows links. Enter or Space toggles a disclosure. Skip to content
-  bypasses the board list.
+  drawer. Respect typing, dialogs, menus and drags. `[` also works on
+  full item pages. Enter follows links. Enter or Space toggles a disclosure.
+  After navigation from the rail or drawer, or on Skip to content, focus
+  the full item page, the view heading or the content area, in that order.
+  If an item page opens while the drawer is open, close the drawer and
+  focus the page. The user can open the drawer again.
 - **Navigation width.** Focus the vertical separator. Left and Right move
   8 px, or 32 px with Shift. Home and End select the limits. Double-click
   or Enter resets to 240 px. Esc cancels a drag.

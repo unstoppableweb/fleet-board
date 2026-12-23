@@ -2,7 +2,6 @@ import { useContext, createEffect, createSignal, onCleanup, Show, type Accessor,
 import type { ApiClient } from "../api/client";
 import { Navigation } from "./Navigation";
 import type { ConnectionState } from "../api/sse";
-import { withStyles } from "../lazyStyles";
 import { navigateAnyway, navigationBlocked } from "../navGuard";
 import { redactText } from "../safeLinks";
 import type { Identity } from "../session";
@@ -58,7 +57,6 @@ export function Topbar(props: {
   return (
     <>
       <header class="topbar">
-        {nav?.opener()}
         <h1 tabindex="-1" class="board-name" title={props.titleTooltip}>
           {props.title}
         </h1>
@@ -126,7 +124,7 @@ export function TopbarMore(props: { items: () => readonly MenuItem[]; onSelect: 
     for (const type of ["keydown", "pointerdown", "focusin"]) {
       document.addEventListener(type, cancel, { capture: true, signal: request.signal });
     }
-    void withStyles(() => import("../ui/Menu")).then(({ Menu }) => {
+    void import("../ui/Menu").then(({ Menu }) => {
       const active = document.activeElement;
       if (!request.signal.aborted && trigger?.isConnected && (!active || active === document.body || active === trigger)) {
         setOpen({ Menu, how });

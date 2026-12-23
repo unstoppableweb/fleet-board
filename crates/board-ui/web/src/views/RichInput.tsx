@@ -28,7 +28,6 @@ import { noteEdit } from "../navGuard";
 import { minuteNow } from "./clock";
 import type { MentionDirectory } from "./MentionField";
 import { redactText } from "../safeLinks";
-import { withStyles } from "../lazyStyles";
 import { setClipboardData } from "../egress";
 
 export interface RichInputProps {
@@ -69,7 +68,7 @@ let markModule: MarkModule | undefined;
 let markPending: Promise<MarkModule> | undefined;
 
 function loadMark(): Promise<MarkModule> {
-  markPending ??= withStyles(() => import("./DeliveryMark")).then(
+  markPending ??= import("./DeliveryMark").then(
     (module) => (markModule = module),
     (error: unknown) => {
       markPending = undefined;

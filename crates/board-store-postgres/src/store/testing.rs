@@ -1057,6 +1057,39 @@ async fn until_ok<T, F: Future<Output = Result<T, StoreError>>>(
     Err(last.unwrap_or(StoreError::Internal("no try".into())))
 }
 
+pub fn writer_recovers_after_plan_invalidation_and_reconnect(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let mut admin = workspace.admin.connect(NoTls)?;
+    let schema = &workspace.schema;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ctx = runtime.block_on(agent(&store, "cache-owner"))?;
+    let writer: i32 = admin
+        .query_one(
+            "SELECT pid FROM pg_stat_activity WHERE usename = $1 ORDER BY backend_start LIMIT 1",
+            &[&format!("{schema}_rt")],
+        )?
+        .try_get(0)?;
+    let create = || async { store.create_board(&ctx, board("after-alter")?).await };
+    let alter =
+        |ty: &str| format!("ALTER TABLE {schema}.meta ALTER COLUMN value TYPE {ty} COLLATE \"C\"");
+    admin.batch_execute(&alter("varchar"))?;
+    let failed = runtime.block_on(create());
+    expect!(failed, Err(StoreError::Internal(text)) if text.contains("0A000"));
+    runtime.block_on(create())?;
+    admin.batch_execute(&alter("text"))?;
+    let terminated: bool = admin
+        .query_one("SELECT pg_terminate_backend($1, 3000)", &[&writer])?
+        .try_get(0)?;
+    assert!(terminated, "the original writer must be connected");
+    runtime.block_on(until_ok(2, || async {
+        store.create_board(&ctx, board("after-reconnect")?).await
+    }))?;
+    runtime.block_on(store.close())?;
+    Ok(())
+}
+
 /// A lost writer or reader session opens again and is validated again
 /// before its next use, a reader slot that cannot open again never holds
 /// up the live readers, and a workspace whose `store_id` changed is never

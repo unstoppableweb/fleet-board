@@ -56,7 +56,6 @@ import { countEdits, registerDraft } from "../navGuard";
 import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGuidance } from "../features";
 import "./panelStyles";
 import "../styles/properties.css";
-import { withStyles } from "../lazyStyles";
 import { HiddenDialog, keepFocusOnChange, layerContains } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
@@ -711,8 +710,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     props.close();
   };
 
-  // The same button in either header (the page's or the peek's), a node of its own in each.
-  const inbox = useContext(Navigation)?.favoritesInbox;
+  const navigation = useContext(Navigation);
+  createEffect(() => {
+    if (props.layout === "page" && ((!blocked() && card()) || loadFailed())) navigation?.loadBoards();
+  });
+  const inbox = navigation?.favoritesInbox;
   const refreshing = (): JSX.Element => (
     <Show when={reloading()}>
       <span class="muted" role="status" data-testid="item-reloading">Refreshing…</span>
@@ -1256,7 +1258,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       if (disposed || writeBlocked()) return false;
       if (picker) picker.value = card().owner?.id ?? "";
       try {
-        await Promise.race([withStyles(loadConfirmDialog), gone]);
+        await Promise.race([loadConfirmDialog(), gone]);
       } catch (error) {
         if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
         return false;
@@ -2196,7 +2198,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         // as mentions with what the server mentioned (`missedMentions`).
         if (!ok || !written || !(hasOutcomeNotes(written) || text.includes("@"))) return;
         const outcome = written;
-        withStyles(() => import("../mentionNotes")).then(
+        import("../mentionNotes").then(
           // The check after posting only where the daemon parses mentions (the `@` list is on).
           (m) => setNotes([...m.outcomeNotes(outcome), ...(p.directory !== undefined ? m.missedMentions(text, outcome) : [])]),
           () => setNotes(["The comment posted. The mention results could not be shown. If the board was updated, reload the page."]),

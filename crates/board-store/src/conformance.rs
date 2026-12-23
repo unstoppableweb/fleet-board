@@ -123,9 +123,10 @@ pub use boards_items::{
     atomic_key_replay_contract, board_alias_release_contract, board_aliases_contract,
     board_move_policy_contract, board_roles_admin_operations_contract,
     board_roles_last_admin_contract, bounds_contract, claim_next_filters_contract,
-    expired_item_owner_release_contract, hosted_keyed_board_delete_replay_contract,
-    hosted_keyed_create_retry_contract, hosted_keyed_item_delete_replay_contract,
-    hosted_retained_owner_claim_contract, label_catalog_contract,
+    expired_item_owner_release_contract, hosted_existing_key_replay_contract,
+    hosted_keyed_board_delete_replay_contract, hosted_keyed_create_retry_contract,
+    hosted_keyed_item_delete_replay_contract, hosted_retained_owner_claim_contract,
+    hosted_retry_of_local_write_contract, label_catalog_contract,
     label_membership_counter_races_contract, labels_contract, member_item_statuses_contract,
     membership_ownership_contract, projects_messages_instructions_contract,
     released_alias_keyed_retry_contract, status_category_completion_contract,
@@ -3448,7 +3449,9 @@ where
     expired_item_owner_release_contract(factory().await).await?;
     hosted_retained_owner_claim_contract(factory().await).await?;
     hosted_keyed_create_retry_contract(factory().await).await?;
+    hosted_existing_key_replay_contract(factory().await).await?;
     hosted_keyed_board_delete_replay_contract(factory().await).await?;
+    hosted_retry_of_local_write_contract(factory().await).await?;
     hosted_keyed_item_delete_replay_contract(factory().await).await?;
     unresolved_mentions_contract(factory().await).await?;
     member_item_statuses_contract(factory().await).await?;
@@ -4357,6 +4360,12 @@ macro_rules! __conformance_tests {
                 $crate::conformance::hosted_keyed_board_delete_replay_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_retry_of_local_write_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_retry_of_local_write_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
             async fn hosted_keyed_item_delete_replay() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -4373,6 +4382,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_keyed_create_retry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_existing_key_replay() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_existing_key_replay_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn unresolved_mentions() -> Result<(), $crate::StoreError> {

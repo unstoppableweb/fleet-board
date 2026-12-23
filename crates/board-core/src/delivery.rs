@@ -542,14 +542,16 @@ pub const DATABASE_SECRET_ENV_NAMES: [&str; 4] = [
 ];
 
 /// Environment names that the CLI removes before it starts boardd:
-/// `FLEET_*` and `CLAUDE_*` (session credentials) and the four names in
-/// [`DATABASE_SECRET_ENV_NAMES`]. Every other `BOARD_DATABASE_*` name
-/// (schema, sslmode, CA file) stays: it holds no secret.
+/// session variables, the agent token and [`DATABASE_SECRET_ENV_NAMES`].
 #[must_use]
-pub fn scrubbed_start_env_name(name: &str) -> bool {
-    name.starts_with("FLEET_")
-        || name.starts_with("CLAUDE_")
-        || DATABASE_SECRET_ENV_NAMES.contains(&name)
+pub fn scrubbed_start_env_name(name: impl AsRef<std::ffi::OsStr>) -> bool {
+    let name = name.as_ref();
+    name == "BOARD_AGENT_TOKEN"
+        || name.as_encoded_bytes().starts_with(b"FLEET_")
+        || name.as_encoded_bytes().starts_with(b"CLAUDE_")
+        || DATABASE_SECRET_ENV_NAMES
+            .iter()
+            .any(|secret| name == *secret)
 }
 
 /// Persisted channel plus its current health.

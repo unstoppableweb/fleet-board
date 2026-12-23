@@ -4,7 +4,6 @@
 // its load-failure notice. Only this wiring is in the first load; the matcher
 // and the palette are lazy chunks.
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
-import { withStyles } from "../lazyStyles";
 import { hashQuery, withQuery } from "../route";
 import { Button } from "../ui/Button";
 import type { CardFilter } from "./filter";
@@ -41,7 +40,7 @@ export function createViewSearch(paused: () => boolean = () => false): ViewSearc
   const [failed, setFailed] = createSignal(false);
   const load = (): void => {
     setFailed(false);
-    withStyles(() => import("./filter")).then(
+    import("./filter").then(
       (loaded) => setKit(() => loaded),
       () => setFailed(true),
     );

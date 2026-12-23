@@ -38,16 +38,11 @@ export function SettingsMenu(): JSX.Element {
 }
 
 export function SignedOut(props: { reconnecting: boolean }): JSX.Element {
-  return (
-    <Show when={props.reconnecting} fallback={<NotSignedIn />}>
-      <span class="nav-row signed-out" data-testid="signed-out" data-state="reconnecting" role="status" title="Waiting for the daemon to say who this tab is signed in as">
-        Reconnecting…
-      </span>
-    </Show>
+  if (props.reconnecting) return (
+    <span class="nav-row signed-out" data-testid="signed-out" data-state="reconnecting" role="status" title="Waiting for the daemon to say who this tab is signed in as">
+      Reconnecting…
+    </span>
   );
-}
-
-function NotSignedIn(): JSX.Element {
   const menu = navigationMenu();
   return (
     <div ref={menu.ref} onKeyDown={menu.keydown}>

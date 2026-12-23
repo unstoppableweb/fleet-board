@@ -1,5 +1,202 @@
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+import type { Page } from "@playwright/test";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
+
+test("the task appears before the board tree and the tree causes zero layout shift", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-shift");
+  const { item } = await createTask(state, board, "Keep the page in place");
+  await page.setViewportSize({ width: 1200, height: 844 });
+  await authorize(page, state);
+  await page.addInitScript(() => localStorage.setItem("board.nav.width.v1", JSON.stringify({ widthPx: 320 })));
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(/\/assets\/LeftNav-[\w-]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`, { waitUntil: "domcontentloaded" });
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toHaveAttribute("data-loaded", "true");
+  await expect(panel.locator('[data-testid="comment-text"][contenteditable]')).toBeVisible();
+  await frames(page);
+  const before = await panel.boundingBox();
+  expect(before?.x).toBe(320);
+  await expect(page.locator(".nav-slot")).toHaveCSS("width", "320px");
+  await expect(page.getByTestId("left-nav")).toBeVisible();
+  await expect(page.locator("#nav-boards")).toHaveCount(0);
+  const finish = await page.evaluateHandle(() => {
+    if (!PerformanceObserver.supportedEntryTypes.includes("layout-shift")) throw new Error("Layout shift measurement is unavailable");
+    let shift = 0;
+    const add = (entries: PerformanceEntry[]) => {
+      for (const entry of entries) shift += (entry as PerformanceEntry & { value: number }).value;
+    };
+    const observer = new PerformanceObserver((list) => add(list.getEntries()));
+    observer.observe({ type: "layout-shift" });
+    return () => {
+      add(observer.takeRecords());
+      observer.disconnect();
+      return shift;
+    };
+  });
+  release();
+  await expect(page.getByTestId("left-nav").locator('[aria-current="page"]')).toBeVisible();
+  await frames(page);
+  expect(await panel.boundingBox()).toEqual(before);
+  expect(await finish.evaluate((read) => read())).toBe(0);
+});
+
+test("the shell works without the board tree and keeps the phone opener through loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-shell");
+  await authorize(page, state);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(/\/assets\/LeftNav-[\w-]+\.js$/, () => page.waitForEvent("close"));
+  await page.route(/\/assets\/UnifiedView-[\w-]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.goto(boardUrl(state, board), { waitUntil: "domcontentloaded" });
+  const nav = page.getByRole("navigation", { name: "Boards and views" });
+  await expect(nav.getByTestId("lazy-loading")).toBeVisible();
+  await expect(nav.getByTestId("find-pr-toggle")).toBeVisible();
+  await expect(nav.getByTestId("settings-toggle")).toBeVisible();
+  await page.keyboard.press("[");
+  await expect(nav.locator(":focus")).toHaveCount(1);
+  await nav.getByRole("link", { name: "All tasks" }).click();
+  await expect(page.locator(".nav-content").getByTestId("lazy-loading")).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const opener = page.getByTestId("nav-open");
+  await opener.focus();
+  const original = await opener.elementHandle();
+  release();
+  await expect(page.getByTestId("unified")).toBeVisible();
+  expect(await original.evaluate((button) => button === document.activeElement)).toBe(true);
+  await opener.click();
+  await expect(nav.getByRole("link", { name: "All tasks" })).toBeFocused();
+  await nav.getByRole("link", { name: "My tasks" }).click();
+  await expect(page).toHaveURL(/#\/mine$/);
+});
+
+for (const [asset, pattern] of [
+  ["code", /\/assets\/ItemPanel-[\w-]+\.js$/],
+  ["stylesheet", /\/assets\/panelStyles-[\w-]+\.css$/],
+] as const) {
+  test(`the desktop rail works when the item ${asset} fails to load`, async ({ page }) => {
+    const state = readState();
+    const board = await createBoard(state, "nav-load-error");
+    const { item } = await createTask(state, board, "Unavailable panel");
+    await authorize(page, state);
+    await page.route(pattern, (route) => route.abort());
+    await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+    await expect(page.getByTestId("lazy-error")).toContainText("Could not load the item");
+    await page.getByTestId("left-nav").getByRole("link", { name: "Projects", exact: true }).click();
+    await expect(page).toHaveURL(boardUrl(state, board, "project"));
+  });
+}
+
+test("a failed tree stylesheet does not block the title editor or a styled retry", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-style");
+  const { item } = await createTask(state, board, "Edit without a tree");
+  await authorize(page, state);
+  const nav = page.getByTestId("left-nav");
+  for (const sheet of [/\/assets\/LeftNav-[\w-]+\.css$/, /\/assets\/BoardPicker-[\w-]+\.css$/]) {
+    await page.route(sheet, (route) => route.abort());
+    await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+    await expect(nav.getByTestId("lazy-error")).toBeVisible();
+    await page.getByTestId("title-edit").click();
+    await expect(page.getByTestId("title-input")).toBeFocused();
+    await page.getByTestId("title-input").press("Escape");
+    await page.unroute(sheet);
+    const retry = page.waitForResponse(sheet);
+    await nav.getByTestId("lazy-retry").click();
+    expect((await retry).ok()).toBe(true);
+    await expect(nav.locator("#nav-boards")).toHaveCSS("overflow-y", "auto");
+    await page.goto("about:blank");
+  }
+});
+
+test("Next task in All tasks keeps both board sections open", async ({ page }) => {
+  const state = readState();
+  const first = await createBoard(state, "nav-next-first");
+  const second = await createBoard(state, "nav-next-second");
+  const { item: source } = await createTask(state, first, "First task", { priority: "urgent" });
+  const { item: target } = await createTask(state, second, "Second task");
+  await authorize(page, state);
+  await page.addInitScript((boards) => {
+    localStorage.setItem("board.unified.boards", JSON.stringify(boards));
+  }, [source.board_id, target.board_id]);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  await page.locator(`article.card[data-ref="${first}#${source.number}"] .card-title`).click();
+  const section = (slug: string) => page.getByTestId("left-nav").locator(`[data-slug="${slug}"]`);
+  await expect(section(first)).toHaveAttribute("aria-expanded", "true");
+  await page.getByTestId("page-next").click();
+  await expect(section(second)).toHaveAttribute("data-current", "");
+  await expect(section(second)).toHaveAttribute("aria-expanded", "true");
+  await expect(section(first)).toHaveAttribute("aria-expanded", "true");
+});
+
+test("a cross-board item link keeps the default board section open", async ({ page }) => {
+  const state = readState();
+  const first = await createBoard(state, "nav-source");
+  const second = await createBoard(state, "nav-target");
+  const pr = `owner/${second}#1`;
+  await createTask(state, second, "Review changes", { pull_requests: [pr] });
+  await openBoard(page, state, first);
+  const nav = page.getByTestId("left-nav");
+  const source = nav.locator(`[data-slug="${first}"]`);
+  await expect(source).toHaveAttribute("aria-expanded", "true");
+  await nav.getByTestId("find-pr-toggle").click();
+  const field = page.getByTestId("find-pr-input");
+  await field.fill(pr);
+  await field.press("Enter");
+  await page.getByTestId("find-pr-result").click();
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-loaded", "true");
+  await expect(nav.locator(`[data-slug="${second}"]`)).toHaveAttribute("aria-expanded", "true");
+  await expect(source).toHaveAttribute("aria-expanded", "true");
+});
+
+test("task and project links keep navigation beside the page or in the drawer", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-page");
+  await authorize(page, state);
+  const nav = page.getByTestId("left-nav");
+  const panel = page.getByTestId("item-panel");
+  const parent = nav.locator(`[data-slug="${board}"]`);
+  const current = nav.locator('[aria-current="page"]');
+  for (const kind of ["task", "project"] as const) {
+    const create = kind === "task" ? createTask : createProjectItem;
+    const { item } = await create(state, board, "Open from address");
+    for (const width of [900, 390]) {
+      await page.setViewportSize({ width, height: 844 });
+      await page.goto(`${boardUrl(state, board, kind)}/i/${item.number}`);
+      await expect(panel).toHaveAttribute("data-loaded", "true");
+      if (width < 900) {
+        const bar = (await page.locator("header.topbar").boundingBox())!;
+        expect((await panel.boundingBox())!.y).toBe(bar.y + bar.height);
+        await page.getByTestId("nav-open").click();
+      }
+      await expect(nav).toBeVisible();
+      await expect(parent).toHaveAttribute("data-current", "");
+      await expect(parent).toHaveAttribute("aria-expanded", "true");
+      await expect(current).toHaveText(kind === "task" ? "Tasks" : "Projects");
+      await expect(current).toBeVisible();
+      if (width >= 900) {
+        for (const span of [900, 1140, 1280]) {
+          await page.setViewportSize({ width: span, height: 844 });
+          expect((await panel.boundingBox())!.x).toBe((await nav.boundingBox())!.width);
+          expect(await panel.locator(".item-body").evaluate((body) => body.scrollWidth - body.clientWidth)).toBe(0);
+        }
+        await page.keyboard.press("[");
+        await expect(current).toBeFocused();
+      }
+      await nav.getByRole("button", { name: "Skip to content" }).press("Enter");
+      await expect(panel).toBeFocused();
+    }
+  }
+});
 
 test("resize the rail and navigate boards with the rail and drawer", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -35,12 +232,40 @@ test("resize the rail and navigate boards with the rail and drawer", async ({ pa
 
   await board.locator("..").getByRole("link", { name: "Tasks", exact: true }).click();
   await expect(current).toHaveText("Tasks");
+  await page.setViewportSize({ width: 1440, height: 420 });
+  const tree = nav.locator("#nav-boards");
+  const scroll = await tree.evaluate((node) => { node.scrollTop = 45; return node.scrollTop; });
+  expect(scroll).toBeGreaterThan(0);
+  let reloads = 0;
+  page.on("request", (request) => {
+    if (/\/assets\/LeftNav-[\w-]+\.js$/.test(request.url()) ||
+        (request.url().endsWith("/api/v1/rpc") && request.postDataJSON()?.method === "list_boards")) reloads++;
+  });
+  const stable = await tree.evaluateHandle((node) => {
+    const slot = node.closest(".nav-slot")!;
+    let flashed = false;
+    const observer = new MutationObserver(() => { flashed = true; });
+    observer.observe(slot, { attributeFilter: ["hidden"] });
+    observer.observe(node.closest("nav")!, { attributeFilter: ["hidden", "class"] });
+    return (done: boolean) => {
+      if (done) observer.disconnect();
+      return !flashed && node.isConnected && node.getClientRects().length > 0;
+    };
+  });
+  const checkTree = async (done = false) => {
+    await expect(nav).toBeVisible();
+    expect(await stable.evaluate((check, finished) => check(finished), done)).toBe(true);
+    expect(reloads).toBe(0);
+    await expect(nav.locator(`[data-slug="${first}"]`)).toHaveAttribute("aria-expanded", "true");
+    await expect(board).toHaveAttribute("aria-expanded", "true");
+    expect(await tree.evaluate((node) => node.scrollTop)).toBe(scroll);
+  };
   await page.locator(`article.card[data-ref="${second}#${item.number}"] .card-title`).click();
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
-  await expect(nav).toBeHidden();
+  await checkTree();
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(new RegExp(`#/b/${second}$`));
-  await expect(nav).toBeVisible();
+  await checkTree(true);
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.getByRole("button", { name: "Open navigation" })).toBeVisible();
@@ -151,6 +376,10 @@ test("a direct task page takes focus from a drawer opened during loading", async
   await page.setViewportSize({ width: 390, height: 844 });
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("nav-open").focus();
+  await page.setViewportSize({ width: 900, height: 844 });
+  await expect(page.getByTestId("left-nav").locator(":focus")).toHaveCount(1);
+  await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("nav-open").click();
   const nav = page.getByTestId("left-nav");
   await expect(nav.locator(":focus")).toHaveCount(1);
@@ -160,9 +389,10 @@ test("a direct task page takes focus from a drawer opened during loading", async
   await expect(nav).toBeHidden();
   await expect(page.locator(".nav-content[inert], .nav-slot[aria-modal=true]")).toHaveCount(0);
   await page.keyboard.press("[");
-  await expect(panel).toBeFocused();
+  await expect(nav).toBeVisible();
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("nav-open")).toBeVisible();
+  await expect(page.getByTestId("nav-open")).toBeFocused();
+  await expect(panel).toBeVisible();
 });
 
 test("a missing board task link still offers navigation", async ({ page }) => {
@@ -178,6 +408,90 @@ test("a missing board task link still offers navigation", async ({ page }) => {
   await expect(page.getByTestId("nav-open")).toBeVisible();
   await page.keyboard.press("[");
   await expect(nav).toBeVisible();
+});
+
+async function hostedBoard(page: Page) {
+  const state = readState();
+  const board = await createBoard(state, "nav-access");
+  const other = await createBoard(state, "nav-stay");
+  const viewer = await newAgent(state, "nav-reader", "human");
+  for (const slug of [board, other]) await joinBoard(state, slug, viewer);
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state, viewer);
+  return { state, board, viewer, url: boardUrl(state, other) };
+}
+
+test("Find PR clears results and stops paging when board access ends before the tree loads", async ({ page }) => {
+  const { state, board, viewer, url } = await hostedBoard(page);
+  const pr = `owner/${board}#1`;
+  const { item } = await createTask(state, board, "Search result", { pull_requests: [pr] });
+  await page.addInitScript((id) => localStorage.setItem("board.nav.sections.v1", JSON.stringify({ expandedIds: [id] })), item.board_id);
+  await page.route(/\/assets\/LeftNav-[\w-]+\.js$/, () => page.waitForEvent("close"));
+  await page.route("**/api/v1/rpc", async (route) => {
+    const call = route.request().postDataJSON();
+    if (call.method !== "find_items" || call.params.pull_request !== pr) return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.next = "more";
+    await route.fulfill({ response, json });
+  });
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  const find = page.getByTestId("find-pr-toggle");
+  const field = page.getByTestId("find-pr-input");
+  const result = page.getByTestId("find-pr-result");
+  await find.click();
+  await field.fill(pr);
+  await field.press("Enter");
+  await expect(result).toContainText("Search result");
+  const pending = await page.evaluateHandle(() => {
+    const send = window.fetch;
+    let signal: AbortSignal | null | undefined;
+    window.fetch = (input, init) => {
+      if (!String(input).endsWith("/api/v1/rpc") || typeof init?.body !== "string" || JSON.parse(init.body).params?.after !== "more") return send(input, init);
+      signal = init.signal;
+      return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal?.reason)));
+    };
+    return () => signal?.aborted;
+  });
+  await page.getByTestId("find-pr-more").click();
+  expect(await pending.evaluate((read) => read())).toBe(false);
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await expect(result).toHaveCount(0);
+  expect(await pending.evaluate((read) => read())).toBe(true);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("board.nav.sections.v1")!).expandedIds)).toEqual([]);
+  await expect(find).toHaveAttribute("aria-expanded", "false");
+  await find.click();
+  await expect(field).toHaveValue("");
+  await expect(result).toHaveCount(0);
+});
+
+test("Waiting clears the list and count when board access ends during a read", async ({ page }) => {
+  const { state, board, viewer, url } = await hostedBoard(page);
+  const { item } = await createTask(state, board, "Waiting result");
+  await rpc(state, "set_waiting", { item: `${board}#${item.number}`, agent: viewer.agent.name, question: "Ready?" });
+  await page.goto(url);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  const toggle = page.getByTestId("waiting-toggle");
+  await expect(toggle).toHaveAttribute("data-count", "1");
+  await page.route("**/api/v1/rpc", (route) => {
+    const call = route.request().postDataJSON();
+    if (call.method === "find_items" && call.params.waiting_on) return page.waitForEvent("close");
+    return route.fallback();
+  });
+  const reading = page.waitForRequest((request) => request.url().endsWith("/api/v1/rpc") && request.postDataJSON()?.params?.waiting_on === viewer.agent.id);
+  await toggle.click();
+  await reading;
+  const row = page.getByTestId("waiting-entry");
+  await expect(row).toContainText("Waiting result");
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await expect(toggle).toHaveAttribute("data-count", "");
+  await expect(row).toHaveCount(0);
 });
 
 test("losing access to an open task restores navigation without old Find PR results", async ({ page }) => {
@@ -262,7 +576,7 @@ test("losing access to an open task restores navigation without old Find PR resu
   await result.click();
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-loaded", "true");
-  await expect(nav).toBeHidden();
+  await expect(nav).toBeVisible();
   expect(inventoryReads).toBe(beforeOpen);
   await page.route("**/api/v1/rpc", (route) => route.request().postDataJSON()?.method === "get_board_view"
     ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable", retryable: false } } })
@@ -306,7 +620,9 @@ test("My tasks opens an owned task on another board and returns to the same scop
   await card.locator(".card-title").click();
   await expect(page).toHaveURL(new RegExp(`#/mine/b/${second}/i/${item.number}$`));
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
-  await expect(nav).toBeHidden();
+  await expect(nav).toBeVisible();
+  await expect(nav.locator(`[data-slug="${second}"]`)).toHaveAttribute("data-current", "");
+  await expect(nav.locator('[aria-current="page"]')).toHaveText("Tasks");
   await page.keyboard.press("Escape");
   await expect(page).toHaveURL(/#\/mine$/);
   await expect(mine).toHaveAttribute("aria-current", "page");

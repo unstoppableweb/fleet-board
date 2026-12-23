@@ -255,11 +255,22 @@ messages and enforces ownership.
   A local administrator provisions a hosted board on behalf of an active
   creator. A board or local administrator uses `add_member`, `remove_member`,
   and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,
-  and `board_leave` in this mode. Enable hosted mode only on a freshly
-  provisioned database or after explicitly auditing and reconciling all existing
-  `board_members` rows. Never enable it on an unaudited local database. Existing
-  rows are grants, and removed rows stay removed. Leaving or being removed
-  does not release claims, change item ownership or remove item subscriptions;
+  and `board_leave` in this mode.
+
+  Before you enable hosted mode:
+
+  - On an existing database, audit and reconcile all `board_members` rows.
+    Each existing row is a grant. Removed rows stay removed.
+  - Stop keyed writes. Resolve any keyed write with an uncertain outcome.
+
+  A keyed write from local mode can return `not_found` when the client retries
+  it in hosted mode. The original write can already be committed. Check the
+  current state before you repeat the operation.
+  This window lasts up to seven days from the original write.
+  A new database has no such window.
+
+  Leaving or being removed does not release claims, change item ownership or
+  remove item subscriptions.
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
@@ -4184,8 +4195,9 @@ fn feed(&self) -> EventFeed;
   4. `claim_next_task` never hands the same task to two callers, under any
      concurrency;
   5. idempotency: the same key + same fingerprint returns the stored result
-     with `replayed = true` and emits nothing; same key + different
-     fingerprint is `Conflict(IdempotencyKeyReused)`;
+     with `replayed = true` and emits nothing. The same key + different
+     fingerprint is `Conflict(IdempotencyKeyReused)`. Hosted replays also
+     require stored proof of access.
   6. ordering: lists sort by the documented keys; ties break by id;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
@@ -5991,9 +6003,11 @@ another board can hold. PostgreSQL writes hosted results in `idempotency.result`
 as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
 Scoped replay also accepts bare ledgers with a valid proof and rechecks access
 for either format. The top-level envelope is reserved for hosted results.
-SQLite writes the bare JSON form. In hosted mode, both stores refuse
-to replay a row without `hosted_scope`. A result written in hosted
-mode requires scoped replay for its retention period. Turning off hosted
+SQLite writes the bare JSON form. In hosted mode, both stores return
+`not_found` if the retained row has no `hosted_scope` proof. Neither store
+runs the write again. The retention period (`IDEMPOTENCY_KEY_RETENTION_MS`)
+is seven days from the original write. A result written in hosted mode
+requires scoped replay for its retention period. Turning off hosted
 mode still leaves those results subject to that contract. Plain lookup and
 plain keyed retries return an internal error for such rows.
 Both backends check write-time eligibility at the later of the request
@@ -6053,6 +6067,27 @@ serialization retries; and (2) a 10,000-event catch-up: the time for
 `events_after_budgeted` with the default budget. Record the server version,
 the machine, `shared_buffers`, and the raw numbers with the commit they ran
 on; a regression is a change of more than 20% in either measure.
+
+Each handle uses six connections. Fifty handles need 300 usable connections.
+With the default reserves, `max_connections = 300` gives the store roles
+only 297 connections. Set `max_connections` to at least 400.
+
+**PROVISIONAL (2026-12-22).** A loaded development machine ran PostgreSQL 17
+with load averages of about 18 to 40. With 50 writers, the store recorded
+31 to 51 commits per second, p50 0.9 to 1.4 s, and p99 2.0 to 4.3 s.
+The 10,000-event catch-up took about 40 ms.
+
+The two single-writer runs used PostgreSQL 17.11 with `shared_buffers = 128MB`.
+They ran for 60 s each on an Apple M3 Ultra at commit `fa4436371`.
+
+| Run | Commits per second | p50 write latency | p99 write latency |
+| --- | ---: | ---: | ---: |
+| 1 | 37.32 | 26.5 ms | 70.7 ms |
+| 2 | 27.65 | 34.4 ms | 85.3 ms |
+
+A trace of one writer showed about 227 sequential SQL round trips for
+one board create. On a database across a network, each round trip adds
+the network round-trip time to the write.
 
 #### PostgreSQL migrations
 
@@ -6627,18 +6662,23 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily). The Members list is lazy while the
-  presence dots and cache stay in the entry. Two budgets
-  guard what a user loads: the first load (80 KB, the maintainers' cap) and a
-  typical task open (160 KB: the first load, the board view, the task panel,
-  its lazy sections and the comment box, measured by a Playwright case in
-  CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 364,813 B (about 356.3 KB)
+  presence dots and cache stay in the entry. The first load stays within
+  80 KB. Playwright measures a typical task open in CI. All views share
+  the navigation shell, so only its named files have a separate limit
+  (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
+  stylesheets, including the first load, stay within 164,209 B together
+  (164,109 B measured plus 100 B of room). The measurement includes the
+  change that clears shell lists when access changes.
+  Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
+  and the total JS and CSS stays at or below 365,460 B (about 356.9 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The previous cap (357,865 B) was main's measured total with the board settings changes
+  The cap uses main's measured total (364,699 B), plus 661 B for navigation
+  on every page, plus 100 B of room. The previous cap was 364,813 B.
+  The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
@@ -7234,12 +7274,13 @@ pending | retrying → cancelled
   escalation agent is told and the recovery after the fix re-arms every
   unread message, the refused batch's included. The `test_delivery`
   outcome stays `dead`, so older clients still read it.
-- **Environment.** boardd never runs with a `FLEET_*` or `CLAUDE_*`
-  variable. The CLI starts it without them. On any other start path (launchd,
+- **Environment.** The CLI keeps `BOARD_AGENT_TOKEN` for its own requests.
+  It starts boardd without this variable or any `FLEET_*` or `CLAUDE_*`
+  variable. On any other start path (launchd,
   a direct start), boardd checks its environment in `main` before the
   runtime or any other thread starts; when such a variable is present, it
   replaces itself (`exec`, same pid and arguments) with a boardd started
-  without them, and that process logs `daemon.fleet_env_removed` with the
+  without them. For fleet and Claude variables, that process logs `daemon.fleet_env_removed` with the
   names, never the values (`BOARDD_SCRUBBED_ENV` carries the names; boardd logs it only when it is a list of `FLEET_*` and `CLAUDE_*` names, so a forged marker never reaches the log). No
   delivery process gets a `FLEET_*` or `CLAUDE_*` variable, even one an exec
   channel names. Now `register_agent` and `update_agent`

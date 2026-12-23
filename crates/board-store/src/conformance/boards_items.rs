@@ -1259,6 +1259,31 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
             .await,
         board_id,
     );
+
+    let missing = BoardId::new();
+    assert!(
+        matches!(
+            store.get_board(missing).await,
+            Err(StoreError::NotFound { what: "board" })
+        ),
+        "reading a missing board must return board not found"
+    );
+    assert!(
+        matches!(
+            store
+                .create_status(
+                    &member,
+                    missing,
+                    ItemKind::Task,
+                    status_input("new-status", StatusCategory::Queued)?,
+                    None,
+                )
+                .await,
+            Err(StoreError::NotFound { what: "board" })
+        ),
+        "creating a status on a missing board must return board not found"
+    );
+
     assert!(matches!(
         &store
             .update_board(
@@ -4724,6 +4749,98 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
     Ok(())
 }
 
+/// Concurrent retries check access to the saved card before reporting a key
+/// conflict. They leave the event sequence unchanged.
+pub async fn hosted_existing_key_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let source = make_board(&store, "replay-source", 1).await?.board.id;
+    let destination = make_board(&store, "replay-destination", 1).await?.board.id;
+    let mut member = context_as(store.as_ref(), "replay-member", 1).await?;
+    let member_id = id(&member)?;
+    store.join_board(&member, source).await?;
+    let new = item_input(source, None, "Task", Position::Bottom, None, Some("task"))?;
+    let fingerprint = Fingerprint::from_bytes([64; 32]);
+    let created = store
+        .create_item(
+            &context(store.as_ref(), 2).await?,
+            new.clone(),
+            Some(fingerprint.clone()),
+        )
+        .await?;
+    assert!(created.value.created);
+    let item = created.value.item.id;
+
+    store.set_admin_grants_only(true);
+    let identity = crate::Idempotency {
+        key: "create-retry".parse()?,
+        method: "create_item".into(),
+        fingerprint: fingerprint.clone(),
+    };
+    member.idempotency = Some(identity.clone());
+    let target = || Target::Board(BoardRef::Id(source));
+    let create = async |ctx: &WriteCtx, input, fingerprint| {
+        run(
+            member_id,
+            "create_item",
+            target(),
+            store.create_item(ctx, input, Some(fingerprint)),
+        )
+        .await
+    };
+    let existing = create(&member, new.clone(), fingerprint).await?;
+    assert!(!existing.value.created);
+    assert_eq!(existing.value.item.id, item);
+
+    let changed = Fingerprint::from_bytes([65; 32]);
+    member.idempotency = Some(crate::Idempotency {
+        fingerprint: changed.clone(),
+        ..identity
+    });
+    let lookup = || {
+        run(
+            member_id,
+            "create_item",
+            target(),
+            store.lookup_scoped_idempotency(&member),
+        )
+    };
+    let mut updated = new;
+    updated.title = board_core::ItemTitle::parse("Updated task")?;
+    let retry = || create(&member, updated.clone(), changed.clone());
+    let before = store.head().await?;
+    let (stored, first, second) = tokio::join!(lookup(), retry(), retry());
+    let conflict = StoreError::Conflict(ConflictReason::IdempotencyKeyReused);
+    for result in [first, second] {
+        assert_eq!(result, Err(conflict.clone()));
+    }
+    assert_eq!(stored, Err(conflict));
+    assert_eq!(store.head().await?, before);
+
+    store
+        .move_item_board(
+            &local_admin(3),
+            item,
+            destination,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    let before = store.head().await?;
+    let (stored, first, second) = tokio::join!(lookup(), retry(), retry());
+    let missing = StoreError::NotFound { what: "item" };
+    for result in [first, second] {
+        assert_eq!(result, Err(missing.clone()));
+    }
+    assert_eq!(stored, Err(missing));
+    assert_eq!(store.head().await?, before);
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
 /// Unknown, disabled and expired `@handles` stay plain text in an item's
 /// title and description, and each write reports them as unresolved.
 pub async fn unresolved_mentions_contract(store: Arc<dyn Store>) -> CaseResult {
@@ -5086,5 +5203,124 @@ pub async fn hosted_keyed_board_delete_replay_contract(store: Arc<dyn Store>) ->
         assert!(matches!(foreign.await, Ok(None)), "{slug}");
         store.set_admin_grants_only(false);
     }
+    Ok(())
+}
+
+/// Hosted retries refuse retained local results, even when the slug names
+/// another board. The refusal does not disclose whether that board exists.
+pub async fn hosted_retry_of_local_write_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS;
+
+    let slug = "local-delete";
+    let original = make_board(&store, slug, 1).await?.board.id;
+    let mut member = super::context_with_idempotency(
+        store.as_ref(),
+        2,
+        "local-delete",
+        "delete_board",
+        Fingerprint::from_bytes([63; 32]),
+    )
+    .await?;
+    let member_id = id(&member)?;
+    let reference = BoardRef::Slug(slug.parse()?);
+    let deleted = store.delete_board(&member, original).await?;
+    assert!(!deleted.replayed);
+    assert!(matches!(
+        store.resolve_board(&reference).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+
+    member.now.0 += IDEMPOTENCY_KEY_RETENTION_MS;
+    store.set_admin_grants_only(true);
+    let retry = |board, stage| {
+        let target = || Target::AdminBoard(reference.clone());
+        let lookup = run(
+            member_id,
+            "delete_board",
+            target(),
+            store.lookup_scoped_idempotency(&member),
+        );
+        let write = run(
+            member_id,
+            "delete_board",
+            target(),
+            store.delete_board(&member, board),
+        );
+        let store = &store;
+        async move {
+            let before = store.head().await?;
+            let lookup = lookup.await;
+            let write = write.await;
+            let Err(StoreError::NotFound { what }) = lookup else {
+                panic!("{stage}: lookup returned {lookup:?}");
+            };
+            // SQLite says "item" and PostgreSQL says "board". Each store
+            // must give the same error for all three states of the slug.
+            assert!(matches!(what, "item" | "board"), "{stage}: {what}");
+            assert!(
+                matches!(write, Err(StoreError::NotFound { what: found }) if found == what),
+                "{stage}: write returned {write:?}"
+            );
+            assert_eq!(store.head().await?, before, "{stage}: retry wrote events");
+            Ok::<_, StoreError>(what)
+        }
+    };
+
+    let missing = retry(original, "missing slug").await?;
+    let admin = local_admin(3);
+    let owner = context_as(store.as_ref(), "replacement-owner", 3).await?;
+    let provision = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: owner
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+        ..admin.clone()
+    };
+    let replacement = store
+        .create_board(&provision, super::board_input(slug, None)?)
+        .await?
+        .value
+        .board
+        .id;
+    assert_ne!(replacement, original);
+    store
+        .add_member(
+            &admin,
+            replacement,
+            AgentLookup::Id(member_id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    assert_eq!(
+        store
+            .resolve_board_for_member(&reference, member_id)
+            .await?,
+        replacement
+    );
+    assert_eq!(retry(replacement, "reused slug").await?, missing);
+    store
+        .remove_member(&admin, replacement, AgentLookup::Id(member_id), false)
+        .await?;
+    assert!(matches!(
+        store.resolve_board_for_member(&reference, member_id).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert_eq!(retry(replacement, "removed grant").await?, missing);
+    assert_eq!(store.resolve_board(&reference).await?, replacement);
+
+    member.now.0 += 1;
+    let expired = run(
+        member_id,
+        "delete_board",
+        Target::AdminBoard(reference),
+        store.lookup_scoped_idempotency(&member),
+    )
+    .await?;
+    assert!(expired.is_none());
+    store.set_admin_grants_only(false);
     Ok(())
 }
