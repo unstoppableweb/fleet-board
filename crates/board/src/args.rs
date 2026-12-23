@@ -22,16 +22,32 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
     /// Board data root (default: ~/.fleet-board).
-    #[arg(long, env = "BOARD_HOME", global = true)]
+    #[arg(long, env = "BOARD_HOME", hide_env_values = true, global = true)]
     pub home: Option<PathBuf>,
     /// Registered agent identity (otherwise use the only local credential).
-    #[arg(long = "as", env = "BOARD_AGENT", global = true)]
+    #[arg(
+        long = "as",
+        env = "BOARD_AGENT",
+        hide_env_values = true,
+        global = true
+    )]
     pub identity: Option<AgentName>,
     /// Default board; repeat for watch or activity --all-boards.
-    #[arg(short = 'b', long, env = "BOARD_SLUG", global = true)]
+    #[arg(
+        short = 'b',
+        long,
+        env = "BOARD_SLUG",
+        hide_env_values = true,
+        global = true
+    )]
     pub board: Vec<BoardRef>,
     /// Retry key for a mutation (retained seven days).
-    #[arg(long, env = "BOARD_IDEMPOTENCY_KEY", global = true)]
+    #[arg(
+        long,
+        env = "BOARD_IDEMPOTENCY_KEY",
+        hide_env_values = true,
+        global = true
+    )]
     pub idempotency_key: Option<IdempotencyKey>,
     #[command(subcommand)]
     pub command: Command,

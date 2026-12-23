@@ -402,6 +402,12 @@ pin. It takes `--database-schema`, `--database-sslmode` and
 `--database-ca-file` after `migrate`, and ignores the same options
 before it.
 
+Before the CLI starts a daemon, it checks the format of
+`BOARD_DATABASE_STORE_ID` if set. This check applies to both stores and
+to automatic and foreground starts. The CLI stops with a fixed error
+message if the value is not a store ID. It passes neither database URL
+nor the corresponding URL file variables to the daemon.
+
 `--database-store-id ID` (`BOARD_DATABASE_STORE_ID`) is the `store_id`
 that the schema must have (the `store_id:` line of `boardd migrate`).
 Another id is exit 4. Set it: with no pin, a wrong schema name that

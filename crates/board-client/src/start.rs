@@ -102,14 +102,30 @@ fn marker_error(path: &Path) -> ApiError {
     )
 }
 
-/// Refuses a manual start or restart when the home has a launchd marker.
+fn check_store_pin(value: Option<&std::ffi::OsStr>) -> Result<(), ClientError> {
+    if let Some(value) = value
+        && value
+            .to_str()
+            .and_then(|text| text.parse::<board_core::StoreId>().ok())
+            .is_none()
+    {
+        return Err(ClientError::Spawn(
+            "BOARD_DATABASE_STORE_ID is not a valid store id".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Checks the launchd marker and the store pin before a manual start or restart.
 ///
 /// Call this before stopping an existing daemon for a restart.
 pub async fn check_daemon_start(home: &Path) -> Result<(), ClientError> {
     match start_policy(home).await {
         StartPolicy::Managed(marker) => Err(ClientError::Api(marker.refusal())),
         StartPolicy::Refuse(error) => Err(ClientError::Api(error)),
-        StartPolicy::Allowed | StartPolicy::WarnFleet => Ok(()),
+        StartPolicy::Allowed | StartPolicy::WarnFleet => {
+            check_store_pin(std::env::var_os("BOARD_DATABASE_STORE_ID").as_deref())
+        }
     }
 }
 
@@ -117,6 +133,7 @@ pub async fn check_daemon_start(home: &Path) -> Result<(), ClientError> {
 ///
 /// Environment variable values never enter the warning.
 pub async fn prepare_daemon_start(home: &Path) -> Result<(), ClientError> {
+    check_store_pin(std::env::var_os("BOARD_DATABASE_STORE_ID").as_deref())?;
     match start_policy(home).await {
         StartPolicy::Managed(marker) => Err(ClientError::Api(marker.refusal())),
         StartPolicy::Refuse(error) => Err(ClientError::Api(error)),
@@ -186,30 +203,50 @@ pub(super) async fn connect_managed(
 }
 
 /// The names in this process's environment that the CLI removes before
-/// it starts boardd: `FLEET_*` and `CLAUDE_*` (session credentials) and
-/// the four database secret names (the owner and runtime URL variables
-/// and their `_FILE` variables). The CLI gives no database access to a
-/// boardd it starts. The schema, sslmode and CA file names are kept.
-/// Values are never read.
+/// it starts boardd: session variables, the agent token, the database
+/// URLs and their file variables.
 pub fn scrubbed_env_names() -> Vec<std::ffi::OsString> {
     scrubbed_names_in(std::env::vars_os().map(|(name, _)| name))
 }
 
-/// The names in `names` that the start scrub removes (see
-/// `board_core::delivery::scrubbed_start_env_name`). A name that is not
-/// UTF-8 is kept.
 fn scrubbed_names_in(names: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     names
-        .filter(|name| {
-            name.to_str()
-                .is_some_and(board_core::delivery::scrubbed_start_env_name)
-        })
+        .filter(|name| board_core::delivery::scrubbed_start_env_name(name.as_os_str()))
         .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt as _;
+
+    #[test]
+    fn the_agent_token_stays_with_the_client() {
+        let token = OsString::from("BOARD_AGENT_TOKEN");
+        assert_eq!(
+            super::scrubbed_names_in([token.clone()].into_iter()),
+            [token]
+        );
+    }
+
+    #[test]
+    fn the_store_pin_is_optional_and_uses_the_store_id_parser() {
+        let pin = OsString::from(board_core::StoreId::new().to_string());
+        assert!(super::check_store_pin(None).is_ok());
+        assert!(super::check_store_pin(Some(&pin)).is_ok());
+        for value in [OsString::new(), OsString::from_vec(vec![0xff])] {
+            assert!(super::check_store_pin(Some(&value)).is_err());
+        }
+    }
+
+    #[test]
+    fn session_prefixes_match_os_bytes() {
+        let names = [
+            OsString::from_vec(b"FLEET_\xff".to_vec()),
+            OsString::from_vec(b"CLAUDE_\xff".to_vec()),
+        ];
+        assert_eq!(super::scrubbed_names_in(names.clone().into_iter()), names);
+    }
 
     /// The CLI start scrub removes the session names and the four
     /// secret database names. It keeps the schema, sslmode and CA file

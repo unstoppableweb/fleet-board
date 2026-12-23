@@ -1265,6 +1265,58 @@ fn join_worker<T>(
 }
 
 #[test]
+fn help_shows_environment_names_without_values() -> Result<()> {
+    let board = Board::new()?;
+    for args in [&["--help"][..], &["help", "daemon", "start"]] {
+        let output = board.output_as_with_env(
+            "help-marker",
+            args,
+            0,
+            &[
+                ("BOARD_SLUG", "help-marker"),
+                ("BOARD_IDEMPOTENCY_KEY", "help-marker"),
+            ],
+        )?;
+        let help = String::from_utf8(output.stdout)?;
+        assert!(!help.contains("help-marker"));
+        for name in [
+            "BOARD_HOME",
+            "BOARD_AGENT",
+            "BOARD_SLUG",
+            "BOARD_IDEMPOTENCY_KEY",
+        ] {
+            assert!(help.contains(name) && !help.contains(&format!("{name}=")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn daemon_start_requires_a_valid_store_pin() -> Result<()> {
+    let board = Board::new()?;
+    for args in [
+        &["daemon", "start"][..],
+        &["daemon", "start", "--foreground"],
+    ] {
+        let output = board.cli().with_identity_env(
+            args,
+            None,
+            None,
+            1,
+            &[
+                ("BOARD_STORE", "sqlite"),
+                ("BOARD_DATABASE_STORE_ID", "pin-marker"),
+            ],
+        )?;
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("BOARD_DATABASE_STORE_ID is not a valid store id"));
+        assert!(!error.contains("pin-marker"));
+        assert!(!board.home.path().join("run/daemon.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn daemon_lifecycle_and_web() -> Result<()> {
     let board = Board::new()?;
     let down = board.output(&["--json", "daemon", "status"], 3)?;

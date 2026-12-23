@@ -55,7 +55,7 @@ struct Cli {
     /// Data root (defaults to ~/.fleet-board). With `--store
     /// postgres` it keeps the run directory, the socket and the
     /// logs.
-    #[arg(long, env = "BOARD_HOME")]
+    #[arg(long, hide_env_values = true, env = "BOARD_HOME")]
     home: Option<PathBuf>,
     /// The store backend. `postgres` is for internal use only and needs
     /// --database-schema and a runtime URL (docs/postgres.md).
@@ -96,16 +96,22 @@ struct Cli {
     #[command(flatten)]
     blob: blob::BlobArgs,
     /// Loopback HTTP address; port zero selects an available port.
-    #[arg(long, env = "BOARD_HTTP_ADDR", default_value = "127.0.0.1:4740")]
+    #[arg(
+        long,
+        hide_env_values = true,
+        env = "BOARD_HTTP_ADDR",
+        default_value = "127.0.0.1:4740"
+    )]
     http_addr: SocketAddr,
     /// Active agent presence window (1m–24h).
-    #[arg(long, env = "BOARD_PRESENCE_WINDOW", default_value = "5m", value_parser = parse_presence_window)]
+    #[arg(long, hide_env_values = true, env = "BOARD_PRESENCE_WINDOW", default_value = "5m", value_parser = parse_presence_window)]
     presence_window: std::time::Duration,
     /// Serve MCP over Streamable HTTP at `/mcp` on both listeners; every
     /// request needs an agent token (default: off; ADR 0002).
     #[arg(
         long,
         env = "BOARD_MCP_HTTP",
+        hide_env_values = true,
         action = clap::ArgAction::SetTrue,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
@@ -115,17 +121,24 @@ struct Cli {
     #[arg(
         long,
         env = "BOARD_MCP_EVENTS",
+        hide_env_values = true,
         action = clap::ArgAction::SetTrue,
         value_parser = clap::builder::BoolishValueParser::new()
     )]
     mcp_events: bool,
     /// Allow non-loopback webhook targets over HTTPS (default: loopback only).
-    #[arg(long, env = "BOARD_ALLOW_REMOTE_HTTPS", default_value_t = false)]
+    #[arg(
+        long,
+        hide_env_values = true,
+        env = "BOARD_ALLOW_REMOTE_HTTPS",
+        default_value_t = false
+    )]
     allow_remote_https: bool,
     /// Maximum bytes in one file attachment.
     #[arg(
         long,
         env = "BOARD_ATTACHMENT_MAX_BYTES",
+        hide_env_values = true,
         value_parser = parse_byte_count,
         default_value_t = limits::ATTACHMENT_MAX_BYTES_DEFAULT
     )]
@@ -134,6 +147,7 @@ struct Cli {
     #[arg(
         long,
         env = "BOARD_ATTACHMENT_QUOTA_BYTES",
+        hide_env_values = true,
         value_parser = parse_byte_count,
         default_value_t = limits::ATTACHMENT_QUOTA_BYTES_DEFAULT
     )]
@@ -142,31 +156,38 @@ struct Cli {
     #[arg(
         long,
         env = "BOARD_ATTACHMENT_TOTAL_BYTES",
+        hide_env_values = true,
         value_parser = parse_byte_count,
         default_value_t = limits::ATTACHMENT_TOTAL_BYTES_DEFAULT
     )]
     attachment_total_bytes: u64,
     /// Maximum UTF-8 Markdown bytes per wiki page or write request.
-    #[arg(long, env = "BOARD_WIKI_MAX_PAGE_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_PAGE_BYTES)]
+    #[arg(long, hide_env_values = true, env = "BOARD_WIKI_MAX_PAGE_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_PAGE_BYTES)]
     wiki_max_page_bytes: u64,
     /// Maximum prior revisions per wiki page, excluding the current version.
-    #[arg(long, env = "BOARD_WIKI_MAX_PRIOR_REVISIONS", default_value_t = limits::DEFAULT_WIKI_PRIOR_REVISIONS)]
+    #[arg(long, hide_env_values = true, env = "BOARD_WIKI_MAX_PRIOR_REVISIONS", default_value_t = limits::DEFAULT_WIKI_PRIOR_REVISIONS)]
     wiki_max_prior_revisions: u32,
     /// Maximum Markdown bytes in current pages and prior revisions per vault.
-    #[arg(long, env = "BOARD_WIKI_MAX_VAULT_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_VAULT_BYTES)]
+    #[arg(long, hide_env_values = true, env = "BOARD_WIKI_MAX_VAULT_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_VAULT_BYTES)]
     wiki_max_vault_bytes: u64,
     /// Maximum pages in one wiki import when import is available.
-    #[arg(long, env = "BOARD_WIKI_MAX_IMPORT_PAGES", default_value_t = limits::DEFAULT_WIKI_IMPORT_PAGES)]
+    #[arg(long, hide_env_values = true, env = "BOARD_WIKI_MAX_IMPORT_PAGES", default_value_t = limits::DEFAULT_WIKI_IMPORT_PAGES)]
     wiki_max_import_pages: u32,
     /// Fleet executable for fleet delivery (defaults to resolving `fleet` on PATH).
-    #[arg(long, env = "BOARD_FLEET_BIN")]
+    #[arg(long, hide_env_values = true, env = "BOARD_FLEET_BIN")]
     fleet_bin: Option<PathBuf>,
     /// Tracing filter, using `RUST_LOG` syntax.
     #[arg(long, default_value = "info")]
     log: String,
     /// Shut down cleanly once this process has exited. Test harnesses pass
     /// their own pid, so a killed test run can't leave its daemon behind.
-    #[arg(long, env = "BOARD_EXIT_WITH_PID", value_name = "PID", hide = true)]
+    #[arg(
+        long,
+        hide_env_values = true,
+        env = "BOARD_EXIT_WITH_PID",
+        value_name = "PID",
+        hide = true
+    )]
     exit_with_pid: Option<std::num::NonZeroU32>,
     #[command(subcommand)]
     command: Option<Command>,
@@ -202,18 +223,15 @@ const SCRUBBED_ENV_MARKER: &str = "BOARDD_SCRUBBED_ENV";
 fn main() -> ExitCode {
     // Before the runtime (or any other thread) starts: boardd must never hold
     // a fleet session credential, whoever starts it.
-    if let Some(code) = restart_without_fleet_env() {
+    if let Some(code) = restart_without_session_env() {
         return code;
     }
     serve()
 }
 
-/// When the environment holds a `FLEET_*` or `CLAUDE_*` variable, replaces
-/// this process (same pid, same arguments) with a boardd started without
-/// them, and names them in [`SCRUBBED_ENV_MARKER`] for the log. Returns only
-/// when nothing needs removing (`None`) or the restart failed (an exit code:
-/// boardd then refuses to run with the credential).
-fn restart_without_fleet_env() -> Option<ExitCode> {
+/// Starts the runtime without client credentials. Only fleet and Claude
+/// names go in [`SCRUBBED_ENV_MARKER`].
+fn restart_without_session_env() -> Option<ExitCode> {
     use std::os::unix::process::CommandExt;
     let names: Vec<std::ffi::OsString> = std::env::vars_os()
         .map(|(name, _)| name)
@@ -222,14 +240,14 @@ fn restart_without_fleet_env() -> Option<ExitCode> {
             bytes.starts_with(b"FLEET_") || bytes.starts_with(b"CLAUDE_")
         })
         .collect();
-    if names.is_empty() {
+    if names.is_empty() && std::env::var_os("BOARD_AGENT_TOKEN").is_none() {
         return None;
     }
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
             report(&format!(
-                "boardd: cannot find its own executable to drop FLEET_* and CLAUDE_* variables: {error}"
+                "boardd: cannot find its own executable to remove session variables: {error}"
             ));
             return Some(ExitCode::FAILURE);
         }
@@ -239,7 +257,7 @@ fn restart_without_fleet_env() -> Option<ExitCode> {
     if let Some(arg0) = args.next() {
         command.arg0(arg0);
     }
-    command.args(args);
+    command.args(args).env_remove("BOARD_AGENT_TOKEN");
     for name in &names {
         command.env_remove(name);
     }
@@ -252,7 +270,7 @@ fn restart_without_fleet_env() -> Option<ExitCode> {
     // `exec` returns only on failure.
     let error = command.exec();
     report(&format!(
-        "boardd: cannot restart without FLEET_* and CLAUDE_* variables: {error}"
+        "boardd: cannot restart without session variables: {error}"
     ));
     Some(ExitCode::FAILURE)
 }
@@ -323,7 +341,7 @@ async fn serve() -> ExitCode {
     }
 }
 
-/// Whether `marker` is what [`restart_without_fleet_env`] writes: 1 to 64
+/// Whether `marker` is what [`restart_without_session_env`] writes: 1 to 64
 /// comma-separated names, each `FLEET_` or `CLAUDE_` and then uppercase
 /// letters, digits or `_` (at most 128 bytes each).
 fn scrubbed_names_marker(marker: &str) -> bool {
