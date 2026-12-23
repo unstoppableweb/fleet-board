@@ -40,9 +40,10 @@ at the call site, or an inline style.
 
 ## Left navigation
 
-Use the local SVG components in `src/ui/icons.tsx` for the rail and the
-phone drawer. The drawings use the repository's MIT license. Destination
-icons use a 16 × 16 view box, a 1.4 stroke and `--fg-secondary`.
+The rail and phone drawer share the local SVG components in `src/ui/icons.tsx`.
+The three board destination drawings load with `src/views/LeftNav.tsx`.
+The drawings use the repository's MIT license. Destination icons use a
+16 × 16 view box, a 1.4 stroke and `--fg-secondary`.
 
 Inbox uses a tray, My tasks a person with a check, Waiting on me a clock,
 and All tasks stacked lists. Favorites uses a star and Find PR uses a

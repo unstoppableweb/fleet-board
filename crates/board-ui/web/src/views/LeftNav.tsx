@@ -5,12 +5,17 @@ import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
-import { ChevronDownIcon, GearIcon, ProjectsIcon, TasksIcon } from "../ui/icons";
+import { ChevronDownIcon, navIcon, svg } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
 import type { InboxUi } from "./Inbox";
 import { SECTIONS } from "./Navigation";
 import "../styles/left-nav.css";
+
+// Keep these drawings in the board tree's lazy chunk.
+const TasksIcon = (): JSX.Element => navIcon("M2 5l1.5 1.5 2.5-3M8 5h6M2 11l1.5 1.5 2.5-3M8 11h6");
+const ProjectsIcon = (): JSX.Element => navIcon("m8 1.75 6 3.5v5.5l-6 3.5-6-3.5v-5.5Zm-6 3.5 6 3.5 6-3.5M8 8.75v5.5");
+const GearIcon = (): JSX.Element => svg(<g fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"><circle cx="8" cy="8" r="2.2" /><circle cx="8" cy="8" r="4.6" /><path d="M8 1.5v1.8m0 9.4v1.8M1.5 8h1.8m9.4 0h1.8M3.4 3.4l1.3 1.3m6.6 6.6l1.3 1.3m0-9.2l-1.3 1.3m-6.6 6.6l-1.3 1.3" /></g>);
 
 const destinations = ["task", "project", "settings"] as const;
 
