@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
-import { allowsBoardSelfJoin, hasFavoritesView, hasFindItems } from "../features";
+import { allowsBoardSelfJoin } from "../features";
 import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
@@ -8,10 +8,7 @@ import { Button } from "../ui/Button";
 import { ChevronDownIcon } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
-import { FindPr } from "./FindPr";
 import type { InboxUi } from "./Inbox";
-import { SettingsMenu, SignedOut } from "./NavAccount";
-import { hasPullRequests } from "./PullRequests";
 import "../styles/left-nav.css";
 
 const destinations = ["task", "project", "settings"] as const;
@@ -25,7 +22,7 @@ export default function LeftNav(props: {
   pageOpen?: boolean;
   wide: boolean;
   connection?: string;
-  reconnecting: boolean;
+  setSearchScope(scope: number): void;
   onUnauthorized: () => void;
 }): JSX.Element {
   const saved = readPreference(SECTIONS);
@@ -48,6 +45,7 @@ export default function LeftNav(props: {
   });
   const enabled = createMemo(() => hosted || open());
   const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
+  createEffect(() => props.setSearchScope(searchScope()));
   const { list, byId, ids } = boardRows(boards);
   if (hosted) createEffect(on(ids, (_ids, previous) => {
     if (previous?.some((id) => !byId().has(id))) resetSearch();
@@ -103,12 +101,6 @@ export default function LeftNav(props: {
   const kind = () => props.route.settings !== null ? "settings" : route()?.kind;
   return (
     <>
-      <Show when={hasPullRequests(client.manifest) && hasFindItems(client.manifest) && searchScope()} keyed>
-        {(_scope) => <FindPr rpc={client.rpc} remember={!hosted} onUnauthorized={props.onUnauthorized} />}
-      </Show>
-      <Show when={client.agent && props.inbox && hasFavoritesView(client.manifest)}>
-        <a class="nav-row" href="#/favorites" aria-current={props.view === "favorites" || props.view === "favorites/projects" ? "page" : undefined}>Favorites</a>
-      </Show>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}
           onClick={() => { setOpen(!open()); store(); }}>Boards <ChevronDownIcon /></button>
@@ -147,8 +139,6 @@ export default function LeftNav(props: {
           </Show>
         </Show>
       </div>
-      <SettingsMenu />
-      <Show when={!client.agent}><SignedOut reconnecting={props.reconnecting} /></Show>
       <Show when={props.wide}><Divider controls="left-nav" rail /></Show>
     </>
   );

@@ -1,20 +1,23 @@
-import { createContext, createEffect, createMemo, createSignal, on, onCleanup, Show, type JSX } from "solid-js";
+import { createContext, createEffect, createMemo, createSignal, on, onCleanup, Show, useContext, type JSX } from "solid-js";
 import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
-import { hasFavorites } from "../features";
+import { allowsBoardSelfJoin, hasFavorites, hasFavoritesView, hasFindItems } from "../features";
 import { readPreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
 import { registerShortcut } from "../ui/shortcuts";
+import { FindPr } from "./FindPr";
 import { InboxButton, type InboxUi } from "./Inbox";
+import { SettingsMenu, SignedOut } from "./NavAccount";
+import { hasPullRequests } from "./PullRequests";
 import { SignedIn } from "./SignedIn";
 import { WaitingEntry, type WaitingUi } from "./Waiting";
 import { lazyPanel } from "./lazy";
 import { navWidth, WIDTH_KEY } from "./navWidth";
 
-const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the navigation", undefined, true);
+const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the board tree");
 
 interface Account {
   pageOpen?: () => boolean;
@@ -28,8 +31,9 @@ export const Navigation = createContext<{
   favoritesInbox: InboxUi | null;
   loadBoards(): void;
   bind(next?: Account, previous?: Account): void;
-  opener(): JSX.Element;
 }>();
+
+export const loadBoardsOnFailure = () => useContext(Navigation)?.loadBoards();
 
 const STATE_LABEL: Record<ConnectionState, string> = {
   connecting: "Connecting…",
@@ -54,6 +58,8 @@ export function Shell(props: {
   const [wide, setWide] = createSignal(desktop.matches);
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
+  const [searchScope, setSearchScope] = createSignal(1);
+  const client = props.client;
   const pageOpen = () => account()?.pageOpen?.();
   const [requested, request] = createSignal(false);
   const loadBoards = () => request(true);
@@ -82,7 +88,6 @@ export function Shell(props: {
     }
     queueMicrotask(() => {
       if (!wide() && !drawer()) return;
-      if (!nav.getClientRects().length) return content.focus();
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current][aria-expanded="false"]');
       (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
@@ -141,14 +146,11 @@ export function Shell(props: {
   };
   document.addEventListener("keydown", keyboard);
   onCleanup(() => document.removeEventListener("keydown", keyboard));
-  const openButton = () => <Show when={!wide()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
-    icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>;
   return (
     <Navigation.Provider value={{
       favoritesInbox: props.client.agent && hasFavorites(props.client.manifest) ? props.inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       loadBoards,
-      opener: openButton,
     }}>
       <div class="shell">
         <div class="nav-slot" hidden={!drawer() && !wide()} role={drawer() ? "dialog" : undefined}
@@ -171,11 +173,19 @@ export function Shell(props: {
             <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
             {taskLink("unified", "All tasks")}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
+            <Show when={hasPullRequests(client.manifest) && hasFindItems(client.manifest) && searchScope()} keyed>
+              {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(client.manifest?.features)} onUnauthorized={props.onUnauthorized} />}
+            </Show>
+            <Show when={client.agent && props.inbox && hasFavoritesView(client.manifest)}>
+              <a class="nav-row" href="#/favorites" aria-current={view() === "favorites" || view() === "favorites/projects" ? "page" : undefined}>Favorites</a>
+            </Show>
             <Show when={loaded()}>
-              <LeftNav client={props.client} inbox={props.inbox} view={props.alias ?? view()} route={props.route} wide={wide()} pageOpen={pageOpen()}
-                connection={account()?.connection} reconnecting={props.identity === "reconnecting"}
+              <LeftNav client={client} inbox={props.inbox} view={props.alias ?? view()} route={props.route} wide={wide()} pageOpen={pageOpen()}
+                connection={account()?.connection} setSearchScope={setSearchScope}
                 onUnauthorized={props.onUnauthorized} />
             </Show>
+            <SettingsMenu />
+            <Show when={!client.agent}><SignedOut reconnecting={props.identity === "reconnecting"} /></Show>
             <Show when={props.client.agent}>
               {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}
             </Show>
@@ -189,7 +199,8 @@ export function Shell(props: {
           </nav>
         </div>
         <div class="nav-content" tabindex="-1" ref={content} inert={drawer()}>
-          <Show when={!account()}>{openButton()}</Show>
+          <Show when={!wide()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
+            icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>
           {props.children}
         </div>
       </div>

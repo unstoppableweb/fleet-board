@@ -1,7 +1,7 @@
 import { test, expect } from "../backstop";
 import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
 
-test("the task appears before the rail and the rail causes zero layout shift", async ({ page }) => {
+test("the task appears before the board tree and the tree causes zero layout shift", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "nav-shift");
   const { item } = await createTask(state, board, "Keep the page in place");
@@ -22,7 +22,8 @@ test("the task appears before the rail and the rail causes zero layout shift", a
   const before = await panel.boundingBox();
   expect(before?.x).toBe(320);
   await expect(page.locator(".nav-slot")).toHaveCSS("width", "320px");
-  await expect(page.getByTestId("left-nav")).toBeHidden();
+  await expect(page.getByTestId("left-nav")).toBeVisible();
+  await expect(page.locator("#nav-boards")).toHaveCount(0);
   const finish = await page.evaluateHandle(() => {
     if (!PerformanceObserver.supportedEntryTypes.includes("layout-shift")) throw new Error("Layout shift measurement is unavailable");
     let shift = 0;
@@ -44,6 +45,39 @@ test("the task appears before the rail and the rail causes zero layout shift", a
   expect(await finish.evaluate((read) => read())).toBe(0);
 });
 
+test("the shell works without the board tree and keeps the phone opener through loading", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-shell");
+  await authorize(page, state);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  await page.route(/\/assets\/LeftNav-[\w-]+\.js$/, () => page.waitForEvent("close"));
+  await page.route(/\/assets\/UnifiedView-[\w-]+\.js$/, async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.goto(boardUrl(state, board), { waitUntil: "domcontentloaded" });
+  const nav = page.getByRole("navigation", { name: "Boards and views" });
+  await expect(nav.getByTestId("lazy-loading")).toBeVisible();
+  await expect(nav.getByTestId("find-pr-toggle")).toBeVisible();
+  await expect(nav.getByTestId("settings-toggle")).toBeVisible();
+  await page.keyboard.press("[");
+  await expect(nav.locator(":focus")).toHaveCount(1);
+  await nav.getByRole("link", { name: "All tasks" }).click();
+  await expect(page.locator(".nav-content").getByTestId("lazy-loading")).toBeVisible();
+  await page.setViewportSize({ width: 390, height: 844 });
+  const opener = page.getByTestId("nav-open");
+  await opener.focus();
+  const original = await opener.elementHandle();
+  release();
+  await expect(page.getByTestId("unified")).toBeVisible();
+  expect(await original.evaluate((button) => button === document.activeElement)).toBe(true);
+  await opener.click();
+  await expect(nav.getByRole("link", { name: "All tasks" })).toBeFocused();
+  await nav.getByRole("link", { name: "My tasks" }).click();
+  await expect(page).toHaveURL(/#\/mine$/);
+});
+
 for (const [asset, pattern] of [
   ["code", /\/assets\/ItemPanel-[\w-]+\.js$/],
   ["stylesheet", /\/assets\/panelStyles-[\w-]+\.css$/],
@@ -60,6 +94,28 @@ for (const [asset, pattern] of [
     await expect(page).toHaveURL(boardUrl(state, board, "project"));
   });
 }
+
+test("a failed tree stylesheet does not block the title editor or a styled retry", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "nav-style");
+  const { item } = await createTask(state, board, "Edit without a tree");
+  await authorize(page, state);
+  const nav = page.getByTestId("left-nav");
+  for (const sheet of [/\/assets\/LeftNav-[\w-]+\.css$/, /\/assets\/BoardPicker-[\w-]+\.css$/]) {
+    await page.route(sheet, (route) => route.abort());
+    await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+    await expect(nav.getByTestId("lazy-error")).toBeVisible();
+    await page.getByTestId("title-edit").click();
+    await expect(page.getByTestId("title-input")).toBeFocused();
+    await page.getByTestId("title-input").press("Escape");
+    await page.unroute(sheet);
+    const retry = page.waitForResponse(sheet);
+    await nav.getByTestId("lazy-retry").click();
+    expect((await retry).ok()).toBe(true);
+    await expect(nav.locator("#nav-boards")).toHaveCSS("overflow-y", "auto");
+    await page.goto("about:blank");
+  }
+});
 
 test("Next task in All tasks keeps both board sections open", async ({ page }) => {
   const state = readState();
@@ -312,7 +368,7 @@ test("a direct task page takes focus from a drawer opened during loading", async
   await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
   await page.getByTestId("nav-open").focus();
   await page.setViewportSize({ width: 900, height: 844 });
-  await expect(page.locator(".nav-content")).toBeFocused();
+  await expect(page.getByTestId("left-nav").locator(":focus")).toHaveCount(1);
   await page.setViewportSize({ width: 390, height: 844 });
   await page.getByTestId("nav-open").click();
   const nav = page.getByTestId("left-nav");

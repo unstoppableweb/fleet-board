@@ -7,11 +7,7 @@
 // Once a retry has failed too, the error also offers Reload: a tab left open
 // across a boardd upgrade asks for chunk names the new build no longer
 // serves, and only reloading the page fetches the new entry.
-//
-// A chunk's stylesheets load with it; a retry links a failed one again
-// first (`withStyles`, `lazyStyles.ts`).
 import { createSignal, Match, onCleanup, Switch, untrack, type Component, type JSX } from "solid-js";
-import { withStyles } from "../lazyStyles";
 
 /**
  * A component whose code is `load()`ed the first time it renders; later
@@ -19,11 +15,11 @@ import { withStyles } from "../lazyStyles";
  * and the error ("Loading the board activity…"). `preload()` starts the load
  * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void, independentFirstLoad = false): ((props: P) => JSX.Element) & { preload: () => void } {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, onFailure?: () => void): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
-    pending ??= (independentFirstLoad ? load() : withStyles(load)).then(
+    pending ??= load().then(
       (component) => {
         loaded = component;
         return component;
@@ -31,7 +27,6 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
       (error: unknown) => {
         // Forget the failure: the next attempt imports again.
         pending = undefined;
-        independentFirstLoad = false;
         throw error;
       },
     );

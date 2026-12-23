@@ -22,7 +22,7 @@ import type { WaitingUi } from "./Waiting";
 import { redactText } from "../safeLinks";
 
 /**
- * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`'s `withStyles`)
+ * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`)
  * only where a wait has questions; declared here (dynamic imports only) so this chunk shares
  * no module with the item panel's: a shared chunk would be another name in the entry's
  * preload map.

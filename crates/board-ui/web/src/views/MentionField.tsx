@@ -10,7 +10,6 @@
 // is sent.
 import { createSignal, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import type { Agent, AgentRef, Presence, Rpc } from "../api/types";
-import { withStyles } from "../lazyStyles";
 
 /** Who the autocomplete may suggest. */
 export interface MentionDirectory {
@@ -49,7 +48,7 @@ let pending: Promise<MenuModule> | undefined;
 
 /** Loads the list once; a failed load is forgotten, so the next `@` imports again. */
 function loadMenu(): Promise<MenuModule> {
-  pending ??= withStyles(() => import("./MentionMenu")).then(
+  pending ??= import("./MentionMenu").then(
     (module) => {
       menuModule = module;
       return module;

@@ -81,6 +81,10 @@ viewer gets sign-in help instead.
 | Full task or project page | Keep the same rail | Keep the same drawer opener |
 | Session check or sign-in gate | No rail | No opener |
 
+Keep the landmark, fixed links and footer usable while the board tree
+loads or shows an error. Show Retry in the tree's place. On a phone,
+keep the same opener when the view finishes loading.
+
 On a full page, expand Boards and the item's board. Mark the board and
 its Tasks or Projects link, even if the item came from another list.
 Keep the other sections open and preserve the scroll position. On return,

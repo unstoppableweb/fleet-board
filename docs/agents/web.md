@@ -49,9 +49,11 @@ PNGs written by `scripts/ui-screenshots.sh`.
 
 `Navigation.tsx` keeps one shell per session. Follow the
 [navigation state model](../design/views.md#navigation-state-model).
-On desktop, reserve the saved rail width before the first paint. Leave
-the rail empty until the navigation code arrives. On a direct item link,
-`ItemPanel` requests navigation as soon as it shows the item or an error.
+On desktop, reserve the saved rail width before the first paint. Show the
+landmark, fixed links and footer at once. On a phone, keep one opener in
+the shell while the view loads and after its top bar appears. Only the
+board tree waits. Show its loading or Retry line inside the rail.
+On a direct item link, request the tree as soon as the item or an error appears.
 Do not wait for a timer, an idle period or user input. On a phone, load
 the board list when the drawer opens. Keep it mounted across routes.
 `left-nav.spec.ts` checks for zero layout shift and reuse of the rail.
@@ -388,12 +390,14 @@ under `default-src 'self'`. The Find PR menu's rules load with it
 summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
 draws these surfaces imports the styles it uses (the "lazy panels" smoke
 in `board.spec.ts` checks that the styles arrive).
-Vite's preload skips a stylesheet that is already linked, a failed link
-included, so every dynamic import except the first navigation load goes
-through `withStyles` (`src/lazyStyles.ts`). The rail must load even when an
-item stylesheet fails. Rail retries also use `withStyles`, which links each failed
-stylesheet again, once for all callers, and waits for it; otherwise a retried
-chunk would render unstyled. Only lint-clean rules move between stylesheets
+Vite remembers failed stylesheet links as loaded. The build replaces its
+preload helper (`vite.config.ts`, `src/lazyStyles.ts`) but keeps Vite's
+dependency list for each import. Preload the scripts and wait only for the
+stylesheets in that list. Share each in-flight request. Remove a failed
+link and its cache entry so Retry requests it again. A failed board tree
+stylesheet must not block an item editor, or the reverse. Check the helper
+module ID and the root-relative asset paths when upgrading Vite.
+Only lint-clean rules move between stylesheets
 (the ratchet counts per file). `dist/index.html` references only the entry
 script and the entry stylesheet: nothing is preloaded, and the lazy chunks
 are never preloaded.
@@ -430,7 +434,7 @@ kit's `IconButton`, its tooltip and the field and button rules, which the
 entry trim had left lazy; the views' shared search wiring
 (`search/viewSearch.tsx`), the `/` and `⌘K` shortcuts, the `?q=` route
 helpers and the matcher's load-failure notice; the matcher itself is lazy,
-and its import goes through `withStyles`). The fuzzy matcher
+and its import used `withStyles`). The fuzzy matcher
 and card matching are the lazy `cards` chunk, shared by the palette and by
 `filter`, which the views load on the first query; `Palette` and `Menu` are
 lazy too. Total **192,513 B** (+6,145 B over 186,368 B; cap 192 KB =
@@ -3327,4 +3331,4 @@ Phase 14 (maintainer request). The daemon derives presence; the UI caches it per
 - **Where dots appear.** `PresenceDot` (`views/Presence.tsx`) sits before a card's owner, the item panel's owner, subscribers and comment authors, inbox senders and each Members row. Picker options carry the text as their `title` (`presenceTitle`). The shape is the state: filled for active, ring for inactive, struck for disabled, dashed for expired. The dot's `title` and `aria-label` read `@name: active`, `@name: last seen 3h ago` or `@name: never seen`, with `· delegate of @x` appended when the read carries a parent (phase 11).
 - **Members panel** (`views/Members.tsx`). The board header's `members-toggle` opens it, one per board; it shares its place with the inbox, instructions and activity panels. Rows come from `list_members` with the role chip and presence text. The daemon sends them active first, then by name, and `byPresence` keeps that order as frames change it (`presenceOrder`, shared with the settings page). Board events are applied to the list as they arrive (`MembersList.applyEvent`): joins, leaves and role changes patch the rows by seq, and a join or leave also re-reads the list, keeping the rows shown meanwhile (see "Board settings").
 - **Text, not color.** The state is always text (`presenceText`, `title`, `aria-label`). Names are agent-written and rendered as text, never as markup.
-- **Push reach**. `DeliveryMark` (`views/DeliveryMark.tsx`, words in `deliveryText.ts`, styles in `styles/delivery.css`) shows the read's optional `delivery` summary: a quiet bell in `--fg-quaternary` for `ok` and `retrying`, the warning triangle in `--fg-warning` for `degraded`, and nothing for `no_channel`, `inactive`, an unknown state or no summary (absent means unknown, never unreachable). Its `title` and `aria-label` say the state and the last delivery on the minute clock (`Push reachable · last delivered 5m ago`, `Push failing · last delivery failed 2h ago`) and nothing else. It appears in each Members row (`member.delivery`, before the status, in the row's free space, so the name and the status never move), in each row of the board settings member list (`member.delivery`, after the spacer and before the role control, because there the status follows the name, so the name, the status and the role control never move), in a fixed slot at the end of each `@` option (both lists, from the `list_agents` row), and after the handle in each rich-input chip (built by `deliveryMarkElement`, hidden from assistive technology; the words join the chip's title and `aria-description`). No request is made for the marks. It is its own lazy chunk (`DeliveryMark-*.js`, about 0.8 KB, and its CSS, about 0.2 KB): the Members panel, `BoardSettings` and `MentionMenu` (lazy chunks themselves) import it statically, and `RichInput` imports it with a dynamic `import()` (through `withStyles`) the first time a `@` query starts or the box holds a chip, so a task open never loads it. Until it arrives, a chip has no mark and no push words, and the `@` options keep an empty `delivery-slot` (its width is in `styles/mentions.css`, loaded before the mark), so nothing moves when it lands; a failed load leaves the box working without marks and is tried again on the next `@` or chip change. The first load pays only the chunk's file names in the preload map (about 40 B).
+- **Push reach**. `DeliveryMark` (`views/DeliveryMark.tsx`, words in `deliveryText.ts`, styles in `styles/delivery.css`) shows the read's optional `delivery` summary: a quiet bell in `--fg-quaternary` for `ok` and `retrying`, the warning triangle in `--fg-warning` for `degraded`, and nothing for `no_channel`, `inactive`, an unknown state or no summary (absent means unknown, never unreachable). Its `title` and `aria-label` say the state and the last delivery on the minute clock (`Push reachable · last delivered 5m ago`, `Push failing · last delivery failed 2h ago`) and nothing else. It appears in each Members row (`member.delivery`, before the status, in the row's free space, so the name and the status never move), in each row of the board settings member list (`member.delivery`, after the spacer and before the role control, because there the status follows the name, so the name, the status and the role control never move), in a fixed slot at the end of each `@` option (both lists, from the `list_agents` row), and after the handle in each rich-input chip (built by `deliveryMarkElement`, hidden from assistive technology; the words join the chip's title and `aria-description`). No request is made for the marks. It is its own lazy chunk (`DeliveryMark-*.js`, about 0.8 KB, and its CSS, about 0.2 KB): the Members panel, `BoardSettings` and `MentionMenu` (lazy chunks themselves) import it statically, and `RichInput` imports it with a dynamic `import()` the first time a `@` query starts or the box holds a chip, so a task open never loads it. Until it arrives, a chip has no mark and no push words, and the `@` options keep an empty `delivery-slot` (its width is in `styles/mentions.css`, loaded before the mark), so nothing moves when it lands; a failed load leaves the box working without marks and is tried again on the next `@` or chip change. The first load pays only the chunk's file names in the preload map (about 40 B).
