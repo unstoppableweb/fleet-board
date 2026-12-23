@@ -6068,6 +6068,27 @@ serialization retries; and (2) a 10,000-event catch-up: the time for
 the machine, `shared_buffers`, and the raw numbers with the commit they ran
 on; a regression is a change of more than 20% in either measure.
 
+Each handle uses six connections. Fifty handles need 300 usable connections.
+With the default reserves, `max_connections = 300` gives the store roles
+only 297 connections. Set `max_connections` to at least 400.
+
+**PROVISIONAL (2026-12-22).** A loaded development machine ran PostgreSQL 17
+with load averages of about 18 to 40. With 50 writers, the store recorded
+31 to 51 commits per second, p50 0.9 to 1.4 s, and p99 2.0 to 4.3 s.
+The 10,000-event catch-up took about 40 ms.
+
+The two single-writer runs used PostgreSQL 17.11 with `shared_buffers = 128MB`.
+They ran for 60 s each on an Apple M3 Ultra at commit `fa4436371`.
+
+| Run | Commits per second | p50 write latency | p99 write latency |
+| --- | ---: | ---: | ---: |
+| 1 | 37.32 | 26.5 ms | 70.7 ms |
+| 2 | 27.65 | 34.4 ms | 85.3 ms |
+
+A trace of one writer showed about 227 sequential SQL round trips for
+one board create. On a database across a network, each round trip adds
+the network round-trip time to the write.
+
 #### PostgreSQL migrations
 
 PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
