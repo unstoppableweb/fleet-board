@@ -197,6 +197,21 @@
   --segment-divider: var(--line-primary);
 }
 
+.entity-icon {
+  /* In XYZ, y is relative luminance. The selected rail bounds y to 0.21
+     in light and 0.175 in dark for 3:1, which also covers hover and normal.
+     Mix toward the respective primary inks: black and #CECECE (XYZ
+     coordinates 0.587, 0.617, 0.672). Preserve the input within the bounds. */
+  --entity-shade: min(1, 0.21 / max(y, 0.001));
+  --entity-tint: max(0, (0.175 - y) / max(0.001, 0.617 - y));
+  color: var(--fg-primary);
+  color: light-dark(
+    color(from var(--entity-color) xyz-d65 calc(x * var(--entity-shade)) min(y, 0.21) calc(z * var(--entity-shade))),
+    color(from var(--entity-color) xyz-d65
+      calc(x + (0.587 - x) * var(--entity-tint)) max(y, 0.175) calc(z + (0.672 - z) * var(--entity-tint)))
+  );
+}
+
 /* ---- Color roles, dark ----
    Soft contrast (the maintainers' request of 2026-11-16): the
    palette of fleet-rs 1d005a14, which adapts the base design system's dark

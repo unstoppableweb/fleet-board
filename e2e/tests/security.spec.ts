@@ -63,6 +63,48 @@ test("serves security and cache headers and loads without CSP violations", async
   expect(pageErrors).toEqual([]);
 });
 
+test("board appearance uses only local drawings and validated hex colors", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "appearance-validation");
+  let appearance: { icon?: string; color?: string } = {};
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (method !== "get_board_view" && method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    if (method === "list_boards") {
+      json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug === board);
+      Object.assign(json.result.items[0], appearance);
+    } else Object.assign(json.result.board, appearance);
+    await route.fulfill({ response, json });
+  });
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (/entityDrawings|appearance-probe/.test(request.url())) requests.push(request.url());
+  });
+  await openBoard(page, state, board);
+  const glyph = page.locator("h1 .entity-icon");
+  const navGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  const path = glyph.locator("path");
+  await expect(path).toBeAttached();
+  const fallback = await path.getAttribute("d");
+  const preset = await glyph.getAttribute("style");
+  for (const invalid of [
+    { icon: "constructor", color: "url(/appearance-probe)" },
+    { icon: '<path d="appearance-probe"/>', color: "#12345600" },
+    { icon: "future-icon", color: "#fff; fill: url(/appearance-probe)" },
+  ]) {
+    appearance = invalid;
+    await page.reload();
+    await expect(path).toHaveAttribute("d", fallback!);
+    await expect(glyph).toHaveAttribute("style", preset!);
+    await expect(glyph.locator("*")).toHaveCount(1);
+    await expect(navGlyph.locator("path")).toHaveAttribute("d", fallback!);
+    await expect(navGlyph).toHaveAttribute("style", preset!);
+  }
+  expect(requests).toEqual([]);
+});
+
 // An access link to this daemon (its origin, or a host
 // it answers for on its port: `127.0.0.1`, `localhost`, `[::1]`; `token=` in
 // the fragment or the query) in anything an agent writes would sign whoever

@@ -8,6 +8,7 @@ import { attachLazyDnd } from "../dnd/lazy";
 import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
+import { EntityIcon } from "../ui/EntityIcon";
 import { Notice } from "../ui/Notice";
 import { keepFocusOnChange } from "../ui/layers";
 import { itemOpener, type Openable } from "./itemOpener";
@@ -104,8 +105,8 @@ export function BoardView(props: {
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
-    onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
-      props.client.onBoardsChanged?.();
+    onUnavailable: manifestAllowsSelfJoin ? undefined : (id) => {
+      props.client.onBoardsChanged?.(undefined, id);
       closeStream();
       setError(null);
       setUnavailable(true);
@@ -291,6 +292,10 @@ export function BoardView(props: {
     if (isApiError(e) && e.code === "not_found") setError(`No board named “${props.slug}”.`);
     else setError(e instanceof Error ? e.message : String(e));
   };
+  if (!manifestAllowsSelfJoin && props.inbox) onCleanup(props.inbox.onReset((id) => {
+    const current = store.board();
+    if (current && (!id || id === current.id)) void controller.reset().catch(fail);
+  }));
 
   let untrackStream = (): void => undefined;
   const closeStream = (): void => {
@@ -456,6 +461,7 @@ export function BoardView(props: {
     return store.outOfSync;
   });
   const reloading = createMemo(() => (view.board(), store.reloading));
+  const titleBoard = () => deleted() || reloading() || outOfSync() ? null : board();
   const member = createMemo(() => {
     view.board();
     return store.member;
@@ -826,10 +832,18 @@ export function BoardView(props: {
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
-        title={redactText(board()?.name ?? props.slug)}
-        titleTooltip={redactText(board()?.name ?? props.slug)}
+        title={
+          <Show when={titleBoard()} fallback={redactText(props.slug)}>
+            {(b) => (
+              <a class="entity-label" href={boardHash(b().slug, "task")} title={redactText(b().slug)}>
+                <EntityIcon icon={b().icon} color={b().color} size={20} fallback={b().id} />
+                <span>{redactText(b().name)}</span>
+              </a>
+            )}
+          </Show>
+        }
         afterTitle={
-          <Show when={board()}>
+          <Show when={titleBoard()}>
             {(b) => (
               <span class="board-slug" title={b().slug}>
                 {b().slug}

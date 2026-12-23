@@ -55,6 +55,22 @@ The Boards heading and board rows put their chevron at the right edge.
 Use the full row to toggle each disclosure. Only the chevron rotates.
 Tasks, Projects and Settings have a 12 px inset under their board row.
 
+## Board identity
+
+`EntityIcon` shows the board's drawing beside its name in the rail, the
+board picker and the board header. It uses the same quiet outline style
+as Linear. The existing rail disclosures and board toolbar stay in place.
+
+The drawings use the 24 × 24 Lucide Static 0.468.0 set. The browser draws
+the paths from local code. The 59 alternatives to `kanban` load in one
+chunk on demand. See the [Lucide and Feather licenses](../../crates/board-ui/web/LICENSE-LUCIDE.md).
+An unknown name uses `kanban`. A missing color uses one of nine presets
+chosen from the board ID, so renaming the board keeps its color.
+
+The glyph uses a display shade that reaches 3:1 on the normal, hover and
+selected backgrounds in either theme. The shade applies only to the
+glyph. The name carries the accessible label.
+
 ## One concept, one component
 
 A concept that recurs (comment, attachment, subscriber, close, more,

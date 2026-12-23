@@ -500,6 +500,7 @@ test("losing access to an open task restores navigation without old Find PR resu
   const other = await createBoard(state, "nav-other");
   const early = await createBoard(state, "nav-early");
   const revoked = await createBoard(state, "nav-revoked");
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
   const viewer = await newAgent(state, "nav-viewer", "human");
   for (const slug of [board, other, early, revoked]) await joinBoard(state, slug, viewer);
   const pr = `owner/${board}#1`;
@@ -527,6 +528,10 @@ test("losing access to an open task restores navigation without old Find PR resu
   });
   await openBoard(page, state, board, viewer);
   const nav = page.getByTestId("left-nav");
+  const glyph = page.locator("h1 .entity-icon");
+  const oldRow = nav.locator(`[data-testid="nav-board"][data-slug="${board}"]`);
+  await expect(glyph).toHaveAttribute("style", /#12ab34/);
+  await expect(oldRow.locator(".entity-icon")).toHaveAttribute("style", /#12ab34/);
   const cached = nav.locator(`[data-slug="${other}"]`);
   const find = page.getByTestId("find-pr-toggle");
   const field = page.getByTestId("find-pr-input");
@@ -578,11 +583,24 @@ test("losing access to an open task restores navigation without old Find PR resu
   await expect(panel).toHaveAttribute("data-loaded", "true");
   await expect(nav).toBeVisible();
   expect(inventoryReads).toBe(beforeOpen);
+  excluded.add(board);
+  let releaseInventory!: () => void;
+  const inventoryHeld = new Promise<void>((resolve) => { releaseInventory = resolve; });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method === "list_boards") await inventoryHeld;
+    await route.fallback();
+  });
   await page.route("**/api/v1/rpc", (route) => route.request().postDataJSON()?.method === "get_board_view"
     ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable", retryable: false } } })
     : route.fallback());
   gap.end();
-  await expect(page.getByTestId("board-unavailable")).toBeVisible({ timeout: 15_000 });
+  try {
+    await expect(page.getByTestId("board-unavailable")).toBeVisible({ timeout: 15_000 });
+    await expect(glyph).toHaveCount(0);
+    await expect(oldRow).toHaveCount(0);
+  } finally {
+    releaseInventory();
+  }
   await expect(panel).toBeHidden();
   await expect(nav).toBeVisible();
   await find.click();

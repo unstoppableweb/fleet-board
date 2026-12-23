@@ -5,6 +5,7 @@ import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
+import { EntityIcon } from "../ui/EntityIcon";
 import { ChevronDownIcon, navIcon, svg } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
@@ -52,7 +53,7 @@ export default function LeftNav(props: {
     return board ? boardHash(board.slug, "task") : props.view;
   });
   const enabled = createMemo(() => hosted || open());
-  const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
+  const { boards, reload: read, searchScope, resetSearch, invalidate } = boardResource(props, enabled);
   createEffect(() => props.setSearchScope(searchScope()));
   const { list, byId, ids } = boardRows(boards);
   const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
@@ -70,14 +71,16 @@ export default function LeftNav(props: {
     clearTimeout(refresh);
     read();
   };
-  client.onBoardsChanged = (event) => {
+  client.onBoardsChanged = (event, unreadable) => {
     const kind = event?.kind;
     if (kind && kind !== "board_updated" && kind !== "board_deleted" && !kind.startsWith("member_")) return;
-    if (!event || kind === "board_deleted" || (hosted && kind === "member_left" &&
-      (event.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
-      resetSearch();
-    }
     clearTimeout(refresh);
+    if (unreadable || kind === "board_deleted" || (hosted && kind === "member_left" &&
+      (event?.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
+      invalidate(unreadable ?? event?.board);
+      return;
+    }
+    if (!event) resetSearch();
     refresh = setTimeout(reload, 100);
   };
   onCleanup(() => {
@@ -133,6 +136,7 @@ export default function LeftNav(props: {
                       <button type="button" class="nav-row" aria-expanded={active(id)} aria-controls={`nav-${id}`}
                         data-current={current() === id && (props.pageOpen || !active(id)) ? "" : undefined} aria-label={label()}
                         data-testid="nav-board" data-slug={slug()} onClick={() => toggle(id)}>
+                        <EntityIcon icon={board()?.icon} color={board()?.color} size={16} fallback={id} />
                         <span title={label()}>{name()}</span><ChevronDownIcon />
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>

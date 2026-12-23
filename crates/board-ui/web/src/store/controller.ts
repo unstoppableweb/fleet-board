@@ -33,7 +33,7 @@ export interface ControllerOptions {
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
   /** Hosted board reads use the same not_found for a missing board and a missing grant. */
-  onUnavailable?: () => void;
+  onUnavailable?: (board: string) => void;
   /** Clock and timers, injectable for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -144,7 +144,7 @@ export class BoardController {
   private board: string;
   readonly kind: ItemKind;
   private readonly projectList: boolean;
-  private readonly onUnavailable: (() => void) | undefined;
+  private readonly onUnavailable: ControllerOptions["onUnavailable"];
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -215,7 +215,7 @@ export class BoardController {
     this.rewound = "unavailable";
     if (this.store.boardUnavailable) return this.store.setReloading(false);
     this.store.markBoardUnavailable();
-    this.onUnavailable?.();
+    this.onUnavailable?.(this.board);
   }
 
   /** Closes `resource` on `dispose` (at once if already disposed). */
@@ -774,6 +774,10 @@ export class BoardController {
       if (epoch !== this.epoch || this.disposed) return;
       if (hasCode(error, "snapshot_required")) {
         await this.resetQuietly();
+        return;
+      }
+      if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
+        this.suspendGrant();
         return;
       }
       if (isPermanent(error)) return;

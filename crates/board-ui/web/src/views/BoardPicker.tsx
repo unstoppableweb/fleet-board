@@ -1,4 +1,4 @@
-import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
+import { createComputed, createMemo, createResource, createSignal, For, on, onCleanup, Show, type JSX, type Resource } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
 import "../styles/picker.css";
@@ -7,6 +7,7 @@ import { boardHash } from "../route";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { Identity } from "../session";
+import { EntityIcon } from "../ui/EntityIcon";
 import { Topbar } from "./Topbar";
 
 const MAX_PAGES = 20;
@@ -32,6 +33,7 @@ export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSi
 function inventory(client: ApiClient, inbox: InboxUi | null) {
   const [request, publish] = createSignal<Promise<BoardSummary[]>>();
   const [searchScope, setScope] = createSignal(1);
+  const [forgotten, forget] = createSignal<{ board?: string }>();
   const resetSearch = (): void => { setScope((scope) => scope + 1); };
   let active: AbortController | undefined;
   let readers = 0;
@@ -54,7 +56,8 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     if (active) active.abort();
     else publish(scan());
   };
-  const invalidate = (): void => {
+  const invalidate = (board?: string): void => {
+    forget({ board });
     resetSearch();
     refresh();
   };
@@ -63,8 +66,8 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
   let hasCursor = !!hostedInbox?.controller.store.cursor;
   let interrupted = false;
   const offReload = hostedInbox?.controller.onReloaded(() => {
-    if (hasCursor || request()) invalidate();
-    else resetSearch();
+    resetSearch();
+    if (hasCursor || request()) refresh();
     hasCursor = true;
     interrupted = false;
   });
@@ -86,7 +89,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       inventories.delete(client);
     });
   };
-  return { request, refresh, subscribe, searchScope, resetSearch, ensure: () => { if (!active) refresh(); } };
+  return { request, refresh, subscribe, searchScope, resetSearch, invalidate, forgotten, ensure: () => { if (!active) refresh(); } };
 }
 
 const inventories = new WeakMap<ApiClient, ReturnType<typeof inventory>>();
@@ -105,10 +108,13 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
       throw error;
     }
   });
-  if (props.inbox && !allowsBoardSelfJoin(client.manifest?.features)) {
-    onCleanup(props.inbox.onReset((board) => mutate((list) => board ? list?.filter((entry) => entry.id !== board) : undefined)));
-  }
-  return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
+  createComputed(on(shared.forgotten, (entry) => {
+    if (entry) {
+      const { board } = entry;
+      mutate((list) => board ? list?.filter((item) => item.id !== board && item.slug !== board) : undefined);
+    }
+  }, { defer: true }));
+  return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, invalidate: shared.invalidate, reload: () => { if (enabled()) shared.refresh(); } };
 }
 
 export function boardRows(boards: Resource<BoardSummary[]>) {
@@ -154,7 +160,10 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                     return (
                       <li>
                         <a class="board-item" href={boardHash(slug(), "task")} data-slug={slug()}>
-                          <span class="board-item-name" title={name()}>{name()}</span>
+                          <span class="board-item-name entity-label" title={name()}>
+                            <EntityIcon icon={board()?.icon} color={board()?.color} fallback={id} />
+                            <span>{name()}</span>
+                          </span>
                           <span class="board-item-slug" title={slug()}>{slug()}</span>
                           <Show when={board()?.description}>
                             {(description) => <span class="board-item-desc">{redactText(description())}</span>}
