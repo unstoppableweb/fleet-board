@@ -4713,22 +4713,42 @@ fn item_changes_on_unknown_boards_or_items_end_the_watch() {
 /// leaves `committed` as it was until a retry commits.
 #[tokio::test]
 async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
+    use board_store::{ItemVisibility::Items, VisibilityScope};
+    use std::time::Duration;
+
     let fixture = ScopedReadFixture::new().await?;
+    let other = Connection::open(fixture.dir.path().join("board.db"))?;
+    other.busy_timeout(Duration::ZERO)?;
     let ScopedReadFixture { store, admin, .. } = fixture;
     let board = scoped_fixture_board(&store, &admin, "rolled-back").await?;
     let input = task_input(board, "Deleted")?;
     let item = store.create_item(&admin, input, None).await?.value.item.id;
     let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
+    let agent = admin.actor.id().ok_or("missing agent")?;
+    let scope = VisibilityScope::hosted(agent, vec![], Items(vec![item]));
+    let watch = store.watch_visibility(scope).await?;
     let noted = store.redaction_generation();
     let reader = store.redaction_settled();
+    let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
     test_support::fail_next_revoking_commit(&store);
-    assert!(delete().await.is_err(), "the commit rolls back");
-    tokio::time::timeout(std::time::Duration::from_secs(1), reader).await?;
+    let published = async move {
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(Duration::from_secs(10)))
+            .await??;
+        tokio::time::timeout(Duration::from_secs(1), reader).await?;
+        other.execute_batch("BEGIN IMMEDIATE; ROLLBACK")?;
+        release.send(())?;
+        TestResult::Ok(())
+    };
+    let (result, checked) = tokio::join!(delete(), published);
+    checked?;
+    assert!(result.is_err(), "the commit rolls back");
+    assert!(watch.is_open());
     let failed = store.redaction_generation();
     assert!(failed.started > noted.started && failed.finished > noted.finished);
     assert_eq!(failed.committed, noted.committed);
     assert!(!failed.committed_since(noted.finished));
     delete().await?;
+    assert!(!watch.is_open());
     let done = store.redaction_generation();
     assert!(done.started > failed.started && done.settled());
     assert_eq!(done.committed, done.started);

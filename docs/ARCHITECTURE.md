@@ -3040,12 +3040,15 @@ one text copy, above), `mention_events` keeps agent ids, and
 store keeps a redaction generation (`started`, `finished`, `committed`):
 the writer raises `started` before a batch with a delete or a purge
 commits (such a job runs alone, §6), sets `committed` to that `started`
-value when the commit succeeds, and then sets `finished`. A rolled-back
-batch moves `started` and `finished` and leaves `committed`, so
-`committed_since(noted)` (a noted `finished`) tells whether a delete that
-began after the note committed. A hosted release registers for
-`Store::redaction_settled` before it checks these counters. The writer
-wakes all readers after it sets `finished` on commit or rollback. Each
+value when the commit succeeds, and then sets `finished`. After a failed
+commit, the SQLite writer runs `ROLLBACK` before it sets `finished` and
+settles the read watches. If the transaction stays open, the counters
+and watches treat the batch as committed. The write still returns the
+commit error. A confirmed rollback advances `started` and `finished`
+but does not change `committed`. Readers use `committed_since(noted)`
+with the `finished` value they noted before the read. A reader that waits
+registers for `Store::redaction_settled` before it checks these counters.
+The writer wakes all readers after it sets `finished`. Each
 reader checks the counters again within the same deadline. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await

@@ -1455,11 +1455,17 @@ fn writer_loop(
         } else {
             conn.execute_batch("COMMIT")
         };
+        let may_have_committed = if committed.is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+            !conn.is_autocommit()
+        } else {
+            true
+        };
         // The counters before the watches settle: a reader that a settled
         // watch wakes sees the outcome of this batch's redaction.
         if redacting {
             let started = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
-            if committed.is_ok() {
+            if may_have_committed {
                 let item_delete = replies
                     .iter()
                     .filter_map(|(_, result)| result.as_ref().ok())
@@ -1487,7 +1493,7 @@ fn writer_loop(
             commit_probe.hold_after_revoking_commit();
         }
         for (watch, marked, seqs) in pending {
-            watch.finish_end(marked, committed.is_ok(), &seqs);
+            watch.finish_end(marked, may_have_committed, &seqs);
         }
         drop(fence);
         match committed {
@@ -1540,7 +1546,6 @@ fn writer_loop(
                 }
             }
             Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
                 for (reply, _) in replies {
                     let _ = reply.send(Err(StoreError::Unavailable(error.to_string())));
                 }
