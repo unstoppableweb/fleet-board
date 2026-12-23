@@ -4101,7 +4101,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "question": "Which response API should we use?",
             "recommended": 0
           }
-        ]
+        ],
+        "replace": true
       }
     },
     "set_waiting_replace": {
@@ -8549,6 +8550,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "text.token_guard",
         "query.waiting_order",
         "wait.identity",
+        "wait.guard",
         "task.wait_missed",
         "stats",
         "wait.reactivate",

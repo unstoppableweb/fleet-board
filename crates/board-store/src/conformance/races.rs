@@ -2267,11 +2267,11 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     let item_id = create_race_item(store.as_ref(), board, "wait identity", 4)
         .await?
         .id;
-    let set = |agent: board_core::AgentId, now: i64| {
+    let set = |agent: board_core::AgentId, now: i64, replace: bool| {
         let store = Arc::clone(&store);
         async move {
             store
-                .set_waiting(
+                .set_waiting_single(
                     &context(store.as_ref(), now).await?,
                     item_id,
                     board_core::SetWaiting {
@@ -2280,6 +2280,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
                             .map_err(|error| StoreError::Invalid(error.to_string()))?,
                         questions: None,
                     },
+                    replace,
                     Precondition::default(),
                 )
                 .await
@@ -2308,7 +2309,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     };
 
     // A plain wait has an identity; its event names it as the new wait.
-    let first = set(target, 10).await?;
+    let first = set(target, 10, false).await?;
     let first_wait = first
         .value
         .wait_id
@@ -2318,7 +2319,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         Some((None, Some(first_wait), Some(asker_id)))
     );
     // A replacement gets a new identity and names the old one.
-    let second = set(other, 11).await?;
+    let second = set(other, 11, true).await?;
     let kind = |events: &[Arc<board_core::Event>]| {
         events.iter().find_map(|event| match &event.body {
             EventBody::ItemUpdated {
@@ -2428,7 +2429,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     assert_eq!(store.head().await?, head);
 
     // A comment by the waited-on agent ends the wait and names it.
-    let third = set(target, 20).await?;
+    let third = set(target, 20, false).await?;
     let third_wait = third
         .value
         .wait_id
@@ -2453,7 +2454,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     // A clear of the read wait races a replacement, 8 rounds.
     for round in 0..8_i64 {
         let now = 100 + round * 10;
-        let read = set(target, now)
+        let read = set(target, now, false)
             .await?
             .value
             .wait_id
@@ -2469,7 +2470,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         };
         let racing_set = {
             let barrier = Arc::clone(&barrier);
-            let set = set(other, now + 2);
+            let set = set(other, now + 2, true);
             tokio::spawn(async move {
                 barrier.wait().await;
                 set.await

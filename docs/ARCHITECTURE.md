@@ -582,9 +582,21 @@ that duplicate's board.
       mentions do.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
-  - `set_waiting { item, agent, question, questions? }` sets a wait or
-    replaces the asker's sole wait. Another asker's active wait gives
-    `conflict/wait_exists`. A non-member target joins with the board's
+  - `set_waiting { item, agent, question, questions?, replace? }` sets a wait or
+    replaces the asker's sole wait on the same recipient. To change the
+    recipient, the asker must send `replace: true` (`ask --replace`).
+    Otherwise a new question could silently remove an unrelated one.
+    Another asker's active wait always gives `conflict/wait_exists`, as
+    does a change of recipient without consent. The store checks the active
+    wait in the write transaction. Omitted and false have the same request
+    fingerprint. True changes it. Older daemons ignore the field and can
+    replace the asker's wait on another recipient even without the flag.
+    The CLI and MCP require `wait.guard` before sending `replace: true`.
+    This prevents an older daemon from committing a keyed replacement
+    without `replace` in its fingerprint. A retry of such a request
+    after an upgrade would conflict. Plain asks retain legacy behavior
+    until the daemon upgrades. The CLI and daemon are installed together.
+    A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
     validates them and renders them into `question` for clients that read
@@ -629,10 +641,13 @@ that duplicate's board.
     distinguish a reply from a withdrawal. The recipient can answer
     (`answered`), comment (`commented`) or explicitly clear (`cleared`).
     An asker who is not the recipient withdraws the wait (`withdrawn`).
-    All others, including board and local administrators, need `force: true`
-    (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
-    records `forced: true`, `clear_kind: "forced"` and any supplied reason.
-    Both stores accept force through `clear_waiting_with_options`.
+    A wait ID alone only guards identity. All others, including board and
+    local administrators, must send both `wait` and `force: true`
+    (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
+    the CLI sends both only for `--clear --wait ID --force`. MCP requires
+    `wait` with explicit `force: true` for the same action. The web never sends
+    `force`. The event records the actor and, for a third party,
+    `forced: true` and `clear_kind: "forced"`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
@@ -676,7 +691,8 @@ that duplicate's board.
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
   - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
-    mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
+    mirror the oldest by `(since, wait_id)`. The daemon still uses single-wait
+    writes. The multi-wait store method `set_waiting_with_replace` replaces
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
@@ -6304,7 +6320,7 @@ board status list [--projects] | create <name> [--projects] [--category C] [--af
 board status update <s> [...] | reorder <s>... | delete <s> [--move-to S]
 board task create <title> [--key K] [--status S] [--description D|-] [--owner A] [--subscriber A]...
                   [--creator-level all|status|none] [--project P] [--parent T] [--priority P] [--label L]... [--link KIND=TARGET]... [--pr REF]...
-board task ask <t> <agent> <question|-> | ask <t> --clear
+board task ask <t> <agent> <question|-> [--replace] | ask <t> --clear [--wait ID [--force]]
 board task list [--status S] [--owner A|--unowned|--mine] [--subscribed] [--project P] [--label L] [--parent T] [--pr REF] [--repo OWNER/REPO] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity]
 board task find [--pr REF|--repo OWNER/REPO] [--field KEY=VALUE]... [--link KIND=TARGET] [--mine|--owner AGENT] [--subscribed] [--waiting-on AGENT|me] [--category CATEGORY] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity] [--limit N] [--after TOKEN]
 board task heartbeat <t>     # owner only: refresh owner_active_at

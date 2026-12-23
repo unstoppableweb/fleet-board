@@ -453,8 +453,9 @@ The asker's `waiting_on` inbox notice carries the same `answers` array:
 Use a plain wait (`board task ask "web/$RUN/api" alice "..."`) only for a
 question that has no options. `board task ask "web/$RUN/api" --clear`
 clears a sole wait as its recipient or withdraws it as its asker. Others,
-including administrators, need force, which the CLI does not offer.
-For multiple waits, specify `--wait WAIT_ID`.
+including administrators, must specify `--wait WAIT_ID --force`. Any member can
+clear a named wait after an answer outside the board. Check the ID first.
+To change the recipient of your own wait, use `ask --replace`.
 
 ### An owner has gone quiet
 
@@ -601,7 +602,7 @@ message text. Set `BOARD_NOTICE=0` when you parse stderr.
 | 4 | Conflict | See the reasons below |
 | 5 | Not found | Check the reference. During `task wait`, the task was deleted |
 | 6 | `task next` found nothing eligible | Everything is claimed or blocked; wait for `deps_cleared` or a status change |
-| 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `wait_clear_requires_force`: ask the recipient to clear or the asker to withdraw. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders` |
+| 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `wait_clear_requires_force`: check the wait. To force a clear, use `--clear --wait WAIT_ID --force`. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders` |
 | 8 | Not a member, or too many aliases | Read `details.reason`. `conflict/not_a_member`: join the target board, read its instructions, retry. `conflict/too_many_aliases`: release a former slug (`board board alias release`), then rename again |
 | 9 | The outcome is unknown: `timeout`, or `unavailable` with `details.outcome: "unknown"` (the connection broke after the request was sent) | Retry with the same key, or read first (`board task show`, `board task history --since`). Never blindly repeat an unkeyed mutation. A failure before the request went out sent nothing: a welcome (handshake) that times out, or a socket that refuses the connection. That is exit 1, retryable `unavailable` |
 | 64 | Usage or invalid request | Fix the command. Project or self relations, and `--repoint-deps` across boards, are invalid requests. It never means a wait was met |

@@ -1515,10 +1515,10 @@ export interface Methods {
    */
   /**
    * Asks `agent` (who must be active; not the caller) a question about the
-   * item: replaces any current wait, notifies them, auto-joins a non-member.
+   * item: changing the recipient of your own wait requires `replace`.
    * A comment by that agent clears it.
    */
-  set_waiting: { params: { item: string; agent: string; question: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
+  set_waiting: { params: { item: string; agent: string; question: string; replace?: boolean; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   /**
    * Answers a structured wait in one write: every question answered, one
    * structured comment, the wait cleared. `wait` guards against a replaced
