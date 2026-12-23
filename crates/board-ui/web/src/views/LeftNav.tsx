@@ -9,10 +9,10 @@ import { ChevronDownIcon } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
 import type { InboxUi } from "./Inbox";
+import { SECTIONS } from "./Navigation";
 import "../styles/left-nav.css";
 
 const destinations = ["task", "project", "settings"] as const;
-const SECTIONS = "board.nav.sections.v1";
 
 export default function LeftNav(props: {
   client: ApiClient;
@@ -50,9 +50,6 @@ export default function LeftNav(props: {
   const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
   createEffect(() => props.setSearchScope(searchScope()));
   const { list, byId, ids } = boardRows(boards);
-  if (hosted) createEffect(on(ids, (_ids, previous) => {
-    if (previous?.some((id) => !byId().has(id))) resetSearch();
-  }));
   const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
   createEffect(on(current, (id, previous) => {
@@ -94,6 +91,14 @@ export default function LeftNav(props: {
     const selected = expanded();
     writePreference(SECTIONS, { boardsOpen: open(), expandedIds: selected && (list() ? ids().filter(active) : [...selected]) });
   };
+  if (hosted) createEffect(on(ids, (next, previous) => {
+    if (previous?.some((id) => !byId().has(id))) resetSearch();
+    const selected = expanded();
+    if (list() && selected && [...selected].some((id) => !byId().has(id))) {
+      setExpanded(new Set(next.filter(active)));
+      store();
+    }
+  }));
   const toggle = (id: string): void => {
     const next = new Set(ids().filter(active));
     if (next.has(id)) next.delete(id);

@@ -1,4 +1,5 @@
 import { test, expect } from "../backstop";
+import type { Page } from "@playwright/test";
 import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, uniqueSlug } from "../helpers";
 
 test("the task appears before the board tree and the tree causes zero layout shift", async ({ page }) => {
@@ -398,6 +399,90 @@ test("a missing board task link still offers navigation", async ({ page }) => {
   await expect(page.getByTestId("nav-open")).toBeVisible();
   await page.keyboard.press("[");
   await expect(nav).toBeVisible();
+});
+
+async function hostedBoard(page: Page) {
+  const state = readState();
+  const board = await createBoard(state, "nav-access");
+  const other = await createBoard(state, "nav-stay");
+  const viewer = await newAgent(state, "nav-reader", "human");
+  for (const slug of [board, other]) await joinBoard(state, slug, viewer);
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state, viewer);
+  return { state, board, viewer, url: boardUrl(state, other) };
+}
+
+test("Find PR clears results and stops paging when board access ends before the tree loads", async ({ page }) => {
+  const { state, board, viewer, url } = await hostedBoard(page);
+  const pr = `owner/${board}#1`;
+  const { item } = await createTask(state, board, "Search result", { pull_requests: [pr] });
+  await page.addInitScript((id) => localStorage.setItem("board.nav.sections.v1", JSON.stringify({ expandedIds: [id] })), item.board_id);
+  await page.route(/\/assets\/LeftNav-[\w-]+\.js$/, () => page.waitForEvent("close"));
+  await page.route("**/api/v1/rpc", async (route) => {
+    const call = route.request().postDataJSON();
+    if (call.method !== "find_items" || call.params.pull_request !== pr) return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.next = "more";
+    await route.fulfill({ response, json });
+  });
+  await page.goto(url, { waitUntil: "domcontentloaded" });
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  const find = page.getByTestId("find-pr-toggle");
+  const field = page.getByTestId("find-pr-input");
+  const result = page.getByTestId("find-pr-result");
+  await find.click();
+  await field.fill(pr);
+  await field.press("Enter");
+  await expect(result).toContainText("Search result");
+  const pending = await page.evaluateHandle(() => {
+    const send = window.fetch;
+    let signal: AbortSignal | null | undefined;
+    window.fetch = (input, init) => {
+      if (!String(input).endsWith("/api/v1/rpc") || typeof init?.body !== "string" || JSON.parse(init.body).params?.after !== "more") return send(input, init);
+      signal = init.signal;
+      return new Promise<Response>((_, reject) => signal?.addEventListener("abort", () => reject(signal?.reason)));
+    };
+    return () => signal?.aborted;
+  });
+  await page.getByTestId("find-pr-more").click();
+  expect(await pending.evaluate((read) => read())).toBe(false);
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await expect(result).toHaveCount(0);
+  expect(await pending.evaluate((read) => read())).toBe(true);
+  expect(await page.evaluate(() => JSON.parse(localStorage.getItem("board.nav.sections.v1")!).expandedIds)).toEqual([]);
+  await expect(find).toHaveAttribute("aria-expanded", "false");
+  await find.click();
+  await expect(field).toHaveValue("");
+  await expect(result).toHaveCount(0);
+});
+
+test("Waiting clears the list and count when board access ends during a read", async ({ page }) => {
+  const { state, board, viewer, url } = await hostedBoard(page);
+  const { item } = await createTask(state, board, "Waiting result");
+  await rpc(state, "set_waiting", { item: `${board}#${item.number}`, agent: viewer.agent.name, question: "Ready?" });
+  await page.goto(url);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  const toggle = page.getByTestId("waiting-toggle");
+  await expect(toggle).toHaveAttribute("data-count", "1");
+  await page.route("**/api/v1/rpc", (route) => {
+    const call = route.request().postDataJSON();
+    if (call.method === "find_items" && call.params.waiting_on) return page.waitForEvent("close");
+    return route.fallback();
+  });
+  const reading = page.waitForRequest((request) => request.url().endsWith("/api/v1/rpc") && request.postDataJSON()?.params?.waiting_on === viewer.agent.id);
+  await toggle.click();
+  await reading;
+  const row = page.getByTestId("waiting-entry");
+  await expect(row).toContainText("Waiting result");
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await expect(toggle).toHaveAttribute("data-count", "");
+  await expect(row).toHaveCount(0);
 });
 
 test("losing access to an open task restores navigation without old Find PR results", async ({ page }) => {

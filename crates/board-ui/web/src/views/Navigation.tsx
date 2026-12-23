@@ -3,7 +3,7 @@ import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
 import { allowsBoardSelfJoin, hasFavorites, hasFavoritesView, hasFindItems } from "../features";
-import { readPreference } from "../settings";
+import { readPreference, writePreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { BoardsIcon, CloseIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -18,6 +18,7 @@ import { lazyPanel } from "./lazy";
 import { navWidth, WIDTH_KEY } from "./navWidth";
 
 const LeftNav = lazyPanel(() => import("./LeftNav").then((module) => module.default), "the board tree");
+export const SECTIONS = "board.nav.sections.v1";
 
 interface Account {
   pageOpen?: () => boolean;
@@ -61,6 +62,18 @@ export function Shell(props: {
   const [searchScope, setSearchScope] = createSignal(1);
   const { client, inbox, identity, waiting, onUnauthorized } = props;
   const { agent, manifest } = client;
+  if (inbox) onCleanup(inbox.onReset((board) => {
+    if (!board) return;
+    const saved = readPreference(SECTIONS);
+    if (Array.isArray(saved.expandedIds)) {
+      saved.expandedIds = saved.expandedIds.filter((id) => id !== board);
+      writePreference(SECTIONS, saved);
+    }
+  }));
+  const searchKey = () => {
+    inbox?.tick();
+    return searchScope() + (inbox?.controller.accessEpoch ?? 0);
+  };
   const pageOpen = () => account()?.pageOpen?.();
   const [requested, request] = createSignal(false);
   const loadBoards = () => request(true);
@@ -168,7 +181,7 @@ export function Shell(props: {
             <WaitingEntry waiting={waiting} identity={identity} manifest={manifest} current={view() === "waiting"} />
             {viewLink("unified", "All tasks")}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
-            <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchScope()} keyed>
+            <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchKey()} keyed>
               {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
             </Show>
             {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites")}

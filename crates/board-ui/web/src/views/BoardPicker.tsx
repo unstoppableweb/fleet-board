@@ -1,6 +1,6 @@
 import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import type { BoardSummary, MessageSummary } from "../api/types";
+import type { BoardSummary } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash } from "../route";
@@ -59,12 +59,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     refresh();
   };
   const hostedInbox = allowsBoardSelfJoin(client.manifest?.features) ? null : inbox;
-  const offEvent = hostedInbox?.onEvent((event) => {
-    if (event.kind !== "message_received") return;
-    const topic = (event.data as { message?: MessageSummary } | null)?.message?.topic;
-    if (topic === "member_removed" || topic === "overflow") invalidate();
-  });
-  const offReset = hostedInbox?.onReset(resetSearch);
+  const offReset = hostedInbox?.onReset(invalidate);
   let hasCursor = !!hostedInbox?.controller.store.cursor;
   let interrupted = false;
   const offReload = hostedInbox?.controller.onReloaded(() => {
@@ -85,7 +80,6 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     });
     onCleanup(() => {
       if (--readers) return;
-      offEvent?.();
       offReset?.();
       offReload?.();
       active?.abort();
@@ -103,7 +97,7 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
   inventories.set(client, shared);
   shared.subscribe();
   createComputed(() => { if (enabled()) shared.ensure(); });
-  const [boards] = createResource<BoardSummary[], Promise<BoardSummary[]>>(shared.request, async (request) => {
+  const [boards, { mutate }] = createResource<BoardSummary[], Promise<BoardSummary[]>>(shared.request, async (request) => {
     try {
       return await request;
     } catch (error) {
@@ -111,6 +105,9 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
       throw error;
     }
   });
+  if (props.inbox && !allowsBoardSelfJoin(client.manifest?.features)) {
+    onCleanup(props.inbox.onReset((board) => mutate((list) => board ? list?.filter((entry) => entry.id !== board) : undefined)));
+  }
   return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }
 
