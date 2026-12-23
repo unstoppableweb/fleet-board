@@ -41,8 +41,9 @@ pub(in crate::store) fn delete_item(
             let mut task: ItemDetail = decode(col(&row, 0)?)?;
             detached.push(task.card.id.to_string());
             let project = snapshot(&mut mutation.c, id, task.card.board_id)?;
+            let before = task.clone();
             task.card.project_id = None;
-            changed(mutation, &mut task, false)?;
+            changed(mutation, &before, &mut task, false)?;
             emit(
                 mutation,
                 task.card.board_id,

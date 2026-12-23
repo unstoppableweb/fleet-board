@@ -109,7 +109,12 @@ pub(super) fn subscriber_changes(
 
 /// A new version of an item whose subscriber rows changed: the item row
 /// and those rows are written, and no other child row.
-pub(super) fn bump(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool) -> Result<()> {
+pub(super) fn bump(
+    m: &mut Mutation<'_, '_>,
+    old: &ItemDetail,
+    t: &mut ItemDetail,
+    activity: bool,
+) -> Result<()> {
     if activity {
         refresh_activity(m, &mut t.card);
     }
@@ -117,7 +122,7 @@ pub(super) fn bump(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool)
     t.card.updated_at = m.ctx.now;
     project(&mut m.c, &mut t.card)?;
     write_row(&mut m.c, t)?;
-    write_subscribers(&mut m.c, t)
+    write_subscribers(&mut m.c, Some(old), t)
 }
 
 fn subscribers_updated(card: &ItemCard, changes: Vec<ItemChange>) -> EventBody {
@@ -192,7 +197,7 @@ pub(in crate::store) fn change_subscribers(
     let (old, new) = (&before.card.subscriber_ids, &item.card.subscriber_ids);
     let added: Vec<AgentId> = new.iter().filter(|id| !old.contains(id)).copied().collect();
     let removed: Vec<AgentId> = old.iter().filter(|id| !new.contains(id)).copied().collect();
-    bump(m, &mut item, true)?;
+    bump(m, &before, &mut item, true)?;
     let board = item.card.board_id;
     let mut events = vec![(board, id, subscribers_updated(&item.card, changes))];
     if !added.is_empty() || !removed.is_empty() {
@@ -232,7 +237,7 @@ pub(in crate::store) fn set_subscription_level(
     }
     found.level = level;
     let changes = subscriber_changes(&mut m.c, &before, &item)?;
-    bump(m, &mut item, true)?;
+    bump(m, &before, &mut item, true)?;
     let body = subscribers_updated(&item.card, changes);
     emit_all(m, vec![(item.card.board_id, id, body)])?;
     Ok(item.card)
@@ -387,14 +392,22 @@ pub(super) fn persist_source_mentions(
     (item, kind, source): (ItemId, &str, &str),
     occurrences: &[MentionOccurrence],
 ) -> Result<()> {
-    let item = item.to_string();
     m.c.exec(
         "DELETE FROM @.mentions WHERE item=$1 AND source_kind=$2 AND source_id=$3",
-        &[&item, &kind, &source],
+        &[&item.to_string(), &kind, &source],
     )?;
+    insert_source_mentions(m, (item, kind, source), occurrences)
+}
+
+pub(super) fn insert_source_mentions(
+    m: &mut Mutation<'_, '_>,
+    (item, kind, source): (ItemId, &str, &str),
+    occurrences: &[MentionOccurrence],
+) -> Result<()> {
     if occurrences.is_empty() {
         return Ok(());
     }
+    let item = item.to_string();
     let offset = |value: usize| i64::try_from(value).map_err(invalid);
     let starts = occurrences.iter().map(|o| offset(o.start));
     let starts = starts.collect::<Result<Vec<_>>>()?;
@@ -793,7 +806,7 @@ fn post_reply(
     if changes.is_empty() && waiting.is_none() {
         write_row(&mut m.c, &t)?;
     } else {
-        bump(m, &mut t, false)?;
+        bump(m, &before, &mut t, false)?;
     }
     if waiting.is_some() {
         super::waits::columns(&mut m.c, &t.card)?;

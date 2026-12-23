@@ -170,21 +170,33 @@ fn subscribers(c: &mut Conn<'_, '_>, item: ItemId) -> Result<Vec<board_core::Sub
 const LABELS: &str = "item_labels(item_id,label_id) SELECT $1,unnest($2::text[])";
 const PULL_REQUESTS: &str = "item_pull_requests(item,owner,repo,number) \
     SELECT $1,* FROM unnest($2::text[],$3::text[],$4::int8[])";
-const SUBSCRIBERS: &str =
-    "item_subscribers(item,agent,level) SELECT $1,* FROM unnest($2::text[],$3::text[])";
 const LINKS: &str = "item_links(item_id,position,data,kind,target) SELECT $1,o-1,d,k,t \
     FROM unnest($2::text[],$3::text[],$4::text[]) WITH ORDINALITY AS u(d,k,t,o)";
 const FIELDS: &str = "item_fields(item,key,value) SELECT $1,* FROM unnest($2::text[],$3::text[])";
 
 /// Replaces an item's rows of one child table (see [`LABELS`]).
-fn replace(c: &mut Conn<'_, '_>, spec: &str, params: crate::store::db::Params<'_>) -> Result<()> {
+fn replace<T: Default + PartialEq>(
+    c: &mut Conn<'_, '_>,
+    spec: &str,
+    (old, new): (Option<&T>, &T),
+    params: crate::store::db::Params<'_>,
+) -> Result<()> {
+    let empty = T::default();
+    let old = old.unwrap_or(&empty);
+    if old == new {
+        return Ok(());
+    }
     let (name, columns) = spec.split_once('(').unwrap_or((spec, ""));
     let item = columns.split(',').next().unwrap_or_default();
-    c.exec(
-        &format!("DELETE FROM @.{name} WHERE {item}=$1"),
-        &params[..1],
-    )?;
-    c.exec(&format!("INSERT INTO @.{spec}"), params)?;
+    if old != &empty {
+        c.exec(
+            &format!("DELETE FROM @.{name} WHERE {item}=$1"),
+            &params[..1],
+        )?;
+    }
+    if new != &empty {
+        c.exec(&format!("INSERT INTO @.{spec}"), params)?;
+    }
     Ok(())
 }
 
@@ -233,13 +245,24 @@ fn write_row(c: &mut Conn<'_, '_>, t: &ItemDetail) -> Result<()> {
 
 /// Writes the subscriber rows of an item: a removed row goes, a new row
 /// comes and a changed level is set. The other rows are not written.
-fn write_subscribers(c: &mut Conn<'_, '_>, t: &ItemDetail) -> Result<()> {
+fn write_subscribers(c: &mut Conn<'_, '_>, old: Option<&ItemDetail>, t: &ItemDetail) -> Result<()> {
     let id = t.card.id.to_string();
+    let (prior, previous_levels) = old.map(subscriber_rows).transpose()?.unwrap_or_default();
     let (agents, levels) = subscriber_rows(t)?;
-    c.exec(
-        "DELETE FROM @.item_subscribers WHERE item=$1 AND agent<>ALL($2::text[])",
-        &[&id, &agents],
-    )?;
+    if agents == prior && levels == previous_levels {
+        return Ok(());
+    }
+    if prior.iter().any(|agent| !agents.contains(agent)) {
+        c.exec(
+            "DELETE FROM @.item_subscribers WHERE item=$1 AND agent<>ALL($2::text[])",
+            &[&id, &agents],
+        )?;
+    }
+    let previous = prior.iter().zip(&previous_levels);
+    let mut current = agents.iter().zip(&levels);
+    if current.all(|row| previous.clone().any(|old| old == row)) {
+        return Ok(());
+    }
     c.exec(
         "INSERT INTO @.item_subscribers AS s(item,agent,level) SELECT $1,* \
          FROM unnest($2::text[],$3::text[]) ON CONFLICT(item,agent) \
@@ -251,7 +274,12 @@ fn write_subscribers(c: &mut Conn<'_, '_>, t: &ItemDetail) -> Result<()> {
 
 /// Writes an item row and its label, pull request, subscriber, link and
 /// field rows. Mentions, dependencies and relations stay in their tables.
-fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>) -> Result<()> {
+fn save(
+    c: &mut Conn<'_, '_>,
+    old: Option<&ItemDetail>,
+    t: &ItemDetail,
+    fingerprint: Option<&Fingerprint>,
+) -> Result<()> {
     let k = &t.card;
     board_core::field::validate_fields(&k.fields).map_err(invalid)?;
     let (card, data) = stored(t)?;
@@ -296,21 +324,25 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
     )?;
     let texts = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>();
     let labels = texts(&mut k.labels.iter().map(ToString::to_string));
-    replace(c, LABELS, &[&id, &labels])?;
+    let previous = old.map(|item| &item.card);
+    let rows = (previous.map(|card| &card.labels), &k.labels);
+    replace(c, LABELS, rows, &[&id, &labels])?;
     let prs = &k.pull_requests;
     let owners = texts(&mut prs.iter().map(|r| r.owner().to_owned()));
     let repos = texts(&mut prs.iter().map(|r| r.repo().to_owned()));
     let numbers: Vec<i64> = prs.iter().map(|r| i64::from(r.number())).collect();
-    replace(c, PULL_REQUESTS, &[&id, &owners, &repos, &numbers])?;
-    let (agents, levels) = subscriber_rows(t)?;
-    replace(c, SUBSCRIBERS, &[&id, &agents, &levels])?;
+    let rows = (previous.map(|card| &card.pull_requests), prs);
+    replace(c, PULL_REQUESTS, rows, &[&id, &owners, &repos, &numbers])?;
+    write_subscribers(c, old, t)?;
     let links = t.links.iter().map(encode).collect::<Result<Vec<_>>>()?;
     let kinds = texts(&mut t.links.iter().map(|l| l.kind.as_str().to_owned()));
     let targets = texts(&mut t.links.iter().map(|l| l.target.as_str().to_owned()));
-    replace(c, LINKS, &[&id, &links, &kinds, &targets])?;
+    let rows = (old.map(|item| &item.links), &t.links);
+    replace(c, LINKS, rows, &[&id, &links, &kinds, &targets])?;
     let keys = texts(&mut k.fields.keys().map(|v| v.as_str().to_owned()));
     let values = texts(&mut k.fields.values().map(|v| v.as_str().to_owned()));
-    replace(c, FIELDS, &[&id, &keys, &values])?;
+    let rows = (previous.map(|card| &card.fields), &k.fields);
+    replace(c, FIELDS, rows, &[&id, &keys, &values])?;
     Ok(())
 }
 
@@ -780,14 +812,19 @@ fn refresh_activity(m: &Mutation<'_, '_>, card: &mut ItemCard) -> Option<AgentRe
 }
 
 /// A new version of the item, saved.
-fn changed(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, activity: bool) -> Result<()> {
+fn changed(
+    m: &mut Mutation<'_, '_>,
+    old: &ItemDetail,
+    t: &mut ItemDetail,
+    activity: bool,
+) -> Result<()> {
     if activity {
         refresh_activity(m, &mut t.card);
     }
     t.card.version += 1;
     t.card.updated_at = m.ctx.now;
     project(&mut m.c, &mut t.card)?;
-    save(&mut m.c, t, None)
+    save(&mut m.c, Some(old), t, None)
 }
 
 /// The nearest card in the column before (`descending`) or after `bound`.

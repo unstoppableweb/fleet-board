@@ -2238,6 +2238,10 @@ pub fn write_round_trips_do_not_depend_on_recipient_count(new: NewFixture<'_>) -
             counts[1], counts[2],
             "warm round trips: create, comment, claim, move, send, create with enrollment"
         );
+        let limits = [36, 36, 48, 44, 15, 51];
+        let five = counts[2];
+        let within_limits = five.iter().zip(limits).all(|(&trips, max)| trips <= max);
+        assert!(within_limits, "five: {five:?}, limits: {limits:?}");
         Ok(())
     })
 }

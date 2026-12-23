@@ -187,7 +187,7 @@ pub(in crate::store) fn edit_comment(
     // The thread's participants follow the new text.
     derive_thread_participants(&mut m.c, &comment)?;
     if !changes.is_empty() {
-        bump(m, &mut item, false)?;
+        bump(m, &before, &mut item, false)?;
     }
     // Stored JSON keeps attachments empty; hydrate the result and event.
     super::attachments::hydrate_comments(&mut m.c, std::slice::from_mut(&mut comment))?;
