@@ -1699,7 +1699,7 @@ pub async fn query_items_small_set_contract(store: Arc<dyn Store>) -> CaseResult
     let maker = maker_ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let wait = async |id: ItemId, agent: AgentId, at: i64| -> CaseResult {
         store
-            .set_waiting(
+            .set_waiting_single(
                 &context(store.as_ref(), at * MINUTE).await?,
                 id,
                 board_core::SetWaiting {
@@ -1707,6 +1707,7 @@ pub async fn query_items_small_set_contract(store: Arc<dyn Store>) -> CaseResult
                     question: WaitingQuestion::parse("ready?").map_err(internal)?,
                     questions: None,
                 },
+                agent == maker,
                 Precondition::default(),
             )
             .await?;

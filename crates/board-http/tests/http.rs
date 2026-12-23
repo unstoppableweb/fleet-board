@@ -4713,6 +4713,44 @@ async fn hosted_stream_decision_restarts_the_download_after_the_chunk_deadline()
 }
 
 #[tokio::test]
+async fn hosted_download_shares_the_opening_deadline_with_error_release() -> TestResult {
+    use tower::ServiceExt as _;
+    within(async {
+        let (harness, gate, token) = start_hosted_guard().await?;
+        let (path, _) = stream_attachment(&harness).await?;
+        let auth = harness
+            .board
+            .authenticate(&token)
+            .await
+            .map_err(|_| "auth")?;
+        let mut request = get(&path)?;
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        let router =
+            board_http::test_support::gated_router(Arc::clone(&harness.board), Arc::clone(&gate));
+        let (checked, _release) = gate.hold_next_before_dispatch();
+        let mut response = Box::pin(router.oneshot(request));
+        tokio::select! {
+            result = checked => result?,
+            _ = &mut response => return Err("expected an attachment read".into()),
+        }
+        let decision = auth.credential.try_decide().ok_or("credential lock")?;
+        tokio::time::pause();
+        let result = tokio::time::timeout(Duration::from_millis(5_010), response).await;
+        tokio::time::resume();
+        drop(decision);
+        let response = result.map_err(|_| "opening and release share five seconds")??;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"]["retryable"], true);
+        harness.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn hosted_stream_decision_opens_the_download_after_a_grant_rollback() -> TestResult {
     use tower::ServiceExt as _;
     within(async {
@@ -5065,23 +5103,25 @@ async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_gran
 /// budget. After one or two rollbacks the frame goes out and the stream is
 /// open; after a commit, a redaction that began during the wait, or a new
 /// decision that ends past the budget, the stream ends. The budget starts
-/// before the frame registers its grant watch.
+/// before the frame registers its grant watch. A local frame uses the
+/// budget for the lock wait and can leave after it gets the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
+async fn mcp_frame_decision_budgets() -> TestResult {
     let budget = Duration::from_secs(2);
     let tuning = board_http::test_support::McpTuning {
         credential_wait: budget,
         ..board_http::test_support::McpTuning::default()
     };
     let outcomes = [
-        "rollback",
-        "two rollbacks",
-        "past the budget",
-        "registration past the budget",
-        "commit",
-        "redaction",
+        (true, "rollback"),
+        (true, "two rollbacks"),
+        (true, "past the budget"),
+        (true, "registration past the budget"),
+        (true, "commit"),
+        (true, "redaction"),
+        (false, "past the budget"),
     ];
-    for outcome in outcomes {
+    for (hosted, outcome) in outcomes {
         let (gate, queued) = board_http::test_support::EgressGate::new();
         let h = Harness::start_gated(
             None,
@@ -5089,7 +5129,7 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             "127.0.0.1:0",
             McpMode::EventsTuned(tuning),
             Some(Arc::clone(&gate)),
-            true,
+            hosted,
         )
         .await?;
         let token = event_test_boards(&h, &["granted", "other"]).await?;
@@ -5109,6 +5149,17 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
         let (checked, release) = gate.pause_next_decision();
         let cursor = event_test_write(&h, "granted").await?;
         tokio::time::timeout(handoff, checked).await??;
+        if !hosted {
+            tokio::time::sleep(budget).await;
+            release.send(()).map_err(|()| "frame decision ended")?;
+            let event = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(event["params"]["data"]["cursor"], cursor);
+            drop(stream);
+            h.finish().await?;
+            continue;
+        }
         if outcome != "commit" {
             board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
         }
@@ -14841,8 +14892,28 @@ async fn active_wait(h: &Harness) -> TestResult<(String, String, Value)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestResult {
-    let h = Harness::start().await?;
+    let h = Harness::start_with_mcp().await?;
     let (item, _, wait) = active_wait(&h).await?;
+    let (_, token) = h.fixture_agent("other").await?;
+    let join = json!({"board":"options"});
+    h.expect_rpc(Some(&token), StatusCode::OK, "join_board", join)
+        .await?;
+    let params = json!({"item":item,"wait":wait});
+    let denied = h
+        .expect_rpc(Some(&token), StatusCode::FORBIDDEN, "clear_waiting", params)
+        .await?;
+    let message = denied["error"]["message"].as_str().unwrap_or_default();
+    let id = wait.as_str().ok_or("wait id")?;
+    let command = format!("board task ask {item} --clear --wait {id} --force");
+    assert!(message.contains("current board CLI"), "{message}");
+    assert!(message.contains(&command), "{message}");
+    let clear = |args: Value| mcp_call(1, "board_item_clear_waiting", &args);
+    let named = clear(json!({"item":item,"wait":wait}));
+    let denied = h.mcp(true, Some(&token), &named).await?;
+    assert_eq!(denied.tool_error_code(), "forbidden");
+    let bare = clear(json!({"item":item,"force":true}));
+    let invalid = h.mcp(true, Some(&token), &bare).await?;
+    assert_eq!(invalid.tool_error_code(), "invalid_request");
     for params in [
         json!({"item":item,"agent":"test-agent"}),
         json!({"item":item,"asker":"responder"}),
@@ -14862,6 +14933,8 @@ async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestR
     assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
     let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
     assert_eq!(read["result"]["item"]["wait_id"], wait);
+    let forced = clear(json!({"item":item,"wait":wait,"force":true}));
+    h.mcp(true, Some(&token), &forced).await?.tool_ok();
     h.finish().await
 }
 

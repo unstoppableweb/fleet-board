@@ -303,6 +303,11 @@ impl<'a, 'c> Conn<'a, 'c> {
         self.call(sql, params, |tx, sql, p| tx.execute(sql, p))
             .map_err(error)
     }
+    pub(crate) fn set_statement_timeout(&mut self, millis: u128) -> Result<()> {
+        let sql = format!("SET LOCAL statement_timeout = {millis}");
+        self.call(&sql, &[], |tx, sql, _| tx.batch_execute(sql))
+            .map_err(error)
+    }
     /// One statement in a savepoint: a refused statement leaves the
     /// transaction usable, so the caller can read why it was refused.
     pub(crate) fn guarded(

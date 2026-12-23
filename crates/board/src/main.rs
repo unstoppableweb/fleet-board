@@ -2958,7 +2958,9 @@ async fn item_command(
         }
         Item::Ask {
             item,
+            replace,
             clear,
+            force,
             reactivate,
             wait,
             if_version,
@@ -2990,13 +2992,14 @@ async fn item_command(
                     .await?;
                 (serde_json::to_value(reactivated)?, "waiting")
             } else if clear {
+                let manifest = &client.welcome().manifest;
                 let params = ClearWaitingParams {
                     item,
                     kind: Some(kind),
                     wait,
                     agent: None,
                     asker: None,
-                    force: false,
+                    force,
                     reason: None,
                     if_version,
                     if_owner: None,
@@ -3005,7 +3008,7 @@ async fn item_command(
                 // guarded: check `wait.identity` first and again on the
                 // connection that sends it.
                 let cleared = if wait.is_some() {
-                    wait_identity(&client.welcome().manifest)?;
+                    wait_identity(manifest)?;
                     client
                         .call_checked::<ClearWaitingMethod>(params, wait_identity)
                         .await?
@@ -3033,6 +3036,7 @@ async fn item_command(
                             agent,
                             question,
                             questions,
+                            replace,
                             replace_wait: None,
                             if_version: None,
                             if_owner: None,
@@ -3448,8 +3452,6 @@ async fn foreground(app: &App) -> Result<u8> {
     // Resolving and testing executable files uses filesystem/process operations.
     let binary = board_client::resolve_boardd(None).await?;
     let mut command = tokio::process::Command::new(&binary);
-    // Removes FLEET_*, CLAUDE_* and the four database secret names. The
-    // other BOARD_DATABASE_* names are kept.
     for name in board_client::scrubbed_env_names() {
         command.env_remove(name);
     }

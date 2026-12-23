@@ -1959,15 +1959,26 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         level: board_core::SubscriptionLevel,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Sets a single wait. The asker can replace their sole active
-    /// wait, including a change to a different recipient. An active wait by
-    /// another asker gives `WaitExists`; several active waits by the caller
-    /// alone give `AmbiguousWait`.
+    /// Sets a single wait or replaces the asker's wait on the same recipient.
     async fn set_waiting(
         &self,
         ctx: &WriteCtx,
         item: ItemId,
         waiting: board_core::SetWaiting,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError> {
+        self.set_waiting_single(ctx, item, waiting, false, pre)
+            .await
+    }
+    /// Only `replace` permits a change of recipient. An active wait by
+    /// another asker gives `WaitExists`; several active waits by the caller
+    /// alone give `AmbiguousWait`.
+    async fn set_waiting_single(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        waiting: board_core::SetWaiting,
+        replace: bool,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
     /// Adds a wait or replaces the actor's own active wait for `(item, agent)`.
@@ -3686,7 +3697,7 @@ pub enum ForbiddenReason {
     /// Only the agent currently being waited on may submit structured answers.
     #[error("only the agent being waited on may answer this wait")]
     WaitTargetOnly,
-    /// Clearing another user's wait requires `force: true` (feature `wait.multi`).
+    /// A third-party clear requires a wait ID and `force: true` (feature `wait.guard`).
     #[error("clearing the wait on {agent} ({wait_id}) requires force")]
     WaitClearRequiresForce {
         /// Wait id that requires a deliberate clear.

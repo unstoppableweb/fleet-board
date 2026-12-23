@@ -106,6 +106,20 @@ fn attempt_timeout(registration: &DeliveryChannelRegistration) -> Duration {
         + Duration::from_secs(1)
 }
 
+fn remaining(
+    registration: &DeliveryChannelRegistration,
+    job: Option<&channels::FleetJob<'_>>,
+    now: tokio::time::Instant,
+) -> Duration {
+    match (registration, job) {
+        (DeliveryChannelRegistration::Fleet { .. }, Some(job)) => {
+            (job.deadline + process::DRAIN_GRACE + Duration::from_secs(1))
+                .saturating_duration_since(now)
+        }
+        _ => attempt_timeout(registration),
+    }
+}
+
 /// One attempt of a payload that holds no comment text (a channel probe).
 /// `Err`: a child of the attempt is not reaped within the bound, so the
 /// probe records nothing ([`Halt::Unreaped`]).
@@ -115,7 +129,7 @@ fn attempt_timeout(registration: &DeliveryChannelRegistration) -> Duration {
 )]
 async fn attempt(
     webhook: &WebhookChannel,
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     registration: &DeliveryChannelRegistration,
     channel_id: &str,
     agent: &AgentRef,
@@ -165,6 +179,15 @@ enum SendStop {
     Timeout,
 }
 
+impl SendStop {
+    fn preflight(self) -> Attempt {
+        match self {
+            Self::Stale => Attempt::Wait,
+            Self::Timeout => Attempt::retry(channels::failure(DeliveryFailureReason::Timeout)),
+        }
+    }
+}
+
 /// One attempt, or why it has no outcome to record ([`Halt`]).
 ///
 /// The attempt runs inside a reap scope ([`process::REAP_SCOPE`]): a child
@@ -180,7 +203,7 @@ enum SendStop {
 async fn attempt_checked(
     exec: &ExecChannel,
     webhook: &WebhookChannel,
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     registration: &DeliveryChannelRegistration,
     channel_id: &str,
     agent: &AgentRef,
@@ -192,7 +215,7 @@ async fn attempt_checked(
     if registration.validate().is_err() {
         return Ok(Attempt::refused());
     }
-    let timeout = attempt_timeout(registration);
+    let timeout = remaining(registration, Some(fleet), tokio::time::Instant::now());
     #[cfg(test)]
     let timeout = if process::seams().hold_attempt_timeout {
         Duration::MAX
@@ -264,10 +287,19 @@ async fn preparation<T>(hosted: bool, read: impl Future<Output = T>) -> Option<T
     (tokio::time::Instant::now() < by).then_some(result)
 }
 
-fn hosted_deadline(store: &dyn Store, channel: &board_core::DeliveryChannel) -> Option<Instant> {
-    store.admin_grants_only().then(|| {
-        Instant::now() + Duration::from_secs(u64::from(channel.registration.timeout_secs()))
-    })
+fn hosted_deadline(
+    store: &dyn Store,
+    channel: &board_core::DeliveryChannel,
+    job: &channels::FleetJob<'_>,
+) -> Option<Instant> {
+    store
+        .admin_grants_only()
+        .then(|| match channel.registration {
+            DeliveryChannelRegistration::Fleet { .. } => job.deadline,
+            _ => {
+                Instant::now() + Duration::from_secs(u64::from(channel.registration.timeout_secs()))
+            }
+        })
 }
 
 /// One synchronous decision permits one start, pipe write or HTTP frame.
@@ -666,6 +698,18 @@ async fn deliver_batch(
     mut epochs: EpochWatch,
     pause: Option<Arc<SendPause>>,
 ) -> Option<process::Overdue> {
+    let hosted = store.admin_grants_only();
+    if hosted && *epochs.shutdown.borrow() {
+        return None;
+    }
+    let fleet = match start_job(&fleet, &batch.channel.registration).await {
+        Ok(Ok(job)) => job,
+        Ok(Err(attempt)) => {
+            finish_batch(store.as_ref(), &batch, attempt).await;
+            return None;
+        }
+        Err(overdue) => return Some(overdue),
+    };
     // Restart the lease clock now, or stop if the batch was reclaimed,
     // finished or cancelled since the claim, so it is never sent twice.
     if !store
@@ -683,18 +727,22 @@ async fn deliver_batch(
     }
     match settle_pending_repoint(
         store.as_ref(),
-        fleet.as_ref(),
+        &fleet,
         batch.agent.id,
         &mut batch.channel,
+        hosted.then_some(&epochs.shutdown),
     )
     .await
     {
         RepointSettlement::Stale => return None,
+        RepointSettlement::Deferred(attempt) => {
+            finish_batch(store.as_ref(), &batch, attempt).await;
+            return None;
+        }
         RepointSettlement::Unreaped(overdue) => return Some(overdue),
         RepointSettlement::Ready(Some(session)) => batch.payload.session = session,
         RepointSettlement::Ready(None) => {}
     }
-    let hosted = store.admin_grants_only();
     let mut prepare = async |batch: &mut DeliveryBatch,
                              epochs: &mut EpochWatch,
                              previous: Option<PreparedAttempt>| {
@@ -865,7 +913,7 @@ async fn deliver_batch(
             disable: Some((&epochs.hold, prepared.epoch)),
             expires_at,
             reads: prepared.reads.clone(),
-            hosted_deadline: hosted_deadline(store.as_ref(), &batch.channel),
+            hosted_deadline: hosted_deadline(store.as_ref(), &batch.channel, &fleet),
             shutdown: hosted.then_some(&epochs.shutdown),
             pause: pause.as_deref(),
         };
@@ -892,6 +940,11 @@ async fn deliver_batch(
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
     };
+    finish_batch(store.as_ref(), &batch, result).await;
+    None
+}
+
+async fn finish_batch(store: &dyn Store, batch: &DeliveryBatch, result: Attempt) {
     let now = Timestamp::now();
     let failure = result.failure().cloned();
     let outcome = match result {
@@ -914,7 +967,7 @@ async fn deliver_batch(
         }
     };
     if store
-        .finish_delivery_with_failure(&batch, outcome, failure, now)
+        .finish_delivery_with_failure(batch, outcome, failure, now)
         .await
         .is_err()
     {
@@ -922,7 +975,6 @@ async fn deliver_batch(
         // log store error text, which can contain registration parameters.
         tracing::error!(channel = batch.channel.id, "delivery.record.failed");
     }
-    None
 }
 
 async fn current_destination(
@@ -949,6 +1001,7 @@ async fn current_destination(
 }
 
 enum RepointSettlement {
+    Deferred(Attempt),
     /// The persisted channel is current; a successful repoint supplies the
     /// session that should also be written into the frozen payload.
     Ready(Option<String>),
@@ -959,26 +1012,56 @@ enum RepointSettlement {
     Unreaped(process::Overdue),
 }
 
-/// One fleet repoint lookup in a reap scope of its own, under a backstop
-/// (its timeout, the drain grace and a margin, as an attempt's), followed by
-/// the barrier: the caller's next lookup or send starts only after the
-/// lookup's child is reaped. `Err`: it is not reaped within the bound, which
-/// is never read as an unknown session.
+async fn start_job<'a>(
+    fleet: &'a FleetChannel,
+    registration: &DeliveryChannelRegistration,
+) -> Result<Result<channels::FleetJob<'a>, Attempt>, process::Overdue> {
+    if !matches!(registration, DeliveryChannelRegistration::Fleet { .. }) {
+        return Ok(fleet.start_job(registration).await);
+    }
+    preflight(
+        channels::FLEET_COMMAND_TIMEOUT,
+        fleet.start_job(registration),
+    )
+    .await
+}
+
+async fn preflight<T>(
+    timeout: Duration,
+    command: impl Future<Output = Result<T, Attempt>>,
+) -> Result<Result<T, Attempt>, process::Overdue> {
+    let backstop = timeout + process::DRAIN_GRACE + Duration::from_secs(1);
+    let scope = Arc::new(process::ReapScope::default());
+    let result = process::REAP_SCOPE
+        .scope(Arc::clone(&scope), tokio::time::timeout(backstop, command))
+        .await;
+    if let Err(overdue) = scope.settle().await {
+        tracing::error!("delivery.reap_overdue");
+        return Err(overdue);
+    }
+    Ok(result.unwrap_or_else(|_| {
+        Err(Attempt::retry(channels::failure(
+            DeliveryFailureReason::Timeout,
+        )))
+    }))
+}
+
 async fn lookup(
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     registration: &DeliveryChannelRegistration,
     session: &str,
-) -> Result<Option<(String, String)>, process::Overdue> {
-    let backstop = FleetChannel::lookup_timeout() + process::DRAIN_GRACE + Duration::from_secs(1);
-    let scope = Arc::new(process::ReapScope::default());
-    let found = process::REAP_SCOPE
-        .scope(
-            Arc::clone(&scope),
-            tokio::time::timeout(backstop, fleet.show_session_scope(registration, session)),
-        )
-        .await;
-    scope.settle().await?;
-    Ok(found.ok().flatten())
+    shutdown: Option<&watch::Receiver<bool>>,
+) -> Result<Option<(String, String)>, RepointSettlement> {
+    if shutdown.is_some_and(|stopping| *stopping.borrow()) {
+        return Err(RepointSettlement::Stale);
+    }
+    preflight(
+        FleetChannel::lookup_timeout(),
+        fleet.show_session_scope(registration, session),
+    )
+    .await
+    .map_err(RepointSettlement::Unreaped)?
+    .map_err(RepointSettlement::Deferred)
 }
 
 async fn latest_delivery_channel(
@@ -1018,9 +1101,10 @@ fn accepted_repoint_since(
 /// `pending_session` data.
 async fn settle_pending_repoint(
     store: &dyn Store,
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     agent_id: AgentId,
     channel: &mut board_core::DeliveryChannel,
+    shutdown: Option<&watch::Receiver<bool>>,
 ) -> RepointSettlement {
     let Some(pending) = channel.pending_session.clone() else {
         return RepointSettlement::Ready(None);
@@ -1049,17 +1133,14 @@ async fn settle_pending_repoint(
     };
     let current = current.clone();
     let lookups = async {
-        Ok::<_, process::Overdue>((
-            lookup(fleet, &channel.registration, &current).await?,
-            lookup(fleet, &channel.registration, &pending).await?,
+        Ok::<_, RepointSettlement>((
+            lookup(fleet, &channel.registration, &current, shutdown).await?,
+            lookup(fleet, &channel.registration, &pending, shutdown).await?,
         ))
     };
     let (current_scope, pending_scope) = match lookups.await {
         Ok(found) => found,
-        Err(overdue) => {
-            tracing::error!(channel = channel.id, "delivery.reap_overdue");
-            return RepointSettlement::Unreaped(overdue);
-        }
+        Err(other) => return other,
     };
     let refusal = match (current_scope, pending_scope) {
         (Some(current), Some(next)) if current == next => None,
@@ -1149,7 +1230,9 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
         .ok()
         .flatten()
         .is_some_and(|current| {
-            current.id == agent.id && current.state == board_core::AgentState::Active
+            current.id == agent.id
+                && current.state == board_core::AgentState::Active
+                && current.expires_at.is_none_or(|at| Timestamp::now() < at)
         })
 }
 
@@ -1157,14 +1240,12 @@ async fn requester_still_valid(store: &dyn Store, requester: &board_core::ActorR
 /// waiting, or the whole attempt (its backstop, not just the channel's
 /// timeout) and a reap past it ([`process::REAP_BOUND`]) cannot end before
 /// the caller's deadline.
-fn too_late(probe: &Probe) -> bool {
-    let limit = attempt_timeout(&probe.channel.registration) + process::REAP_BOUND;
-    #[cfg(test)]
-    let limit =
-        limit + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
+fn too_late(probe: &Probe, job: Option<&channels::FleetJob<'_>>) -> bool {
     let now = tokio::time::Instant::now();
     #[cfg(test)]
-    let now = process::seams().probe_now.unwrap_or(now);
+    let now = process::seams().probe_now.unwrap_or(now)
+        + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
+    let limit = remaining(&probe.channel.registration, job, now) + process::REAP_BOUND;
     probe.reply.is_closed() || now + limit > probe.deadline
 }
 
@@ -1221,7 +1302,22 @@ async fn deliver_probe(
     probe: Probe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
-    let epoch = if too_late(&probe) {
+    if store.admin_grants_only() && (*epochs.shutdown.borrow() || too_late(&probe, None)) {
+        answer_late(&store, probe).await;
+        return None;
+    }
+    let fleet = match start_job(&fleet, &probe.channel.registration).await {
+        Ok(job) => job,
+        Err(overdue) => {
+            answer_late(&store, probe).await;
+            return Some(overdue);
+        }
+    };
+    let late = || match &fleet {
+        Ok(job) => too_late(&probe, Some(job)),
+        Err(_) => probe.reply.is_closed() || tokio::time::Instant::now() >= probe.deadline,
+    };
+    let epoch = if late() {
         None
     } else {
         preparation(store.admin_grants_only(), epochs.settled())
@@ -1253,25 +1349,25 @@ async fn deliver_probe(
     } else {
         None
     };
-    if receiver.is_some() && too_late(&probe) {
+    if receiver.is_some() && late() {
         answer_late(&store, probe).await;
         return None;
     }
     let mut overdue = None;
-    let transport = if let Some(receiver) = receiver {
+    let transport = if let (Some(receiver), Ok(job)) = (&receiver, &fleet) {
         let check = SendCheck {
             store: None,
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
             reads: None,
-            hosted_deadline: hosted_deadline(store.as_ref(), &probe.channel),
+            hosted_deadline: hosted_deadline(store.as_ref(), &probe.channel, job),
             shutdown: store.admin_grants_only().then_some(&epochs.shutdown),
             pause: None,
         };
         match attempt(
             &webhook,
-            &fleet,
+            job,
             &probe.channel.registration,
             &probe.channel.id,
             &probe.agent,
@@ -1288,7 +1384,7 @@ async fn deliver_probe(
             }
         }
     } else {
-        None
+        receiver.and(fleet.err())
     };
     let mut outcome = match &transport {
         Some(Attempt::Delivered) => TestDeliveryOutcome::Delivered,
@@ -1352,7 +1448,15 @@ async fn deliver_channel_probe(
     probe: ChannelProbe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
-    let epoch = preparation(store.admin_grants_only(), epochs.settled()).await??;
+    let hosted = store.admin_grants_only();
+    if hosted && *epochs.shutdown.borrow() {
+        return None;
+    }
+    let fleet = match start_job(&fleet, &probe.channel.registration).await {
+        Ok(job) => job,
+        Err(overdue) => return Some(overdue),
+    };
+    let epoch = preparation(hosted, epochs.settled()).await??;
     let receiver = store
         .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
         .await
@@ -1366,12 +1470,43 @@ async fn deliver_channel_probe(
             && channel.state == board_core::DeliveryChannelState::Degraded
             && channel.registration == probe.channel.registration
     })?;
+    let record_failure = async |attempt: &Attempt| {
+        if let Some(failure) = attempt.failure() {
+            let _ = store
+                .delivery_probe_failed(
+                    probe.agent.id,
+                    &probe.channel.id,
+                    failure.clone(),
+                    Timestamp::now(),
+                )
+                .await;
+        }
+    };
+    let fleet = match fleet {
+        Ok(job) => job,
+        Err(attempt) => {
+            record_failure(&attempt).await;
+            return None;
+        }
+    };
     if channel.pending_session.is_some() {
-        match settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
-            .await
+        match settle_pending_repoint(
+            store.as_ref(),
+            &fleet,
+            probe.agent.id,
+            &mut channel,
+            hosted.then_some(&epochs.shutdown),
+        )
+        .await
         {
             RepointSettlement::Ready(_) => {}
             RepointSettlement::Stale => return None,
+            RepointSettlement::Deferred(attempt) => {
+                if hosted {
+                    record_failure(&attempt).await;
+                }
+                return None;
+            }
             RepointSettlement::Unreaped(overdue) => return Some(overdue),
         }
     }
@@ -1387,8 +1522,8 @@ async fn deliver_channel_probe(
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
         reads: None,
-        hosted_deadline: hosted_deadline(store.as_ref(), &channel),
-        shutdown: store.admin_grants_only().then_some(&epochs.shutdown),
+        hosted_deadline: hosted_deadline(store.as_ref(), &channel, &fleet),
+        shutdown: hosted.then_some(&epochs.shutdown),
         pause: None,
     };
     let result = match attempt(
@@ -1411,16 +1546,8 @@ async fn deliver_channel_probe(
         let _ = store
             .test_delivery_succeeded(probe.agent.id, &channel.id, Timestamp::now())
             .await;
-    } else if let Some(failure) = result.failure() {
-        // Record why the degraded channel still fails, for `agent show`.
-        let _ = store
-            .delivery_probe_failed(
-                probe.agent.id,
-                &channel.id,
-                failure.clone(),
-                Timestamp::now(),
-            )
-            .await;
+    } else {
+        record_failure(&result).await;
     }
     None
 }
@@ -1555,7 +1682,7 @@ fn start_probes(
             waiting.clear();
             break;
         }
-        if too_late(&probe) {
+        if too_late(&probe, None) {
             late.push(probe);
             continue;
         }
@@ -1612,7 +1739,7 @@ fn drop_late(waiting: &mut VecDeque<Probe>) -> Vec<Probe> {
         let Some(probe) = waiting.pop_front() else {
             break;
         };
-        if too_late(&probe) {
+        if too_late(&probe, None) {
             late.push(probe);
         } else {
             waiting.push_back(probe);
@@ -1647,7 +1774,7 @@ async fn drain_probes(
     let mut admitted = 0;
     for (offset, probe) in incoming.enumerate() {
         let inspected = offset + 1;
-        if too_late(&probe) {
+        if too_late(&probe, None) {
             late.push(probe);
         } else {
             admit(reservations, waiting, probe);

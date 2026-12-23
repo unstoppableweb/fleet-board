@@ -568,7 +568,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
     write_script(
         &relay,
         &format!(
-            "#!/bin/sh\n: > '{1}'\ncat >/dev/null\n: > '{2}'\nenv | grep -c -E '^(FLEET_|CLAUDE_)' > '{0}'\nenv | grep -c '{SECRET}' >> '{0}'\n: > '{3}'\nexit 0\n",
+            "#!/bin/sh\n: > '{1}'\ncat >/dev/null\n: > '{2}'\nprintf '%s' \"${{FLEET_SESSION_CREDENTIAL+x}}${{FLEET_SESSION_ID+x}}${{CLAUDE_CODE_TOKEN+x}}${{BOARD_AGENT_TOKEN+x}}\" > '{0}'\n: > '{3}'\nexit 0\n",
             count.display(),
             markers[0].display(),
             markers[1].display(),
@@ -591,6 +591,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
             "FLEET_SESSION_CREDENTIAL=",
             "FLEET_SESSION_ID=",
             "CLAUDE_CODE_TOKEN=",
+            "BOARD_AGENT_TOKEN=",
             SECRET,
         ]
         .iter()
@@ -606,6 +607,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         .env("BOARD_HOME", &home)
         .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
         .env("FLEET_SESSION_CREDENTIAL", SECRET)
+        .env("BOARD_AGENT_TOKEN", "relay-check")
         .env("FLEET_SESSION_ID", "ses_00000000000000000000000000")
         .env("CLAUDE_CODE_TOKEN", SECRET)
         .env("ACP_FLEET_SESSION_ID", "look-alike")
@@ -662,7 +664,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         &info.socket,
         json!({"method":"register_agent","params":{
             "name":"relay",
-            "delivery_channels":[{"kind":"exec","argv":[relay]}]
+            "delivery_channels":[{"kind":"exec","argv":[relay],"env":["BOARD_AGENT_TOKEN"]}]
         }}),
     )
     .await?;
@@ -688,7 +690,11 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
             agent["result"]["agent"]["delivery_channels"][0]["last_error"],
         );
     }
-    assert_eq!(tokio::fs::read_to_string(&count).await?, "0\n0\n");
+    assert!(
+        tokio::fs::read_to_string(&count).await?.is_empty(),
+        "the relay received a session variable"
+    );
+    assert!(!has_env_entry(&environment, "BOARD_AGENT_TOKEN"));
 
     rpc(&info.socket, json!({"method":"shutdown","params":{}})).await?;
     tokio::time::timeout(Duration::from_secs(10), child.wait())
@@ -1252,9 +1258,7 @@ async fn the_migrate_help_shows_no_environment_value() -> TestResult {
     Ok(())
 }
 
-/// Security boundary: the root help shows no value of `BOARD_STORE` or
-/// `BOARD_DATABASE_STORE_ID`, which an operator can set to a URL by
-/// mistake, also through `help`.
+/// Both forms of root help show variable names without values.
 #[tokio::test]
 async fn the_root_help_shows_no_environment_value() -> TestResult {
     let home = tempfile::Builder::new()
@@ -1265,14 +1269,27 @@ async fn the_root_help_shows_no_environment_value() -> TestResult {
         let mut command = migrate_command(home.path());
         command
             .args(args)
+            .env("BOARD_FLEET_BIN", "help-marker")
             .env("BOARD_STORE", &url)
             .env("BOARD_DATABASE_STORE_ID", &url);
         let (code, stdout, stderr) = finished(command).await?;
         assert_eq!((code, stderr.as_str()), (Some(0), ""));
-        for name in ["--store", "BOARD_STORE", "BOARD_DATABASE_STORE_ID"] {
+        for field in stdout.split("[env: ").skip(1) {
+            let (name, _) = field
+                .split_once(']')
+                .ok_or("incomplete environment field")?;
+            assert!(!name.contains('='), "help shows an environment value");
+        }
+        for name in [
+            "--store",
+            "BOARD_STORE",
+            "BOARD_DATABASE_STORE_ID",
+            "BOARD_FLEET_BIN",
+        ] {
             assert!(stdout.contains(name), "{args:?}: help lacks {name}");
         }
         for value in [
+            "help-marker",
             SENTINEL_USER,
             SENTINEL_PASSWORD,
             SENTINEL_HOST,

@@ -1399,9 +1399,13 @@ async fn bounded_read(hosted: bool, read: impl Future<Output = Response>) -> Res
         return read.await;
     }
     let by = release_deadline();
-    let mut response = tokio::time::timeout_at(by, read)
+    let response = tokio::time::timeout_at(by, read)
         .await
         .unwrap_or_else(|_| api_error(ApiError::unavailable("the read ran out of time", true)));
+    with_release_deadline(response, by)
+}
+
+fn with_release_deadline(mut response: Response, by: tokio::time::Instant) -> Response {
     if let Some(LastCheck::Hosted { deadline, .. }) = response.extensions_mut().get_mut() {
         *deadline = Some(by);
     }
@@ -2413,8 +2417,8 @@ async fn download_attachment(
             };
             match tokio::time::timeout_at(by, opening).await {
                 Ok(Ok(grant)) if tokio::time::Instant::now() < by => Some(grant),
-                Ok(Err(error)) => return api_error(error),
-                _ => return api_error(download_grant_busy()),
+                Ok(Err(error)) => return with_release_deadline(api_error(error), by),
+                _ => return with_release_deadline(api_error(download_grant_busy()), by),
             }
         }
         None => None,

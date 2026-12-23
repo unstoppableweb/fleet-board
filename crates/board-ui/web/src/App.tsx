@@ -5,7 +5,7 @@ import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
 import { hasFavoritesView } from "./features";
 import { parseListedRoute, parseRoute, routeKey, type BoardRoute, type ListedView } from "./route";
-import { Shell } from "./views/Navigation";
+import { loadBoardsOnFailure, Shell } from "./views/Navigation";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
 import { createPresence } from "./views/Presence";
@@ -18,8 +18,8 @@ import { pushAddress, replaceAddress } from "./egress";
 const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.InboxPanel), "the inbox");
 /** The unified view (`#/unified`), loaded the first time it opens: only the switcher's entry is in the first load. */
 const loadLists = () => import("./views/UnifiedView");
-const UnifiedView = lazyPanel(() => loadLists().then((module) => module.default), "the unified view");
-const FavoritesView = lazyPanel(() => loadLists().then((module) => module.loadFavoritesView()), "favorites");
+const UnifiedView = lazyPanel(() => loadLists().then((module) => module.default), "the unified view", loadBoardsOnFailure);
+const FavoritesView = lazyPanel(() => loadLists().then((module) => module.loadFavoritesView()), "favorites", loadBoardsOnFailure);
 const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");

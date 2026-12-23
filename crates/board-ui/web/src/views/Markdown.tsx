@@ -4,7 +4,6 @@
 import { createMemo, createSignal, type JSX } from "solid-js";
 import type { AgentRef, MentionOccurrence } from "../api/types";
 import { buildMarkdown, mentionDom } from "../markdownDom";
-import { withStyles } from "../lazyStyles";
 import { mentionSpans, titleParts } from "../mentions";
 import type { TaskRefScope } from "./ItemPanel";
 import "./panelStyles";
@@ -14,7 +13,7 @@ let attempts = 0;
 
 function loadChips(): void {
   attempts++;
-  void withStyles(() => import("./TaskRefChips")).then(setChips, () => {
+  void import("./TaskRefChips").then(setChips, () => {
     if (attempts < 3) setTimeout(loadChips, 500);
     else attempts = 0;
   });

@@ -267,6 +267,28 @@ test("comments: added in the panel, live in another session, confirmed over RPC;
   await second.close();
 });
 
+test("only the asker and recipient see Clear as the wait changes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "waiting-clear");
+  const asker = await newAgent(state, "asker");
+  const recipient = await newAgent(state, "recipient");
+  await joinBoard(state, board, asker);
+  const { item } = await createTask(state, board, "Confirm release");
+  const params = { item: item.id, agent: recipient.agent.name, question: "First question?" };
+  await rpc(state, "set_waiting", params, asker);
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const clear = panel.getByTestId("waiting-clear");
+  await expect(panel.getByTestId("waiting-text")).toHaveText(params.question);
+  await expect(clear).toHaveCount(0);
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name, replace: true, question: "For you?" }, asker);
+  await expect(clear).toBeVisible();
+  await clear.click();
+  await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
+  await rpc(state, "set_waiting", params);
+  await expect(clear).toBeVisible();
+});
+
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
   const state = readState();
   const errors = watchErrors(page);
@@ -2467,8 +2489,8 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // task with a description, a comment, an attachment and a relation is opened from its address;
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
-// level 9, as scripts/check-ui-budget.sh measures, and summed. The guard is 160 KB.
-test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)", async ({ page }) => {
+// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
+test("a typical task open loads at most 164,209 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
@@ -2501,6 +2523,7 @@ test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)"
   await expect(panel.getByTestId("attachments-section")).toBeVisible();
   await expect(panel.getByTestId("relations-section")).toBeVisible();
   await expect(panel.locator('[data-testid="comment-text"][contenteditable]')).toBeVisible();
+  await expect(page.getByTestId("left-nav").getByRole("separator", { name: "Navigation width" })).toBeVisible();
   // Settled: every script and stylesheet the page asked for has arrived, and none was asked for in the next
   // two frames (the product loads no chunk on a timer or at idle; the event stream keeps the network busy).
   do {
@@ -2508,7 +2531,23 @@ test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)"
     await frames(page);
   } while (pending !== 0);
   const files = new Map(await Promise.all(sizes));
-  const total = [...files.values()].reduce((sum, size) => sum + size, 0);
-  console.log(`UI typical task open: ${total} B gzipped, ${files.size} files (cap ${160 * 1024} B = 160 KB)`);
-  expect(total, "a typical task open, gzipped (160 KB cap)").toBeLessThanOrEqual(160 * 1024);
+  const shellFiles = new Set([
+    "LeftNav.js",
+    "LeftNav.css",
+    "BoardPicker.js",
+    "BoardPicker.css",
+    "Divider.js",
+  ]);
+  const shellCap = 7831;
+  let content = 0;
+  let shell = 0;
+  for (const [path, size] of files) {
+    const name = path.replace(/^\/assets\/([\w-]+)-[\w-]{7}\.(js|css)$/, "$1.$2");
+    if (shellFiles.delete(name)) shell += size;
+    else content += size;
+  }
+  console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
+  expect([...shellFiles], "missing navigation files").toEqual([]);
+  expect(content, "task content, gzipped (164,209 B cap)").toBeLessThanOrEqual(164_209);
+  expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
 });

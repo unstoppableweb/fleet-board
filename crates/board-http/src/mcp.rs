@@ -831,9 +831,9 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
-                    // One budget for every wait of this frame: its grant
-                    // watch registration, its credential decisions and its
-                    // waits on a pending grant end.
+                    // A hosted frame shares one budget across grant watch
+                    // registration, credential decisions and pending grant waits.
+                    let hosted = calls.is_some();
                     let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
@@ -860,17 +860,23 @@ impl EgressGate {
                         .and_then(|(calls, _)| calls.stream_watch.get())
                         .and_then(Option::as_ref);
                     let _decision = loop {
-                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if left.is_zero() {
-                            return (frame, Verdict::End);
-                        }
+                        let left = if hosted {
+                            let left =
+                                deadline.saturating_duration_since(tokio::time::Instant::now());
+                            if left.is_zero() {
+                                return (frame, Verdict::End);
+                            }
+                            left
+                        } else {
+                            wait
+                        };
                         let Some(decision) = credential.decide(left).await else {
                             return (frame, Verdict::End);
                         };
                         if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        if hosted && tokio::time::Instant::now() >= deadline {
                             return (frame, Verdict::End);
                         }
                         if credential.unknowns() != unknowns {

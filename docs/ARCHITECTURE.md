@@ -582,9 +582,21 @@ that duplicate's board.
       mentions do.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
-  - `set_waiting { item, agent, question, questions? }` sets a wait or
-    replaces the asker's sole wait. Another asker's active wait gives
-    `conflict/wait_exists`. A non-member target joins with the board's
+  - `set_waiting { item, agent, question, questions?, replace? }` sets a wait or
+    replaces the asker's sole wait on the same recipient. To change the
+    recipient, the asker must send `replace: true` (`ask --replace`).
+    Otherwise a new question could silently remove an unrelated one.
+    Another asker's active wait always gives `conflict/wait_exists`, as
+    does a change of recipient without consent. The store checks the active
+    wait in the write transaction. Omitted and false have the same request
+    fingerprint. True changes it. Older daemons ignore the field and can
+    replace the asker's wait on another recipient even without the flag.
+    The CLI and MCP require `wait.guard` before sending `replace: true`.
+    This prevents an older daemon from committing a keyed replacement
+    without `replace` in its fingerprint. A retry of such a request
+    after an upgrade would conflict. Plain asks retain legacy behavior
+    until the daemon upgrades. The CLI and daemon are installed together.
+    A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
     validates them and renders them into `question` for clients that read
@@ -629,10 +641,13 @@ that duplicate's board.
     distinguish a reply from a withdrawal. The recipient can answer
     (`answered`), comment (`commented`) or explicitly clear (`cleared`).
     An asker who is not the recipient withdraws the wait (`withdrawn`).
-    All others, including board and local administrators, need `force: true`
-    (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
-    records `forced: true`, `clear_kind: "forced"` and any supplied reason.
-    Both stores accept force through `clear_waiting_with_options`.
+    A wait ID alone only guards identity. All others, including board and
+    local administrators, must send both `wait` and `force: true`
+    (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
+    the CLI sends both only for `--clear --wait ID --force`. MCP requires
+    `wait` with explicit `force: true` for the same action. The web never sends
+    `force`. The event records the actor and, for a third party,
+    `forced: true` and `clear_kind: "forced"`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
@@ -676,7 +691,8 @@ that duplicate's board.
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
   - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
-    mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
+    mirror the oldest by `(since, wait_id)`. The daemon still uses single-wait
+    writes. The multi-wait store method `set_waiting_with_replace` replaces
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
@@ -3338,9 +3354,10 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  Hosted downloads wait up to 5 s for a pending grant change during the
-  first attachment read. They register a watch for the caller, board, item and
-  attachment before the final credential and membership reads. Relevant
+  Hosted downloads use one 5 s deadline for the first attachment authorization
+  and the release check on its error reply. They register a watch for the
+  caller, board, item and attachment before the final credential and
+  membership reads. Relevant
   writes mark the watch pending before they commit and settle it after the
   commit or the rollback. If the watch changes during those reads, the
   download checks access again before handing off headers. After handoff,
@@ -3387,15 +3404,16 @@ generation right before they send:
   After an authorization wait or a preparation retry, the worker sends only
   on the active receiver's claimed channel with the same registration, no
   pending repoint and a current claim.
-  On preparation timeout the worker records `Wait` on the current claim and starts no
-  transport. A retry keeps the batch key and message IDs.
+  On preparation timeout the worker records `Wait` on the current claim and
+  sends no payload. A retry keeps the batch key and message IDs.
 
-  `SendCheck` makes a synchronous decision before each start, stdin write
-  and webhook frame. A pending or ended grant, a changed disable epoch or
+  `SendCheck` makes a synchronous decision before each payload send, stdin
+  write and webhook frame. A pending or ended grant, a changed disable epoch or
   redaction generation, or credential expiry stops the attempt. The worker
   waits outside the transport and prepares the payload again after a rollback.
   A transport or command deadline before the first byte records `Timeout`.
-  A batch uses its failure budget and retry delay. A probe updates the
+  Fleet status, scope checks, preparation retries and sends share the job
+  deadline. A batch uses its failure budget and retry delay. A probe updates the
   channel error. Shutdown stops new starts. A probe that stops for shutdown
   or authorization keeps the channel's previous error. A manual
   probe also requires a connected caller and time for the command and cleanup.
@@ -6087,6 +6105,27 @@ serialization retries; and (2) a 10,000-event catch-up: the time for
 the machine, `shared_buffers`, and the raw numbers with the commit they ran
 on; a regression is a change of more than 20% in either measure.
 
+Each handle uses six connections. Fifty handles need 300 usable connections.
+With the default reserves, `max_connections = 300` gives the store roles
+only 297 connections. Set `max_connections` to at least 400.
+
+**PROVISIONAL (2026-12-22).** A loaded development machine ran PostgreSQL 17
+with load averages of about 18 to 40. With 50 writers, the store recorded
+31 to 51 commits per second, p50 0.9 to 1.4 s, and p99 2.0 to 4.3 s.
+The 10,000-event catch-up took about 40 ms.
+
+The two single-writer runs used PostgreSQL 17.11 with `shared_buffers = 128MB`.
+They ran for 60 s each on an Apple M3 Ultra at commit `fa4436371`.
+
+| Run | Commits per second | p50 write latency | p99 write latency |
+| --- | ---: | ---: | ---: |
+| 1 | 37.32 | 26.5 ms | 70.7 ms |
+| 2 | 27.65 | 34.4 ms | 85.3 ms |
+
+A trace of one writer showed about 227 sequential SQL round trips for
+one board create. On a database across a network, each round trip adds
+the network round-trip time to the write.
+
 #### PostgreSQL migrations
 
 PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
@@ -6302,7 +6341,7 @@ board status list [--projects] | create <name> [--projects] [--category C] [--af
 board status update <s> [...] | reorder <s>... | delete <s> [--move-to S]
 board task create <title> [--key K] [--status S] [--description D|-] [--owner A] [--subscriber A]...
                   [--creator-level all|status|none] [--project P] [--parent T] [--priority P] [--label L]... [--link KIND=TARGET]... [--pr REF]...
-board task ask <t> <agent> <question|-> | ask <t> --clear
+board task ask <t> <agent> <question|-> [--replace] | ask <t> --clear [--wait ID [--force]]
 board task list [--status S] [--owner A|--unowned|--mine] [--subscribed] [--project P] [--label L] [--parent T] [--pr REF] [--repo OWNER/REPO] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity]
 board task find [--pr REF|--repo OWNER/REPO] [--field KEY=VALUE]... [--link KIND=TARGET] [--mine|--owner AGENT] [--subscribed] [--waiting-on AGENT|me] [--category CATEGORY] [--stale DUR] [--owner-state active|disabled] [--sort rank|activity] [--limit N] [--after TOKEN]
 board task heartbeat <t>     # owner only: refresh owner_active_at
@@ -6632,6 +6671,19 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     first, cancelling the stream once it has them. The stored type and the response's
     decide the kind, never the name. Object URLs are revoked when the
     preview closes. Other types, including SVG, offer the download.
+  - **CSV tables.** On upload only, the web client declares `text/csv` for
+    `.csv` files with no browser type or a plain text, generic binary or
+    Excel type. Explicit upload metadata takes precedence. The daemon still
+    checks the bytes. Only a complete read with both stored and response
+    types `text/csv` can open a table. Before it shows any row, the client
+    checks the source and each decoded field for hidden values. It also
+    checks the joined fields for board tokens, not URL values. A hidden
+    value or an incomplete check leaves only redacted source. Find excerpts
+    get a separate check after clipping. Fields stay in file order as text
+    only. Limits include the header: 10,000 nonblank rows,
+    100,000 cells and 256 columns. Empty, malformed, oversized or partial
+    input stays in the redacted source view. Only Show all can extend the
+    initial 256 KiB read plus 1 KiB lookahead, up to 2 MiB.
   - **Isolated HTML reports.** This narrow exception supports self-contained
     reports with tables, CSS and charts. Check generic binary files only
     on request. Reuse a plain text read. Require matching MIME types, a
@@ -6660,18 +6712,25 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily). The Members list is lazy while the
-  presence dots and cache stay in the entry. Two budgets
-  guard what a user loads: the first load (80 KB, the maintainers' cap) and a
-  typical task open (160 KB: the first load, the board view, the task panel,
-  its lazy sections and the comment box, measured by a Playwright case in
-  CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 364,813 B (about 356.3 KB)
+  presence dots and cache stay in the entry. The first load stays within
+  80 KB. Playwright measures a typical task open in CI. All views share
+  the navigation shell, so only its named files have a separate limit
+  (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
+  stylesheets, including the first load, stay within 164,209 B together
+  (164,109 B measured plus 100 B of room). The measurement includes the
+  change that clears shell lists when access changes.
+  Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
+  and the total JS and CSS stays at or below 368,615 B (about 360.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The previous cap (357,865 B) was main's measured total with the board settings changes
+  The cap uses main's measured total (364,381 B), plus 4,134 B for the CSV
+  preview, plus 100 B of room. The previous cap (365,460 B) was main's
+  measured total (364,699 B), plus 661 B for navigation on every page,
+  plus 100 B of room. The cap before it was 364,813 B.
+  The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor
   font change (311,610 B), plus 1,106 B for the board view changes (312,716
@@ -7104,9 +7163,9 @@ pending | retrying → cancelled
 - **Retries and waits.** Full-jitter exponential backoff (1 s base, 5 min
   cap). A batch is `dead` once it has spent one hour *failing*: each row
   keeps the time spent failing (`failing_ms`, migration `0010`), and an
-  interval that ended in a **wait** does not count. A wait is a receiver
-  that is reachable but not ready (fleet's `state_mismatch`, or a session
-  outside the wake list): it is retried within at most 5 minutes, does not
+  interval that ended in a **wait** does not count. A wait means fleetd
+  is down or the session is not ready (fleet's `state_mismatch`, or a session
+  outside the wake list). The worker retries within at most 5 minutes, does not
   change the channel's health and never counts toward a dead batch, so a
   long busy turn followed by one transient failure does not expire the
   batch. The worker checks the budget before each attempt; the store also
@@ -7146,10 +7205,10 @@ pending | retrying → cancelled
   waits for every reap in the scope before it records any outcome, for at
   most `REAP_BOUND` (10 s: the child got SIGKILL before its reap started,
   so a reap takes at most one SIGCHLD or one 100 ms tick; only a process
-  stuck in uninterruptible I/O takes longer). A cut after a child was
+  stuck in uninterruptible I/O takes longer). A cut after a delivery child was
   spawned records `maybe_started`, not `timeout`; a cut before any spawn
   stays `timeout`. Past the bound the worker logs `delivery.reap_overdue`
-  (the channel id only), records nothing (no retry, no failure) and leaves
+  (no channel id for status or scope checks), records nothing (no retry, no failure) and leaves
   the batch in flight: the store's reclaim of the expired lease decides its
   outcome, by the reclaim rule. The reap task keeps running. If boardd's process ends during the wait, nothing is
   recorded either; a graceful stop joins the worker's tasks, so the
@@ -7171,7 +7230,7 @@ pending | retrying → cancelled
   id only), also if the channel is deleted. So no batch and no probe of
   that channel starts while a child of an earlier attempt is not reaped;
   the channel is admitted again only after the reap.
-  Each fleet repoint lookup runs in its own reap scope under the lookup
+  Each Fleet status check and repoint lookup has its own reap scope under the command
   timeout, drain grace and a margin. An overdue reap leaves the channel
   `Held` and the repoint pending, with no settlement or send. Delivery and
   probe transports run in their own attempt scopes; the process-group pin
@@ -7219,7 +7278,10 @@ pending | retrying → cancelled
   Before that channel's next send, the delivery worker runs
   `fleet --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
-  and `project_id`; otherwise the channel keeps its session and records
+  and `project_id`. A complete `NotFound` reply means `session_unknown`.
+  Other lookup errors, incomplete or invalid replies and failed status checks
+  leave the repoint pending for retry.
+  On refusal, the channel keeps its session and records
   `repoint_refused { at, reason: other_worktree | session_unknown }`. Either
   outcome writes `agent_updated` and notifies the escalation target on
   `delivery_repointed` or `delivery_repoint_refused` (`ref { agent,
@@ -7231,6 +7293,20 @@ pending | retrying → cancelled
   fleet deliveries fail (so the channel degrades and escalates) until boardd
   restarts with one. `board daemon status` and `board agent test-delivery`
   report the path in use.
+- **Fleet daemon availability.** Each Fleet batch, recovery probe or manual
+  test starts with one `fleet daemon status` using the same executable and
+  home as the session commands. It precedes lease renewal, route reads and
+  authorization. Only exit 0 permits session commands. Exit 3 (not running)
+  is a wait. Other status failures and timeouts cause a retry. A failed probe
+  check updates `last_error` without changing health. A wait changes neither.
+  Status and lookup children are reaped but cannot deliver: setup or wait
+  errors report `spawn_failed`, not `maybe_started`.
+  The status check, lookups and fallback sends share one 60-second deadline.
+  Sends need at least 15 seconds left. The worker retries if the fallback
+  lookup lacks a state or exit 5 has empty or truncated stderr.
+  If fleetd stops after the check, any session command during the rest of
+  that job can still restart it.
+  Use a `fleet` channel. An `exec` channel that runs `fleet` skips the check and can start fleetd without `--no-start`.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
   program did not start), `maybe_started` (it may have started and the same
@@ -7267,12 +7343,13 @@ pending | retrying → cancelled
   escalation agent is told and the recovery after the fix re-arms every
   unread message, the refused batch's included. The `test_delivery`
   outcome stays `dead`, so older clients still read it.
-- **Environment.** boardd never runs with a `FLEET_*` or `CLAUDE_*`
-  variable. The CLI starts it without them. On any other start path (launchd,
+- **Environment.** The CLI keeps `BOARD_AGENT_TOKEN` for its own requests.
+  It starts boardd without this variable or any `FLEET_*` or `CLAUDE_*`
+  variable. On any other start path (launchd,
   a direct start), boardd checks its environment in `main` before the
   runtime or any other thread starts; when such a variable is present, it
   replaces itself (`exec`, same pid and arguments) with a boardd started
-  without them, and that process logs `daemon.fleet_env_removed` with the
+  without them. For fleet and Claude variables, that process logs `daemon.fleet_env_removed` with the
   names, never the values (`BOARDD_SCRUBBED_ENV` carries the names; boardd logs it only when it is a list of `FLEET_*` and `CLAUDE_*` names, so a forged marker never reaches the log). No
   delivery process gets a `FLEET_*` or `CLAUDE_*` variable, even one an exec
   channel names. Now `register_agent` and `update_agent`

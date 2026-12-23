@@ -905,6 +905,57 @@ test("captures the panel's attachments with a preview and comment chips, and the
   }
 });
 
+test("captures CSV tables, Find, Source and a malformed file", async ({ page, browser }) => {
+  const output = process.env.UI_SHOTS_DIR;
+  if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
+  mkdirSync(output, { recursive: true });
+  const state = readState();
+  const board = await createBoard(state, "csv-shots");
+  const task = await createTask(state, board, "Review the release timings", { status: "In Progress" });
+  const item = `${board}#${task.item.number}`;
+  const rows = Array.from({ length: 160 }, (_, index) =>
+    `${index + 1},${index === 93 ? "Retry" : "Complete"},${["Build", "Test", "Publish"][index % 3]},${24 + index % 13}`);
+  await upload(state, { item, name: "timings.csv", type: "text/csv" }, Buffer.from(["Run,Status,Stage,Seconds", ...rows].join("\n")));
+  await upload(state, { item, name: "draft.csv", type: "text/csv" }, Buffer.from("Run,Status,Stage,Seconds\n1,Complete,Build,27\n2,Complete,Test"));
+  await upload(state, { item, name: "links.csv", type: "text/csv" }, Buffer.from(`Run,Report\n1,${state.httpUrl}/#token=example`));
+  const capture = async (target: Page, name: string) => target.screenshot({ path: join(output, `csv-${name}.png`), animations: "disabled" });
+  const table = async (target: Page, name: string) => {
+    await target.setViewportSize({ width: 1600, height: 1000 });
+    await openBoard(target, state, board);
+    await target.locator(`article.card[data-ref="${item}"] .card-title`).click();
+    await target.getByTestId("attachment-open").filter({ hasText: "timings.csv" }).click();
+    await expect(target.getByTestId("preview-body").getByRole("table")).toBeVisible();
+    if (target === page) await capture(target, "default");
+    await target.getByRole("searchbox", { name: "Find in CSV" }).fill("retry");
+    await expect(target.getByRole("cell", { name: "Retry" })).toBeInViewport();
+    await capture(target, name);
+  };
+  await table(page, "table");
+  const dark = await browser.newContext({ colorScheme: "dark" });
+  try {
+    await table(await dark.newPage(), "table-dark");
+  } finally {
+    await dark.close();
+  }
+  await page.setViewportSize({ width: 720, height: 980 });
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-split", "stack");
+  await expect(page.getByRole("cell", { name: "Retry" })).toBeInViewport();
+  await capture(page, "narrow");
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole("cell", { name: "Retry" })).toBeInViewport();
+  await capture(page, "phone");
+  await page.setViewportSize({ width: 1600, height: 1000 });
+  await page.getByTestId("preview-body").getByRole("button", { name: "Source" }).click();
+  await expect(page.getByTestId("preview-text")).toBeVisible();
+  await capture(page, "source");
+  await page.getByTestId("attachment-open").filter({ hasText: "draft.csv" }).click();
+  await expect(page.getByTestId("preview-body").getByRole("status")).toContainText("Row 3");
+  await capture(page, "invalid");
+  await page.getByTestId("attachment-open").filter({ hasText: "links.csv" }).click();
+  await expect(page.getByTestId("preview-body").getByRole("status")).toHaveText("Shown as source, because this file contains a hidden value.");
+  await capture(page, "hidden");
+});
+
 test("captures the rich comment input's typeahead and a member chip, light and dark", async ({ page, browser }) => {
   const output = process.env.UI_SHOTS_DIR;
   if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
@@ -1192,6 +1243,17 @@ test("captures the shell, header and cards at 360, 390, 768 and 1280 px, light a
   }
 });
 
+async function captureItemPage(page: Page, width: number, output: string, name: string, suffix: string) {
+  const current = page.getByTestId("left-nav").locator('[aria-current="page"]');
+  if (width >= 900) await current.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(output, `${name}-${width}${suffix}.png`), animations: "disabled" });
+  if (width !== 390) return;
+  await page.getByTestId("nav-open").click();
+  await current.scrollIntoViewIfNeeded();
+  await page.screenshot({ path: join(output, `${name}-drawer-${width}${suffix}.png`), animations: "disabled" });
+  await page.getByRole("button", { name: "Close navigation" }).click();
+}
+
 test("captures the task page, its feed and comment input, and the peek at 360, 390, 768 and 1280 px, light and dark", async ({ browser }) => {
   const output = process.env.UI_SHOTS_DIR;
   if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
@@ -1230,7 +1292,7 @@ test("captures the task page, its feed and comment input, and the peek at 360, 3
         const panel = page.locator('[data-testid="item-panel"]');
         await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
         await expect(panel.locator('[data-testid="comment"]')).toHaveCount(2);
-        await page.screenshot({ path: join(output, `panel-${width}${suffix}.png`), animations: "disabled" });
+        await captureItemPage(page, width, output, "panel", suffix);
         // The feed and the comment input, scrolled into view.
         await panel.locator('[data-testid="comment-form"]').scrollIntoViewIfNeeded();
         await page.screenshot({ path: join(output, `panel-feed-${width}${suffix}.png`), animations: "disabled" });
@@ -1395,7 +1457,7 @@ test("captures the project page's Overview, Activity and Tasks at 1440 and 390 p
         const projectPage = page.locator('[data-testid="project-page"]');
         await expect(projectPage).toHaveAttribute("data-tab", "overview", { timeout: 15_000 });
         await expect(page.locator('[data-testid="burndown"]')).toBeVisible();
-        await page.screenshot({ path: join(output, `project-overview-${width}${suffix}.png`), animations: "disabled" });
+        await captureItemPage(page, width, output, "project-overview", suffix);
         await page.getByRole("tab", { name: "Activity" }).click();
         await expect(page.locator('[data-testid="project-activity"]')).toHaveAttribute("data-loaded", "true");
         await page.screenshot({ path: join(output, `project-activity-${width}${suffix}.png`), animations: "disabled" });

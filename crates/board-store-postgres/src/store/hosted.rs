@@ -115,14 +115,14 @@ fn hidden(error: StoreError) -> StoreError {
 /// a missing item. A failed membership check (an aborted transaction too)
 /// hides the board as well.
 pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) -> StoreError {
-    // The usage of all boards is not the member's to read.
-    if let StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) = &error {
-        return StoreError::Conflict(ConflictReason::StorageFull {
-            used: None,
-            limit: *limit,
-        });
-    }
     let board = match &error {
+        StoreError::Conflict(ConflictReason::StorageFull { limit, .. }) => {
+            // Hide the storage use across all boards.
+            return StoreError::Conflict(ConflictReason::StorageFull {
+                used: None,
+                limit: *limit,
+            });
+        }
         StoreError::Conflict(
             ConflictReason::SlugReserved { board }
             | ConflictReason::LastAdmin { board }
@@ -135,7 +135,64 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
             | ForbiddenReason::CommentDeleteRequired { board }
             | ForbiddenReason::ProposedOwnerNotMember { board },
         ) => *board,
-        _ => return error,
+        StoreError::Conflict(
+            ConflictReason::VersionMismatch { .. }
+            | ConflictReason::InstructionsVersionMismatch { .. }
+            | ConflictReason::StatusMismatch { .. }
+            | ConflictReason::AlreadyOwned { .. }
+            | ConflictReason::OwnerMismatch { .. }
+            | ConflictReason::ItemDone
+            | ConflictReason::InboxFull { .. }
+            | ConflictReason::WaitCleared
+            | ConflictReason::WaitExists { .. }
+            | ConflictReason::AmbiguousWait { .. }
+            | ConflictReason::TooManyWaits { .. }
+            | ConflictReason::IdempotencyKeyReused
+            | ConflictReason::KeyExists { .. }
+            | ConflictReason::DependencyCycle { .. }
+            | ConflictReason::DuplicateChain { .. }
+            | ConflictReason::DuplicateStatus
+            | ConflictReason::TooManyRelations { .. }
+            | ConflictReason::MarkDuplicateRequired { .. }
+            | ConflictReason::NotEmpty { .. }
+            | ConflictReason::QuotaExceeded { .. }
+            | ConflictReason::TooManyAttachments { .. }
+            | ConflictReason::LastStatus
+            | ConflictReason::HasChildren { .. }
+            | ConflictReason::NoStatusInCategory { .. }
+            | ConflictReason::HasTasks { .. }
+            | ConflictReason::SlugTaken
+            | ConflictReason::TooManyAliases { .. }
+            | ConflictReason::NameTaken
+            | ConflictReason::OwnerOnly { .. }
+            | ConflictReason::CommentDeleted
+            | ConflictReason::RevisionMismatch { .. }
+            | ConflictReason::WikiRevisionMismatch { .. }
+            | ConflictReason::WaitContextOtherItem
+            | ConflictReason::Unknown,
+        )
+        | StoreError::Forbidden(
+            ForbiddenReason::MembershipGrantRequired
+            | ForbiddenReason::WaitTargetOnly
+            | ForbiddenReason::WaitClearRequiresForce { .. }
+            | ForbiddenReason::MoveBoardSource { .. }
+            | ForbiddenReason::AuthorRequired
+            | ForbiddenReason::StructuredAnswer
+            | ForbiddenReason::UrgentSenderRequired
+            | ForbiddenReason::Unknown,
+        )
+        | StoreError::Unauthorized
+        | StoreError::NotFound { .. }
+        | StoreError::LocalAdminRequired
+        | StoreError::Invalid(_)
+        | StoreError::TokenInText { .. }
+        | StoreError::SnapshotRequired
+        | StoreError::Unavailable(_)
+        | StoreError::SchemaMismatch(_)
+        | StoreError::Unsupported(_)
+        | StoreError::QueryBudget(_)
+        | StoreError::QueryBusy(_)
+        | StoreError::Internal(_) => return error,
     };
     match (ops::require_member(c, board, member), error) {
         (Ok(()), error) => error,
@@ -369,27 +426,39 @@ fn filter(
     Ok(())
 }
 
-/// A card of a result (an object with `id` and `status_id`) is refused
-/// unless `member` holds its recorded board and the item's current board.
-/// It takes the canonical and the dependency counts of the live item for
-/// the member, and drops its canonical and parent when the member does not
-/// hold the board that they record or the current board of their item.
+const NESTED_CARDS: [&str; 2] = ["item", "canonical"];
+
+/// Returns the card ID if the member holds its recorded and current boards.
+fn visible_card<'a>(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    map: &'a serde_json::Map<String, Value>,
+) -> Result<Option<&'a str>> {
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|_| map.contains_key("status_id"));
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let recorded = map.get("board_id").and_then(Value::as_str);
+    if shown(c, member, Some(id), recorded)? != Some(true) {
+        return Err(item_missing());
+    }
+    Ok(Some(id))
+}
+
+/// Sets the visible card's canonical and dependency counts from the live
+/// item. Keeps the canonical and parent only while the member holds their
+/// recorded and current boards.
 fn card(
     c: &mut Conn<'_, '_>,
     member: AgentId,
     map: &mut serde_json::Map<String, Value>,
 ) -> Result<()> {
-    let id = map
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|_| map.contains_key("status_id"));
-    let Some(id) = id.map(str::to_owned) else {
+    let Some(id) = visible_card(c, member, map)?.map(str::to_owned) else {
         return Ok(());
     };
-    let recorded = map.get("board_id").and_then(Value::as_str);
-    if shown(c, member, Some(&id), recorded)? != Some(true) {
-        return Err(item_missing());
-    }
     let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
     if let Some(row) = c.opt(sql, &[&id])? {
         let live = col::<Option<String>>(&row, 0)?
@@ -428,7 +497,7 @@ pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) 
         return Ok(());
     };
     card(c, member, map)?;
-    for key in ["item", "canonical"] {
+    for key in NESTED_CARDS {
         if let Some(Value::Object(inner)) = map.get_mut(key) {
             card(c, member, inner)?;
         }
@@ -621,6 +690,15 @@ pub(crate) fn replay(
         ops::items::member_item(c, &ItemRef::Id(*item), member)?;
     }
     if !matched {
+        // Check access to the saved cards before reporting a key conflict.
+        let cards = std::iter::once(&saved.payload).chain(
+            NESTED_CARDS
+                .into_iter()
+                .filter_map(|key| saved.payload.get(key)),
+        );
+        for card in cards.filter_map(Value::as_object) {
+            visible_card(c, member, card)?;
+        }
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     ops::items::check_replay(method, &saved.payload)?;

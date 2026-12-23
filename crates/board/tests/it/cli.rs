@@ -1265,6 +1265,58 @@ fn join_worker<T>(
 }
 
 #[test]
+fn help_shows_environment_names_without_values() -> Result<()> {
+    let board = Board::new()?;
+    for args in [&["--help"][..], &["help", "daemon", "start"]] {
+        let output = board.output_as_with_env(
+            "help-marker",
+            args,
+            0,
+            &[
+                ("BOARD_SLUG", "help-marker"),
+                ("BOARD_IDEMPOTENCY_KEY", "help-marker"),
+            ],
+        )?;
+        let help = String::from_utf8(output.stdout)?;
+        assert!(!help.contains("help-marker"));
+        for name in [
+            "BOARD_HOME",
+            "BOARD_AGENT",
+            "BOARD_SLUG",
+            "BOARD_IDEMPOTENCY_KEY",
+        ] {
+            assert!(help.contains(name) && !help.contains(&format!("{name}=")));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn daemon_start_requires_a_valid_store_pin() -> Result<()> {
+    let board = Board::new()?;
+    for args in [
+        &["daemon", "start"][..],
+        &["daemon", "start", "--foreground"],
+    ] {
+        let output = board.cli().with_identity_env(
+            args,
+            None,
+            None,
+            1,
+            &[
+                ("BOARD_STORE", "sqlite"),
+                ("BOARD_DATABASE_STORE_ID", "pin-marker"),
+            ],
+        )?;
+        let error = String::from_utf8(output.stderr)?;
+        assert!(error.contains("BOARD_DATABASE_STORE_ID is not a valid store id"));
+        assert!(!error.contains("pin-marker"));
+        assert!(!board.home.path().join("run/daemon.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn daemon_lifecycle_and_web() -> Result<()> {
     let board = Board::new()?;
     let down = board.output(&["--json", "daemon", "status"], 3)?;
@@ -2732,6 +2784,26 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     assert!(waiting["item"]["waiting_since"].is_number());
     board.json(&["agent", "register", "wait-member"])?;
     board.json_as("wait-member", &["board", "join", "web"])?;
+    let blocked = board.output(&["--json", "task", "ask", tid, "wait-member", "Ready?"], 4)?;
+    let blocked: Value = serde_json::from_slice(&blocked.stderr)?;
+    let message = blocked["error"]["message"]
+        .as_str()
+        .context("ask refusal")?;
+    assert!(message.contains("--replace"));
+    let id = waiting["item"]["wait_id"].as_str().context("wait id")?;
+    assert!(message.contains(tid) && message.contains(id));
+    let args = ["--json", "task", "ask", tid, "wait-owner", "?", "--replace"];
+    let other = board.output_as("wait-member", &args, 4)?;
+    let other: Value = serde_json::from_slice(&other.stderr)?;
+    assert_eq!(other["error"]["details"]["reason"], "wait_exists");
+    let refusal = other["error"]["message"].as_str().context("other asker")?;
+    for part in [tid, id, "test", "ask them or wait"] {
+        assert!(refusal.contains(part), "{refusal}");
+    }
+    assert!(!refusal.contains("--replace"));
+    for text in [message, refusal] {
+        assert!(!text.contains("--clear") && !text.contains("--force"));
+    }
     let project_wait = board.json(&[
         "-b",
         "web",
@@ -2743,6 +2815,7 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     ])?;
     for (noun, item, active) in [("task", tid, &waiting), ("project", pid, &project_wait)] {
         let wait = active["item"]["wait_id"].as_str().context("wait id")?;
+        board.output_as("wait-member", &[noun, "ask", item, "--clear"], 7)?;
         let output = board.output_as(
             "wait-member",
             &[
@@ -2756,6 +2829,21 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
             refusal["error"]["details"]["reason"],
             "wait_clear_requires_force"
         );
+        assert!(
+            refusal["error"]["message"]
+                .as_str()
+                .context("clear refusal")?
+                .contains(&format!(
+                    "board {noun} ask {item} --clear --wait {wait} --force"
+                ))
+        );
+        if noun == "project" {
+            let cleared = board.json_as(
+                "wait-member",
+                &[noun, "ask", item, "--clear", "--wait", wait, "--force"],
+            )?;
+            assert!(cleared["item"].get("wait_id").is_none());
+        }
     }
     board.json(&["-b", "web", "project", "ask", pid, "--clear"])?;
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
@@ -2859,6 +2947,9 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         &wait_version.to_string(),
     ])?;
     assert!(guarded_clear["item"].get("waiting_on").is_none());
+    board.json(&["task", "ask", tid, "wait-owner", "One more question"])?;
+    let changed = board.json(&["task", "ask", tid, "wait-member", "Ready?", "--replace"])?;
+    assert_eq!(changed["item"]["waiting_on"]["name"], "wait-member");
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;
@@ -7851,7 +7942,7 @@ fn delivery_failure_reason_goldens() -> Result<()> {
     let fleet = board.home.path().join("fake-fleet");
     write_script(
         &fleet,
-        "#!/bin/sh\ncat >/dev/null\necho 'fleet: send turn: Unauthorized: Refused to act on session ses_0abcdefghijklmnopqrstuv999 (target mode full_access, caller floor plan): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.' >&2\nexit 1\n",
+        "#!/bin/sh\nif [ \"$*\" = 'daemon status' ]; then exit 0; fi\ncat >/dev/null\necho 'fleet: send turn: Unauthorized: Refused to act on session ses_0abcdefghijklmnopqrstuv999 (target mode full_access, caller floor plan): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.' >&2\nexit 1\n",
     )?;
     let fleet_bin = fleet.to_str().context("fake fleet path")?;
     // The first command starts the daemon, which resolves `fleet` once.
@@ -7954,7 +8045,7 @@ fn delivery_failure_detail_never_holds_secrets_or_message_text() -> Result<()> {
     write_script(
         &fleet,
         format!(
-            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit \"$(cat '{}')\"\n",
+            "#!/bin/sh\nif [ \"$*\" = 'daemon status' ]; then exit 0; fi\ncat >/dev/null\ncat '{}' >&2\nexit \"$(cat '{}')\"\n",
             stderr_line.display(),
             exit_code.display()
         ),
@@ -8362,7 +8453,7 @@ fn delivery_summary_is_board_scoped_and_never_leaks_channel_specs() -> Result<()
     write_script(
         &fleet_bin,
         format!(
-            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit 1\n",
+            "#!/bin/sh\nif [ \"$*\" = 'daemon status' ]; then exit 0; fi\ncat >/dev/null\ncat '{}' >&2\nexit 1\n",
             refusal.display()
         ),
     )?;

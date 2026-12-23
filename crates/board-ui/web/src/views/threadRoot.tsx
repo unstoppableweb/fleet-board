@@ -12,7 +12,6 @@ import { children, createEffect, createMemo, createSignal, on, onCleanup, Show, 
 import { newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, Comment } from "../api/types";
 import { DraftKey } from "../draftKey";
-import { withStyles } from "../lazyStyles";
 import { registerDraft } from "../navGuard";
 import { redactText } from "../safeLinks";
 import type { ItemController } from "../store/itemController";
@@ -202,7 +201,7 @@ export function resumeReplies(env: ThreadEnv, threads: Iterable<ThreadUi>): void
 
 /** The card's chunk, imported once for every thread; a failure is forgotten, so a retry imports again. */
 function loadCard(): Promise<CardComponent> {
-  pendingCard ??= withStyles(() => import("./Threads")).then(
+  pendingCard ??= import("./Threads").then(
     (m) => {
       drain = m.payOwed;
       return (loadedCard = m.ThreadCard);

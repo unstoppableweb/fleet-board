@@ -6,7 +6,13 @@ import solid from "vite-plugin-solid";
 // `style` attributes in HTML, no `data:` URLs. Hashed names under `assets/`
 // are served as immutable.
 export default defineConfig({
-  plugins: [solid()],
+  plugins: [solid(), {
+    name: "per-import-styles",
+    apply: "build",
+    transform(_code, id) {
+      if (id === "\0vite/preload-helper.js") return 'export { preload as __vitePreload } from "/src/lazyStyles.ts";';
+    },
+  }],
   base: "/",
   build: {
     outDir: "dist",

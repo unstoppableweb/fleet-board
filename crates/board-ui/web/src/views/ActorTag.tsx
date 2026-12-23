@@ -11,7 +11,6 @@
 // badge, so opening a task does not load it.
 import { createEffect, createSignal, onCleanup, Show, type Component, type JSX } from "solid-js";
 import type { Agent, AgentId, AgentRef } from "../api/types";
-import { withStyles } from "../lazyStyles";
 import { delegateText } from "../presenceText";
 import { redactText } from "../safeLinks";
 import { Badge } from "../ui/Marker";
@@ -23,7 +22,7 @@ let card: Component<ActorCardProps> | undefined;
 let pending: Promise<Component<ActorCardProps> | undefined> | undefined;
 /** Loads the card's chunk once, for every badge. A failure is forgotten: the next hover tries again. */
 function loadCard(): Promise<Component<ActorCardProps> | undefined> {
-  pending ??= withStyles(() => import("./ActorCard")).then(
+  pending ??= import("./ActorCard").then(
     (module) => (card = module.default),
     () => {
       pending = undefined;

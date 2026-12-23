@@ -1144,6 +1144,7 @@ fn requests() -> Vec<Request> {
             agent: "waiting-agent".parse().unwrap(),
             question: WaitingQuestion::parse("### API shape\n\nWhich response API should we use?\n1. REST (recommended) — Use the existing endpoints\nContext: https://example.invalid/decision").unwrap(),
             questions: Some(wait_questions()),
+            replace: true,
             replace_wait: None,
             if_version: Some(12),
             if_owner: Some(Some(agent_ref())),
@@ -3721,6 +3722,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             agent: "waiting-agent".parse().unwrap(),
             question: WaitingQuestion::parse("Updated question?").unwrap(),
             questions: None,
+            replace: false,
             replace_wait: Some(wait_id()),
             if_version: Some(12),
             if_owner: None,
@@ -4361,6 +4363,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ERROR_READ_FIRST,
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
+        feature::WAIT_GUARD,
         feature::TASK_WAIT_MISSED,
         feature::ITEM_RESOLVE_REFS,
     ] {
@@ -4911,6 +4914,20 @@ fn fingerprints_ignore_object_key_order_and_include_method() {
     let other: Request =
         serde_json::from_value(json!({"method":"list_boards","params":{},"meta":{}})).unwrap();
     assert_ne!(first.fingerprint(), other.fingerprint());
+
+    let mut ask = json!({"method":"set_waiting", "params":{
+        "item":"web#42", "agent":"waiting-agent", "question":"Ready?"
+    }});
+    let fingerprint = |value: &Value| {
+        serde_json::from_value::<Request>(value.clone())
+            .unwrap()
+            .fingerprint()
+    };
+    let original = fingerprint(&ask);
+    ask["params"]["replace"] = false.into();
+    assert_eq!(original, fingerprint(&ask));
+    ask["params"]["replace"] = true.into();
+    assert_ne!(original, fingerprint(&ask));
 
     let forward: Request = serde_json::from_value(json!({
         "method":"relate_items", "params":{"a":"web#42","b":"web#7"}, "meta":{}

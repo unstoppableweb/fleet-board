@@ -22,16 +22,32 @@ pub(crate) struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
     /// Board data root (default: ~/.fleet-board).
-    #[arg(long, env = "BOARD_HOME", global = true)]
+    #[arg(long, env = "BOARD_HOME", hide_env_values = true, global = true)]
     pub home: Option<PathBuf>,
     /// Registered agent identity (otherwise use the only local credential).
-    #[arg(long = "as", env = "BOARD_AGENT", global = true)]
+    #[arg(
+        long = "as",
+        env = "BOARD_AGENT",
+        hide_env_values = true,
+        global = true
+    )]
     pub identity: Option<AgentName>,
     /// Default board; repeat for watch or activity --all-boards.
-    #[arg(short = 'b', long, env = "BOARD_SLUG", global = true)]
+    #[arg(
+        short = 'b',
+        long,
+        env = "BOARD_SLUG",
+        hide_env_values = true,
+        global = true
+    )]
     pub board: Vec<BoardRef>,
     /// Retry key for a mutation (retained seven days).
-    #[arg(long, env = "BOARD_IDEMPOTENCY_KEY", global = true)]
+    #[arg(
+        long,
+        env = "BOARD_IDEMPOTENCY_KEY",
+        hide_env_values = true,
+        global = true
+    )]
     pub idempotency_key: Option<IdempotencyKey>,
     #[command(subcommand)]
     pub command: Command,
@@ -1014,22 +1030,31 @@ pub(crate) enum Item {
     // `<--clear|AGENT> <ITEM>`; state the parser's order instead.
     #[command(
         group(ArgGroup::new("waiting-action").required(true).args(["clear", "reactivate", "question", "questions"])),
-        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear\n       board task ask [OPTIONS] <ITEM> --reactivate [--wait WAIT_ID]"
+        override_usage = "board task ask [OPTIONS] <ITEM> <AGENT> <QUESTION|->\n       board task ask [OPTIONS] <ITEM> <AGENT> --questions <FILE|->\n       board task ask [OPTIONS] <ITEM> --clear [--wait WAIT_ID [--force]]\n       board task ask [OPTIONS] <ITEM> --reactivate [--wait WAIT_ID]"
     )]
     Ask {
         item: String,
+        /// Replace your open question even if the recipient changes.
+        #[arg(long, requires = "agent", conflicts_with_all = ["clear", "reactivate", "wait"])]
+        replace: bool,
         /// Clear as the recipient without answering, or withdraw as the asker.
-        /// Others, including administrators, need force. This command does
-        /// not offer force.
+        /// Other members and administrators must specify `--wait WAIT_ID --force`.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
+        /// Deliberately clear another member's question. Requires `--clear --wait WAIT_ID`.
+        #[arg(
+            long,
+            requires_all = ["clear", "wait"],
+            conflicts_with_all = ["agent", "question", "questions", "reactivate"]
+        )]
+        force: bool,
         /// Reactivate a wait after a recipient clear, a comment or reopening
         /// a duplicate. Only the asker or a local administrator can reactivate
         /// a withdrawal. Selecting the active wait changes nothing.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
         reactivate: bool,
         /// With `--clear`: clear only this wait (the card's `wait_id`);
-        /// another wait or no wait is a conflict (`wait_cleared`). With
+        /// the ID alone does not grant permission. Another wait or no wait is a conflict (`wait_cleared`). With
         /// `--reactivate`: re-activate only this wait.
         #[arg(
             long,
@@ -1956,11 +1981,26 @@ mod inbox_tests {
                 &wait,
             ],
             vec!["board", "task", "ask", "web#1", "--wait", &wait],
+            vec!["board", "task", "ask", "web#1", "--clear", "--force"],
+            vec!["board", "task", "ask", "web#1", "alice", "q?", "--force"],
+            vec![
+                "board",
+                "task",
+                "ask",
+                "web#1",
+                "--reactivate",
+                "--wait",
+                &wait,
+                "--force",
+            ],
         ] {
-            assert!(Cli::try_parse_from(args).is_err());
+            assert!(Cli::try_parse_from(&args).is_err(), "{args:?}");
         }
         for args in [
             vec!["board", "task", "ask", "web#1", "--clear", "--wait", &wait],
+            vec![
+                "board", "task", "ask", "web#1", "--clear", "--wait", &wait, "--force",
+            ],
             vec![
                 "board",
                 "task",
