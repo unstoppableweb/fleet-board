@@ -569,6 +569,37 @@ pub fn token_rotation_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::token_rotation_contract)
 }
 
+pub fn delivery_lanes_always_immediate_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::delivery_lanes_always_immediate_contract)
+}
+
+pub fn delivery_lanes_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::delivery_lanes_contract)
+}
+
+pub fn delivery_lanes_failure_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::delivery_lanes_failure_contract)
+}
+
+pub fn delivery_lanes_order_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::delivery_lanes_order_contract)
+}
+
+pub fn delivery_lanes_quiet_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::delivery_lanes_quiet_contract)
+}
+
+pub fn delivery_lanes_race_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::delivery_lanes_race_contract)
+}
+
+pub fn mentions_notice_routing_and_hourly_cap_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(
+        new,
+        conformance::mentions_notice_routing_and_hourly_cap_contract,
+    )
+}
+
 pub fn sole_admin_departure_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::sole_admin_departure_contract)
 }

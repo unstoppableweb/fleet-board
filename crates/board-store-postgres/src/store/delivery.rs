@@ -949,7 +949,7 @@ pub(in crate::store) fn lower_digest_rows(
     // DUE_PG: next digest time for a row, respecting quiet window.
     // $1=channel_id, $2=quiet_ms, $3=first digest time, $4=period_ms
     const DUE_PG: &str = "CASE WHEN created_at+$2<=$3 THEN $3 \
-         WHEN $4=0 THEN created_at+$2 \
+         WHEN $4::bigint=0 THEN created_at+$2 \
          ELSE $3+((created_at+$2-$3+$4-1)/$4)*$4 END";
     let first = prefs.digest_due_at(agent, now, Timestamp(i64::MIN));
     let period = i64::from(prefs.digest_secs).saturating_mul(1_000);
