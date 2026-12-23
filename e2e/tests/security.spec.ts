@@ -75,6 +75,77 @@ const SECRET = "fake-value-123";
 /** A fake token body in `board`'s own format (52 base32 characters). */
 const BOARD_TAIL = "e6".repeat(26);
 
+test("CSV shows only source for hidden values within fields or across boundaries", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "csv-boundaries");
+  await createTask(state, board, "Read the export");
+  const half = BOARD_TAIL.slice(0, 26);
+  const cases = {
+    field: `"bat_${BOARD_TAIL}"`,
+    cells: `"bat_${half}","${half}"`,
+    rows: `"bat_${half} "\n" ${half}"`,
+    link: `${state.httpUrl}/#token=${SECRET}`,
+  };
+  for (const [name, text] of Object.entries(cases)) {
+    await upload(state, { item: `${board}#1`, name: `${name}.csv`, type: "text/csv" }, Buffer.from(text));
+  }
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const body = page.getByTestId("preview-body");
+  const reason = "Shown as source, because this file contains a hidden value.";
+  for (const name of Object.keys(cases)) {
+    await page.getByTestId("attachment-open").filter({ hasText: `${name}.csv` }).click();
+    await expect(body).toHaveAccessibleName(`${name}.csv`);
+    await expect(body.getByRole("status")).toHaveText(reason);
+    const button = body.getByRole("button", { name: "Table" });
+    await expect(button).toBeDisabled();
+    await expect(button).toHaveAccessibleDescription(reason);
+    await expect(body.getByTestId("preview-text")).toBeVisible();
+    await expect(body.locator("table, input")).toHaveCount(0);
+    expect(await tokenOnPage(page, [SECRET, BOARD_TAIL])).toEqual({ text: false, html: false, values: false, copied: false });
+  }
+});
+
+test("CSV cells and source are inert and redact tokens before display and copy", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "csv-text");
+  await createTask(state, board, "Read the export");
+  const markup = "<img src=/csv-probe>";
+  const formula = '=HYPERLINK("/csv-probe")';
+  const source = `${markup},value\n"${formula.replaceAll('"', '""')}",1\n"${state.httpUrl}/#token=…",Adjacent\nhttps://example.org/csv-probe,2\n3,${"target".repeat(9)}&copy;`;
+  await upload(state, { item: `${board}#1`, name: "data.csv", type: "text/csv" }, Buffer.from(source));
+  await upload(state, { item: `${board}#1`, name: "private.csv", type: "text/csv" },
+    Buffer.from(`Value\n${state.httpUrl}/#token=${SECRET}\nbat_${BOARD_TAIL}`));
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  await page.route("**/assets/tokenEntities-*.js", async route => { await held; await route.continue(); });
+  let requests = 0;
+  page.on("request", request => { if (request.url().includes("csv-probe")) requests++; });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  await page.getByTestId("attachment-open").filter({ hasText: "data.csv" }).click();
+  const body = page.getByTestId("preview-body");
+  await expect(body.getByRole("button", { name: "Table" })).toBeDisabled();
+  await expect(body.locator("table")).toHaveCount(0);
+  release();
+  await showsText(body.locator("th"), [markup, "value"], "equals", "literal CSV header");
+  await showsText(body.locator("td"), formula, "contains", "literal CSV formula");
+  await showsText(body.locator("td"), "Adjacent", "contains", "URL scanning stops at the field boundary");
+  const safe = async () => {
+    await expect(body.locator("img, a, iframe, script")).toHaveCount(0);
+    expect(requests).toBe(0);
+  };
+  await safe();
+  await body.getByRole("button", { name: "Source" }).click();
+  await showsText(body.getByTestId("preview-text"), markup, "contains", "literal CSV source");
+  await safe();
+  await page.getByTestId("attachment-open").filter({ hasText: "private.csv" }).click();
+  await expect(body).toHaveAccessibleName("private.csv");
+  await expect(body.getByRole("button", { name: "Table" })).toBeDisabled();
+  await showsText(body.getByTestId("preview-text"), `Value\n${state.httpUrl}/#token=…\nbat_…`, "equals", "masked CSV values");
+  expect(await tokenOnPage(page, [SECRET, BOARD_TAIL])).toEqual({ text: false, html: false, values: false, copied: false });
+});
+
 /**
  * Waits until `locator` shows `expected` (contained in its text, or each of
  * its matches' texts equal to `expected`), asserting a boolean only: a

@@ -337,6 +337,107 @@ test("without attachment.paths a nested file uses only its name", async ({ page 
   await expect(page.getByRole("tab", { selected: true })).toHaveAttribute("title", "one.txt");
 });
 
+test("CSV preview searches virtual rows and keeps incomplete or invalid files in source", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "csv");
+  await createTask(state, board, "Review the export");
+  const item = `${board}#1`;
+  const comment = await rpc(state, "add_comment", { item, body: "Check the original too." });
+  const bad = await upload(state, { item, comment: comment.comment.id, name: "original.csv", type: "text/csv" }, Buffer.from('name,value\n"unfinished'));
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  const source = "ID,Name,One,Two,Three,Four,Five,Notes\n" + Array.from({ length: 5000 }, (_, index) =>
+    `${index},"West, region",1,2,3,4,5,Reviewed by the release team this morning${index === 3000 ? " for Target and Target" : index === 4500 ? " for Target" : ""}`,
+  ).join("\n");
+  await files.getByTestId("attachment-input").setInputFiles({ name: "export.csv", mimeType: "application/vnd.ms-excel", buffer: Buffer.from(source) });
+  const file = files.locator('[data-name="export.csv"]');
+  await expect(file).toHaveAttribute("data-type", "text/csv");
+  await file.getByTestId("attachment-open").click();
+  const body = page.getByTestId("preview-body");
+  const table = body.getByRole("table");
+  await expect(body.getByTestId("preview-cut")).toBeVisible();
+  await expect(table).toHaveCount(0);
+  const sheet = /\/assets\/CsvPreview-[^/]+\.css$/;
+  await page.route(sheet, route => route.abort(), { times: 1 });
+  await body.getByTestId("preview-show-all").click();
+  await body.getByTestId("lazy-retry").click();
+  await expect(table).toHaveAttribute("aria-rowcount", "5001");
+  await expect(table.getByRole("cell", { name: "West, region" }).first()).toBeVisible();
+  expect(await table.locator("tr").count()).toBeLessThan(100);
+  await expect(body).toBeFocused();
+  await page.keyboard.press("Control+f");
+  const find = body.getByRole("searchbox", { name: "Find in CSV" });
+  await expect(find).toBeFocused();
+  await find.fill("target");
+  await expect(body.getByRole("status")).toHaveText("1 of 2 cells");
+  await expect(table.locator("td.found mark")).toHaveCount(2);
+  await expect(body.locator(".csv-match")).toContainText("for Target");
+  await expect(body.locator(".csv-match")).toBeInViewport();
+  await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
+  await find.press("Shift+Enter");
+  await expect(body.getByRole("status")).toHaveText("2 of 2 cells");
+  await expect(table.locator('[aria-rowindex="4502"] td').last()).toBeInViewport();
+  await find.press("Enter");
+  await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
+  await page.setViewportSize({ width: 390, height: 420 });
+  await expect(panel(page)).toHaveAttribute("data-split", "stack");
+  const divider = panel(page).getByRole("separator", { name: "Resize preview" });
+  await divider.press("Home");
+  await expect(divider).toHaveAttribute("aria-valuenow", (await divider.getAttribute("aria-valuemin"))!);
+  await find.press("Enter");
+  await expect(body.getByRole("status")).toHaveText("2 of 2 cells");
+  await expect.poll(() => body.evaluate(element => {
+    const cell = element.querySelector("td.found")?.getBoundingClientRect();
+    const top = Math.max(element.querySelector(".csv-tools")!.getBoundingClientRect().bottom, element.querySelector("thead")!.getBoundingClientRect().bottom);
+    const pane = element.closest('[data-testid="attachment-preview"]')!.getBoundingClientRect();
+    return !!cell && cell.top >= Math.max(top, pane.top) && cell.bottom <= Math.min(pane.bottom, element.getBoundingClientRect().top + element.clientHeight);
+  })).toBe(true);
+  await page.setViewportSize({ width: 1200, height: 720 });
+  await expect(table.getByRole("columnheader", { name: "Notes" })).toBeInViewport();
+  for (const name of ["Previous", "Next"]) {
+    await find.fill("target");
+    await body.getByRole("button", { name, exact: true }).press("Escape");
+    await expect(find).toHaveValue("");
+    await expect(find).toBeFocused();
+  }
+  const position = () => body.evaluate(element => [element.scrollTop, element.scrollLeft]);
+  const saved = await position();
+  expect(saved[0]).toBeGreaterThan(0);
+  await page.route(`**/${bad.attachment.id}/content`, route => route.abort(), { times: 1 });
+  await panel(page).getByTestId("attachment-chip").click();
+  await body.getByRole("button", { name: "Retry" }).click();
+  await expect(body.getByRole("status")).toHaveText("Invalid CSV quotes. Showing source.");
+  await expect(body.getByRole("button", { name: "Table" })).toBeDisabled();
+  await expect(body.getByTestId("preview-text")).toHaveText('name,value\n"unfinished');
+  await page.getByRole("tab", { name: "export.csv" }).click();
+  await expect.poll(position).toEqual(saved);
+  await body.getByRole("button", { name: "Source" }).click();
+  await expect(body.getByTestId("preview-text")).toHaveText(source);
+  await expect.poll(position).toEqual([0, 0]);
+  await body.getByRole("button", { name: "Table" }).click();
+  await expect(table).toBeVisible();
+  await find.press("Escape");
+  await expect(body).toHaveCount(0);
+  await expect(panel(page).getByTestId("attachment-chip")).toBeFocused();
+  await file.getByTestId("attachment-open").click();
+  await expect(body.getByTestId("preview-cut")).toBeVisible();
+  await page.reload();
+  await page.route(sheet, route => route.abort(), { times: 1 });
+  await body.getByTestId("preview-show-all").click();
+  await expect(body.getByTestId("lazy-retry")).toBeVisible();
+  const tab = page.getByRole("tab", { name: "export.csv" });
+  await page.route(sheet, async route => {
+    await tab.focus();
+    await route.continue();
+  }, { times: 1 });
+  await body.getByTestId("lazy-retry").click();
+  await expect(table).toBeVisible();
+  await expect(tab).toBeFocused();
+  await file.getByTestId("attachment-remove").click();
+  await expect(table).toHaveCount(0);
+});
+
 test("the preview renders files in tabs, caps large files and reopens from a copied link", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "previews");

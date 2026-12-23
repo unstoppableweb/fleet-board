@@ -180,15 +180,17 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 365,460 B** (about 356.9 KB) covers all JS and CSS in
+- **Total at most 368,615 B** (about 360.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses main's measured total (364,699 B), plus 661 B for navigation
-  on every page, plus 100 B of room. The previous cap was 364,813 B.
+  The cap uses main's measured total (364,381 B), plus 4,134 B for the CSV
+  preview, plus 100 B of room. The previous cap (365,460 B) was main's
+  measured total (364,699 B), plus 661 B for navigation on every page,
+  plus 100 B of room. The cap before it was 364,813 B.
   The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor font
@@ -1853,8 +1855,11 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   `PUT /api/v1/attachments` with the raw bytes, the bearer and protocol
   headers, `X-Board-Item`, `X-Board-Comment` (optional),
   `X-Board-Attachment-Name` (`encodeURIComponent`), `Content-Type` from the
-  file when it has one, and a fresh `X-Board-Idempotency-Key` per upload. A
-  file over the manifest's `limits.attachment_max_bytes` is refused before a
+  file when it has one, and a fresh `X-Board-Idempotency-Key` per upload.
+  For `.csv` uploads, `attachmentUpload.ts` sends `text/csv` if the browser
+  reports no type, `text/plain`, `application/octet-stream` or
+  `application/vnd.ms-excel`. Explicit metadata wins. The daemon checks
+  the bytes as usual. A file over the manifest's `limits.attachment_max_bytes` is refused before a
   byte is sent, with the daemon's own `invalid_request`/`too_large` shape
   (the daemon answers 413 the same way), so one message covers both.
   `downloadAttachment(id)` is `GET /api/v1/attachments/<id>/content` with
@@ -1888,8 +1893,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   renderer, with a Copy button on code blocks; `application/json`
   pretty-printed when the whole file parses and the result stays within
   1 MB and 64 levels (the printer counts its output as it builds it and
-  stops at the cap, so a file built to expand shows as it is); `text/plain`, `text/csv`,
-  `text/x-log` as a text node in monospace. See the isolated report exception
+  stops at the cap, so a file built to expand shows as it is); `text/plain`,
+  CSV source and `text/x-log` as a text node in monospace. See the isolated report exception
   below. Other types offer Download. Text keeps the first 256 KB, and reads
   1 KB more so a token across the cut is read whole: the text read is
   redacted in both readings, then its last 768 characters are withheld
@@ -1942,6 +1947,33 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   The preview spans 360–960 px and leaves at least 480 px for the task.
   Below 900 px of available width it sits under the task. Only the wide
   width is saved locally, in `fleet-board.attachment-preview-width`.
+- **CSV preview.** `AttachmentPreview` loads `CsvPreview` and its own
+  `csv-preview.css` only for a complete read when both MIME types are
+  `text/csv` (ignore parameters). A cut shows Source with Show all or
+  Download. Do not parse it or fetch more bytes automatically.
+  `csv.ts` reads comma-separated UTF-8 text with an optional BOM, double
+  quotes, doubled quotes, multiline fields and LF, CRLF or CR endings.
+  It skips blank lines, not empty fields. Empty input, invalid quotes,
+  unequal widths or more than 10,000 rows, 100,000 cells or 256 columns
+  show the reason and Source. Count the header in all limits.
+  The first row stays visible as a header if it contains an ASCII letter
+  and a later field is empty, numeric, boolean or starts with an ISO date.
+  Otherwise all rows scroll. Table keeps file order and mounts only the
+  visible rows plus six on each side. Source shows full values. Each tab
+  keeps its view and scroll position. Switching views resets the position.
+  With focus in Table, Ctrl+F or Cmd+F focuses Find in CSV. Two characters
+  start a case-insensitive search. Find counts matching cells, not occurrences.
+  Enter and Shift+Enter move between cells, with wrap. The active cell marks
+  all matches up to 100. Above that, only the cell is highlighted to bound
+  the number of DOM nodes. Escape clears the query first. With an empty
+  field it closes the preview and returns focus to the opener.
+  Check the whole file before showing any row. Repeat the check when
+  redaction refreshes. If it changes the source or a decoded field, disable
+  Table and show the reason and redacted Source. Do the same for board
+  tokens across trimmed cell and row boundaries. Do not apply URL rules
+  across fields. If the check fails, show Source. Redact Find excerpts
+  after clipping. Show text nodes only. Native copy keeps literal formulas.
+  A spreadsheet can evaluate them on paste.
 - **Section** (`AttachmentsSection`, below Links; `attachments-section`,
   `data-count`): all files on the item and its comments, in upload order
   within each folder (`list_attachments`, 100 a page, "More attachments"): the name

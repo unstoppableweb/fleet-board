@@ -1001,14 +1001,14 @@ export function mayRedact(text: string): boolean {
 }
 
 /** The edits that redact `text`: each token value in each access link, and each board-format token, as its own range (with `markdown`, also in the Markdown reading). */
-export function redactEdits(text: string, edges: ReadonlySet<number> | null = null, markdown = false): Edit[] {
+export function redactEdits(text: string, edges: ReadonlySet<number> | null = null, markdown = false, links = true): Edit[] {
   const edits: Edit[] = [];
   const values = (piece: string, at: number): void => {
     for (const range of tokenRanges(piece)) {
       if (range.end > range.start && piece.slice(range.start, range.end) !== "…") edits.push({ start: at + range.start, removed: range.end - range.start, added: 1 });
     }
   };
-  if (text.includes("=")) {
+  if (links && text.includes("=")) {
     URL_RUN.lastIndex = 0;
     for (let m = URL_RUN.exec(text); m !== null; m = URL_RUN.exec(text)) {
       if (work.on) work.steps += 1;
