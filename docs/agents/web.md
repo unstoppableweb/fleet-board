@@ -3360,19 +3360,19 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   first). After a burst of events it is confirmed with `inbox_counts`;
   that answer, and `X-Board-Unread` on any RPC response, are dropped when an
   event was applied after their request was sent.
-- **Reset**: when the server cannot replay the inbox cursor, the hosted page
+- **Reset**: when the server resets the inbox stream (no replay from the cursor), the hosted page
   reloads through the same access-end path as a removal notice, with the
   same one-minute reload limit. In local mode the inbox re-lists and
   restarts from the new list's cursor. Replaying events after a reconnect
   does not itself reload the page. An overflow digest keeps the page open.
 - **Board access**: after a hosted grant ends, the server refuses every
   read and write for that board in all cases. If the page misses the removal
-  notice, a board name can stay in a loaded list until the next successful
+  notice, a board name can stay in a loaded list up to the next successful
   list read. The navigation list reads again on focus, certain view changes,
   board changes and stream recovery (`views/LeftNav.tsx`, `views/BoardPicker.tsx`).
   The hosted unified view also checks every 15 seconds after the previous
-  check finishes (`views/multiBoard.tsx`). An idle page can keep the name
-  until a read succeeds.
+  check finishes (`views/multiBoard.tsx`). On an idle page, the name can stay
+  up to the next successful read.
 - Opening a message calls `read_messages`; its body (and, for
   `board_joined`/`instructions_changed`, the referenced instructions) is
   shown as plain text. Its `ref` links to the item's detail panel on its

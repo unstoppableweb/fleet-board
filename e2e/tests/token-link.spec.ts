@@ -33,7 +33,7 @@ async function settled(page: Page): Promise<void> {
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 }
 
-test("startup without a token clears the earlier access notice before sign-in", async ({ page }) => {
+test("startup without a token clears the old access notice before sign-in", async ({ page }) => {
   const state = readState();
   await page.addInitScript(() => {
     if (!localStorage.getItem("board.token")) history.replaceState({ boardAccessEnd: true }, "");
