@@ -750,6 +750,15 @@ pub async fn hosted_delivery_notice_text_contract(store: Arc<dyn Store>) -> Case
         .scope_delivery_items(reader, retried.payload, content)
         .await?;
     assert_eq!(notice_text(&restored, item), all, "grant returned");
+
+    // The stored board alone is not enough: the grant on the current board ends.
+    end(current).await?;
+    let ids = restored.message_ids.clone();
+    let left = s.scope_delivery_items(reader, restored, content).await?;
+    assert!(left.message_ids == ids, "the same notices stay");
+    assert_eq!(left.messages.len(), ids.len(), "the same notices stay");
+    assert_eq!(notice_text(&left, item), none, "current board ended");
+    assert!(names(&left, &[item])[0].is_none(), "current item names");
     Ok(())
 }
 

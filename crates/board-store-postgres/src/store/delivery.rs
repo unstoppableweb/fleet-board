@@ -1129,6 +1129,90 @@ fn read_message_record(
     .transpose()
 }
 
+/// The task of one notice, for a member with a grant on the task's current
+/// board.
+struct NoticeTask {
+    item_ref: String,
+    title: String,
+    /// The member also holds a grant on the board that the notice stored.
+    source_granted: bool,
+    /// The inbox row of a comment or mention notice.
+    notice: Option<String>,
+    /// The kind and data of a status notice's source event.
+    event: Option<(String, String)>,
+}
+
+/// Reads the tasks of `messages` in one statement, so that each task and its
+/// grants come from one snapshot and the comment and status notices of a
+/// batch add no statement of their own. Returns one entry for each message,
+/// `None` without an item or without a grant on the item's current board.
+fn read_notice_tasks(
+    c: &mut Conn<'_, '_>,
+    messages: &[board_core::DeliveryMessage],
+    member: AgentId,
+) -> std::result::Result<Vec<Option<NoticeTask>>, HeadFailure> {
+    let mut tasks: Vec<Option<NoticeTask>> = messages.iter().map(|_| None).collect();
+    let (mut items, mut sources) = (Vec::new(), Vec::new());
+    let (mut notices, mut events) = (Vec::new(), Vec::new());
+    for message in messages {
+        let reference = message.reference.as_ref();
+        items.push(reference.and_then(|r| r.item).map(|item| item.to_string()));
+        sources.push(
+            reference
+                .and_then(|r| r.board)
+                .map(|board| board.to_string()),
+        );
+        let commented = matches!(message.topic, Some(Topic::Comment | Topic::Mentioned));
+        notices.push(commented.then(|| message.id.to_string()));
+        let status = message.topic == Some(Topic::Status);
+        events.push(
+            seq_of(message)
+                .filter(|_| status)
+                .and_then(|seq| i64::try_from(seq.0).ok()),
+        );
+    }
+    if items.iter().all(Option::is_none) {
+        return Ok(tasks);
+    }
+    let rows = c
+        .rows(
+            "SELECT r.n, b.slug, i.number, i.title, \
+                 r.source IS NOT NULL AND (r.source=i.board_id OR EXISTS(\
+                     SELECT 1 FROM @.board_members s \
+                     WHERE s.board_id=r.source AND s.agent_id=$1)), \
+                 m.data, e.kind, e.data \
+             FROM unnest($2::text[], $3::text[], $4::text[], $5::bigint[]) \
+                 WITH ORDINALITY AS r(item, source, notice, seq, n) \
+             JOIN @.items i ON i.id=r.item \
+             JOIN @.boards b ON b.id=i.board_id \
+             JOIN @.board_members g ON g.board_id=i.board_id AND g.agent_id=$1 \
+             LEFT JOIN @.messages m ON m.id=r.notice \
+             LEFT JOIN @.events e ON e.seq=r.seq",
+            &[&member.to_string(), &items, &sources, &notices, &events],
+        )
+        .map_err(HeadFailure::Store)?;
+    for row in &rows {
+        let n: i64 = col(row, 0).map_err(|_| HeadFailure::Record)?;
+        let slug: String = col(row, 1).map_err(|_| HeadFailure::Record)?;
+        let number: i64 = col(row, 2).map_err(|_| HeadFailure::Record)?;
+        let kind: Option<String> = col(row, 6).map_err(|_| HeadFailure::Record)?;
+        let data: Option<String> = col(row, 7).map_err(|_| HeadFailure::Record)?;
+        let task = NoticeTask {
+            item_ref: format!("{slug}#{number}"),
+            title: col(row, 3).map_err(|_| HeadFailure::Record)?,
+            source_granted: col(row, 4).map_err(|_| HeadFailure::Record)?,
+            notice: col(row, 5).map_err(|_| HeadFailure::Record)?,
+            event: kind.zip(data),
+        };
+        let slot = usize::try_from(n - 1)
+            .ok()
+            .and_then(|at| tasks.get_mut(at))
+            .ok_or(HeadFailure::Record)?;
+        *slot = Some(task);
+    }
+    Ok(tasks)
+}
+
 /// Sets the names of a hosted payload from current grants for `member`. The
 /// summary of a removal notice needs no grant and gives the number of the
 /// claims.
@@ -1147,7 +1231,8 @@ fn scope_item_names_checked(
     member: AgentId,
     summary_mode: bool,
 ) -> std::result::Result<(), HeadFailure> {
-    for message in &mut payload.messages {
+    let tasks = read_notice_tasks(c, &payload.messages, member)?;
+    for (message, task) in payload.messages.iter_mut().zip(tasks) {
         let wait_target = message.wait_target.take();
         // The status names and a notice's author name are text of its task.
         message.status_from = None;
@@ -1155,55 +1240,51 @@ fn scope_item_names_checked(
         if message.sender.is_none() {
             message.sender_name = Some("fleet-board".to_owned());
         }
-        let Some(reference) = &message.reference else {
+        if message.reference.as_ref().and_then(|r| r.item).is_none() {
             continue;
-        };
-        let Some(item) = reference.item else {
-            continue;
-        };
+        }
         message.item_ref = None;
         message.item_title = None;
-        if let Some((slug, number, title, board)) = granted_item(c, item, member)? {
-            message.item_ref = Some(format!("{slug}#{number}"));
-            if !hides_item_title_checked(c, message.topic, seq_of(message))? {
-                message.item_title = Some(title);
-            }
-            // Text that the notice took from its task also needs a grant on
-            // the board that it stored.
-            let Some(source) = reference.board else {
-                continue;
-            };
-            if source != board && !is_board_member(c, source, member).map_err(HeadFailure::Store)? {
-                continue;
-            }
-            match message.topic {
-                Some(Topic::WaitingOn) if message.item_title.is_some() => {
-                    message.wait_target = wait_target;
-                    if message.wait_target.is_none()
-                        && let Some(notice) = read_message_record(c, message.id)?
-                    {
-                        message.wait_target =
-                            resolve_wait_target(c, &notice).map_err(HeadFailure::Store)?;
-                    }
+        let Some(task) = task else {
+            continue;
+        };
+        message.item_ref = Some(task.item_ref);
+        if !hides_item_title_checked(c, message.topic, seq_of(message))? {
+            message.item_title = Some(task.title);
+        }
+        // Text that the notice took from its task also needs a grant on the
+        // board that it stored.
+        if !task.source_granted {
+            continue;
+        }
+        match message.topic {
+            Some(Topic::WaitingOn) if message.item_title.is_some() => {
+                message.wait_target = wait_target;
+                if message.wait_target.is_none()
+                    && let Some(notice) = read_message_record(c, message.id)?
+                {
+                    message.wait_target =
+                        resolve_wait_target(c, &notice).map_err(HeadFailure::Store)?;
                 }
-                Some(Topic::Status) => {
-                    if let Some(seq) = seq_of(message)
-                        && let Some((from, to)) =
-                            event_transition(c, seq).map_err(HeadFailure::Store)?
-                    {
-                        message.status_from = Some(from);
-                        message.status_to = Some(to);
-                    }
+            }
+            Some(Topic::Status) => {
+                if let Some((kind, data)) = task.event
+                    && let Some((from, to)) =
+                        transition_of(c, &kind, &data).map_err(HeadFailure::Store)?
+                {
+                    message.status_from = Some(from);
+                    message.status_to = Some(to);
                 }
-                Some(Topic::Comment | Topic::Mentioned) => {
-                    if let Some(notice) = read_message_record(c, message.id)?
-                        && let Some(author) = board_core::comment_notice_author(&notice)
-                    {
+            }
+            Some(Topic::Comment | Topic::Mentioned) => {
+                if let Some(data) = task.notice {
+                    let notice: Message = decode(&data).map_err(|_| HeadFailure::Record)?;
+                    if let Some(author) = board_core::comment_notice_author(&notice) {
                         message.sender_name = Some(author);
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
     payload.summary = None;
@@ -1694,9 +1775,13 @@ fn event_transition(c: &mut Conn<'_, '_>, seq: Seq) -> Result<Option<(String, St
     };
     let kind: String = col(&row, 0)?;
     let data_str: String = col(&row, 1)?;
-    let Some(body) =
-        board_core::EventBody::decode(&kind, decode(&data_str)?).map_err(json_error)?
-    else {
+    transition_of(c, &kind, &data_str)
+}
+
+/// The status names before and after the event of `kind` with `data`. An
+/// event with no status change entry reads the two names.
+fn transition_of(c: &mut Conn<'_, '_>, kind: &str, data: &str) -> Result<Option<(String, String)>> {
+    let Some(body) = board_core::EventBody::decode(kind, decode(data)?).map_err(json_error)? else {
         return Ok(None);
     };
     let (changes, status_ids) = match &body {
