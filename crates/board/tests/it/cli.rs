@@ -7942,7 +7942,7 @@ fn delivery_failure_reason_goldens() -> Result<()> {
     let fleet = board.home.path().join("fake-fleet");
     write_script(
         &fleet,
-        "#!/bin/sh\ncat >/dev/null\necho 'fleet: send turn: Unauthorized: Refused to act on session ses_0abcdefghijklmnopqrstuv999 (target mode full_access, caller floor plan): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.' >&2\nexit 1\n",
+        "#!/bin/sh\nif [ \"$*\" = 'daemon status' ]; then exit 0; fi\ncat >/dev/null\necho 'fleet: send turn: Unauthorized: Refused to act on session ses_0abcdefghijklmnopqrstuv999 (target mode full_access, caller floor plan): this would act with more autonomy than this caller has. Ask the person to do it themselves (in their own terminal or in the fleet app); do not try to work around this.' >&2\nexit 1\n",
     )?;
     let fleet_bin = fleet.to_str().context("fake fleet path")?;
     // The first command starts the daemon, which resolves `fleet` once.
@@ -8045,7 +8045,7 @@ fn delivery_failure_detail_never_holds_secrets_or_message_text() -> Result<()> {
     write_script(
         &fleet,
         format!(
-            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit \"$(cat '{}')\"\n",
+            "#!/bin/sh\nif [ \"$*\" = 'daemon status' ]; then exit 0; fi\ncat >/dev/null\ncat '{}' >&2\nexit \"$(cat '{}')\"\n",
             stderr_line.display(),
             exit_code.display()
         ),
@@ -8453,7 +8453,7 @@ fn delivery_summary_is_board_scoped_and_never_leaks_channel_specs() -> Result<()
     write_script(
         &fleet_bin,
         format!(
-            "#!/bin/sh\ncat >/dev/null\ncat '{}' >&2\nexit 1\n",
+            "#!/bin/sh\nif [ \"$*\" = 'daemon status' ]; then exit 0; fi\ncat >/dev/null\ncat '{}' >&2\nexit 1\n",
             refusal.display()
         ),
     )?;
