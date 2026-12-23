@@ -3366,8 +3366,9 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   restarts from the new list's cursor. Replaying events after a reconnect
   does not itself reload the page. An overflow digest keeps the page open.
 - **Board access**: after a hosted grant ends, the server refuses every
-  read and write for that board in all cases. Lists read again on focus, on
-  board changes and after a stream reset.
+  read and write for that board in all cases. The navigation list reads
+  again on focus, certain view changes, board changes and stream recovery.
+  The hosted unified view also checks every 15 seconds.
 - Opening a message calls `read_messages`; its body (and, for
   `board_joined`/`instructions_changed`, the referenced instructions) is
   shown as plain text. Its `ref` links to the item's detail panel on its
