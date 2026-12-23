@@ -281,7 +281,7 @@ export function WaitingSection(p: {
                 </span>
                 <span class="spacer" />
                 {/* Keyed by the wait: a replacement question mounts a new button, so a press begun on the old one clicks nothing. */}
-                <Show when={waitId()} keyed>
+                <Show when={(mineToAnswer() || card()?.waiting_by?.id === p.self) && waitId()} keyed>
                   {(_wait: string) => {
                     const wait = untrack(() => card()?.wait_id);
                     return (

@@ -595,6 +595,9 @@ that duplicate's board.
     (`SetWaitingParams` has no `deny_unknown_fields`) and still replaces
     the wait as `--replace` requests, unlike an ignored `wait` on
     `clear_waiting`, which could clear the wrong wait.
+    If an older daemon commits a keyed replacement but the reply is lost,
+    a retry after an upgrade can conflict because the old fingerprint
+    omitted `replace`. Check the current wait before trying again.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store

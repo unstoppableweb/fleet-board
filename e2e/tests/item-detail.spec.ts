@@ -267,6 +267,28 @@ test("comments: added in the panel, live in another session, confirmed over RPC;
   await second.close();
 });
 
+test("only the asker and recipient see Clear as the wait changes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "waiting-clear");
+  const asker = await newAgent(state, "asker");
+  const recipient = await newAgent(state, "recipient");
+  await joinBoard(state, board, asker);
+  const { item } = await createTask(state, board, "Confirm release");
+  const params = { item: item.id, agent: recipient.agent.name, question: "First question?" };
+  await rpc(state, "set_waiting", params, asker);
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const clear = panel.getByTestId("waiting-clear");
+  await expect(panel.getByTestId("waiting-text")).toHaveText(params.question);
+  await expect(clear).toHaveCount(0);
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name, replace: true, question: "For you?" }, asker);
+  await expect(clear).toBeVisible();
+  await clear.click();
+  await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
+  await rpc(state, "set_waiting", params);
+  await expect(clear).toBeVisible();
+});
+
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
   const state = readState();
   const errors = watchErrors(page);
