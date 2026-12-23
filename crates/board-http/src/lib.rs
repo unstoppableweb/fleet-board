@@ -3740,8 +3740,12 @@ pub mod test_support {
         }
 
         /// The response body as the gate lets it out.
-        pub fn wrap(self, body: axum::body::Body) -> axum::body::Body {
-            self.0.wrap(body)
+        pub fn wrap(
+            self,
+            body: axum::body::Body,
+            shutdown: tokio::sync::watch::Receiver<bool>,
+        ) -> axum::body::Body {
+            self.0.wrap(body, shutdown)
         }
     }
 

@@ -431,6 +431,7 @@ async fn serve_request(
     // The cancellation's credential, for its last check before its effect.
     let canceller = cancels.is_some().then(|| auth.clone());
     let hosted_stream = events_stream && hosted;
+    let shutdown = events_stream.then(|| board.shutdown_receiver());
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -529,13 +530,13 @@ async fn serve_request(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
-    if streamed && events_stream {
+    if let Some(shutdown) = shutdown.filter(|_| streamed) {
         let gate = if hosted_stream {
             gate.with_calls(calls, agent)
         } else {
             gate
         };
-        response.map(|body| gate.wrap(Body::new(body)))
+        response.map(|body| gate.wrap(Body::new(body), shutdown))
     } else {
         response.map(Body::new)
     }
@@ -788,7 +789,7 @@ impl EgressGate {
         self
     }
 
-    pub(crate) fn wrap(self, body: Body) -> Body {
+    pub(crate) fn wrap(self, body: Body, shutdown: tokio::sync::watch::Receiver<bool>) -> Body {
         let Self {
             revoked,
             expires_at,
@@ -810,8 +811,10 @@ impl EgressGate {
             Some(hold) => match hold {},
         };
         // Each frame starts at the last generation the gate confirmed.
-        let checked_frames =
-            futures::stream::unfold((frames, noted), move |(mut frames, mut checked)| {
+        let state = (frames, noted, shutdown);
+        let checked_frames = futures::stream::unfold(
+            state,
+            move |(mut frames, mut checked, shutdown)| {
                 let credential = Arc::clone(&credential);
                 let checkpoint = checkpoint.clone();
                 let revoked = revoked.clone();
@@ -874,10 +877,12 @@ impl EgressGate {
                         // frame leaves in the poll that checked it.
                         if store.redaction_generation().started != checked {
                             drop(decision);
-                            let Some(after) =
-                                crate::unredacted_since(store.as_ref(), checked, deadline, false)
-                                    .await
-                            else {
+                            let after = tokio::select! {
+                                biased;
+                                () = wait_shutdown(shutdown.clone()) => return None,
+                                after = crate::unredacted_since(store.as_ref(), checked, deadline, false) => after,
+                            };
+                            let Some(after) = after else {
                                 #[cfg(feature = "test-support")]
                                 ENDED_BY_REDACTION
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -918,9 +923,10 @@ impl EgressGate {
                     if !keep {
                         DROPPED_AFTER_REVOCATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
-                    Some((keep.then_some(frame), (frames, checked)))
+                    Some((keep.then_some(frame), (frames, checked, shutdown)))
                 }
-            });
+            },
+        );
         Body::from_stream(checked_frames.filter_map(std::future::ready))
     }
 }

@@ -284,6 +284,8 @@ impl WriterClockSlot {
 /// the commit succeeds.
 #[derive(Debug, Default)]
 pub(crate) struct RedactionCounters {
+    #[cfg(feature = "test-support")]
+    before_commit: Mutex<Option<RevokingCommitHold>>,
     started: AtomicU64,
     finished: AtomicU64,
     committed: AtomicU64,
@@ -1334,6 +1336,8 @@ fn writer_loop(
             redaction
                 .started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(feature = "test-support")]
+            CommitProbeSlot::hold(&redaction.before_commit);
         }
         let mut revocations: Vec<_> = replies
             .iter()
@@ -2292,6 +2296,19 @@ pub mod test_support {
             .finished
             .store(started, std::sync::atomic::Ordering::SeqCst);
         store.redaction.settled.notify_waiters();
+    }
+
+    /// Holds the next redaction after `started` rises and before the commit.
+    /// Drop the sender to let the writer continue.
+    pub fn hold_next_redaction(
+        store: &crate::SqliteStore,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at_hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = store.redaction.before_commit.lock() {
+            *slot = Some((reached, released));
+        }
+        (at_hold, release)
     }
 
     /// Holds the writer after the commit of the next batch that ends a read
