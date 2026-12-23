@@ -364,6 +364,8 @@ fn label_ref() -> LabelRef {
 fn board() -> Board {
     Board {
         estimate_scale: board_core::EstimateScale::Tshirt,
+        icon: Some("tree-pine".to_owned()),
+        color: Some(Color::parse("#aabbcc").unwrap()),
         id: board_id(),
         slug: BoardSlug::parse("web").unwrap(),
         name: "Web Board".to_owned(),
@@ -783,6 +785,8 @@ fn requests() -> Vec<Request> {
             agent: AgentLookup::Name(agent_name()),
         })),
         request(RequestBody::CreateBoard(CreateBoardParams {
+            icon: Some("tree-pine".to_owned()),
+            color: Some(Color::parse("#abc").unwrap()),
             slug: BoardSlug::parse("web").unwrap(),
             name: Some("Web Board".to_owned()),
             description: Some("Board description".to_owned()),
@@ -801,6 +805,8 @@ fn requests() -> Vec<Request> {
         })),
         request(RequestBody::GetBoard(GetBoardParams { board: board_ref() })),
         request(RequestBody::UpdateBoard(UpdateBoardParams {
+            icon: Some(Some("tree-pine".to_owned())),
+            color: Some(None),
             estimate_scale: Some(board_core::EstimateScale::Fibonacci),
             board: board_ref(),
             slug: Some(BoardSlug::parse("web-app").unwrap()),
@@ -1509,11 +1515,21 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                 "instructions".to_owned(),
                 "move_policy".to_owned(),
                 "estimate_scale".to_owned(),
+                "icon".to_owned(),
+                "color".to_owned(),
             ],
             changes: vec![
                 BoardChange::MovePolicy {
                     from: MovePolicy::Any,
                     to: MovePolicy::Owner,
+                },
+                BoardChange::Icon {
+                    from: None,
+                    to: board.icon.clone(),
+                },
+                BoardChange::Color {
+                    from: Some(Color::parse("#334455").unwrap()),
+                    to: board.color.clone(),
                 },
                 BoardChange::EstimateScale {
                     from: board_core::EstimateScale::Off,
@@ -5158,4 +5174,22 @@ fn clear_waiting_reason_is_checked_by_stored_text_guard() {
     let encoded = round_trip(&wait_requested);
     assert_eq!(encoded["topic"], json!("wait_requested"));
     assert_eq!(encoded["ref"]["wait"], json!(wait_id()));
+}
+
+#[test]
+fn board_appearance_patch_preserves_null_and_normalizes_color() {
+    for (input, expected) in [
+        (json!({"board": "web"}), json!({"board": "web"})),
+        (
+            json!({"board": "web", "icon": null, "color": null}),
+            json!({"board": "web", "icon": null, "color": null}),
+        ),
+        (
+            json!({"board": "web", "icon": "tree-pine", "color": "#AbC"}),
+            json!({"board": "web", "icon": "tree-pine", "color": "#abc"}),
+        ),
+    ] {
+        let parsed: UpdateBoardParams = serde_json::from_value(input).unwrap();
+        assert_eq!(serde_json::to_value(parsed).unwrap(), expected);
+    }
 }

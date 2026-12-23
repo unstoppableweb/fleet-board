@@ -444,6 +444,30 @@ fn urgent_send_needs_the_delivery_urgency_feature() {
     }
 }
 
+#[test]
+fn board_appearance_parameters_require_the_manifest_feature() {
+    let current = Manifest::current();
+    let mut older = current.clone();
+    older
+        .features
+        .retain(|f| f != board_protocol::feature::BOARD_APPEARANCE);
+    for tool in ["board_create", "board_update"] {
+        let spec = tools::all().iter().find(|spec| spec.name == tool).unwrap();
+        let schema = spec.tool_for(&older);
+        for field in ["icon", "color"] {
+            assert!(schema.input_schema["properties"].get(field).is_none());
+            for value in [json!("folder"), Value::Null] {
+                let args = serde_json::Map::from_iter([(field.to_owned(), value)]);
+                assert_eq!(
+                    spec.check_features(&args, &older).unwrap_err().code,
+                    ErrorCode::Unsupported
+                );
+                spec.check_features(&args, &current).unwrap();
+            }
+        }
+    }
+}
+
 /// An estimate argument against a daemon without `item.estimate` is
 /// `unsupported`, never silently dropped; a null (a clear) passes. The
 /// schemas state the stored range, 0 to 64.

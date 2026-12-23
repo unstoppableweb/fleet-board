@@ -69,8 +69,9 @@ pub(super) fn cleanup_for_delete(
         let relation_kind = match kind {
             "duplicates" if right == deleting => {
                 let mut duplicate = load(&mut mutation.c, survivor, "duplicate task")?;
+                let before = duplicate.clone();
                 duplicate.card.duplicate_of = None;
-                changed(mutation, &mut duplicate, false)?;
+                changed(mutation, &before, &mut duplicate, false)?;
                 RelationKind::Duplicates
             }
             "duplicates" => RelationKind::DuplicatedBy,
@@ -514,7 +515,7 @@ fn copy_subscribers(
         canonical.subscribers.sort_by_key(|s| s.agent.id);
         canonical.card.subscriber_count = u64::try_from(canonical.card.subscriber_ids.len()).map_err(invalid)?;
         let changes = subscriber_changes(&mut m.c, &before, canonical)?;
-        changed(m, canonical, false)?;
+        changed(m, &before, canonical, false)?;
         let (board, id, card) = (canonical.card.board_id, canonical.card.id, &canonical.card);
         let updated = EventBody::ItemUpdated {
             item: card.clone(), fields: vec!["subscribers".into()], changes: Some(changes),
@@ -620,7 +621,8 @@ pub(in crate::store) fn mark_duplicate(
         });
     }
     let target = duplicate_status(m, duplicate.card.board_id)?;
-    let old_card = duplicate.card.clone();
+    let before = duplicate.clone();
+    let old_card = &before.card;
     let old_ref = old_id.map(|old| related_item(&mut m.c, old)).transpose()?;
     let new_ref = related_item(&mut m.c, of)?;
     let repointing = options.repoint_deps && !dependents.is_empty();
@@ -637,12 +639,13 @@ pub(in crate::store) fn mark_duplicate(
     for child in &children {
         let previous = related_item(&mut m.c, id)?;
         let mut t = load(&mut m.c, *child, "duplicate task")?;
+        let prior = t.clone();
         t.card.duplicate_of = Some(pointer(&new_ref));
         m.c.exec(
             "UPDATE @.item_relations SET b=$1 WHERE kind='duplicates' AND a=$2",
             &[&of.to_string(), &child.to_string()],
         )?;
-        changed(m, &mut t, false)?;
+        changed(m, &prior, &mut t, false)?;
         let child_ref = related_item(&mut m.c, *child)?;
         child_refs.push(child_ref.clone());
         let to = vec![relation(new_ref.clone(), RelationKind::Duplicates)];
@@ -695,8 +698,8 @@ pub(in crate::store) fn mark_duplicate(
     let card = &mut duplicate.card;
     card.duplicate_of = Some(pointer(&new_ref));
     card.subscriber_count = u64::try_from(card.subscriber_ids.len()).map_err(invalid)?;
-    if old_card != duplicate.card {
-        changed(m, &mut duplicate, false)?;
+    if old_card != &duplicate.card {
+        changed(m, &before, &mut duplicate, false)?;
     }
     if duplicate.card.parent_id.map(ItemId::from) == Some(of) {
         // The relocation moved the counters of this parent.

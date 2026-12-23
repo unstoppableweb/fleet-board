@@ -126,6 +126,7 @@ pub(in crate::store) fn set_owner(
     if let Some(owner) = &owner {
         join(m, item.card.board_id, owner.id, true)?;
     }
+    let before = item.clone();
     let removed = owner
         .as_ref()
         .map(|owner| unsubscribe(&mut item, owner))
@@ -134,7 +135,7 @@ pub(in crate::store) fn set_owner(
     let previous_owner = std::mem::replace(&mut item.card.owner, owner);
     item.card.claimed_at = None;
     item.card.owner_active_at = item.card.owner.as_ref().map(|_| m.ctx.now);
-    changed(m, &mut item, true)?;
+    changed(m, &before, &mut item, true)?;
     let reason = match (stolen, item.card.owner.is_some()) {
         (true, _) => HandOffReason::Stolen,
         (false, true) => HandOffReason::Assigned,
@@ -179,7 +180,7 @@ pub(in crate::store) fn claim_item(
     {
         return Err(already_owned(current));
     }
-    let old = t.card.clone();
+    let before = t.clone();
     let cleared = enter(m, &mut t, claim.to_status, StatusCategory::Active, None)?;
     // A hosted claim does not enroll the owner: it must be a member.
     if m.admin_grants_only {
@@ -198,7 +199,8 @@ pub(in crate::store) fn claim_item(
     t.card.owner = Some(owner);
     t.card.claimed_at = Some(m.ctx.now);
     t.card.owner_active_at = Some(m.ctx.now);
-    changed(m, &mut t, true)?;
+    changed(m, &before, &mut t, true)?;
+    let old = before.card;
     let reason = if was_done {
         HandOffReason::Reopened
     } else if old.owner.is_some() {
@@ -237,7 +239,7 @@ pub(in crate::store) fn move_item(
     // A rank that spaced the column moved this item too: compare with the row.
     let persisted: ItemDetail = m.c.data("items", id, "item")?;
     if t.card.status_id != persisted.card.status_id || t.card.rank != persisted.card.rank {
-        changed(m, &mut t, true)?;
+        changed(m, &persisted, &mut t, true)?;
         let changes = status_change(&mut m.c, old.status_id, t.card.status_id)?;
         let changes = transition_changes(changes, cleared.as_ref());
         #[rustfmt::skip]
@@ -400,8 +402,9 @@ pub(in crate::store) fn release_item(
     member(m, t.card.board_id, "item")?;
     precondition(&t.card, pre)?;
     move_policy(m, &t.card, false)?;
-    let old = t.card.clone();
-    let actor_owns = actor_owns(m, &old);
+    let before = t.clone();
+    let old = &before.card;
+    let actor_owns = actor_owns(m, old);
     let was_open = is_open(&mut m.c, old.status_id)?;
     if let Some(current) = &old.owner
         && !actor_owns
@@ -417,7 +420,7 @@ pub(in crate::store) fn release_item(
     t.card.claimed_at = None;
     t.card.owner_active_at = None;
     if old.owner.is_some() || t.card.status_id != old.status_id {
-        changed(m, &mut t, true)?;
+        changed(m, &before, &mut t, true)?;
         let changes = status_change(&mut m.c, old.status_id, t.card.status_id)?;
         let changes = transition_changes(changes, cleared.as_ref());
         let (item, from_status, message) = (t.card.clone(), old.status_id, release.message);
@@ -428,7 +431,7 @@ pub(in crate::store) fn release_item(
             HandOffReason::Stolen
         };
         #[rustfmt::skip]
-        let body = match old.owner {
+        let body = match before.card.owner {
             Some(previous_owner) => EventBody::ItemReleased {
                 item, from_status, changes, previous_owner, message, reason: Some(reason),
                 detail: None, cleared_relation,

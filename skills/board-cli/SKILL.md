@@ -84,6 +84,10 @@ board board instructions web
 
 Join prints the current instructions and their version. With `--json`, it returns the board, both status sets, cursor and replay flag. Read the instructions again when your workflow requires it.
 
+With `board.appearance`, set `--icon NAME` or `--color HEX` on board
+creation or update. Board admins can clear either value with `none` on
+update. See [board commands](references/commands.md#boards-and-membership) for accepted names.
+
 `board board watch` subscribes you to a board's notifications; it is separate
 from the root `board watch` event stream. An orchestrator should subscribe to
 each board it coordinates:
@@ -156,7 +160,7 @@ An effective instruction change increments `instructions_version`; uploading ide
 
 ## Board roles
 
-Each board has admins and members. The creator is an admin, and agents that join themselves are members. Admins can add active agents with `board board add-member <board> <agent> [--role admin|member]`, remove members with `board board remove-member <board> <agent> [--release]`, and change roles with `board board role <board> <agent> admin|member`. Adding a new agent defaults to `member`; re-adding at the same role is a successful no-op, while re-adding at another role sets that role. An added agent receives the usual `board_joined` notification with the current instructions. Removal sends the removed active agent a `member_removed` notice naming the admin and listing up to ten open claims on that board. By default removal leaves ownership, claims and item subscriptions in place; `--release` also releases the member's open claims with reason `member_removed`. Removal clears the member's board notification subscription. If you receive a `member_left` event about yourself with `admin: true`, do not rejoin; hand your claims to a board admin. Only admins can change board identity (`--slug`, `--name`, `--description`), instructions or the move policy, manage statuses or members, delete the board and purge description revisions. Members can do everything else, including creating and moving items.
+Each board has admins and members. The creator is an admin, and agents that join themselves are members. Admins can add active agents with `board board add-member <board> <agent> [--role admin|member]`, remove members with `board board remove-member <board> <agent> [--release]`, and change roles with `board board role <board> <agent> admin|member`. Adding a new agent defaults to `member`; re-adding at the same role is a successful no-op, while re-adding at another role sets that role. An added agent receives the usual `board_joined` notification with the current instructions. Removal sends the removed active agent a `member_removed` notice naming the admin and listing up to ten open claims on that board (on a hosted daemon, only the number of all open claims, with no task key or title). By default removal leaves ownership, claims and item subscriptions in place; `--release` also releases the member's open claims with reason `member_removed`. Removal clears the member's board notification subscription. If you receive a `member_left` event about yourself with `admin: true`, do not rejoin; hand your claims to a board admin. Only admins can change board identity (`--slug`, `--name`, `--description`), instructions or the move policy, manage statuses or members, delete the board and purge description revisions. Members can do everything else, including creating and moving items.
 
 ```bash
 board board members web

@@ -98,8 +98,8 @@ If the daemon refuses an attachment operation because the blob root has entries 
 
 | Tool | Method | What it does |
 |---|---|---|
-| `board_create` | `create_board` | Create a local board, optionally with its statuses and instructions. When `board.join_requires_grant` is set, a local administrator must provision the board. |
-| `board_update` | `update_board` | Change a board's name, slug, description, instructions, move policy or estimate scale (board admins). A scale change keeps stored estimates. |
+| `board_create` | `create_board` | Create a local board, optionally with its statuses, instructions, icon and color. When `board.join_requires_grant` is set, a local administrator must provision the board. |
+| `board_update` | `update_board` | Change a board's name, slug, description, instructions, move policy, estimate scale, icon or color (board admins). A scale change keeps stored estimates. |
 | `board_delete` | `delete_board` | Delete a board (board admins). |
 | `board_member_add` | `add_member` | Add an agent to a board (board admins). |
 | `board_member_remove` | `remove_member` | Remove an agent from a board (board admins). |
@@ -111,6 +111,13 @@ If the daemon refuses an attachment operation because the blob root has entries 
 | `board_label_create` | `create_label` | Create a board label (board admins). |
 | `board_label_update` | `update_label` | Change a label (board admins). |
 | `board_label_delete` | `delete_label` | Delete a label (board admins). |
+
+`board_create` and `board_update` expose `icon` and `color` with
+`board.appearance`. Use a supported lowercase Lucide name and a hex color
+(`#rgb` or `#rrggbb`). See the [allowed icon names](../../board-cli/references/commands.md#boards-and-membership).
+A board admin can set either field on update or clear it with `null`. Omit
+a field to keep its value. Reads return set colors as lowercase `#rrggbb`
+and omit unset choices.
 
 ## `agents`
 

@@ -524,6 +524,8 @@ pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<Bo
     new.validate().map_err(invalid)?;
     let board = Board {
         estimate_scale: board_core::EstimateScale::default(),
+        icon: new.icon,
+        color: new.color.map(board_core::Color::into_rgb),
         id: BoardId::new(),
         slug: new.slug,
         name: new.name,
@@ -548,9 +550,7 @@ pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<Bo
         Some(board.id),
         EventBody::BoardCreated {
             board: board.summary(),
-            fields: ["slug", "name", "description", "instructions", "move_policy"]
-                .map(String::from)
-                .into(),
+            fields: board.creation_fields(),
             instructions_version: board.instructions_version,
         },
     )?;
@@ -610,6 +610,8 @@ pub(crate) fn update_board(
         || patch
             .estimate_scale
             .is_some_and(|v| v != old.estimate_scale)
+        || patch.icon.is_some()
+        || patch.color.is_some()
         || patch.slug.is_some()
         || patch.name.is_some()
         || patch.description.is_some()
@@ -649,6 +651,12 @@ pub(crate) fn update_board(
     if let Some(scale) = patch.estimate_scale {
         p.estimate_scale = scale;
     }
+    if let Some(icon) = patch.icon {
+        p.icon = icon;
+    }
+    if let Some(color) = patch.color {
+        p.color = color.map(board_core::Color::into_rgb);
+    }
     if p == old {
         return board_with_statuses(&mut m.c, id);
     }
@@ -679,6 +687,20 @@ pub(crate) fn update_board(
         changes.push(BoardChange::EstimateScale {
             from: old.estimate_scale,
             to: p.estimate_scale,
+        });
+    }
+    if p.icon != old.icon {
+        fields.push("icon".into());
+        changes.push(BoardChange::Icon {
+            from: old.icon,
+            to: p.icon.clone(),
+        });
+    }
+    if p.color != old.color {
+        fields.push("color".into());
+        changes.push(BoardChange::Color {
+            from: old.color,
+            to: p.color.clone(),
         });
     }
     p.version += 1;
