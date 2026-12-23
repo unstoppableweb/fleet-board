@@ -1,5 +1,6 @@
 //! Direct subprocess execution with bounded output and process-group cancellation.
 
+use super::SendStop;
 use crate::signal;
 use board_core::SignalPid;
 use nix::sys::signal::Signal;
@@ -196,6 +197,7 @@ pub(super) struct Seams {
     pub(super) lookup_reap:
         Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub(super) credential_read: Option<Gap>,
+    pub(super) probe_pause: Option<std::sync::Arc<super::SendPause>>,
     pub(super) probe_elapsed: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// When set, a manual probe reads this instant as its now, so a deadline
     /// check does not depend on the time that passed.
@@ -271,7 +273,7 @@ pub(super) enum RunError {
     /// child exited with zero. It was killed and reaped before this
     /// returned, so a retry does not overlap it.
     MaybeStarted,
-    /// It ran past its deadline and was killed.
+    /// The transport or command reached its deadline.
     Timeout,
     /// A comment delete or purge began after the channel's check: stdin
     /// closed without the payload.
@@ -286,7 +288,8 @@ pub(super) enum RunError {
 pub(super) struct Input<'a> {
     pub(super) can_deliver: bool,
     bytes: &'a [u8],
-    current: Option<&'a (dyn Fn() -> bool + Sync)>,
+    current: Option<&'a super::SendCheck<'a>>,
+    deadline: Option<tokio::time::Instant>,
 }
 
 impl<'a> Input<'a> {
@@ -301,21 +304,23 @@ impl<'a> Input<'a> {
             can_deliver: true,
             bytes,
             current: None,
+            deadline: None,
         }
     }
 
     /// Bytes whose `current` check runs right before the write.
-    pub(super) const fn checked(bytes: &'a [u8], current: &'a (dyn Fn() -> bool + Sync)) -> Self {
+    pub(super) const fn checked(bytes: &'a [u8], current: &'a super::SendCheck<'a>) -> Self {
         Self {
             can_deliver: true,
             bytes,
             current: Some(current),
+            deadline: None,
         }
     }
 
-    /// Whether the bytes are still current. No await.
-    fn is_current(self) -> bool {
-        self.current.is_none_or(|current| current())
+    pub(super) const fn with_deadline(mut self, deadline: tokio::time::Instant) -> Self {
+        self.deadline = Some(deadline);
+        self
     }
 }
 
@@ -325,7 +330,7 @@ pub(super) enum Feed {
     /// No check failed: all the bytes went, or the child closed its stdin.
     Current,
     /// The check failed before the first byte: the child got nothing.
-    Stale,
+    Stopped(SendStop),
     /// The check failed after some bytes went: the child can act on them.
     Cut,
 }
@@ -341,9 +346,11 @@ pub(super) async fn write_checked(
     let mut rest = input.bytes;
     std::future::poll_fn(|cx| {
         while !rest.is_empty() {
-            if !input.is_current() {
+            if let Some(check) = input.current
+                && let Err(stop) = check.payload(check.disable, input.deadline)
+            {
                 let feed = if rest.len() == input.bytes.len() {
-                    Feed::Stale
+                    Feed::Stopped(stop)
                 } else {
                     Feed::Cut
                 };
@@ -403,8 +410,11 @@ pub(super) fn settle(
     feed: Feed,
     outcome: Result<ProcessOutput, RunError>,
 ) -> Result<ProcessOutput, RunError> {
-    if feed == Feed::Stale {
-        return Err(RunError::Stale);
+    if let Feed::Stopped(stop) = feed {
+        return Err(match stop {
+            SendStop::Stale => RunError::Stale,
+            SendStop::Timeout => RunError::Timeout,
+        });
     }
     // A stop after a prefix with exit zero is maybe_started.
     if feed == Feed::Cut && matches!(&outcome, Ok(output) if output.code == Some(0)) {
@@ -814,7 +824,7 @@ pub(super) async fn run(
     // a slow spawn counts against the timeout, so the attempt
     // still ends before the worker's backstop.
     let deadline = tokio::time::Instant::now() + timeout;
-    run_until(kind, command, input, async move {
+    run_until(kind, command, input.with_deadline(deadline), async move {
         tokio::time::sleep_until(deadline).await;
     })
     .await
@@ -965,7 +975,5 @@ pub(super) async fn run_with_pipes(
     if result.is_err() {
         attempt.stop().await;
     }
-    // Only now, with the child gone: a payload that went stale before its
-    // first byte is `Stale`, also after a timeout.
     settle(feed, result)
 }

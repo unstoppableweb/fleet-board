@@ -59,7 +59,7 @@ use board_protocol::{
     Response as RpcResponse, Welcome, sse,
 };
 use board_store::{ItemVisibility, VisibilityScope, WriteDependency};
-use futures::{StreamExt, TryStreamExt, stream};
+use futures::{FutureExt, StreamExt, TryStreamExt, stream};
 use tokio::{
     net::{TcpListener, UnixListener},
     sync::watch,
@@ -947,6 +947,41 @@ async fn wait_revoked(mut receiver: watch::Receiver<bool>) {
     }
 }
 
+fn stream_revocation(
+    auth: &Authenticated,
+    hosted: bool,
+) -> impl Future<Output = ()> + Clone + use<> {
+    let mut receiver = auth.revoked.clone();
+    if !hosted {
+        return wait_revoked(receiver).shared();
+    }
+    let lock = Arc::clone(&auth.credential);
+    let (end, ended) = watch::channel(false);
+    let monitor = async move {
+        loop {
+            if *receiver.borrow_and_update() {
+                let by = release_deadline();
+                let Some(_decision) = lock.decide(HOSTED_DECISION_BUDGET).await else {
+                    return;
+                };
+                if tokio::time::Instant::now() >= by || *receiver.borrow_and_update() {
+                    return;
+                }
+            }
+            if receiver.changed().await.is_err() {
+                return;
+            }
+        }
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            () = end.closed() => (),
+            () = monitor => (),
+        }
+    });
+    wait_revoked(ended).shared()
+}
+
 fn protocol_error(
     headers: &HeaderMap,
     uri: &http::Uri,
@@ -1364,9 +1399,13 @@ async fn bounded_read(hosted: bool, read: impl Future<Output = Response>) -> Res
         return read.await;
     }
     let by = release_deadline();
-    let mut response = tokio::time::timeout_at(by, read)
+    let response = tokio::time::timeout_at(by, read)
         .await
         .unwrap_or_else(|_| api_error(ApiError::unavailable("the read ran out of time", true)));
+    with_release_deadline(response, by)
+}
+
+fn with_release_deadline(mut response: Response, by: tokio::time::Instant) -> Response {
     if let Some(LastCheck::Hosted { deadline, .. }) = response.extensions_mut().get_mut() {
         *deadline = Some(by);
     }
@@ -2355,20 +2394,31 @@ async fn download_attachment(
     let store = state.board.store();
     let opening = match state.board.hosted_read_member(&actor) {
         Some(agent) => {
-            let grants = VisibilityScope::grants(agent, &[]);
-            let all = match store.watch_visibility(grants).await {
-                Ok(all) => all,
-                Err(error) => return api_error(map_store_error(error)),
+            let by = release_deadline();
+            let opening = async {
+                let grants = VisibilityScope::grants(agent, &[]);
+                let all = store
+                    .watch_visibility(grants)
+                    .await
+                    .map_err(map_store_error)?;
+                let attachment = state.board.read_attachment(id, &actor).await?.value;
+                let scope = VisibilityScope::attachment(agent, &attachment);
+                if let Some(gate) = &state.egress {
+                    gate.before_dispatch_held().await;
+                }
+                let grant = store
+                    .watch_visibility(scope)
+                    .await
+                    .map_err(map_store_error)?;
+                if all.revoked().await {
+                    return Err(download_grant_busy());
+                }
+                Ok((attachment.board_id, grant))
             };
-            let attachment = match state.board.read_attachment(id, &actor).await {
-                Ok(row) => row.value,
-                Err(error) => return api_error(error),
-            };
-            let scope = VisibilityScope::attachment(agent, &attachment);
-            match store.watch_visibility(scope).await {
-                Ok(_) if !all.is_open() => return api_error(download_grant_busy()),
-                Ok(grant) => Some((attachment.board_id, grant)),
-                Err(error) => return api_error(map_store_error(error)),
+            match tokio::time::timeout_at(by, opening).await {
+                Ok(Ok(grant)) if tokio::time::Instant::now() < by => Some(grant),
+                Ok(Err(error)) => return with_release_deadline(api_error(error), by),
+                _ => return with_release_deadline(api_error(download_grant_busy()), by),
             }
         }
         None => None,
@@ -2803,8 +2853,6 @@ async fn events(
     };
     let actor = authentication.actor();
     let hosted = state.board.hosted_read_member(&actor).is_some();
-    let revoked = authentication.revoked.clone();
-    let stream_revoked = revoked.clone();
     let params = match event_query(&uri) {
         Ok(params) => params,
         Err(error) => return api_error(error),
@@ -2895,6 +2943,8 @@ async fn events(
         Err(error) => return api_error(error),
     };
     let hosted_stream = hosted_slot.map(|slot| slot.for_boards(filter.boards.clone()));
+    let revoked = stream_revocation(&authentication, hosted);
+    let stream_revoked = revoked.clone();
     let subscription = state.board.hub().subscribe_tagged(filter, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -2911,7 +2961,7 @@ async fn events(
         heartbeat.tick().await;
         loop {
             let (chunk, generation, access, end) = tokio::select! {
-                () = wait_revoked(revoked.clone()) => break,
+                () = revoked.clone() => break,
                 () = sender.closed() => break,
                 () = wait_shutdown(shutdown.clone()) => break,
                 _ = heartbeat.tick() => (sse::HEARTBEAT.to_owned(), None, None, false),
@@ -2952,7 +3002,7 @@ async fn events(
             };
             let queued = gate.as_ref().map(|_| chunk.bytes.clone());
             tokio::select! {
-                () = wait_revoked(revoked.clone()) => break,
+                () = revoked.clone() => break,
                 result = sender.send(chunk) => if result.is_err() { break; },
                 () = wait_shutdown(shutdown.clone()) => break,
             }
@@ -2977,7 +3027,7 @@ async fn events(
                 hosted_stream,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
-            .take_until(wait_revoked(stream_revoked)),
+            .take_until(stream_revoked),
         ),
     )
         .into_response()
@@ -3058,7 +3108,7 @@ async fn inbox_events(
     // R4-D02).
     let credential = Arc::clone(&auth.credential);
     let unknowns = auth.unknowns;
-    let revoked = auth.revoked.clone();
+    let revoked = stream_revocation(&auth, hosted);
     let stream_revoked = revoked.clone();
     let shutdown = state.board.shutdown_receiver();
     let (sender, receiver) = tokio::sync::mpsc::channel::<EgressChunk>(256);
@@ -3081,7 +3131,7 @@ async fn inbox_events(
         heartbeat.tick().await;
         'stream: loop {
             let chunks: Vec<(String, Option<u64>, bool)> = tokio::select! {
-                ()=wait_revoked(revoked.clone())=>break,
+                ()=revoked.clone()=>break,
                 ()=sender.closed()=>break,
                 ()=wait_shutdown(shutdown.clone())=>break,
                 // A hosted stream ends when its access ends.
@@ -3123,7 +3173,7 @@ async fn inbox_events(
                         // release deadline; the client resumes from its last id.
                         let scoped = tokio::select! {
                             biased;
-                            ()=wait_revoked(revoked.clone())=>break,
+                            ()=revoked.clone()=>break,
                             ()=sender.closed()=>break,
                             ()=wait_shutdown(shutdown.clone())=>break,
                             ()=async {
@@ -3155,7 +3205,7 @@ async fn inbox_events(
                 };
                 let queued = gate.as_ref().map(|_| chunk.bytes.clone());
                 tokio::select! {
-                    ()=wait_revoked(revoked.clone())=>break 'stream,
+                    ()=revoked.clone()=>break 'stream,
                     ()=wait_shutdown(shutdown.clone())=>break 'stream,
                     result=sender.send(chunk)=>if result.is_err(){break 'stream;},
                 }
@@ -3181,7 +3231,7 @@ async fn inbox_events(
                 hosted_stream,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
-            .take_until(wait_revoked(stream_revoked))
+            .take_until(stream_revoked)
             .take_until(async move { credential.unknown_past(unknowns).await }),
         ),
     )
@@ -3205,7 +3255,6 @@ fn ready_inbox_events(
     generation: u64,
     first: Arc<board_core::InboxEvent>,
 ) -> Vec<Arc<board_core::InboxEvent>> {
-    use futures::FutureExt as _;
     let mut events = vec![first];
     while events.len() < page {
         match subscription.next().now_or_never() {
@@ -3325,34 +3374,32 @@ async fn hosted_egress(
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
-    match &hosted.scope {
-        HostedScope::Inbox(watch) => hosted_inbox_egress(store, hosted, watch, chunk, gate).await,
-        HostedScope::Boards(selected) => {
-            hosted_board_egress(store, hosted, selected, chunk, gate).await
-        }
-    }
-}
-
-/// The final check of an inbox stream chunk, a heartbeat too. It makes
-/// one check with the stream watch, and waits for a pending end of the
-/// access within the deadline. Any answer but release ends the stream.
-/// The client resumes from its last cursor.
-async fn hosted_inbox_egress(
-    store: &dyn board_store::Store,
-    hosted: &HostedSse,
-    watch: &board_store::ReadWatch,
-    chunk: EgressChunk,
-    gate: Option<&test_support::Hold>,
-) -> Result<Option<EgressChunk>, ()> {
     let auth = &hosted.auth;
     let deadline = release_deadline();
-    if let Some(gate) = gate {
-        gate.row_held().await;
-    }
-    let watches = [watch];
+    let (chunk, watch) = match &hosted.scope {
+        HostedScope::Inbox(watch) => {
+            if let Some(gate) = gate {
+                gate.row_held().await;
+            }
+            (chunk, Some(Arc::clone(watch)))
+        }
+        HostedScope::Boards(selected) => {
+            let read = board_chunk(store, auth, selected, chunk, gate);
+            let checked = tokio::time::timeout_at(deadline, read)
+                .await
+                .map_err(|_| ())??;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(());
+            }
+            let Some(checked) = checked else {
+                return Ok(None);
+            };
+            checked
+        }
+    };
     let release = verify_before_release(
         store,
-        (&watches, None),
+        (watch.as_deref().as_slice(), None),
         None,
         Some(auth.credential.as_ref()),
         false,
@@ -3366,14 +3413,13 @@ async fn hosted_inbox_egress(
     Ok(Some(chunk))
 }
 
-async fn hosted_board_egress(
+async fn board_chunk(
     store: &dyn board_store::Store,
-    hosted: &HostedSse,
+    auth: &Authenticated,
     selected: &[BoardId],
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
-) -> Result<Option<EgressChunk>, ()> {
-    let auth = &hosted.auth;
+) -> Result<Option<(EgressChunk, Option<Arc<board_store::ReadWatch>>)>, ()> {
     let boards = chunk
         .access
         .as_ref()
@@ -3383,77 +3429,42 @@ async fn hosted_board_egress(
         required.extend_from_slice(boards);
         required.extend_from_slice(selected);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let membership = if required.is_empty() {
-            None
-        } else {
-            Some(
-                store
-                    .watch_visibility(VisibilityScope::grants(auth.agent.id, &required))
-                    .await
-                    .map_err(|_| ())?,
-            )
-        };
-        let reset = if required.is_empty() {
-            None
-        } else {
-            let granted = store
-                .board_memberships(auth.agent.id, &required)
-                .await
-                .map_err(|_| ())?;
-            if let Some(gate) = gate {
-                gate.row_held().await;
-            }
-            if !selected.iter().all(|board| granted.contains(board)) {
-                Some(store.head().await.map_err(|_| ())?)
-            } else if !boards.iter().all(|board| granted.contains(board)) {
-                if !chunk
-                    .access
-                    .as_ref()
-                    .and_then(|event| event.reconcile)
-                    .is_some_and(|board| granted.contains(&board))
-                {
-                    return Ok(None);
-                }
-                // The reset names a head read after the grant check, never
-                // the cursor of the withheld event.
-                Some(store.head().await.map_err(|_| ())?)
-            } else {
-                None
-            }
-        };
-        // A pending grant end is waited for; one that begins after this
-        // wait counts as an end.
-        if let Some(watch) = &membership
-            && watch.revoked().await
+    if required.is_empty() {
+        return Ok(Some((chunk, None)));
+    }
+    let watch = store
+        .watch_visibility(VisibilityScope::grants(auth.agent.id, &required))
+        .await
+        .map_err(|_| ())?;
+    let granted = store
+        .board_memberships(auth.agent.id, &required)
+        .await
+        .map_err(|_| ())?;
+    if let Some(gate) = gate {
+        gate.row_held().await;
+    }
+    if selected.iter().all(|board| granted.contains(board)) {
+        if boards.iter().all(|board| granted.contains(board)) {
+            return Ok(Some((chunk, Some(watch))));
+        }
+        if !chunk
+            .access
+            .as_ref()
+            .and_then(|event| event.reconcile)
+            .is_some_and(|board| granted.contains(&board))
         {
-            return Err(());
-        }
-        if let Some(_decision) = auth.credential.try_decide() {
-            let (refused, pending) = mcp::credential_answers(auth);
-            return if refused.is_none()
-                && pending.is_none()
-                && membership.as_ref().is_none_or(|watch| watch.is_open())
-            {
-                Ok(Some(match reset {
-                    Some(cursor) => EgressChunk {
-                        generation: None,
-                        access: None,
-                        end: true,
-                        bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
-                    },
-                    None => chunk,
-                }))
-            } else {
-                Err(())
-            };
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || auth.credential.decide(remaining).await.is_none() {
-            return Err(());
+            return Ok(None);
         }
     }
+    // The reset names a head read after the grant check, never the cursor of the withheld event.
+    let cursor = store.head().await.map_err(|_| ())?;
+    let reset = EgressChunk {
+        generation: None,
+        access: None,
+        end: true,
+        bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
+    };
+    Ok(Some((reset, Some(watch))))
 }
 
 /// The body of an SSE response: the chunks of the egress queue, in order,
@@ -3538,6 +3549,13 @@ pub mod test_support {
         Step as McpStep, snapshot_step as mcp_snapshot_step,
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
+
+    pub fn stream_revocation(
+        auth: &board_daemon::Authenticated,
+        hosted: bool,
+    ) -> impl Future<Output = ()> + Clone + use<> {
+        super::stream_revocation(auth, hosted)
+    }
 
     /// The reply to a stream that could not start ([`super::stream_start_error`]).
     #[must_use]
@@ -3950,6 +3968,19 @@ pub mod test_support {
 
     /// How the server keeps a test's hold.
     pub type Hold = std::sync::Arc<EgressGate>;
+
+    pub fn gated_router(board: std::sync::Arc<board_daemon::Board>, gate: Hold) -> axum::Router {
+        super::router_with(
+            board,
+            super::Transport::Unix,
+            None,
+            super::HostedStreams::default(),
+            std::sync::Arc::new(super::rate_limit::RpcLimits::new(
+                super::rate_limit::RpcLimitsConfig::default(),
+            )),
+            Some(gate),
+        )
+    }
 
     /// Holds every chunk of every SSE egress queue, and of every `/mcp`
     /// `events/stream` response, until [`Self::open`], and reports each

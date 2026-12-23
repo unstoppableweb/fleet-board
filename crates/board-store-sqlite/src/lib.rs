@@ -2153,6 +2153,12 @@ pub mod test_support {
 
     pub use crate::CommitProbe;
 
+    pub async fn latest_watch(
+        store: &crate::SqliteStore,
+    ) -> Option<std::sync::Arc<board_store::ReadWatch>> {
+        store.read_watches.lock().await.0.last()?.1.upgrade()
+    }
+
     /// Makes each WAL sync of `store` fail while `fail` is set.
     pub fn fail_wal_sync(store: &crate::SqliteStore, fail: bool) {
         store

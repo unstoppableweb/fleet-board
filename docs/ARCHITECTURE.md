@@ -3113,8 +3113,14 @@ generation right before they send:
   read and its cancellation check give the retryable `unavailable` while a
   change is in progress, and it sends its `WWW-Authenticate` challenge only
   with a 401 (a confirmed revocation); a retryable error of its credential
-  check stays retryable. An open SSE stream of the credential still ends
-  when the flag is set. An open `/mcp` `events/stream` does not end when
+  check stays retryable. A local SSE stream ends when the flag is set.
+  A hosted board or inbox SSE stream waits up to 5 s for the credential
+  decision. A stream task owns the wait. The producer and the response
+  body share its end signal. The task stops when both drop the signal,
+  also during a pending credential change. A refused
+  change keeps the stream open. A revocation, an unknown outcome or a
+  timeout ends it. The client resumes with its last `Last-Event-ID`.
+  An open `/mcp` `events/stream` does not end when
   the flag is set for a change in flight. Its frames wait at the agent's
   credential lock for the change's outcome, and it never gets a 401 or
   `unauthorized` for a pending change. A confirmed revocation ends it with
@@ -3348,13 +3354,15 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  Hosted downloads register a watch for the caller, board, item and
-  attachment before the final credential and membership reads. Relevant
+  Hosted downloads use one 5 s deadline for the first attachment authorization
+  and the release check on its error reply. They register a watch for the
+  caller, board, item and attachment before the final credential and
+  membership reads. Relevant
   writes mark the watch pending before they commit and settle it after the
   commit or the rollback. If the watch changes during those reads, the
   download checks access again before handing off headers. After handoff,
-  each chunk waits for a pending watch, then checks it, the credential and
-  its expiry. A committed end or a revoked credential ends the body before
+  each chunk uses the hosted release check with a 5 s deadline for the
+  watches, credential and expiry. A timeout, a committed end or a revoked credential ends the body before
   the next chunk. Local downloads
   still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
@@ -3369,7 +3377,7 @@ generation right before they send:
   and the fallback after `session show` on an older fleet. Both process
   channels check again before each write to stdin. If a check fails, the
   worker closes stdin without writing any more bytes.
-  When no byte of the payload went out, the worker
+  When a payload change stops the first byte, the worker
   reloads and tries again at once, also when the child then runs past its
   deadline. Before each such retry it renews the batch's lease and checks
   that the batch is still in flight on an active channel of an active
@@ -3381,25 +3389,34 @@ generation right before they send:
   claim). The last check before each handoff uses the redaction generation
   for a batch, the receiver's epoch, and the expiry clock. A passing check
   authorizes that write or frame only; the next check applies to the later
-  bytes. When the check stops a write before its first byte, the batch is
-  retried in full while it is current. When it stops a process input after
+  bytes. When the check stops a process input after
   a prefix and the child exits with zero, the attempt ends as
   `maybe_started` (§8.5): the worker records it and retries with the usual
   backoff. A nonzero exit or timeout keeps its failure outcome.
-  The daemon keeps a disable epoch per agent in memory: a disable raises it,
-  and marks it pending, before its store commit, and the mark ends when the
-  store call returns. The worker waits until no disable of the receiver is
-  pending and notes the epoch before it reads the agent's state and
-  `expires_at`. A batch reuses that expiry and notes the epoch again
-  before a retry renews its lease. When shutdown begins, a delivery or
-  probe that has not begun to send does not send.
-  At handoff the check compares the epoch and stops at or after
-  `expires_at`, without waiting for the sweep. The sweep raises the epoch
-  of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state. The check does not wait.
-  `process::write_checked` checks before it writes bytes to the pipe.
-  The webhook body checks in `poll_frame`, right before it returns the
-  frame to hyper.
+  The daemon raises the receiver's disable epoch before the store call.
+  The worker waits for pending disables to settle before it notes the epoch.
+  The expiry sweep raises the epoch of each due agent with a live entry
+  before its store call. The worker also checks `expires_at` at handoff.
+
+  **Hosted delivery.** Each preparation has one 5 s deadline. It covers
+  authorization settlement, receiver and claim checks, redaction settlement,
+  frozen payload reload, item scope, mention lookup and lease renewal.
+  After an authorization wait or a preparation retry, the worker sends only
+  on the active receiver's claimed channel with the same registration, no
+  pending repoint and a current claim.
+  On preparation timeout the worker records `Wait` on the current claim and
+  sends no payload. A retry keeps the batch key and message IDs.
+
+  `SendCheck` makes a synchronous decision before each payload send, stdin
+  write and webhook frame. A pending or ended grant, a changed disable epoch or
+  redaction generation, or credential expiry stops the attempt. The worker
+  waits outside the transport and prepares the payload again after a rollback.
+  A transport or command deadline before the first byte records `Timeout`.
+  Fleet status, scope checks, preparation retries and sends share the job
+  deadline. A batch uses its failure budget and retry delay. A probe updates the
+  channel error. Shutdown stops new starts. A probe that stops for shutdown
+  or authorization keeps the channel's previous error. A manual
+  probe also requires a connected caller and time for the command and cleanup.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
@@ -3786,8 +3803,12 @@ appends `comment_revisions_purged` when it removed anything.
   identifiers. Its cursor is a head read after the grant check, not the
   cursor of the withheld event. A stream also resets or closes when access to a selected board
   ends. SSE and HTTP MCP check selected and referenced boards before handoff.
-  The store registers a scoped watch before each check and flags matching
-  grant losses before commit. A flagged watch closes the stream or withholds
+  The store registers a scoped watch before each check and marks matching
+  grant losses pending before commit. Board and inbox SSE use the hosted
+  reply check for each chunk. The board check keeps the same watch across
+  rollbacks. The board reads and the decision share a 5 s deadline, also
+  when the filter selects no frame. At the
+  deadline the stream ends. A committed grant loss closes the stream or withholds
   the RPC event page, including a page read by stdio MCP. Hosted
   `activity` and `item_history` check the current board and filter events in
   the page's read transaction. SQLite applies a server-side time budget
