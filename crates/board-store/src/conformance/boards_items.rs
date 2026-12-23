@@ -4749,7 +4749,8 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
     Ok(())
 }
 
-/// A replay checks access to the saved card before reporting a key conflict.
+/// Concurrent retries check access to the saved card before reporting a key
+/// conflict. They leave the event sequence unchanged.
 pub async fn hosted_existing_key_replay_contract(store: Arc<dyn Store>) -> CaseResult {
     use crate::write_scope::{Target, run};
 
@@ -4804,10 +4805,17 @@ pub async fn hosted_existing_key_replay_contract(store: Arc<dyn Store>) -> CaseR
             store.lookup_scoped_idempotency(&member),
         )
     };
-    assert_eq!(
-        lookup().await,
-        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
-    );
+    let mut updated = new;
+    updated.title = board_core::ItemTitle::parse("Updated task")?;
+    let retry = || create(&member, updated.clone(), changed.clone());
+    let before = store.head().await?;
+    let (stored, first, second) = tokio::join!(lookup(), retry(), retry());
+    let conflict = StoreError::Conflict(ConflictReason::IdempotencyKeyReused);
+    for result in [first, second] {
+        assert_eq!(result, Err(conflict.clone()));
+    }
+    assert_eq!(stored, Err(conflict));
+    assert_eq!(store.head().await?, before);
 
     store
         .move_item_board(
@@ -4822,15 +4830,12 @@ pub async fn hosted_existing_key_replay_contract(store: Arc<dyn Store>) -> CaseR
         )
         .await?;
     let before = store.head().await?;
-    let lookup = lookup().await;
-    let mut updated = new;
-    updated.title = board_core::ItemTitle::parse("Updated task")?;
-    let result = create(&member, updated, changed).await;
-    assert_eq!(lookup, Err(StoreError::NotFound { what: "item" }));
-    assert!(
-        matches!(result, Err(StoreError::NotFound { what: "item" })),
-        "{result:?}"
-    );
+    let (stored, first, second) = tokio::join!(lookup(), retry(), retry());
+    let missing = StoreError::NotFound { what: "item" };
+    for result in [first, second] {
+        assert_eq!(result, Err(missing.clone()));
+    }
+    assert_eq!(stored, Err(missing));
     assert_eq!(store.head().await?, before);
     store.set_admin_grants_only(false);
     Ok(())

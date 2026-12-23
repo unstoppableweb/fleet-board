@@ -426,27 +426,39 @@ fn filter(
     Ok(())
 }
 
-/// A card of a result (an object with `id` and `status_id`) is refused
-/// unless `member` holds its recorded board and the item's current board.
-/// It takes the canonical and the dependency counts of the live item for
-/// the member, and drops its canonical and parent when the member does not
-/// hold the board that they record or the current board of their item.
+const NESTED_CARDS: [&str; 2] = ["item", "canonical"];
+
+/// Returns the card ID if the member holds its recorded and current boards.
+fn visible_card<'a>(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    map: &'a serde_json::Map<String, Value>,
+) -> Result<Option<&'a str>> {
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|_| map.contains_key("status_id"));
+    let Some(id) = id else {
+        return Ok(None);
+    };
+    let recorded = map.get("board_id").and_then(Value::as_str);
+    if shown(c, member, Some(id), recorded)? != Some(true) {
+        return Err(item_missing());
+    }
+    Ok(Some(id))
+}
+
+/// Sets the visible card's canonical and dependency counts from the live
+/// item. Keeps the canonical and parent only while the member holds their
+/// recorded and current boards.
 fn card(
     c: &mut Conn<'_, '_>,
     member: AgentId,
     map: &mut serde_json::Map<String, Value>,
 ) -> Result<()> {
-    let id = map
-        .get("id")
-        .and_then(Value::as_str)
-        .filter(|_| map.contains_key("status_id"));
-    let Some(id) = id.map(str::to_owned) else {
+    let Some(id) = visible_card(c, member, map)?.map(str::to_owned) else {
         return Ok(());
     };
-    let recorded = map.get("board_id").and_then(Value::as_str);
-    if shown(c, member, Some(&id), recorded)? != Some(true) {
-        return Err(item_missing());
-    }
     let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
     if let Some(row) = c.opt(sql, &[&id])? {
         let live = col::<Option<String>>(&row, 0)?
@@ -485,7 +497,7 @@ pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) 
         return Ok(());
     };
     card(c, member, map)?;
-    for key in ["item", "canonical"] {
+    for key in NESTED_CARDS {
         if let Some(Value::Object(inner)) = map.get_mut(key) {
             card(c, member, inner)?;
         }
@@ -677,13 +689,20 @@ pub(crate) fn replay(
         }
         ops::items::member_item(c, &ItemRef::Id(*item), member)?;
     }
-    if matched {
-        ops::items::check_replay(method, &saved.payload)?;
-    }
-    project(c, member, &mut saved.payload)?;
     if !matched {
+        // Check access to the saved cards before reporting a key conflict.
+        let cards = std::iter::once(&saved.payload).chain(
+            NESTED_CARDS
+                .into_iter()
+                .filter_map(|key| saved.payload.get(key)),
+        );
+        for card in cards.filter_map(Value::as_object) {
+            visible_card(c, member, card)?;
+        }
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    ops::items::check_replay(method, &saved.payload)?;
+    project(c, member, &mut saved.payload)?;
     Ok(Some(StoredResult {
         erasure: if method == "delete_item" {
             Some(board_store::ErasureSource::Item(
