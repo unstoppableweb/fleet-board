@@ -4749,6 +4749,98 @@ pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseRe
     Ok(())
 }
 
+/// Concurrent retries check access to the saved card before reporting a key
+/// conflict. They leave the event sequence unchanged.
+pub async fn hosted_existing_key_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let source = make_board(&store, "replay-source", 1).await?.board.id;
+    let destination = make_board(&store, "replay-destination", 1).await?.board.id;
+    let mut member = context_as(store.as_ref(), "replay-member", 1).await?;
+    let member_id = id(&member)?;
+    store.join_board(&member, source).await?;
+    let new = item_input(source, None, "Task", Position::Bottom, None, Some("task"))?;
+    let fingerprint = Fingerprint::from_bytes([64; 32]);
+    let created = store
+        .create_item(
+            &context(store.as_ref(), 2).await?,
+            new.clone(),
+            Some(fingerprint.clone()),
+        )
+        .await?;
+    assert!(created.value.created);
+    let item = created.value.item.id;
+
+    store.set_admin_grants_only(true);
+    let identity = crate::Idempotency {
+        key: "create-retry".parse()?,
+        method: "create_item".into(),
+        fingerprint: fingerprint.clone(),
+    };
+    member.idempotency = Some(identity.clone());
+    let target = || Target::Board(BoardRef::Id(source));
+    let create = async |ctx: &WriteCtx, input, fingerprint| {
+        run(
+            member_id,
+            "create_item",
+            target(),
+            store.create_item(ctx, input, Some(fingerprint)),
+        )
+        .await
+    };
+    let existing = create(&member, new.clone(), fingerprint).await?;
+    assert!(!existing.value.created);
+    assert_eq!(existing.value.item.id, item);
+
+    let changed = Fingerprint::from_bytes([65; 32]);
+    member.idempotency = Some(crate::Idempotency {
+        fingerprint: changed.clone(),
+        ..identity
+    });
+    let lookup = || {
+        run(
+            member_id,
+            "create_item",
+            target(),
+            store.lookup_scoped_idempotency(&member),
+        )
+    };
+    let mut updated = new;
+    updated.title = board_core::ItemTitle::parse("Updated task")?;
+    let retry = || create(&member, updated.clone(), changed.clone());
+    let before = store.head().await?;
+    let (stored, first, second) = tokio::join!(lookup(), retry(), retry());
+    let conflict = StoreError::Conflict(ConflictReason::IdempotencyKeyReused);
+    for result in [first, second] {
+        assert_eq!(result, Err(conflict.clone()));
+    }
+    assert_eq!(stored, Err(conflict));
+    assert_eq!(store.head().await?, before);
+
+    store
+        .move_item_board(
+            &local_admin(3),
+            item,
+            destination,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    let before = store.head().await?;
+    let (stored, first, second) = tokio::join!(lookup(), retry(), retry());
+    let missing = StoreError::NotFound { what: "item" };
+    for result in [first, second] {
+        assert_eq!(result, Err(missing.clone()));
+    }
+    assert_eq!(stored, Err(missing));
+    assert_eq!(store.head().await?, before);
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
 /// Unknown, disabled and expired `@handles` stay plain text in an item's
 /// title and description, and each write reports them as unresolved.
 pub async fn unresolved_mentions_contract(store: Arc<dyn Store>) -> CaseResult {
