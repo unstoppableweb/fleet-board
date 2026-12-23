@@ -189,14 +189,14 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 375,168 B** (about 366.4 KB) covers all JS and CSS in
+- **Total at most 379,610 B** (about 370.7 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with board identity (375,068 B), plus
+  The cap uses the measured total with the board picker (379,510 B), plus
   100 B of room. The cap before it (370,760 B) used 370,660 B with the
   early drag guard and move-message loading shell, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
@@ -2527,9 +2527,19 @@ left and one section at a time, each with its own address.
   next open of the link, and a retryable one retries on its own up to three
   times (after 1, 2 and 4 s) while the link stays open. `c` does not open the create
   form there.
+- **Icon and color.** General offers the picker to confirmed admins when
+  the daemon announces `board.appearance` and `board.appearance_guard`.
+  The picker and its CSS load when the person opens it. Apply adds the
+  choice to the General draft. Save checks the current connection's
+  manifest and sends the changed fields with `if_appearance` through
+  `update_board`. A conflicting appearance keeps the draft and offers
+  Use current and Save mine. Save mine uses the current appearance as its next precondition. A failed save keeps the draft.
+  Confirmed access loss closes the picker and removes its draft.
+  The picker follows Linear's grouped choices and keeps the existing
+  General Save action.
 - **Unsaved changes.** Each section registers what it holds unsaved
   (`trackDirty`, which puts it in the tab's draft registry under the
-  section's name; see "Unsaved drafts"): General's drafts (name, description, move policy, a typed
+  section's name; see "Unsaved drafts"): General's drafts (name, description, move policy, icon and color, a typed
   new slug), the open instructions editor with a draft changed from the
   text it opened with (an agent's append meanwhile shows the "newer
   instructions" notice but leaves an untouched editor clean), and an open

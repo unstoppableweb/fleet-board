@@ -89,6 +89,13 @@ Is it the one highest-priority action?
   `--shadow-tooltip` and `--shadow-input-base`. Never write a `box-shadow`
   value.
 
+## Board appearance colors
+
+The picker previews preset and custom colors on the board glyph. These
+colors are board data. The glyph uses the same theme contrast treatment in
+the picker as it uses beside the board name. The hue and color area show
+the original color so that the hex value and the controls agree.
+
 ## State colors
 
 - Intent hues are fixed in every theme: info is blue, success green,

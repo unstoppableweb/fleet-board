@@ -3075,6 +3075,7 @@ impl Board {
                     move_policy: params.move_policy,
                     append_instructions: params.append_instructions,
                     if_instructions_version: params.if_instructions_version,
+                    if_appearance: params.if_appearance,
                 };
                 let written = self
                     .store

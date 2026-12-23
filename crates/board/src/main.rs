@@ -1422,6 +1422,7 @@ async fn dispatch(
                     instructions: replacement,
                     move_policy: move_policy.map(Into::into),
                     append_instructions,
+                    if_appearance: None,
                     if_instructions_version: guarded_snapshot
                         .map(|snapshot| snapshot.board.instructions_version),
                 };

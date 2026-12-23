@@ -1157,6 +1157,10 @@ fn needed_feature(body: &RequestBody) -> Option<(&'static str, &'static str)> {
                 "the `icon` or `color` argument for board_create",
             ))
         }
+        RequestBody::UpdateBoard(params) if params.if_appearance.is_some() => Some((
+            board_protocol::feature::BOARD_APPEARANCE_GUARD,
+            "the `if_appearance` argument for board_update",
+        )),
         RequestBody::UpdateBoard(params) if params.icon.is_some() || params.color.is_some() => {
             Some((
                 board_protocol::feature::BOARD_APPEARANCE,

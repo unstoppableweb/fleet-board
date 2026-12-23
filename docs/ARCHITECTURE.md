@@ -448,6 +448,11 @@ messages and enforces ownership.
   `estimate_scale`. Only admins may supply `icon` or `color` in an update.
   Omit either field to keep its value. Set it to JSON `null` to clear it.
   Creation accepts optional initial values and keeps the existing provisioning rules.
+  With `board.appearance_guard`, `update_board { if_appearance }` compares the
+  expected icon and color in the write transaction. An absent member of the
+  expected pair means that the corresponding field has no stored value.
+  A mismatch returns `conflict/board_appearance_mismatch` with `current` and
+  `current_version`. The patch, including any other settings, writes nothing.
   Colors accept `#rgb` and `#rrggbb`. The store expands the short form.
   An effective update writes one `board_updated` event with the changed fields
   and their previous and new values, and increments only the board version.
@@ -6778,13 +6783,13 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   stylesheets, including the first load, stay within 165,800 B together
   (165,700 B measured with board identity, plus 100 B of room).
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 375,168 B (about 366.4 KB)
+  and the total JS and CSS stays at or below 379,610 B (about 370.7 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses the measured total with board identity (375,068 B), plus
+  The cap uses the measured total with the board picker (379,510 B), plus
   100 B of room. The cap before it (370,760 B) used 370,660 B with the
   early drag guard and move-message loading shell, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the

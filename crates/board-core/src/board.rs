@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentRef;
-use crate::appearance::validate_icon;
+use crate::appearance::{BoardAppearance, validate_icon};
+use crate::conflict::ConflictReason;
 use crate::error::CoreError;
 use crate::id::BoardId;
 use crate::input::{NewStatus, double_option};
@@ -534,6 +535,9 @@ pub struct BoardPatch {
     /// Requires `instructions` or `append_instructions`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_instructions_version: Option<u64>,
+    /// Matches both the current icon and the current color before applying the patch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub if_appearance: Option<BoardAppearance>,
 }
 
 impl BoardPatch {
@@ -542,8 +546,30 @@ impl BoardPatch {
         *self == Self::default()
     }
 
+    /// Compares appearance inside the transaction that applies the patch.
+    pub fn check_appearance(&self, board: &Board) -> Result<(), ConflictReason> {
+        if let Some(expected) = &self.if_appearance
+            && (expected.icon != board.icon || expected.color != board.color)
+        {
+            return Err(ConflictReason::BoardAppearanceMismatch {
+                current_version: board.version,
+                current: BoardAppearance {
+                    icon: board.icon.clone(),
+                    color: board.color.clone(),
+                },
+            });
+        }
+        Ok(())
+    }
+
     /// Validates every supplied field.
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.if_appearance.is_some() && self.icon.is_none() && self.color.is_none() {
+            return Err(CoreError::invalid(
+                "if_appearance",
+                "requires icon or color",
+            ));
+        }
         if self.instructions.is_some() && self.append_instructions.is_some() {
             return Err(CoreError::invalid(
                 "append_instructions",

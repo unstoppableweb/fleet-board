@@ -3677,7 +3677,7 @@ where
     unresolved_mentions_contract(factory().await).await?;
     member_item_statuses_contract(factory().await).await?;
     board_aliases_contract(factory().await).await?;
-    board_roles_admin_operations_contract(factory().await).await?;
+    Box::pin(board_roles_admin_operations_contract(factory().await)).await?;
     board_move_policy_contract(factory().await).await?;
     estimate_scale_contract(factory().await).await?;
     Box::pin(estimate_write_contract(factory().await)).await?;
@@ -4632,7 +4632,7 @@ macro_rules! __conformance_tests {
             async fn board_roles_admin_operations() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
-                $crate::conformance::board_roles_admin_operations_contract($store).await
+                Box::pin($crate::conformance::board_roles_admin_operations_contract($store)).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn board_move_policy() -> Result<(), $crate::StoreError> {

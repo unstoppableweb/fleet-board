@@ -47,3 +47,6 @@ export function EntityIcon(props: {
     <For each={paths()}>{(path) => <path d={path} />}</For>
   </svg>;
 }
+
+// The lazy picker shares the board glyph inventory without adding entry exports.
+EntityIcon.choices = { iconNames, presets, setDrawings };

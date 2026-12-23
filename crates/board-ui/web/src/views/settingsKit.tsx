@@ -39,8 +39,10 @@ export interface SettingsCtx {
    * retry of the same change replays the first answer, a different change
    * gets a new key. A refusal calls `fail` with the daemon's message (or
    * handles the session, membership and admin cases) and resolves undefined.
+   * Appearance writes pass `canSend` to confirm their draft and permissions
+   * again after checking the current daemon's manifest.
    */
-  write<M extends MethodName>(action: string, method: M, params: ParamsOf<M>, fail: (message: string) => void): Promise<ResultOf<M> | undefined>;
+  write<M extends MethodName>(action: string, method: M, params: ParamsOf<M>, fail: (message: string, error?: unknown) => void, canSend?: Accessor<boolean>): Promise<ResultOf<M> | undefined>;
   /**
    * Whether a `write`'s answer may be applied: its request was sent in the
    * timeline held now (not before a reset), and it is from the board's store

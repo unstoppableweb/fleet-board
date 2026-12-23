@@ -78,6 +78,13 @@ goes back to the control. A menu or select opened from inside it is part of
 it. While an action it started runs, an outside press does not close it.
 Name it with `aria-label` or `aria-labelledby`.
 
+The board icon and color picker opens with focus in Search icons. Each
+group of choices has one tab stop. Arrow keys move between its choices.
+Escape closes the custom color area first and the picker on the next
+press. On a phone, the picker fills the available width. Its color and
+icon choices have 44 px targets, and its actions stay visible below the
+scroll area.
+
 ## Dialogs
 
 A modal dialog is for a task the user completes or cancels: the create

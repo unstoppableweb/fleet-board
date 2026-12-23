@@ -458,6 +458,10 @@ pub struct UpdateBoardParams {
     /// `board.instructions_edit` feature.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_instructions_version: Option<u64>,
+    /// The expected icon and color, including defaults (feature `board.appearance_guard`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub if_appearance: Option<board_core::appearance::BoardAppearance>,
 }
 
 /// Parameters for `release_board_alias`.

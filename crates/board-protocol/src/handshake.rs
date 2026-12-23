@@ -24,6 +24,7 @@ pub const PRESENCE_EVENT_KINDS: [&str; 2] = ["presence", "presence_resync"];
 pub const CONFLICT_REASONS: &[&str] = &[
     "version_mismatch",
     "instructions_version_mismatch",
+    "board_appearance_mismatch",
     "status_mismatch",
     "already_owned",
     "owner_mismatch",
@@ -212,6 +213,8 @@ pub mod feature {
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// Optional board icon and color on creates, updates, reads and events.
     pub const BOARD_APPEARANCE: &str = "board.appearance";
+    /// `update_board` compares the expected icon and color in the write transaction.
+    pub const BOARD_APPEARANCE_GUARD: &str = "board.appearance_guard";
 
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
@@ -470,6 +473,7 @@ impl Manifest {
                 feature::ITEM_MOVE_BOARD,
                 feature::BOARD_INSTRUCTIONS_EDIT,
                 feature::BOARD_APPEARANCE,
+                feature::BOARD_APPEARANCE_GUARD,
                 feature::BOARD_UNIFIED_COLUMN,
                 feature::ITEM_TITLE_SEARCH,
                 feature::WAIT_QUESTIONS,

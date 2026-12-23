@@ -10,9 +10,9 @@
 import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
-import { errorCode, errorReason, newIdempotencyKey, type ApiClient } from "../api/client";
+import { errorCode, errorReason, newIdempotencyKey, type ApiClient, type ApiError } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
-import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member } from "../api/types";
+import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member, type ParamsOf } from "../api/types";
 import { scaleOf } from "../estimate";
 import { countEdits, navigateAnyway, navigationBlocked, registerDraft } from "../navGuard";
 import { boardHash, parseRoute, settingsHash } from "../route";
@@ -22,9 +22,11 @@ import { MembersList } from "../store/members";
 import { StatusSets } from "../store/statuses";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
+import type { Appearance } from "../ui/IconColorPicker";
 import { uid } from "../ui/ids";
 import { FOCUSABLE } from "../ui/layers";
 import { InstructionsText } from "./BoardView";
+import { lazyPanel } from "./lazy";
 import type { TaskRefScope } from "./ItemPanel";
 import { TokenNote } from "./TokenNote";
 import type { View } from "./bridge";
@@ -162,7 +164,13 @@ const SCALE_NAMES: Record<Scale, string> = {
   tshirt: "T-shirt (XS, S, M, L, XL)",
 };
 
-function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: boolean }): JSX.Element {
+const Picker = lazyPanel(() => import("../ui/IconColorPicker").then((module) => module.default), "icons");
+type CurrentAppearance = Appearance & { version: number };
+const sameAppearance = (a: Appearance, b: Appearance) => a.icon === b.icon && a.color === b.color;
+const canSetAppearance = (features?: readonly string[]) =>
+  features?.includes("board.appearance") && features.includes("board.appearance_guard");
+
+function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiClient; estimates: boolean }): JSX.Element {
   const ctx = props.ctx;
   // A field left untouched follows the board (a rename by someone else shows at once).
   const [name, setName] = createSignal<string | null>(null);
@@ -174,7 +182,41 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
   const [confirming, setConfirming] = createSignal(false);
   const { busy, error, setError, run } = busyState();
   const [saved, setSaved] = createSignal(false);
-  onReadOnly(ctx, () => setConfirming(false));
+  const [draft, setDraft] = createSignal<{ base: Appearance; value: Appearance }>();
+  const [refused, setRefused] = createSignal<CurrentAppearance & { timeline: number }>();
+  const [anchor, setAnchor] = createSignal<HTMLButtonElement>();
+  const offered = canSetAppearance(props.client.manifest?.features);
+  const { store } = ctx;
+  const mayEdit = () => {
+    ctx.view.board();
+    return ctx.editable() && store.admin === true && !store.outOfSync && !store.reloading;
+  };
+  createEffect(() => {
+    ctx.view.board();
+    if (ctx.lost() || store.boardUnavailable) {
+      setConfirming(false);
+      setAnchor(undefined);
+      setDraft(undefined);
+      setRefused(undefined);
+    }
+  });
+  onCleanup(() => setDraft(undefined));
+  const latest = (): CurrentAppearance => {
+    const live = props.board();
+    const newer = refused();
+    return newer?.timeline === store.timeline && newer.version >= live.version ? newer : live;
+  };
+  const conflict = () => {
+    const edit = draft();
+    return edit && !sameAppearance(edit.base, latest());
+  };
+  const applyAppearance = (initial: Appearance, value: Appearance) => {
+    const base = draft()?.base ?? initial;
+    if (!mayEdit()) return;
+    setAnchor(undefined);
+    setSaved(false);
+    setDraft(sameAppearance(base, value) ? undefined : { base, value });
+  };
   const held = (): "any" | "owner" => (props.board().move_policy === "owner" ? "owner" : "any");
   const heldScale = (): Scale => scaleOf(props.board().estimate_scale) as Scale;
   // The name and description as the fields show them (`tokenProjection.ts`):
@@ -202,25 +244,46 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
     };
   };
   const newSlug = (): string => slug().trim().toLowerCase();
-  ctx.trackDirty("General", () => Object.keys(changes()).length > 0 || (newSlug() !== "" && newSlug() !== props.board().slug));
-  const send = (action: string, params: { slug?: string; name?: string; description?: string; move_policy?: "any" | "owner"; estimate_scale?: Scale }): Promise<boolean> =>
+  ctx.trackDirty("General", () => !!draft() || Object.keys(changes()).length > 0 || (newSlug() !== "" && newSlug() !== props.board().slug));
+  const send = (action: string, params: Omit<ParamsOf<"update_board">, "board">, appearance?: ReturnType<typeof draft>): Promise<boolean> =>
     run(async () => {
       setSaved(false);
-      const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, setError);
-      if (result === undefined) return false;
+      const sentTimeline = store.timeline;
+      const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, (message, error) => {
+        if (!appearance) setError(message);
+        else if (draft() === appearance) {
+          const details = (error as ApiError | undefined)?.details;
+          if (details?.reason === "board_appearance_mismatch") {
+            setRefused({ ...details.current as Appearance, version: details.current_version ?? 0, timeline: sentTimeline });
+          } else setError("Could not save the board icon and color. Retry.");
+        }
+      }, appearance && (() => draft() === appearance && mayEdit()));
+      if (result === undefined || (appearance && !mayEdit())) return false;
       if (ctx.accept(result)) {
         ctx.store.applyBoard(result.board);
         ctx.statuses.applySet("task", result.task_statuses, result.cursor);
         ctx.statuses.applySet("project", result.project_statuses, result.cursor);
+        return true;
       }
-      return true;
+      return !appearance;
     });
-  const save = (): void => {
-    const params = changes();
+  const save = (overwrite = false): void => {
+    const appearance = draft();
+    if (busy() || (appearance && (!mayEdit() || (conflict() && !overwrite)))) return;
+    const params: Omit<ParamsOf<"update_board">, "board"> = changes();
+    if (appearance) {
+      const { icon, color } = latest();
+      const { base, value } = appearance;
+      for (const field of ["icon", "color"] as const) {
+        if (base[field] !== value[field]) params[field] = value[field] ?? null;
+      }
+      params.if_appearance = { icon, color };
+    }
     if (Object.keys(params).length === 0) return;
     const sent = { name: name(), description: description(), policy: policy(), scale: scale() };
-    void send("general", params).then((ok) => {
+    void send("general", params, appearance).then((ok) => {
       if (!ok) return;
+      if (draft() === appearance) setDraft(undefined);
       // Only the drafts that were sent follow the board again: an edit typed
       // while the save was in flight stays (and Save stays offered for it).
       if (name() === sent.name) setName(null);
@@ -300,6 +363,21 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
             </select>
           </label>
         </Show>
+        <Show when={offered && (mayEdit() || anchor())}>
+          <div class="settings-form">
+            <Button size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={busy() || !mayEdit()}
+              onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget as HTMLButtonElement)}>
+              Icon and color
+            </Button>
+          </div>
+        </Show>
+        <Show when={anchor()} keyed>
+          {(element) => <Picker value={draft()?.value ?? latest()} anchor={element} fallback={props.board().id}
+            disabled={!mayEdit()} onApply={applyAppearance} onCancel={() => setAnchor(undefined)} />}
+        </Show>
+        <Show when={conflict()}>
+          <p class="settings-form" role="alert">The board icon or color changed.</p>
+        </Show>
         <Show when={ctx.editable()}>
           <div class="settings-form editor-actions">
             <Show when={saved()}>
@@ -308,9 +386,14 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
               </span>
             </Show>
             <span class="spacer" />
-            <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || Object.keys(changes()).length === 0}>
-              Save
-            </Button>
+            <Show when={!conflict()} fallback={<>
+              <Button size="sm" disabled={busy()} onClick={() => setDraft(undefined)}>Use current</Button>
+              <Button variant="primary" size="sm" disabled={busy() || !mayEdit()} onClick={() => save(true)}>Save mine</Button>
+            </>}>
+              <Button variant="primary" size="sm" type="submit" testid="general-save" disabled={busy() || (draft() ? !mayEdit() : Object.keys(changes()).length === 0)}>
+                {busy() && draft() ? "Saving…" : "Save"}
+              </Button>
+            </Show>
           </div>
         </Show>
       </form>
@@ -979,7 +1062,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
       void controller.reset().catch(() => undefined);
       return false;
     },
-    async write(action, method, params, fail) {
+    async write(action, method, params, fail, canSend) {
       // Only a known admin sends (the daemon lets members change labels, for one).
       if (!editable()) {
         fail(lost() ? READ_ONLY : ROLE_UNKNOWN);
@@ -994,6 +1077,11 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
       const mark = store.membershipMark;
       try {
         const sent = store.timeline;
+        if (canSend) {
+          const welcome = await props.client.hello();
+          if (!canSend() || sent !== store.timeline || mark !== store.membershipMark) return undefined;
+          if (!canSetAppearance(welcome.manifest?.features)) throw new Error("Board appearance editing is unavailable.");
+        }
         const result = await props.client.rpc(method, params, undefined, { idempotency_key: entry.key });
         issued.set(result, sent);
         // Done: the next change under this action is a new request.
@@ -1010,7 +1098,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
         } else {
           // The rename cap and a former slug gone meanwhile, in words.
           const worded = errorReason(error) === "too_many_aliases" || (method === "release_board_alias" && errorCode(error) === "not_found") ? aliasError(error) : undefined;
-          fail(worded ?? (error instanceof Error ? error.message : "error"));
+          fail(worded ?? (error instanceof Error ? error.message : "error"), error);
         }
         return undefined;
       }
@@ -1183,7 +1271,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
             >
               <Switch>
                 <Match when={section() === "general"}>
-                  <General ctx={ctx} board={b} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
+                  <General ctx={ctx} board={b} client={props.client} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
                   <Show when={formerSlugs}>
                     {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
                   </Show>

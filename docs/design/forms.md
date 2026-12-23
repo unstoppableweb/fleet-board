@@ -61,6 +61,16 @@ What input do you need?
 <input class="my-input" style={{ border: "2px solid green" }} />
 ```
 
+## Board icon and color
+
+In General, the icon and color picker previews the board glyph. Its Apply
+action edits the General draft. The section's Save writes that draft.
+Reset restores default appearance in the draft. Custom color offers a
+saturation and brightness area, a hue slider and a hex field. The hex
+field accepts three or six hex digits with a leading `#`. The server
+stores six lowercase digits. Invalid text stays in the field until the
+person corrects it, selects a preset, or resets the draft.
+
 ## Edit in place
 
 The panel's title renames where it sits: no box at rest, the focus ring

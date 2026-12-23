@@ -1602,6 +1602,32 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
         unchanged.value.board.version + 1
     );
 
+    // Editors that read the same appearance cannot both replace it.
+    let guarded = |icon: &str| BoardPatch {
+        icon: Some(Some(icon.into())),
+        if_appearance: Some(board_core::appearance::BoardAppearance::default()),
+        ..Default::default()
+    };
+    let (first, second) = tokio::join!(
+        store.update_board(&admin, board_id, guarded("rocket")),
+        store.update_board(&admin, board_id, guarded("gem")),
+    );
+    let (winner, refusal) = if first.is_ok() {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    let winner = winner?;
+    assert_eq!(winner.events.len(), 1);
+    assert!(matches!(
+        refusal,
+        Err(StoreError::Conflict(ConflictReason::BoardAppearanceMismatch {
+            current_version, current
+        })) if current_version == winner.value.board.version
+            && current.icon == winner.value.board.icon
+            && current.color == winner.value.board.color
+    ));
+
     assert_eq!(
         store
             .update_status(
