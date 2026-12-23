@@ -157,8 +157,10 @@ pending. If profile fields are updated in the same command and
 so retrying the whole command replays both operations. The delivery worker
 shows both sessions with `fleet --json
 session show` and compares their `worktree_id` and `project_id`. Matching
-sessions switch the channel to the new session. Before each lookup or send,
-the worker runs `fleet daemon status`. If fleetd is down, the worker waits
+sessions switch the channel to the new session. The worker runs `fleet daemon
+status` once per delivery job or test, before any lookups or sends. If
+fleetd stops later in that job, a session command can still restart it.
+If fleetd is down at the check, the worker waits
 without counting a delivery failure. `agent test-delivery` reports `retrying`.
 Other status errors cause a retry. A failed status check or a lookup process
 that cannot start, times out or fails before returning a result leaves the

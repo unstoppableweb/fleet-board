@@ -543,9 +543,6 @@ state=$(/bin/cat "$FLEET_HOME/state")
 if [ "$3" = show ]; then
  if [ -f "$FLEET_HOME/scopes/$4" ]; then
   /bin/cat "$FLEET_HOME/scopes/$4"
-  if [ "$4" = ses_pending ] && [ -f "$FLEET_HOME/stop-after-show" ]; then
-   : > "$FLEET_HOME/down"
-  fi
   exit 0
  fi
  # Fleet's SessionState is internally tagged (`"state": {"state": …}`).
@@ -746,30 +743,30 @@ async fn fleet_status_must_succeed_before_a_session_command() {
 }
 
 #[tokio::test]
-async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult {
+async fn fleet_down_waits_before_the_job_then_delivers_once() -> TestResult {
     let dir = tempfile::tempdir()?;
     let home = dir.path();
     let fleet = Arc::new(fake_fleet(home).await?);
-    let (store, agent_id, _, mut batch) = repoint_fixture(home, Timestamp::now()).await?;
-    let absent = FleetChannel::new(None);
-    let result =
-        settle_pending_repoint(store.as_ref(), &absent, agent_id, &mut batch.channel).await;
-    let RepointSettlement::Deferred(attempt) = result else {
-        panic!("expected a deferred repoint");
+    let (store, agent_id, _, batch) = repoint_fixture(home, Timestamp::now()).await?;
+    let missing = FleetChannel::new(None);
+    let Err(failure) = missing.start_job(&batch.channel.registration).await else {
+        panic!("missing executable allowed a job");
     };
-    let reason = attempt.failure().unwrap().reason;
-    assert_eq!(reason, DeliveryFailureReason::FleetNotFound);
+    assert_eq!(
+        failure.failure().unwrap().reason,
+        DeliveryFailureReason::FleetNotFound
+    );
     let key = batch.key.clone();
-    let deliver = |batch, pause| {
+    let deliver = |batch, transport| {
         deliver_batch(
             Arc::clone(&store),
             ExecChannel::default(),
             transports(home).webhook,
-            Arc::clone(&fleet),
+            transport,
             batch,
             store.redaction_generation().finished,
             Disables::default().watch(agent_id, inactive_shutdown()),
-            pause,
+            None,
         )
     };
     let reclaim = || async {
@@ -790,39 +787,36 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
     }
     tokio::fs::write(home.join("state"), "idle").await?;
     tokio::fs::write(home.join("down"), "").await?;
-    assert!(deliver(batch, None).await.is_none());
-    assert_eq!(
-        tokio::fs::read_to_string(home.join("calls")).await?,
-        "daemon status\n"
-    );
-    let retry = reclaim().await?.ok_or("missing lookup retry")?;
+    assert!(deliver(batch, fleet.clone()).await.is_none());
+    let retry = reclaim().await?.ok_or("missing retry")?;
     assert_eq!(retry.key, key);
     assert_eq!(retry.failing_ms, 0);
     assert_eq!(
         retry.channel.pending_session.as_deref(),
         Some("ses_pending")
     );
-    tokio::fs::remove_file(home.join("down")).await?;
-    tokio::fs::write(home.join("stop-after-show"), "").await?;
-    assert!(deliver(retry, None).await.is_none());
     assert!(!home.join("started").exists());
     assert!(!home.join("stdin").exists());
-    let retry = reclaim().await?.ok_or("missing send retry")?;
-    assert_eq!(retry.key, key);
-    assert_eq!(retry.failing_ms, 0);
     tokio::fs::remove_file(home.join("down")).await?;
-    let (pause, due, resume) = SendPause::new();
+    let (entered, due) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    let paused = FleetChannel::with_runner(Arc::new(ScriptedFleet {
+        pause_status: true,
+        inside_show: std::sync::Mutex::new(Some(entered)),
+        leave_show: Mutex::new(Some(released)),
+        ..Default::default()
+    }));
     let supersede = async {
         due.await.unwrap();
         finish_batch(store.as_ref(), &retry, Attempt::Wait).await;
         resume.send(()).unwrap();
     };
-    let (result, ()) = tokio::join!(deliver(retry.clone(), Some(Arc::new(pause))), supersede);
+    let (result, ()) = tokio::join!(deliver(retry.clone(), Arc::new(paused)), supersede);
     assert!(result.is_none());
     assert!(!home.join("stdin").exists());
     let next = reclaim().await?.ok_or("missing superseded claim")?;
     assert_eq!(next.key, key);
-    assert!(deliver(next, None).await.is_none());
+    assert!(deliver(next, fleet).await.is_none());
     assert!(home.join("stdin").exists());
     assert!(reclaim().await?.is_none());
     assert_eq!(
@@ -834,11 +828,7 @@ async fn fleet_down_waits_at_lookup_and_send_then_delivers_once() -> TestResult 
             "daemon status",
             "daemon status",
             "--json session show ses_current",
-            "daemon status",
             "--json session show ses_pending",
-            "daemon status",
-            "daemon status",
-            "daemon status",
             "--json session send ses_pending - --if-state idle",
         ]
     );
@@ -1144,7 +1134,8 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
         tokio::time::timeout(Duration::from_secs(10), overdue.wait()).await?,
         0
     );
-    let settled = settle_pending_repoint(store.as_ref(), &fleet, agent_id, &mut pending).await;
+    let job = fleet.start_job(&pending.registration).await.unwrap();
+    let settled = settle_pending_repoint(store.as_ref(), &job, agent_id, &mut pending).await;
     assert!(matches!(settled, RepointSettlement::Ready(Some(session)) if session == "ses_pending"));
     assert!(pending.pending_session.is_none());
     assert_eq!(
@@ -1458,7 +1449,7 @@ async fn fleet_attempt_for_channel(
         tokio::fs::read_to_string(dir.join("calls"))
             .await?
             .lines()
-            .eq(args.iter().flat_map(|arg| ["daemon status", arg.as_str()]))
+            .eq(std::iter::once("daemon status").chain(args.iter().map(String::as_str)))
     );
     let sent = match tokio::fs::read(dir.join("stdin")).await {
         Ok(stdin) => {
@@ -2197,6 +2188,17 @@ esac
         .await?
         .pop()
         .ok_or("missing recovery probe")?;
+    let before = last_reason(&store, recipient.id).await?;
+    let (mut manual, answer) = manual_probe(probe.channel.clone());
+    manual.agent = probe.agent.clone();
+    let down = FleetChannel::with_runner(Arc::new(FleetStatus(Ok(3))));
+    let watch = Disables::default().watch(recipient.id, inactive_shutdown());
+    let webhook = transports(dir.path()).webhook;
+    deliver_probe(store.clone(), webhook, Arc::new(down), manual, watch).await;
+    let result = answer.await??;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    assert_eq!(result.failure, None);
+    assert_eq!(last_reason(&store, recipient.id).await?, before);
     let fleet = FleetChannel::with_runner(Arc::new(FleetStatus(Ok(2))));
     deliver_channel_probe(
         Arc::clone(&store),
@@ -2207,7 +2209,7 @@ esac
     )
     .await;
     let reason = last_reason(&store, recipient.id).await?;
-    assert_eq!(reason, Some(DeliveryFailureReason::ExitStatus));
+    assert_eq!(reason, before);
 
     let (_probe_sender, probes) = mpsc::channel(32);
     let (nudge_sender, nudges) = mpsc::channel(16);
@@ -2676,7 +2678,8 @@ async fn a_recovery_probe_started_by_the_worker_checks_the_receiver_before_hando
 }
 
 #[tokio::test]
-async fn fleet_probes_recheck_after_status() -> TestResult {
+async fn fleet_probes_check_after_status() -> TestResult {
+    probe_case(false, false, ProbePath::Cancelled).await?;
     probe_case(false, false, ProbePath::Status).await?;
     probe_case(true, false, ProbePath::Status).await
 }
@@ -2685,6 +2688,7 @@ enum ProbePath {
     Direct,
     Worker,
     Status,
+    Cancelled,
 }
 
 async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestResult {
@@ -2805,7 +2809,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
     );
     let (inside_show, showing) = oneshot::channel();
     let (leave_show, released) = oneshot::channel();
-    let during_status = matches!(path, ProbePath::Status);
+    let during_status = matches!(path, ProbePath::Status | ProbePath::Cancelled);
     let scripted = Arc::new(ScriptedFleet {
         pause_status: during_status,
         old: true,
@@ -2820,7 +2824,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
     let channel = agent.delivery_channels[0].clone();
     let channel_id = channel.id.clone();
     let writer = Arc::clone(&store);
-    let (job, answer) = if matches!(path, ProbePath::Worker) {
+    let (job, mut answer) = if matches!(path, ProbePath::Worker) {
         let transports = Transports { webhook, fleet };
         let mut reservations = Reservations::new(Arc::default());
         let mut tasks = Jobs::new();
@@ -2892,13 +2896,11 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
     if during_status {
         tokio::time::timeout(Duration::from_secs(10), showing).await??;
         if recovery {
-            ctx.actor = ActorRef::Agent {
-                agent: AgentRef::from(&agent),
-                token_digest: digest,
-            };
             writer
-                .repoint_fleet_channel(&ctx, agent.id, channel_id, "ses_next".into())
+                .test_delivery_succeeded(agent.id, &channel_id, Timestamp::now())
                 .await?;
+        } else if matches!(path, ProbePath::Cancelled) {
+            drop(answer.take().unwrap());
         } else {
             writer
                 .rotate_agent_token(&ctx, agent.id, TokenDigest::new([93; 32]))
@@ -2921,7 +2923,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
         let current = writer.get_agent(&lookup).await?;
         assert_eq!(
             current.delivery_channels[0].state,
-            board_core::DeliveryChannelState::Degraded
+            board_core::DeliveryChannelState::Ok
         );
     }
     assert_eq!(
@@ -2934,7 +2936,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
         "a probe sends no input after a disable"
     );
     if let Some(answer) = answer {
-        let expected = if expired {
+        let expected = if expired || during_status {
             TestDeliveryOutcome::Dead
         } else {
             TestDeliveryOutcome::Retrying
@@ -3295,7 +3297,7 @@ const PIPE_BYTES: usize = 16;
 /// waits until the test lets it go and then reports an idle session, and
 /// each other `send` records its input; on a current fleet the guarded
 /// `send` records its input.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct ScriptedFleet {
     pause_status: bool,
     old: bool,
@@ -3341,7 +3343,7 @@ impl super::channels::FleetRunner for ScriptedFleet {
             }
             return Ok(output(0, b""));
         }
-        assert!(!self.pause_status, "stale probe ran a session command");
+        assert!(!self.pause_status, "stale job ran a session command");
         let given = self.pipe.lock().ok().and_then(|mut pipe| pipe.take());
         if self.old && given.is_none() && args.iter().any(|arg| arg == "--if-state") {
             return Ok(output(2, b""));
@@ -6891,7 +6893,7 @@ async fn a_late_waiter_is_not_answered_busy_or_started() -> TestResult {
         assert!(!reservations.busy("free"));
         assert_eq!(reservations.busy("live"), with_live);
         let probe = late.pop().ok_or("the late waiter is returned")?;
-        answer_late(&store, probe).await;
+        answer_retry(&store, probe, None).await;
         assert_eq!(answer.try_recv()??.outcome, TestDeliveryOutcome::Retrying);
     }
     Ok(())

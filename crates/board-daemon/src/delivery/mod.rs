@@ -115,7 +115,7 @@ fn attempt_timeout(registration: &DeliveryChannelRegistration) -> Duration {
 )]
 async fn attempt(
     webhook: &WebhookChannel,
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     registration: &DeliveryChannelRegistration,
     channel_id: &str,
     agent: &AgentRef,
@@ -123,7 +123,7 @@ async fn attempt(
     key: &str,
     check: &SendCheck<'_>,
 ) -> Result<Attempt, process::Overdue> {
-    let result = attempt_checked(
+    attempt_checked(
         &ExecChannel::real(),
         webhook,
         fleet,
@@ -137,18 +137,11 @@ async fn attempt(
     )
     .await
     .or_else(|halt| match halt {
-        Halt::Stale if check.fleet_probe.is_some() => Ok(Attempt::Wait),
         Halt::Stale => Ok(Attempt::retry(channels::failure(
             DeliveryFailureReason::Network,
         ))),
         Halt::Unreaped(overdue) => Err(overdue),
-    })?;
-    // A route can still change between this last read and the health write.
-    // Closing that window requires a conditional update in the store.
-    if result != Attempt::Wait && !check.probe_current().await {
-        return Ok(Attempt::Wait);
-    }
-    Ok(result)
+    })
 }
 
 /// Why an attempt has no outcome to record.
@@ -186,7 +179,7 @@ impl From<Stale> for Halt {
 async fn attempt_checked(
     exec: &ExecChannel,
     webhook: &WebhookChannel,
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     registration: &DeliveryChannelRegistration,
     channel_id: &str,
     agent: &AgentRef,
@@ -260,8 +253,6 @@ async fn attempt_checked(
 /// transport takes the payload, with no await after it: in the webhook body
 /// when hyper polls it, and after a process starts, right before the write.
 pub(crate) struct SendCheck<'a> {
-    fleet_batch: Option<&'a DeliveryBatch>,
-    fleet_probe: Option<FleetProbe<'a>>,
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
     generation: u64,
@@ -278,17 +269,8 @@ pub(crate) struct SendCheck<'a> {
     pause: Option<&'a SendPause>,
 }
 
-struct FleetProbe<'a> {
-    store: &'a dyn Store,
-    agent: AgentId,
-    channel: &'a board_core::DeliveryChannel,
-    requester: Option<&'a board_core::ActorRef>,
-}
-
 impl SendCheck<'_> {
     pub(crate) const ALWAYS: SendCheck<'static> = SendCheck {
-        fleet_batch: None,
-        fleet_probe: None,
         store: None,
         generation: 0,
         disable: None,
@@ -297,33 +279,9 @@ impl SendCheck<'_> {
         pause: None,
     };
 
-    // These reads follow status, but a change can still race the final handoff.
-    async fn probe_current(&self) -> bool {
-        let Some(probe) = &self.fleet_probe else {
-            return true;
-        };
-        if let Some(requester) = probe.requester
-            && !requester_still_valid(probe.store, requester).await
-        {
-            return false;
-        }
-        latest_delivery_channel(probe.store, probe.agent, &probe.channel.id)
-            .await
-            .is_some_and(|current| {
-                current.registration == probe.channel.registration
-                    && current.pending_session == probe.channel.pending_session
-                    && (probe.requester.is_some() || current.state == probe.channel.state)
-            })
-    }
-
     pub(crate) async fn current(&self) -> Result<(), Stale> {
         self.hold(PauseAt::BeforeTheCheck).await;
-        if let (Some(store), Some(batch)) = (&self.store, self.fleet_batch)
-            && !store.delivery_is_current(batch).await.unwrap_or(false)
-        {
-            return Err(Stale);
-        }
-        if !self.probe_current().await || !self.is_current() {
+        if !self.is_current() {
             return Err(Stale);
         }
         self.hold(PauseAt::AfterTheCheck).await;
@@ -356,8 +314,6 @@ impl SendCheck<'_> {
             .disable
             .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
         let check = SendCheck {
-            fleet_batch: None,
-            fleet_probe: None,
             store: self.store.clone(),
             generation: self.generation,
             disable: None,
@@ -665,6 +621,14 @@ async fn deliver_batch(
     mut epochs: EpochWatch,
     pause: Option<Arc<SendPause>>,
 ) -> Option<process::Overdue> {
+    let fleet = match start_job(&fleet, &batch.channel.registration).await {
+        Ok(Ok(job)) => job,
+        Ok(Err(attempt)) => {
+            finish_batch(store.as_ref(), &batch, attempt).await;
+            return None;
+        }
+        Err(overdue) => return Some(overdue),
+    };
     // Restart the lease clock now, or stop if the batch was reclaimed,
     // finished or cancelled since the claim, so it is never sent twice.
     if !store
@@ -680,14 +644,7 @@ async fn deliver_batch(
             .await;
         return None;
     }
-    match settle_pending_repoint(
-        store.as_ref(),
-        fleet.as_ref(),
-        batch.agent.id,
-        &mut batch.channel,
-    )
-    .await
-    {
+    match settle_pending_repoint(store.as_ref(), &fleet, batch.agent.id, &mut batch.channel).await {
         RepointSettlement::Stale => return None,
         RepointSettlement::Deferred(attempt) => {
             finish_batch(store.as_ref(), &batch, attempt).await;
@@ -834,12 +791,6 @@ async fn deliver_batch(
             return None;
         }
         let check = SendCheck {
-            fleet_probe: None,
-            fleet_batch: matches!(
-                batch.channel.registration,
-                DeliveryChannelRegistration::Fleet { .. }
-            )
-            .then_some(&batch),
             store: Some(Arc::clone(&store)),
             generation,
             disable: Some((&epochs.hold, epoch)),
@@ -922,31 +873,52 @@ enum RepointSettlement {
     Unreaped(process::Overdue),
 }
 
-/// One fleet repoint lookup in a reap scope of its own, under a backstop
-/// (its timeout, the drain grace and a margin, as an attempt's), followed by
-/// the barrier: the caller's next lookup or send starts only after the
-/// lookup's child is reaped. A deferred lookup is not an unknown session.
+async fn start_job<'a>(
+    fleet: &'a FleetChannel,
+    registration: &DeliveryChannelRegistration,
+) -> Result<Result<channels::FleetJob<'a>, Attempt>, process::Overdue> {
+    if !matches!(registration, DeliveryChannelRegistration::Fleet { .. }) {
+        return Ok(fleet.start_job(registration).await);
+    }
+    preflight(
+        channels::FLEET_COMMAND_TIMEOUT,
+        fleet.start_job(registration),
+    )
+    .await
+}
+
+async fn preflight<T>(
+    timeout: Duration,
+    command: impl Future<Output = Result<T, Attempt>>,
+) -> Result<Result<T, Attempt>, process::Overdue> {
+    let backstop = timeout + process::DRAIN_GRACE + Duration::from_secs(1);
+    let scope = Arc::new(process::ReapScope::default());
+    let result = process::REAP_SCOPE
+        .scope(Arc::clone(&scope), tokio::time::timeout(backstop, command))
+        .await;
+    if let Err(overdue) = scope.settle().await {
+        tracing::error!("delivery.reap_overdue");
+        return Err(overdue);
+    }
+    Ok(result.unwrap_or_else(|_| {
+        Err(Attempt::retry(channels::failure(
+            DeliveryFailureReason::Timeout,
+        )))
+    }))
+}
+
 async fn lookup(
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     registration: &DeliveryChannelRegistration,
     session: &str,
 ) -> Result<Option<(String, String)>, RepointSettlement> {
-    let backstop = FleetChannel::lookup_timeout() + process::DRAIN_GRACE + Duration::from_secs(1);
-    let scope = Arc::new(process::ReapScope::default());
-    let found = process::REAP_SCOPE
-        .scope(
-            Arc::clone(&scope),
-            tokio::time::timeout(backstop, fleet.show_session_scope(registration, session)),
-        )
-        .await;
-    scope.settle().await.map_err(RepointSettlement::Unreaped)?;
-    found
-        .unwrap_or_else(|_| {
-            Err(Attempt::retry(channels::failure(
-                DeliveryFailureReason::Timeout,
-            )))
-        })
-        .map_err(RepointSettlement::Deferred)
+    preflight(
+        FleetChannel::lookup_timeout(),
+        fleet.show_session_scope(registration, session),
+    )
+    .await
+    .map_err(RepointSettlement::Unreaped)?
+    .map_err(RepointSettlement::Deferred)
 }
 
 async fn latest_delivery_channel(
@@ -986,7 +958,7 @@ fn accepted_repoint_since(
 /// `pending_session` data.
 async fn settle_pending_repoint(
     store: &dyn Store,
-    fleet: &FleetChannel,
+    fleet: &channels::FleetJob<'_>,
     agent_id: AgentId,
     channel: &mut board_core::DeliveryChannel,
 ) -> RepointSettlement {
@@ -1024,10 +996,6 @@ async fn settle_pending_repoint(
     };
     let (current_scope, pending_scope) = match lookups.await {
         Ok(found) => found,
-        Err(RepointSettlement::Unreaped(overdue)) => {
-            tracing::error!(channel = channel.id, "delivery.reap_overdue");
-            return RepointSettlement::Unreaped(overdue);
-        }
         Err(other) => return other,
     };
     let refusal = match (current_scope, pending_scope) {
@@ -1157,8 +1125,12 @@ async fn late_answer_pause(probe: &Probe) {
     }
 }
 
-/// A late probe answers retrying only while its caller waits and the store can supply a cursor.
-async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
+/// A late or deferred probe answers only while its caller waits and the store can supply a cursor.
+async fn answer_retry(
+    store: &Arc<dyn Store>,
+    probe: Probe,
+    failure: Option<board_core::DeliveryFailure>,
+) {
     #[cfg(test)]
     late_answer_pause(&probe).await;
     if !probe.reply.is_closed()
@@ -1178,7 +1150,7 @@ async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
             cursor,
             replayed: false,
             fleet_bin,
-            failure: None,
+            failure,
         }));
     }
 }
@@ -1192,13 +1164,24 @@ async fn deliver_probe(
     probe: Probe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
+    let fleet = match start_job(&fleet, &probe.channel.registration).await {
+        Ok(Ok(job)) => job,
+        Ok(Err(attempt)) => {
+            answer_retry(&store, probe, attempt.failure().cloned()).await;
+            return None;
+        }
+        Err(overdue) => {
+            answer_retry(&store, probe, None).await;
+            return Some(overdue);
+        }
+    };
     let epoch = if too_late(&probe) {
         None
     } else {
         epochs.settled().await
     };
     let Some(epoch) = epoch else {
-        answer_late(&store, probe).await;
+        answer_retry(&store, probe, None).await;
         return None;
     };
     let mut payload =
@@ -1222,23 +1205,12 @@ async fn deliver_probe(
         None
     };
     if receiver.is_some() && too_late(&probe) {
-        answer_late(&store, probe).await;
+        answer_retry(&store, probe, None).await;
         return None;
     }
     let mut overdue = None;
     let transport = if let Some(receiver) = receiver {
         let check = SendCheck {
-            fleet_probe: matches!(
-                probe.channel.registration,
-                DeliveryChannelRegistration::Fleet { .. }
-            )
-            .then_some(FleetProbe {
-                store: store.as_ref(),
-                agent: probe.agent.id,
-                channel: &probe.channel,
-                requester: Some(&probe.requester),
-            }),
-            fleet_batch: None,
             store: None,
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
@@ -1329,6 +1301,11 @@ async fn deliver_channel_probe(
     probe: ChannelProbe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
+    let fleet = match start_job(&fleet, &probe.channel.registration).await {
+        Ok(Ok(job)) => job,
+        Ok(Err(_)) => return None,
+        Err(overdue) => return Some(overdue),
+    };
     let epoch = epochs.settled().await?;
     let receiver = store
         .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
@@ -1344,18 +1321,9 @@ async fn deliver_channel_probe(
             && channel.registration == probe.channel.registration
     })?;
     if channel.pending_session.is_some() {
-        match settle_pending_repoint(store.as_ref(), fleet.as_ref(), probe.agent.id, &mut channel)
-            .await
-        {
+        match settle_pending_repoint(store.as_ref(), &fleet, probe.agent.id, &mut channel).await {
             RepointSettlement::Ready(_) => {}
-            RepointSettlement::Stale => return None,
-            RepointSettlement::Deferred(result) => {
-                let failure = result.failure()?.clone();
-                let _ = store
-                    .delivery_probe_failed(probe.agent.id, &channel.id, failure, Timestamp::now())
-                    .await;
-                return None;
-            }
+            RepointSettlement::Stale | RepointSettlement::Deferred(_) => return None,
             RepointSettlement::Unreaped(overdue) => return Some(overdue),
         }
     }
@@ -1366,17 +1334,6 @@ async fn deliver_channel_probe(
     payload.session = probe.session;
     let key = format!("probe-{}", rand::random::<u64>());
     let check = SendCheck {
-        fleet_probe: matches!(
-            channel.registration,
-            DeliveryChannelRegistration::Fleet { .. }
-        )
-        .then_some(FleetProbe {
-            store: store.as_ref(),
-            agent: probe.agent.id,
-            channel: &channel,
-            requester: None,
-        }),
-        fleet_batch: None,
         store: None,
         generation: 0,
         disable: Some((&epochs.hold, epoch)),
@@ -1660,7 +1617,7 @@ async fn drain_probes(
         shutdown,
     ));
     for probe in late {
-        answer_late(store, probe).await;
+        answer_retry(store, probe, None).await;
     }
 }
 

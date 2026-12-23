@@ -7135,7 +7135,7 @@ pending | retrying → cancelled
   id only), also if the channel is deleted. So no batch and no probe of
   that channel starts while a child of an earlier attempt is not reaped;
   the channel is admitted again only after the reap.
-  Each fleet repoint lookup runs in its own reap scope under the lookup
+  Each Fleet status check and repoint lookup has its own reap scope under the command
   timeout, drain grace and a margin. An overdue reap leaves the channel
   `Held` and the repoint pending, with no settlement or send. Delivery and
   probe transports run in their own attempt scopes; the process-group pin
@@ -7198,15 +7198,16 @@ pending | retrying → cancelled
   fleet deliveries fail (so the channel degrades and escalates) until boardd
   restarts with one. `board daemon status` and `board agent test-delivery`
   report the path in use.
-- **Fleet daemon availability.** A session command can start fleetd, so the
-  worker first runs `fleet daemon status` with the same executable and home
-  before each `session show` or `session send`, including retries and probes.
-  Only exit 0 permits the session command. Exit 3 (not running) is a wait.
-  Other status failures and timeouts are retries. A failed status check
-  leaves a pending repoint unresolved. Status and lookup children are reaped
-  but cannot deliver: their setup or wait errors report `spawn_failed`, not
-  `maybe_started`, for the send. If fleetd stops between the check
-  and the session command, the command can still restart it.
+- **Fleet daemon availability.** Each Fleet batch, recovery probe or manual
+  test starts with one `fleet daemon status` using the same executable and
+  home as the session commands. It precedes lease renewal, route reads and
+  authorization. Only exit 0 permits session commands. Exit 3 (not running)
+  is a wait. Other status failures and timeouts cause a retry. A deferred
+  probe records no health change. Status and lookup children are reaped but
+  cannot deliver: setup or wait errors report `spawn_failed`, not `maybe_started`.
+  The status check, lookups and fallback sends share one 60-second deadline.
+  If fleetd stops after the check, any session command during the rest of
+  that job can still restart it.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
   program did not start), `maybe_started` (it may have started and the same
