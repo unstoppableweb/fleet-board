@@ -284,14 +284,21 @@ pub(super) enum RunError {
 /// copies").
 #[derive(Clone, Copy)]
 pub(super) struct Input<'a> {
+    pub(super) can_deliver: bool,
     bytes: &'a [u8],
     current: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
 impl<'a> Input<'a> {
+    pub(super) const PREFLIGHT: Self = Self {
+        can_deliver: false,
+        ..Self::plain(&[])
+    };
+
     /// Bytes that hold no stored text: no check.
     pub(super) const fn plain(bytes: &'a [u8]) -> Self {
         Self {
+            can_deliver: true,
             bytes,
             current: None,
         }
@@ -300,6 +307,7 @@ impl<'a> Input<'a> {
     /// Bytes whose `current` check runs right before the write.
     pub(super) const fn checked(bytes: &'a [u8], current: &'a (dyn Fn() -> bool + Sync)) -> Self {
         Self {
+            can_deliver: true,
             bytes,
             current: Some(current),
         }
@@ -588,8 +596,13 @@ impl Drop for ProcessGroup {
     }
 }
 
-async fn capture(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Result<Vec<u8>> {
+async fn capture(
+    mut pipe: impl AsyncRead + Unpin,
+    cap: usize,
+    require_complete: bool,
+) -> std::io::Result<Vec<u8>> {
     let mut retained = Vec::new();
+    let mut truncated = false;
     // Keep the two capture buffers out of the async state machine (clippy
     // measured the inline version at over 17 KiB per process future).
     let mut buffer = Box::new([0_u8; 8192]);
@@ -599,9 +612,13 @@ async fn capture(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Resul
             break;
         }
         let keep = read.min(cap.saturating_sub(retained.len()));
+        truncated |= keep != read;
         retained.extend_from_slice(&buffer[..keep]);
         // Continue draining after the cap: a verbose child cannot deadlock on
         // a full pipe, and retained memory remains bounded.
+    }
+    if require_complete && truncated {
+        retained.clear();
     }
     Ok(retained)
 }
@@ -864,7 +881,9 @@ pub(super) async fn run_with_pipes(
         tracing::warn!(kind, error_class = ?error.kind(), "delivery.spawn_failed");
         RunError::Spawn
     })?;
-    note_spawn();
+    if input.can_deliver {
+        note_spawn();
+    }
     let mut attempt = Attempt {
         group: Some(group),
         child: OwnChild { child: Some(child) },
@@ -886,8 +905,9 @@ pub(super) async fn run_with_pipes(
     };
     // Drain both pipes from the start, so a verbose child never blocks on a
     // full pipe; the readers are tasks so they outlive the deadline race.
-    let mut stdout_task = tokio::spawn(capture(stdout, OUTPUT_CAP));
-    let mut stderr_task = tokio::spawn(capture(stderr, STDERR_CAP));
+    let complete = kind == "fleet";
+    let mut stdout_task = tokio::spawn(capture(stdout, OUTPUT_CAP, complete));
+    let mut stderr_task = tokio::spawn(capture(stderr, STDERR_CAP, complete));
     // The redaction check runs after the start, right before each write to
     // stdin. A stale payload is not written further: stdin closes,
     // and `settle` decides the outcome once the child is reaped. The exit is

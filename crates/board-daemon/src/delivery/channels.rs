@@ -31,7 +31,7 @@ pub enum Attempt {
         retry_after: Option<Duration>,
         failure: DeliveryFailure,
     },
-    /// Receiver is reachable but not ready yet; the interval is excluded from
+    /// Receiver is not ready yet; the interval is excluded from
     /// the batch's failing time.
     Wait,
     /// Permanent refusal, such as an HTTP 4xx, an unsafe destination or a
@@ -671,12 +671,13 @@ const FLEET_NO_SEND_OPTIONS: i32 = 5;
 /// guarded send is tried again (it may have been upgraded meanwhile).
 const OLD_FLEET_RECHECK: Duration = Duration::from_secs(600);
 /// The longest one `fleet` command of an attempt may run.
-const FLEET_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+pub(super) const FLEET_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long a channel that cannot steer avoids steering before trying again.
 const NO_STEERING_RECHECK: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FleetExit5Refusal {
+    Incomplete,
     OlderFleet,
     NoSteering,
 }
@@ -726,6 +727,10 @@ fn fleet_failure(channel_id: &str, session: &str, output: &process::ProcessOutpu
 
 fn classify_fleet_exit5(stderr: &[u8]) -> FleetExit5Refusal {
     fleet_exit5_json(stderr).unwrap_or_else(|| {
+        let text = stderr.trim_ascii();
+        if text.is_empty() || text.starts_with(b"{") || !stderr.ends_with(b"\n") {
+            return FleetExit5Refusal::Incomplete;
+        }
         if stderr
             .windows(b"send_turn.options".len())
             .any(|window| window == b"send_turn.options")
@@ -808,11 +813,17 @@ impl FleetChannel {
         input: process::Input<'_>,
         timeout: Duration,
     ) -> Result<Result<process::ProcessOutput, process::RunError>, Stale> {
+        if timeout.is_zero() || (input.can_deliver && timeout < Duration::from_secs(15)) {
+            return Ok(Err(process::RunError::Timeout));
+        }
         let output = match &self.runner {
             Some(runner) => runner.run(command, input, timeout).await,
             None => process::run("fleet", command, input, timeout).await,
         };
         match output {
+            Err(process::RunError::MaybeStarted) if !input.can_deliver => {
+                Ok(Err(process::RunError::Spawn))
+            }
             Err(process::RunError::Stale) => Err(Stale),
             output => Ok(output),
         }
@@ -826,19 +837,7 @@ impl FleetChannel {
         Duration::from_secs(30)
     }
 
-    pub(crate) async fn show_session_scope(
-        &self,
-        registration: &DeliveryChannelRegistration,
-        session: &str,
-    ) -> Option<(String, String)> {
-        let DeliveryChannelRegistration::Fleet { fleet_home, .. } = registration else {
-            return None;
-        };
-        if !board_core::delivery::valid_session(session)
-            || (self.fleet_bin.is_none() && self.path.is_none())
-        {
-            return None;
-        }
+    fn command(&self, fleet_home: Option<&str>) -> Command {
         let mut command = Command::new(
             self.fleet_bin
                 .as_deref()
@@ -858,17 +857,52 @@ impl FleetChannel {
         if let Some(home) = fleet_home {
             command.env("FLEET_HOME", home);
         }
-        command.args(["--json", "session", "show", session]);
-        #[cfg(test)]
-        process::attach_lookup_reap().await;
-        let output = process::run(
-            "fleet",
-            command,
-            process::Input::plain(&[]),
-            Self::lookup_timeout(),
-        )
-        .await
-        .ok()?;
+        command
+    }
+
+    // If fleetd stops after status succeeds, any session command can restart it.
+    // This window spans the whole job, bounded by its deadline, until Fleet
+    // supports a no-start option on session commands.
+    pub(super) async fn start_job(
+        &self,
+        registration: &DeliveryChannelRegistration,
+    ) -> Result<FleetJob<'_>, Attempt> {
+        let deadline = tokio::time::Instant::now()
+            + Duration::from_secs(u64::from(registration.timeout_secs()));
+        let job = FleetJob {
+            fleet: self,
+            deadline,
+        };
+        let DeliveryChannelRegistration::Fleet { fleet_home, .. } = registration else {
+            return Ok(job);
+        };
+        if registration.validate().is_err() {
+            return Err(Attempt::refused());
+        }
+        if self.missing_fleet() {
+            return Err(Attempt::retry(failure(
+                DeliveryFailureReason::FleetNotFound,
+            )));
+        }
+        let mut status = self.command(fleet_home.as_deref());
+        status.args(["daemon", "status"]);
+        match self
+            .run_fleet(status, process::Input::PREFLIGHT, FLEET_COMMAND_TIMEOUT)
+            .await
+        {
+            Ok(Ok(output)) if output.code == Some(0) => Ok(job),
+            Ok(Ok(output)) if output.code == Some(3) => Err(Attempt::Wait),
+            Ok(Ok(output)) => Err(Attempt::retry(exit_failure(&output))),
+            Ok(Err(error)) => Err(Attempt::retry(run_failure(error))),
+            Err(Stale) => Err(Attempt::retry(failure(DeliveryFailureReason::Network))),
+        }
+    }
+
+    fn missing_fleet(&self) -> bool {
+        self.fleet_bin.is_none() && self.path.is_none() && self.runner.is_none()
+    }
+
+    fn session_scope(output: &process::ProcessOutput) -> Option<(String, String)> {
         if output.code != Some(0) {
             return None;
         }
@@ -983,7 +1017,11 @@ impl DeliveryChannel for FleetChannel {
         payload: &DeliveryPayload,
         _key: &str,
     ) -> Attempt {
-        self.deliver_checked(
+        let job = match self.start_job(registration).await {
+            Ok(job) => job,
+            Err(attempt) => return attempt,
+        };
+        job.deliver_checked(
             registration,
             channel_id,
             payload,
@@ -995,7 +1033,52 @@ impl DeliveryChannel for FleetChannel {
     }
 }
 
-impl FleetChannel {
+pub(super) struct FleetJob<'a> {
+    fleet: &'a FleetChannel,
+    pub(super) deadline: tokio::time::Instant,
+}
+
+impl FleetJob<'_> {
+    pub(super) async fn show_session_scope(
+        &self,
+        registration: &DeliveryChannelRegistration,
+        session: &str,
+    ) -> Result<Option<(String, String)>, Attempt> {
+        let DeliveryChannelRegistration::Fleet { fleet_home, .. } = registration else {
+            return Ok(None);
+        };
+        if !board_core::delivery::valid_session(session) {
+            return Ok(None);
+        }
+        let mut command = self.fleet.command(fleet_home.as_deref());
+        command.args(["--json", "session", "show", session]);
+        #[cfg(test)]
+        process::attach_lookup_reap().await;
+        let timeout = self
+            .deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(FleetChannel::lookup_timeout());
+        let output = self
+            .fleet
+            .run_fleet(command, process::Input::PREFLIGHT, timeout)
+            .await
+            .map_err(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))?
+            .map_err(|error| Attempt::retry(run_failure(error)))?;
+        if output.code == Some(FLEET_FAILURE)
+            && let Ok(stderr) = std::str::from_utf8(&output.stderr)
+            && let Some(message) = stderr.strip_prefix("fleet: get session: NotFound: ")
+            && let Some(message) = message.strip_suffix('\n')
+            && !message.trim().is_empty()
+            && !message.contains(['\r', '\n'])
+        {
+            return Ok(None);
+        }
+        FleetChannel::session_scope(&output)
+            .filter(|(tree, project)| !tree.trim().is_empty() && !project.trim().is_empty())
+            .map(Some)
+            .ok_or_else(|| Attempt::retry(exit_failure(&output)))
+    }
+
     /// [`DeliveryChannel::deliver`], with `check` run right before each
     /// `send`: the guarded send, the retry after a steering
     /// refusal, and the older-fleet fallback after `session show`. A delete
@@ -1019,51 +1102,14 @@ impl FleetChannel {
         else {
             return Ok(Attempt::refused());
         };
-        // Run only what boardd resolved at start. Without one, a bare `fleet`
-        // would be looked up on PATH at spawn time, including relative entries
-        // the start-up lookup ignores; fail instead, so the channel degrades
-        // and its escalation agent is told. Tests use their own PATH.
-        if self.fleet_bin.is_none() && self.path.is_none() && self.runner.is_none() {
-            return Ok(Attempt::retry(failure(
-                DeliveryFailureReason::FleetNotFound,
-            )));
-        }
-        // One deadline for the whole attempt: the
-        // older-fleet fallback runs up to three commands, and each drains its
-        // output until its own deadline. Each gets at most 30 s and only the
-        // time left, so the attempt ends before the worker's backstop
-        // (`attempt_timeout`) and a command that already sent is never retried.
-        let attempt_deadline = tokio::time::Instant::now()
-            + Duration::from_secs(u64::from(registration.timeout_secs()));
+        let attempt_deadline = self.deadline;
         let budget = || {
             attempt_deadline
                 .saturating_duration_since(tokio::time::Instant::now())
                 .min(FLEET_COMMAND_TIMEOUT)
         };
-        let base = || {
-            let mut command = Command::new(
-                self.fleet_bin
-                    .as_deref()
-                    .unwrap_or_else(|| std::path::Path::new("fleet")),
-            );
-            command.env_clear();
-            for name in ["PATH", "HOME"] {
-                if let Some(value) = std::env::var_os(name) {
-                    command.env(name, value);
-                }
-            }
-            if self.fleet_bin.is_none()
-                && let Some(path) = &self.path
-            {
-                command.env("PATH", path);
-            }
-            if let Some(home) = fleet_home {
-                command.env("FLEET_HOME", home);
-            }
-            command
-        };
         let command = |action: &str| {
-            let mut command = base();
+            let mut command = self.fleet.command(fleet_home.as_deref());
             command.args(["--json", "session", action, session]);
             command
         };
@@ -1081,8 +1127,8 @@ impl FleetChannel {
         };
         // Each `send` checks again after its process starts.
         let current = || check.is_current();
-        if !self.known_old() {
-            let no_steering = self.known_no_steering(channel_id);
+        if !self.fleet.known_old() {
+            let no_steering = self.fleet.known_no_steering(channel_id);
             let (states, steer) = fleet_predicate(wake, !no_steering);
             if no_steering && states.is_empty() {
                 // In particular, a wake list containing only `running` cannot
@@ -1099,6 +1145,7 @@ impl FleetChannel {
             send.args(["--if-state", &states]);
             check.current().await?;
             match self
+                .fleet
                 .run_fleet(send, process::Input::checked(&input, &current), budget())
                 .await?
             {
@@ -1109,14 +1156,17 @@ impl FleetChannel {
                         return Ok(fleet_failure(channel_id, session, &output));
                     }
                     // A CLI that rejects the guarded-send flags is older fleet.
-                    Some(FLEET_USAGE_ERROR) => self.mark_old(),
+                    Some(FLEET_USAGE_ERROR) => self.fleet.mark_old(),
                     // Exit 5 covers both missing daemon send options and a
                     // harness that rejects steering; only the former is a
                     // per-daemon compatibility decision.
                     Some(FLEET_NO_SEND_OPTIONS) => match classify_fleet_exit5(&output.stderr) {
-                        FleetExit5Refusal::OlderFleet => self.mark_old(),
+                        FleetExit5Refusal::Incomplete => {
+                            return Ok(fleet_failure(channel_id, session, &output));
+                        }
+                        FleetExit5Refusal::OlderFleet => self.fleet.mark_old(),
                         FleetExit5Refusal::NoSteering => {
-                            self.mark_no_steering(channel_id);
+                            self.fleet.mark_no_steering(channel_id);
                             let (states, _) = fleet_predicate(wake, false);
                             if states.is_empty() {
                                 // A refusal, as above: never a wait.
@@ -1130,6 +1180,7 @@ impl FleetChannel {
                             check.current().await?;
                             return Ok(
                                 match self
+                                    .fleet
                                     .run_fleet(
                                         retry,
                                         process::Input::checked(&input, &current),
@@ -1160,7 +1211,8 @@ impl FleetChannel {
             return Ok(Attempt::retry(failure(DeliveryFailureReason::Timeout)));
         }
         let output = match self
-            .run_fleet(command("show"), process::Input::plain(&[]), budget())
+            .fleet
+            .run_fleet(command("show"), process::Input::PREFLIGHT, budget())
             .await?
         {
             Ok(output) => output,
@@ -1181,6 +1233,7 @@ impl FleetChannel {
             .or_else(|| value.pointer("/session/state"))
             .and_then(|state| state.as_str().or_else(|| state.get("state")?.as_str()));
         let allowed = match state {
+            None => return Ok(Attempt::retry(exit_failure(&output))),
             Some("idle") => wake.contains(&FleetSessionState::Idle),
             Some("parked") => wake.contains(&FleetSessionState::Parked),
             Some("stopped") => wake.contains(&FleetSessionState::Stopped),
@@ -1220,6 +1273,7 @@ impl FleetChannel {
         check.current().await?;
         Ok(
             match self
+                .fleet
                 .run_fleet(send, process::Input::checked(&input, &current), budget())
                 .await?
             {
