@@ -4,6 +4,12 @@
 `boardd --store postgres` serves it. The crate needs PostgreSQL 17 and a
 UTF8 database.
 
+Keep one PostgreSQL server session for each `boardd` connection. The
+workspace advisory lock and cached prepared statements belong to that
+session. Do not use a transaction-mode connection pooler between `boardd`
+and PostgreSQL. A TCP pass-through proxy such as the Cloud SQL Auth Proxy
+keeps one server session per client connection and is suitable.
+
 **PostgreSQL mode is an internal milestone.** A quiet boardd detects the
 loss of its workspace lock in about 5 seconds when one check finds no
 lock row, and in about 14 seconds at most when two checks fail (an
