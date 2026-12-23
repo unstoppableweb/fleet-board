@@ -153,10 +153,10 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 164,498 B**: what a typical task open loads (the first load,
+- **Task content ≤ 164,519 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
-  at most 164,498 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  at most 164,519 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
   and asset requests stop for two frames. It reports content, shell and sum.
@@ -164,8 +164,8 @@ everywhere; it fails above a checked limit:
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 164,498 B
-  content cap (164,398 B measured plus 100 B of room). The measurement
+  build hash in each name. Count all other files against the 164,519 B
+  content cap (164,419 B measured plus 100 B of room). The measurement
   includes the change that clears shell lists when access changes.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and

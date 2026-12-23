@@ -6695,8 +6695,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   80 KB. Playwright measures a typical task open in CI. All views share
   the navigation shell, so only its named files have a separate limit
   (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
-  stylesheets, including the first load, stay within 164,498 B together
-  (164,398 B measured plus 100 B of room). The measurement includes the
+  stylesheets, including the first load, stay within 164,519 B together
+  (164,419 B measured plus 100 B of room). The measurement includes the
   change that clears shell lists when access changes.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
   and the total JS and CSS stays at or below 370,138 B (about 361.5 KB)
