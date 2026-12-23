@@ -1371,19 +1371,20 @@ fn board_update_detail(data: &Value) -> String {
         return format!("released alias {}", safe_text(alias));
     }
     // The structured changes this client knows, in event order.
-    let changes: Vec<String> = data["changes"]
+    let mut changes: Vec<_> = data["changes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|change| {
-            let name = match change["field"].as_str()? {
+            let field = change["field"].as_str()?;
+            let name = match field {
                 "move_policy" => "move policy",
                 "estimate_scale" => "estimate scale",
                 "icon" => "icon",
                 "color" => "color",
                 _ => return None,
             };
-            Some(format!(
+            let detail = format!(
                 "{name} {} → {}",
                 change["from"]
                     .as_str()
@@ -1391,23 +1392,25 @@ fn board_update_detail(data: &Value) -> String {
                 change["to"]
                     .as_str()
                     .map_or_else(|| "none".into(), safe_text)
-            ))
+            );
+            Some((field, detail))
         })
         .collect();
-    if changes.is_empty() {
-        data["fields"]
-            .as_array()
-            .map_or_else(String::new, |fields| {
-                fields
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(safe_text)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-    } else {
-        changes.join(", ")
+    for field in data["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !changes.iter().any(|(rendered, _)| *rendered == field) {
+            changes.push((field, safe_text(field)));
+        }
     }
+    changes
+        .into_iter()
+        .map(|(_, detail)| detail)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn item_update_detail(data: &Value) -> String {

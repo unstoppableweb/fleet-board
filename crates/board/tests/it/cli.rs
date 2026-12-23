@@ -2337,10 +2337,30 @@ fn board_appearance_json_text_and_exit_codes() -> Result<()> {
     let partial = board.json(&["board", "update", "icons", "--icon", "none"])?;
     assert!(partial["board"].get("icon").is_none());
     assert_eq!(partial["board"]["color"], "#aabbcc");
-    let cleared = board.json(&["board", "update", "icons", "--color", "none"])?;
+    let instructions = board.home.path().join("instructions.md");
+    std::fs::write(&instructions, "Check the board before changing it.")?;
+    let cleared = board.json(&[
+        "board",
+        "update",
+        "icons",
+        "--color",
+        "none",
+        "--name",
+        "Design",
+        "--instructions",
+        instructions.to_str().context("instructions path")?,
+    ])?;
     assert!(cleared["board"].get("color").is_none());
     let history = String::from_utf8(board.output(&["activity", "-b", "icons"], 0)?.stdout)?;
-    assert!(history.contains("icon tree-pine → none") && history.contains("color #aabbcc → none"));
+    assert!(history.contains("icon tree-pine → none"));
+    let mixed = history
+        .lines()
+        .find(|line| line.contains("color #aabbcc → none"))
+        .context("activity line for the color clear")?;
+    assert!(
+        mixed.ends_with("color #aabbcc → none, name, instructions"),
+        "{mixed}"
+    );
     let _proxy = TestProxy::start(board.home.path(), ProxyMode::NoBoardAppearance)?;
     for args in [
         &["--json", "board", "create", "older", "--icon", "folder"][..],
