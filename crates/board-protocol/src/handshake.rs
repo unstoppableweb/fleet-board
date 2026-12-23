@@ -237,6 +237,7 @@ pub mod feature {
     /// old wait in its change. `clear_waiting` takes an optional expected
     /// `wait`: another wait or no wait is `conflict/wait_cleared`.
     pub const WAIT_IDENTITY: &str = "wait.identity";
+    pub const WAIT_GUARD: &str = "wait.guard";
     /// `query_items` lists the cards that match a filter across boards, in
     /// one of its orders, keyset-paged, optionally grouped; `facet_counts`
     /// counts them by the values of one property.
@@ -487,6 +488,7 @@ impl Manifest {
                 feature::TEXT_TOKEN_GUARD,
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
+                feature::WAIT_GUARD,
                 feature::TASK_WAIT_MISSED,
                 feature::STATS,
                 feature::WAIT_REACTIVATE,

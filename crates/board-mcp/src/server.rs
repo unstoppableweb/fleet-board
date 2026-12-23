@@ -274,7 +274,12 @@ impl<B: Backend> McpServer<B> {
         };
         match spec.kind {
             Kind::Rpc { method, .. } => {
-                let body = request_body(method, Value::Object(arguments))?;
+                let mut body = request_body(method, Value::Object(arguments))?;
+                if let RequestBody::ClearWaiting(params) = &mut body {
+                    let manifest = self.backend.manifest();
+                    params.force = params.wait.is_some()
+                        && manifest.has_feature(board_protocol::feature::WAIT_GUARD);
+                }
                 self.backend.call(body, key).await.map(Outcome::Value)
             }
             Kind::AgentUpdate => {

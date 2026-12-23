@@ -14358,6 +14358,19 @@ async fn active_wait(h: &Harness) -> TestResult<(String, String, Value)> {
 async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestResult {
     let h = Harness::start().await?;
     let (item, _, wait) = active_wait(&h).await?;
+    let (_, token) = h.fixture_agent("other").await?;
+    let join = json!({"board":"options"});
+    h.expect_rpc(Some(&token), StatusCode::OK, "join_board", join)
+        .await?;
+    let params = json!({"item":item,"wait":wait});
+    let denied = h
+        .expect_rpc(Some(&token), StatusCode::FORBIDDEN, "clear_waiting", params)
+        .await?;
+    let message = denied["error"]["message"].as_str().unwrap_or_default();
+    let id = wait.as_str().ok_or("wait id")?;
+    let command = format!("board task ask {item} --clear --wait {id}");
+    assert!(message.contains("current board CLI"), "{message}");
+    assert!(message.contains(&command), "{message}");
     for params in [
         json!({"item":item,"agent":"test-agent"}),
         json!({"item":item,"asker":"responder"}),

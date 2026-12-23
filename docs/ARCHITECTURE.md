@@ -591,13 +591,11 @@ that duplicate's board.
     wait in the write transaction. Omitted and false have the same request
     fingerprint. True changes it. Older daemons ignore the field and can
     replace the asker's wait on another recipient even without the flag.
-    No capability check is needed: an older daemon ignores `replace`
-    (`SetWaitingParams` has no `deny_unknown_fields`) and still replaces
-    the wait as `--replace` requests, unlike an ignored `wait` on
-    `clear_waiting`, which could clear the wrong wait.
-    If an older daemon commits a keyed replacement but the reply is lost,
-    a retry after an upgrade can conflict because the old fingerprint
-    omitted `replace`. Check the current wait before trying again.
+    The CLI and MCP require `wait.guard` before sending `replace: true`.
+    This prevents an older daemon from committing a keyed replacement
+    without `replace` in its fingerprint. A retry of such a request
+    after an upgrade would conflict. Plain asks retain legacy behavior
+    until the daemon upgrades.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
@@ -643,13 +641,13 @@ that duplicate's board.
     distinguish a reply from a withdrawal. The recipient can answer
     (`answered`), comment (`commented`) or explicitly clear (`cleared`).
     An asker who is not the recipient withdraws the wait (`withdrawn`).
-    All others, including board and local administrators, must name the
-    wait (`forbidden/wait_clear_requires_force` otherwise). Any board member
-    can clear a specific wait, for example after a reply outside the board.
-    The event records the actor. For a third party it also records
-    `forced: true` and `clear_kind: "forced"`. The daemon does not accept
-    a `force` option. Both stores retain the explicit force and reason
-    options in `clear_waiting_with_options`.
+    A wait ID alone only guards identity. All others, including board and
+    local administrators, must send both `wait` and `force: true`
+    (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
+    the CLI (`--clear --wait ID`) and MCP (`wait`) send both so any board
+    member can deliberately clear a specific wait. The web never sends
+    `force`. The event records the actor and, for a third party,
+    `forced: true` and `clear_kind: "forced"`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker

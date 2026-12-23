@@ -8550,6 +8550,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "text.token_guard",
         "query.waiting_order",
         "wait.identity",
+        "wait.guard",
         "task.wait_missed",
         "stats",
         "wait.reactivate",

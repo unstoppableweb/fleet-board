@@ -3340,7 +3340,7 @@ expression: listed
           "description": "Expected item kind."
         },
         "wait": {
-          "description": "Clear only this wait (feature `wait.identity`): the `wait_id` from the\ncard that the caller read. A non-null `wait` turns on the identity\ncheck: another wait, or no wait, is `conflict/wait_cleared` and writes\nnothing. Only the recipient or asker may omit `wait` or send null.\nOther members must name the wait. Their clear is a forced clear.\n`if_version` works with or without `wait`, and a replacement wait\nchanges the version. Every wait set after the change has a `wait_id`,\nand so does every structured wait, also one set before the change. Only\na plain wait set before the change (before the daemon announced\n`wait.identity`) has none: for it, the guard is `if_version` (MCP and\nRPC, and `--if-version` in the CLI).",
+          "description": "Clear only this wait (feature `wait.identity`): the `wait_id` from the\ncard that the caller read. A non-null `wait` turns on the identity\ncheck: another wait, or no wait, is `conflict/wait_cleared` and writes\nnothing. Only the recipient or asker may omit `wait` or send null.\nOther members must name the wait and request force (`wait.guard`).\n`if_version` works with or without `wait`, and a replacement wait\nchanges the version. Every wait set after the change has a `wait_id`,\nand so does every structured wait, also one set before the change. Only\na plain wait set before the change (before the daemon announced\n`wait.identity`) has none: for it, the guard is `if_version` (MCP and\nRPC, and `--if-version` in the CLI).",
           "type": [
             "string",
             "null"

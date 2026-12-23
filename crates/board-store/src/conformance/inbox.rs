@@ -3159,7 +3159,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(store.find_items(query, page).await?.items, page2.items);
 
     assert!(
-        matches!(store.clear_waiting_with_options(&owner, item.id, crate::ClearWaiting { wait: Some(w1_new), ..Default::default() }, pre).await,
+        matches!(store.clear_waiting(&owner, item.id, Some(w1_new), pre).await,
         Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == w1_new)
     );
     store
@@ -3470,16 +3470,30 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
             .await,
         Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. }))
     ));
+    let force = crate::ClearWaiting {
+        wait: Some(wait),
+        force: true,
+        ..Default::default()
+    };
     assert!(matches!(
-        store.clear_waiting(&owner, item, Some(wait), stale).await,
+        store
+            .clear_waiting_with_options(&owner, item, force.clone(), stale)
+            .await,
         Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. }))
     ));
     for actor in [&owner, &local, &attributed] {
-        assert!(matches!(store.clear_waiting(actor, item, None, pre).await,
-            Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait));
+        for expected in [None, Some(wait)] {
+            assert!(
+                matches!(store.clear_waiting(actor, item, expected, pre).await,
+                Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait),
+                "wait clear requires force"
+            );
+        }
     }
     assert!(matches!(
-        store.clear_waiting(&outsider, item, Some(wait), pre).await,
+        store
+            .clear_waiting_with_options(&outsider, item, force, pre)
+            .await,
         Err(StoreError::Conflict(ConflictReason::NotAMember { .. }))
     ));
     assert_eq!(store.head().await?, head);
@@ -3544,19 +3558,6 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         store.reactivate_wait(&local, item, Some(wait), pre).await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
-    let named = store
-        .set_waiting(&asker, item, request.clone(), pre)
-        .await?
-        .value;
-    let end = store
-        .clear_waiting(&owner, item, named.wait_id, pre)
-        .await?;
-    assert!(end.events.iter().any(|event| event.actor == owner.actor.id() && matches!(
-        &event.body, EventBody::ItemUpdated { changes: Some(changes), .. }
-            if changes.iter().any(|change| matches!(change, ItemChange::WaitingOn {
-                from: Some(from), to: None, clear_kind: Some(WaitClearKind::Forced), forced: true, ..
-            } if from.wait_id == named.wait_id))
-    )));
     let active = store.set_waiting(&asker, item, request, pre).await?.value;
     let clear = crate::ClearWaiting {
         wait: active.wait_id,
@@ -3564,9 +3565,15 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         reason: Some("Resolved".into()),
         ..crate::ClearWaiting::default()
     };
-    store
+    let end = store
         .clear_waiting_with_options(&owner, item, clear, pre)
         .await?;
+    assert!(end.events.iter().any(|event| event.actor == owner.actor.id() && matches!(
+        &event.body, EventBody::ItemUpdated { changes: Some(changes), .. }
+            if changes.iter().any(|change| matches!(change, ItemChange::WaitingOn {
+                from: Some(from), to: None, clear_kind: Some(WaitClearKind::Forced), forced: true, ..
+            } if from.wait_id == active.wait_id))
+    )));
     let ended = store
         .get_wait(item)
         .await?
@@ -5292,10 +5299,8 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
     let stored = store.get_item(item.id).await?.value.card;
     assert_eq!(stored.waits, winner.waits);
     let head = store.head().await?;
-    assert!(
-        matches!(store.clear_waiting_with_options(&target, item.id, crate::ClearWaiting { wait: Some(wait), ..Default::default() }, pre).await,
-        Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait)
-    );
+    assert!(matches!(clear(wait).await,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait));
     assert!(matches!(
         set(actor_id(&other)?, None).await,
         Err(StoreError::Conflict(ConflictReason::TooManyWaits {

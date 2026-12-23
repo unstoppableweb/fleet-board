@@ -2991,13 +2991,15 @@ async fn item_command(
                     .await?;
                 (serde_json::to_value(reactivated)?, "waiting")
             } else if clear {
+                let manifest = &client.welcome().manifest;
                 let params = ClearWaitingParams {
                     item,
                     kind: Some(kind),
                     wait,
                     agent: None,
                     asker: None,
-                    force: false,
+                    force: wait.is_some()
+                        && manifest.has_feature(board_protocol::feature::WAIT_GUARD),
                     reason: None,
                     if_version,
                     if_owner: None,
@@ -3006,7 +3008,7 @@ async fn item_command(
                 // guarded: check `wait.identity` first and again on the
                 // connection that sends it.
                 let cleared = if wait.is_some() {
-                    wait_identity(&client.welcome().manifest)?;
+                    wait_identity(manifest)?;
                     client
                         .call_checked::<ClearWaitingMethod>(params, wait_identity)
                         .await?

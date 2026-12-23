@@ -2742,19 +2742,8 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         "board task ask {tid} --clear --wait {}",
         waiting["item"]["wait_id"].as_str().context("wait id")?
     )));
-    let other = board.output_as(
-        "wait-member",
-        &[
-            "--json",
-            "task",
-            "ask",
-            tid,
-            "wait-owner",
-            "Ready?",
-            "--replace",
-        ],
-        4,
-    )?;
+    let args = ["--json", "task", "ask", tid, "wait-owner", "?", "--replace"];
+    let other = board.output_as("wait-member", &args, 4)?;
     let other: Value = serde_json::from_slice(&other.stderr)?;
     assert_eq!(other["error"]["details"]["reason"], "wait_exists");
     assert!(

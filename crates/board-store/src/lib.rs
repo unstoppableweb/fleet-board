@@ -1995,8 +1995,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         let _ = (ctx, item, waiting, replace_wait, pre);
         Err(StoreError::Unsupported("multi-wait set"))
     }
-    /// A recipient clears a wait; an asker withdraws it. Other members and
-    /// administrators must name the wait. An untargeted clear of no wait is a no-op.
+    /// A recipient clears a wait; an asker withdraws it. Other actors need
+    /// `force` through `clear_waiting_with_options`. Clearing an unset wait is a no-op.
     /// With `expected`, it clears only that wait (its `wait_id`): another
     /// wait, or no wait, is `Conflict(WaitCleared)` and writes nothing.
     async fn clear_waiting(
@@ -2005,19 +2005,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         item: ItemId,
         expected: Option<board_core::WaitId>,
         pre: Precondition,
-    ) -> Result<Written<ItemCard>, StoreError> {
-        self.clear_waiting_with_options(
-            ctx,
-            item,
-            ClearWaiting {
-                wait: expected,
-                force: expected.is_some(),
-                ..Default::default()
-            },
-            pre,
-        )
-        .await
-    }
+    ) -> Result<Written<ItemCard>, StoreError>;
     /// Clears a targeted wait with multi-wait disambiguation, withdraw, and
     /// deliberate-clear (`force`) rules.
     async fn clear_waiting_with_options(

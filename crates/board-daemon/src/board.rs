@@ -3487,20 +3487,24 @@ impl Board {
             RequestBody::ClearWaiting(params) => {
                 if params.agent.is_some()
                     || params.asker.is_some()
-                    || params.force
+                    || (params.force && params.wait.is_none())
                     || params.reason.is_some()
                 {
                     return Err(ApiError::invalid_request(
-                        "clear_waiting does not support agent, asker, force or reason",
+                        "clear_waiting requires wait for force and does not support agent, asker or reason",
                     ));
                 }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
-                        .clear_waiting(
+                        .clear_waiting_with_options(
                             ctx,
                             item,
-                            params.wait,
+                            board_store::ClearWaiting {
+                                wait: params.wait,
+                                force: params.force,
+                                ..Default::default()
+                            },
                             Precondition {
                                 if_version: params.if_version,
                                 if_status: None,
@@ -6485,13 +6489,14 @@ fn map_wait_error(
             ..
         }) => (
             *wait_id,
-            "Only the asker or recipient can clear without a wait ID.".to_owned(),
+            "Only the asker or recipient can clear without force.".to_owned(),
         ),
         _ => return map_store_error(error),
     };
     let mut refusal = map_store_error(error);
-    refusal.message =
-        format!("{message} To clear this wait, run `{command} --clear --wait {wait}`.");
+    refusal.message = format!(
+        "{message} To clear this wait, use a current board CLI. Run `{command} --clear --wait {wait}`."
+    );
     refusal
 }
 

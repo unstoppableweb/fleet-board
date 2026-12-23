@@ -4363,6 +4363,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ERROR_READ_FIRST,
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
+        feature::WAIT_GUARD,
         feature::TASK_WAIT_MISSED,
         feature::ITEM_RESOLVE_REFS,
     ] {

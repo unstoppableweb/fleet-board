@@ -5905,6 +5905,20 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn clear_waiting(
+        &self,
+        ctx: &WriteCtx,
+        id: ItemId,
+        expected: Option<WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>> {
+        let clear = board_store::ClearWaiting {
+            wait: expected,
+            ..board_store::ClearWaiting::default()
+        };
+        self.write(ctx, move |m| clear_waiting(m, id, &clear, pre))
+            .await
+    }
     async fn clear_waiting_with_options(
         &self,
         ctx: &WriteCtx,

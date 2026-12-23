@@ -1635,7 +1635,7 @@ pub struct ClearWaitingParams {
     /// card that the caller read. A non-null `wait` turns on the identity
     /// check: another wait, or no wait, is `conflict/wait_cleared` and writes
     /// nothing. Only the recipient or asker may omit `wait` or send null.
-    /// Other members must name the wait. Their clear is a forced clear.
+    /// Other members must name the wait and request force (`wait.guard`).
     /// `if_version` works with or without `wait`, and a replacement wait
     /// changes the version. Every wait set after the change has a `wait_id`,
     /// and so does every structured wait, also one set before the change. Only
@@ -1652,7 +1652,7 @@ pub struct ClearWaitingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub asker: Option<AgentLookup>,
-    /// Deliberately clear another user's wait (feature `wait.multi`).
+    /// Deliberately clear another user's named wait (feature `wait.guard`).
     #[serde(default, skip_serializing_if = "is_false")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub force: bool,

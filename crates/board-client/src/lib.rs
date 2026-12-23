@@ -735,14 +735,12 @@ impl Client {
             .await?;
             validate_handshake(&self.daemon, &welcome)?;
             let encoded = encode(&welcome.manifest)?;
-            if !welcome
-                .manifest
-                .has_feature(board_protocol::feature::WAIT_MULTI)
-                && requires_multi_wait(method, &encoded)?
+            if let Some(feature) = wait_feature(method, &encoded)?
+                && !welcome.manifest.has_feature(feature)
             {
-                return Err(ClientError::Unsupported(
-                    "daemon does not support the `wait.multi` feature".to_owned(),
-                ));
+                return Err(ClientError::Unsupported(format!(
+                    "Daemon lacks `{feature}`. Upgrade the daemon. Run `board daemon status`."
+                )));
             }
             // The same connection (HTTP/1 keep-alive), so the same daemon.
             connection.sender.ready().await.map_err(hyper_io_error)?;
@@ -825,7 +823,7 @@ impl Client {
         method: &'static str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, ClientError> {
-        if requires_multi_wait(method, &body)? {
+        if wait_feature(method, &body)?.is_some() {
             return self.rpc_checked(method, |_| Ok(body)).await;
         }
         let body = Bytes::from(body);
@@ -2015,23 +2013,28 @@ fn encode_body(
         .map_err(|error| ClientError::Protocol(format!("could not encode RPC request: {error}")))
 }
 
-fn requires_multi_wait(method: &str, encoded: &[u8]) -> Result<bool, ClientError> {
+fn wait_feature(method: &str, encoded: &[u8]) -> Result<Option<&'static str>, ClientError> {
+    use board_protocol::feature::{WAIT_GUARD, WAIT_MULTI};
     if !matches!(method, "set_waiting" | "clear_waiting" | "add_comment") {
-        return Ok(false);
+        return Ok(None);
     }
     let body = serde_json::from_slice::<RequestBody>(encoded)
         .map_err(|_| ClientError::Protocol("invalid wait request".to_owned()))?;
-    Ok(match body {
+    let multi = match body {
+        RequestBody::SetWaiting(params) if params.replace => return Ok(Some(WAIT_GUARD)),
         RequestBody::SetWaiting(params) => params.replace_wait.is_some(),
         RequestBody::ClearWaiting(params) => {
-            params.agent.is_some()
-                || params.asker.is_some()
-                || params.force
-                || params.reason.is_some()
+            let targeted =
+                params.agent.is_some() || params.asker.is_some() || params.reason.is_some();
+            if params.force && params.wait.is_some() && !targeted {
+                return Ok(Some(WAIT_GUARD));
+            }
+            targeted || params.force
         }
         RequestBody::AddComment(params) => params.clear_wait.is_some(),
         _ => false,
-    })
+    };
+    Ok(multi.then_some(WAIT_MULTI))
 }
 
 fn rpc_request() -> OutgoingRequest<'static> {
@@ -2866,6 +2869,7 @@ mod tests {
             if supported {
                 live.manifest.features.push(WAIT_MULTI.into());
             } else {
+                live.manifest.features.retain(|name| name != "wait.guard");
                 client.welcome.manifest.features.push(WAIT_MULTI.into());
             }
             let welcome = serde_json::to_string(&live).unwrap();
@@ -2873,6 +2877,10 @@ mod tests {
                 ("clear_waiting", json!({"item":item,"agent":"alice"})),
                 ("clear_waiting", json!({"item":item,"asker":"bob"})),
                 ("clear_waiting", json!({"item":item,"force":true})),
+                (
+                    "clear_waiting",
+                    json!({"item":item,"wait":wait,"force":true}),
+                ),
                 ("clear_waiting", json!({"item":item,"reason":"Done"})),
                 (
                     "set_waiting",
@@ -2933,8 +2941,13 @@ mod tests {
                     if supported {
                         assert!(matches!(error, ClientError::Api(_)));
                     } else {
+                        let feature = if params.get("wait").is_some() {
+                            "wait.guard"
+                        } else {
+                            WAIT_MULTI
+                        };
                         assert!(
-                            matches!(error, ClientError::Unsupported(text) if text.contains(WAIT_MULTI))
+                            matches!(error, ClientError::Unsupported(text) if text.contains(feature))
                         );
                     }
                 }
