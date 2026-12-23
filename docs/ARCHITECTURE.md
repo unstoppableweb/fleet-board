@@ -3061,7 +3061,7 @@ generation right before they send:
   its generation rolled back. They check the frame again and continue on
   the same stream without skipping or repeating an event. The wait uses
   the frame's decision budget (5 s for SSE, 10 s by default for MCP).
-  If a delete or purge committed, or the outcome is still unknown at the
+  If a delete or purge committed, or the outcome is unknown at the
   deadline, the stream ends before it sends the frame. No deleted text
   leaves. The client resumes from its last cursor.
 - **SSE subscription.** It notes `finished` before it subscribes to the
