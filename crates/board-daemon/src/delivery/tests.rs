@@ -5173,42 +5173,42 @@ enum ProbeStop {
 
 #[tokio::test]
 async fn hosted_deadlines_record_manual_transport_timeouts() -> TestResult {
-    check_probe_stop(false, ProbeStop::Transport).await
+    Box::pin(check_probe_stop(false, ProbeStop::Transport)).await
 }
 
 #[tokio::test]
 async fn hosted_deadlines_record_manual_command_timeouts() -> TestResult {
-    check_probe_stop(false, ProbeStop::Command).await
+    Box::pin(check_probe_stop(false, ProbeStop::Command)).await
 }
 
 #[tokio::test]
 async fn hosted_deadlines_record_recovery_transport_timeouts() -> TestResult {
-    check_probe_stop(true, ProbeStop::Transport).await
+    Box::pin(check_probe_stop(true, ProbeStop::Transport)).await
 }
 
 #[tokio::test]
 async fn hosted_deadlines_record_recovery_command_timeouts() -> TestResult {
-    check_probe_stop(true, ProbeStop::Command).await
+    Box::pin(check_probe_stop(true, ProbeStop::Command)).await
 }
 
 #[tokio::test]
 async fn hosted_shutdown_preserves_the_manual_probe_diagnosis() -> TestResult {
-    check_probe_stop(false, ProbeStop::Shutdown).await
+    Box::pin(check_probe_stop(false, ProbeStop::Shutdown)).await
 }
 
 #[tokio::test]
 async fn hosted_shutdown_preserves_the_recovery_probe_diagnosis() -> TestResult {
-    check_probe_stop(true, ProbeStop::Shutdown).await
+    Box::pin(check_probe_stop(true, ProbeStop::Shutdown)).await
 }
 
 #[tokio::test]
 async fn hosted_disable_preserves_the_manual_probe_diagnosis() -> TestResult {
-    check_probe_stop(false, ProbeStop::Disable).await
+    Box::pin(check_probe_stop(false, ProbeStop::Disable)).await
 }
 
 #[tokio::test]
 async fn hosted_disable_preserves_the_recovery_probe_diagnosis() -> TestResult {
-    check_probe_stop(true, ProbeStop::Disable).await
+    Box::pin(check_probe_stop(true, ProbeStop::Disable)).await
 }
 
 #[tokio::test]
