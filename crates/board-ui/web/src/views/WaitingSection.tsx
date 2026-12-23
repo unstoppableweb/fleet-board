@@ -83,6 +83,7 @@ export function WaitingSection(p: {
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [asking, setAsking] = createSignal(p.startAsking ?? false);
+  let replaceWait: string | undefined;
   const [agent, setAgent] = createSignal("");
   const [question, setQuestion] = createSignal("");
   const [refused, setRefused] = createSignal<string | null>(null);
@@ -103,32 +104,29 @@ export function WaitingSection(p: {
     e.preventDefault();
     const text = question().trim();
     if (busy() || agent() === "" || text === "") return;
-    if (new TextEncoder().encode(text).length > MAX_WAITING_QUESTION) {
+    if (commentBytes(text) > MAX_WAITING_QUESTION) {
       setRefused("The question is too long (at most 2 KiB).");
       return;
     }
     setRefused(null);
-    let inline: string | null = null;
-    void p
-      .write("ask the question", setBusy, async () => {
-        try {
-          await p.controller.setWaiting(agent(), text);
-        } catch (error) {
-          const why = askRefusal(error);
-          if (why === undefined) throw error;
-          inline = why;
-        }
-      })
-      .then((ok) => {
-        if (!ok) return;
-        if (inline !== null) {
-          setRefused(inline);
+    void p.write("ask the question", setBusy, async () => {
+      try {
+        const changed = await p.controller.setWaiting(agent(), text, replaceWait);
+        if (changed) {
+          replaceWait = changed;
+          setRefused("Question changed. Ask again to replace it.");
           return;
         }
-        setQuestion("");
-        setAgent("");
-        setAsking(false);
-      });
+      } catch (error) {
+        const why = askRefusal(error);
+        if (why === undefined) throw error;
+        setRefused(why);
+        return;
+      }
+      setQuestion("");
+      setAgent("");
+      setAsking(false);
+    });
   };
   /** Clears the rendered wait: its id (`wait.identity`) and the version at the press; a replacement question is refused. */
   const clear = (wait: string | undefined): void => {
@@ -246,7 +244,10 @@ export function WaitingSection(p: {
         <h3 id="item-waiting-head">Waiting on</h3>
         <span class="spacer" />
         <Show when={!asking() && !readOnly()}>
-          <Button variant="secondary" size="sm" testid="waiting-ask" disabled={frozen()} onClick={() => setAsking(true)}>
+          <Button variant="secondary" size="sm" testid="waiting-ask" disabled={frozen()} onClick={() => {
+            replaceWait = card()?.wait_id;
+            setAsking(true);
+          }}>
             {card()?.waiting_on ? "Ask someone else…" : "Ask…"}
           </Button>
         </Show>
@@ -303,7 +304,7 @@ export function WaitingSection(p: {
                 </span>
                 <span class="spacer" />
                 {/* Keyed by the wait: a replacement question mounts a new button, so a press begun on the old one clicks nothing. */}
-                <Show when={waitId()} keyed>
+                <Show when={(mineToAnswer() || card()?.waiting_by?.id === p.self) && waitId()} keyed>
                   {(_wait: string) => {
                     const wait = untrack(() => card()?.wait_id);
                     return (

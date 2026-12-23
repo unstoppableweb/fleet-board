@@ -1149,11 +1149,12 @@ mod tests {
         ) -> StoreResult<Written<ItemCard>> {
             unimplemented!("not used by EventHub tests")
         }
-        async fn set_waiting(
+        async fn set_waiting_single(
             &self,
             _ctx: &WriteCtx,
             _item: ItemId,
             _waiting: board_core::SetWaiting,
+            _replace: bool,
             _pre: Precondition,
         ) -> StoreResult<Written<ItemCard>> {
             unimplemented!("not used by EventHub tests")

@@ -2379,12 +2379,13 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   wait too.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
   kinds): who is waited on, who asked (`waiting_by`), when, the question;
-  Clear
+  Clear appears only for the asker and recipient
   (`clear_waiting` with the shown wait's id under `wait.identity` and the item
   version at the press; the button belongs to the shown question, so a press
   begun before a replacement clears nothing); "Ask…" (an agent picker
-  without the signed-in human, a question, `set_waiting`; asking again
-  replaces the wait). A question
+  without the signed-in human, a question, `set_waiting`). Only the asker
+  can replace the displayed wait with "Ask someone else…". If the question
+  changed, the panel asks for confirmation before replacement. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering

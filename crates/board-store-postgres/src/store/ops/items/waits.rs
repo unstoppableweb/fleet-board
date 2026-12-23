@@ -597,7 +597,7 @@ pub(in crate::store) fn wait_read(
 
 #[derive(Clone, Copy)]
 pub(in crate::store) enum WaitMode {
-    Single,
+    Single { replace: bool },
     Multiple,
 }
 
@@ -637,13 +637,16 @@ pub(in crate::store) fn set_waiting(
             check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
             current
         }
-        WaitMode::Single => {
+        WaitMode::Single { replace } => {
             let mut rows = active_for_item(&mut m.c, id)?;
             check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
                     count: u64::try_from(rows.len()).map_err(invalid)?,
                 }));
+            }
+            if !replace {
+                check_wait_slot(rows.first().filter(|row| row.agent_id != waiting.agent))?;
             }
             rows.pop()
         }
@@ -849,7 +852,7 @@ pub(in crate::store) fn reactivate_wait(
         return Err(gone());
     }
     check_wait_slot(match mode {
-        WaitMode::Single => active_rows.first(),
+        WaitMode::Single { .. } => active_rows.first(),
         WaitMode::Multiple => active_rows
             .iter()
             .find(|row| row.agent_id == snapshot.agent.id),

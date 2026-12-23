@@ -3459,9 +3459,10 @@ impl Board {
                 }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
+                let structured = params.questions.is_some();
                 item_written(
                     self.store
-                        .set_waiting(
+                        .set_waiting_single(
                             ctx,
                             item,
                             SetWaiting {
@@ -3469,6 +3470,7 @@ impl Board {
                                 question: params.question,
                                 questions: params.questions,
                             },
+                            params.replace,
                             Precondition {
                                 if_version: params.if_version,
                                 if_status: None,
@@ -3476,27 +3478,33 @@ impl Board {
                             },
                         )
                         .await
-                        .map_err(map_store_error)?,
+                        .map_err(|error| {
+                            map_wait_error(error, item, ctx, Some((agent, structured)))
+                        })?,
                     false,
                 )
             }
             RequestBody::ClearWaiting(params) => {
                 if params.agent.is_some()
                     || params.asker.is_some()
-                    || params.force
+                    || (params.force && params.wait.is_none())
                     || params.reason.is_some()
                 {
                     return Err(ApiError::invalid_request(
-                        "clear_waiting does not support agent, asker, force or reason",
+                        "clear_waiting requires wait for force and does not support agent, asker or reason",
                     ));
                 }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
-                        .clear_waiting(
+                        .clear_waiting_with_options(
                             ctx,
                             item,
-                            params.wait,
+                            board_store::ClearWaiting {
+                                wait: params.wait,
+                                force: params.force,
+                                ..Default::default()
+                            },
                             Precondition {
                                 if_version: params.if_version,
                                 if_status: None,
@@ -3504,7 +3512,7 @@ impl Board {
                             },
                         )
                         .await
-                        .map_err(map_store_error)?,
+                        .map_err(|error| map_wait_error(error, item, ctx, None))?,
                     false,
                 )
             }
@@ -6443,6 +6451,54 @@ fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str
     } else {
         map_store_error(error)
     }
+}
+
+fn map_wait_error(
+    error: StoreError,
+    item: ItemId,
+    ctx: &WriteCtx,
+    ask: Option<(AgentId, bool)>,
+) -> ApiError {
+    let command = format!("board {} ask {item}", item.kind().as_str());
+    let message = match &error {
+        StoreError::Conflict(board_core::ConflictReason::WaitExists {
+            wait_id,
+            agent,
+            asker,
+        }) => {
+            if let Some((target, structured)) = ask
+                && asker.as_ref().map(|who| who.id) == ctx.actor.id()
+            {
+                if structured && item.kind() == ItemKind::Project {
+                    format!(
+                        "Your wait {wait_id} on {item} is for {agent}. To change the recipient, send `replace: true` with `set_waiting`."
+                    )
+                } else {
+                    let input = if structured { "--questions -" } else { "-" };
+                    format!(
+                        "Your wait {wait_id} is for {agent}. To change the recipient, supply the question on stdin: `{command} {target} --replace {input}`."
+                    )
+                }
+            } else {
+                let who = asker
+                    .as_ref()
+                    .map_or_else(|| "The local administrator".to_owned(), ToString::to_string);
+                format!(
+                    "Wait {wait_id} on {item} is for {agent}. {who} asked the question. Please ask them or wait."
+                )
+            }
+        }
+        StoreError::Forbidden(board_store::ForbiddenReason::WaitClearRequiresForce {
+            wait_id,
+            ..
+        }) => format!(
+            "Only the asker or recipient can clear without force. To force a clear, use a current board CLI. Run `{command} --clear --wait {wait_id} --force`."
+        ),
+        _ => return map_store_error(error),
+    };
+    let mut refusal = map_store_error(error);
+    refusal.message = message;
+    refusal
 }
 
 /// The public name of the operation group a gap method belongs to.

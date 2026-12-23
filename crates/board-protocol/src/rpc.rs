@@ -1580,6 +1580,9 @@ pub struct SetWaitingParams {
     /// Structured question group; absent for a legacy plain wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<WaitQuestion>>,
+    /// Allow a change of recipient for the asker's sole wait.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub replace: bool,
     /// Replace only this existing active wait by the same asker for the same
     /// recipient (feature `wait.multi`). A missing or mismatched wait is
     /// `conflict/wait_cleared` and writes nothing.
@@ -1631,8 +1634,8 @@ pub struct ClearWaitingParams {
     /// Clear only this wait (feature `wait.identity`): the `wait_id` from the
     /// card that the caller read. A non-null `wait` turns on the identity
     /// check: another wait, or no wait, is `conflict/wait_cleared` and writes
-    /// nothing. A missing or null `wait` turns off only the identity check.
-    /// The recipient clears, the asker withdraws and others need force.
+    /// nothing. Only the recipient or asker may omit `wait` or send null.
+    /// Other members must name the wait and request force (`wait.guard`).
     /// `if_version` works with or without `wait`, and a replacement wait
     /// changes the version. Every wait set after the change has a `wait_id`,
     /// and so does every structured wait, also one set before the change. Only
@@ -1649,9 +1652,8 @@ pub struct ClearWaitingParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub asker: Option<AgentLookup>,
-    /// Deliberately clear another user's wait (feature `wait.multi`).
+    /// Deliberately clear another user's named wait (feature `wait.guard`).
     #[serde(default, skip_serializing_if = "is_false")]
-    #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub force: bool,
     /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
