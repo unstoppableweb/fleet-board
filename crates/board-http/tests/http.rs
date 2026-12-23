@@ -4580,23 +4580,25 @@ async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_gran
 /// budget. After one or two rollbacks the frame goes out and the stream is
 /// open; after a commit, a redaction that began during the wait, or a new
 /// decision that ends past the budget, the stream ends. The budget starts
-/// before the frame registers its grant watch.
+/// before the frame registers its grant watch. A local frame uses the
+/// budget for the lock wait and can leave after it gets the lock.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
+async fn mcp_frame_decision_budgets() -> TestResult {
     let budget = Duration::from_secs(2);
     let tuning = board_http::test_support::McpTuning {
         credential_wait: budget,
         ..board_http::test_support::McpTuning::default()
     };
     let outcomes = [
-        "rollback",
-        "two rollbacks",
-        "past the budget",
-        "registration past the budget",
-        "commit",
-        "redaction",
+        (true, "rollback"),
+        (true, "two rollbacks"),
+        (true, "past the budget"),
+        (true, "registration past the budget"),
+        (true, "commit"),
+        (true, "redaction"),
+        (false, "past the budget"),
     ];
-    for outcome in outcomes {
+    for (hosted, outcome) in outcomes {
         let (gate, queued) = board_http::test_support::EgressGate::new();
         let h = Harness::start_gated(
             None,
@@ -4604,7 +4606,7 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             "127.0.0.1:0",
             McpMode::EventsTuned(tuning),
             Some(Arc::clone(&gate)),
-            true,
+            hosted,
         )
         .await?;
         let token = event_test_boards(&h, &["granted", "other"]).await?;
@@ -4624,6 +4626,17 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
         let (checked, release) = gate.pause_next_decision();
         let cursor = event_test_write(&h, "granted").await?;
         tokio::time::timeout(handoff, checked).await??;
+        if !hosted {
+            tokio::time::sleep(budget).await;
+            release.send(()).map_err(|()| "frame decision ended")?;
+            let event = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(event["params"]["data"]["cursor"], cursor);
+            drop(stream);
+            h.finish().await?;
+            continue;
+        }
         if outcome != "commit" {
             board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
         }
