@@ -810,6 +810,11 @@ expression: listed
               "const": "activity",
               "description": "Least recently active owners first, with unowned items last.",
               "type": "string"
+            },
+            {
+              "const": "waiting",
+              "description": "Oldest wait for waiting_on first.",
+              "type": "string"
             }
           ]
         },
@@ -3008,7 +3013,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Ask an agent a question on an item. Set `replace: true` to change the recipient of your own wait. Another asker's active wait returns `conflict/wait_exists`.",
+    "description": "Add a recipient or rewrite your question to that recipient (returns `replaced_wait` with old ID and preview). `replace: true` redirects your sole wait. Another asker in the slot gives `conflict/wait_exists`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `set_waiting`.",
@@ -3226,7 +3231,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "The recipient can clear without answering. The asker withdraws the wait. Other members and administrators must set `wait` to the card's `wait_id` and supply `force: true`. A wait ID alone checks identity. Use `force` only with `wait`. A different or absent named wait returns `conflict/wait_cleared`.",
+    "description": "The recipient can clear without answering. The asker withdraws the wait. Other members and administrators must set `wait` to the selected `wait_id` (required with multiple waits) and supply `force: true`. A wait ID alone checks identity. Use `force` only with `wait`. A different or absent named wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `clear_waiting`.",
@@ -3365,7 +3370,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, an eligible cleared wait returns `conflict/wait_exists`. A missing or ineligible wait returns `conflict/wait_cleared`.",
+    "description": "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. Restore a forced end by ID only as asker, clearer or local administrator. With that recipient occupied, an eligible cleared wait returns `conflict/wait_exists`. A missing or ineligible wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nselected eligible wait of an item back as its active wait.",
@@ -3500,7 +3505,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read `wait_id`, questions and `state` (`active`, `cleared` or `answered`). For `cleared`, check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening allow late answers and reactivation. `withdrawn` permits only reactivation by the asker or a local administrator. `forced`, `replaced`, `answered` and unknown kinds permit neither. No `wait` means no wait can be named.",
+    "description": "Read all active `waits` or the latest end. Supply `wait` to select one ID. Read `wait_id`, questions and `state` (`active`, `cleared` or `answered`). For `cleared`, check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening allow late answers and reactivation. `withdrawn` permits only reactivation by the asker or a local administrator. Restore `forced` by ID before answering. `replaced`, `answered` and unknown kinds permit neither. No `wait` in the response means no match.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `get_wait` (feature `wait.reactivate`).",
@@ -3531,6 +3536,13 @@ expression: listed
             }
           ],
           "description": "Expected item kind."
+        },
+        "wait": {
+          "description": "Specific wait id to inspect (feature `wait.multi`).",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [
@@ -3547,7 +3559,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Answer a structured wait addressed to you while active or after a recipient clear, comment or reopening a duplicate. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.",
+    "description": "Answer a structured wait addressed to you while active or after a recipient clear, comment or reopening a duplicate. Give `wait` (your `wait_id` in `waits`; required) and one answer per question id, with option indexes and/or freeform text.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `answer_wait`.",
@@ -3713,7 +3725,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Comment on an item, or post a progress note. `reply_to` (a root comment on the same item) adds a reply to that thread.",
+    "description": "Comment on an item, or post a progress note. `clear_wait` requires the exact active wait addressed to you. `reply_to` (a root comment on the same item) adds a reply to that thread.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `add_comment`.",
@@ -3721,6 +3733,13 @@ expression: listed
         "body": {
           "description": "Markdown comment body.",
           "type": "string"
+        },
+        "clear_wait": {
+          "description": "Clear this exact active wait addressed to the commenting agent in the\nsame transaction (feature `wait.multi`).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "idempotency_key": {
           "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",

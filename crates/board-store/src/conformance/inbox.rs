@@ -3218,9 +3218,11 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         assert_eq!(ended.clear_kind, Some(board_core::WaitClearKind::Forced));
         assert_eq!(ended.reason.as_deref(), Some("Resolved elsewhere"));
         assert!(matches!(
-            store.reactivate_wait(&admin, item.id, wait, pre).await,
+            store.reactivate_wait(&admin, item.id, None, pre).await,
             Err(StoreError::Conflict(ConflictReason::WaitCleared))
         ));
+        store.reactivate_wait(&admin, item.id, wait, pre).await?;
+        store.clear_waiting(&target, item.id, wait, pre).await?;
     }
     store
         .set_waiting_with_replace(&asker, project.id, extra, None, pre)
@@ -3583,10 +3585,13 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(ended.reason.as_deref(), Some("Resolved"));
     assert!(matches!(
         store
-            .reactivate_wait(&asker, item, active.wait_id, pre)
+            .reactivate_wait(&recipient, item, active.wait_id, pre)
             .await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
+    store
+        .reactivate_wait(&asker, item, active.wait_id, pre)
+        .await?;
     Ok(())
 }
 
@@ -5220,6 +5225,134 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         questions: None,
     };
     let other_ask = || store.set_waiting_with_replace(&other, item.id, ask.clone(), None, pre);
+    let sibling = actor_id(&other)?;
+    let (questions, rendered) = board_core::render_wait_questions(structured_questions())?;
+    let structured = board_core::SetWaiting {
+        question: rendered,
+        questions: Some(questions.clone()),
+        ..ask.clone()
+    };
+    let head = store.head().await?;
+    let (added, parallel) = tokio::try_join!(
+        store.set_waiting_with_replace(&asker, item.id, structured, None, pre),
+        set(sibling, None)
+    )?;
+    assert_ne!(added.value.version, parallel.value.version);
+    assert_eq!(store.head().await?.seq.0, head.seq.0 + 2);
+    let slot = |card: &board_core::ItemCard, agent| {
+        card.waits
+            .iter()
+            .find(|entry| entry.agent.id == agent)
+            .map(|entry| entry.wait_id)
+            .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))
+    };
+    let id = slot(&added.value, recipient)?;
+    let untouched = slot(&parallel.value, sibling)?;
+    let force = || {
+        store.clear_waiting_with_options(
+            &other,
+            item.id,
+            crate::ClearWaiting {
+                wait: Some(id),
+                force: true,
+                ..Default::default()
+            },
+            pre,
+        )
+    };
+    let answer = || {
+        store.answer_wait(
+            &target,
+            item.id,
+            board_core::AnswerWait {
+                wait: Some(id),
+                answers: structured_answers(),
+            },
+            pre,
+        )
+    };
+    force().await?;
+    assert!(matches!(
+        answer().await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    let (restored, retry) = tokio::try_join!(
+        resume(id),
+        store.reactivate_wait(&other, item.id, Some(id), pre)
+    )?;
+    assert_eq!(restored.events.len() + retry.events.len(), 1);
+    assert_eq!(restored.value.waits.len(), 2);
+    let filter = crate::WaitFilter {
+        wait: Some(id),
+        ..Default::default()
+    };
+    assert_eq!(
+        store
+            .get_wait_filtered(item.id, filter)
+            .await?
+            .wait
+            .and_then(|view| view.questions),
+        Some(questions)
+    );
+    force().await?;
+    let (winner, reason) = one_winner(tokio::join!(resume(id), other_ask()))?;
+    assert!(matches!(reason, ConflictReason::WaitExists { .. }));
+    if slot(&winner, recipient)? != id {
+        clear(slot(&winner, recipient)?).await?;
+        resume(id).await?;
+    }
+    let (end, reply) = tokio::join!(force(), answer());
+    assert!(matches!(
+        (end, reply),
+        (
+            Ok(_),
+            Err(StoreError::Conflict(ConflictReason::WaitCleared))
+        ) | (
+            Err(StoreError::Conflict(ConflictReason::WaitCleared)),
+            Ok(_)
+        )
+    ));
+    assert_eq!(
+        store.get_item(item.id).await?.value.card.wait_id,
+        Some(untouched)
+    );
+    store
+        .clear_waiting(&other, item.id, Some(untouched), pre)
+        .await?;
+    let original = set(recipient, None).await?.value;
+    let rewrite = |ctx, question| {
+        store.ask(
+            ctx,
+            item.id,
+            board_core::SetWaiting {
+                question,
+                ..ask.clone()
+            },
+            false,
+            pre,
+        )
+    };
+    let left = keyed(asker.clone(), "left", "set_waiting", 51)?;
+    let right = keyed(asker.clone(), "right", "set_waiting", 52)?;
+    let (left_result, right_result) = tokio::try_join!(
+        rewrite(&left, WaitingQuestion::parse("When?")?),
+        rewrite(&right, WaitingQuestion::parse("Where?")?)
+    )?;
+    let mut results = [left_result.value, right_result.value];
+    results.sort_by_key(|result| result.item.version);
+    let mut previous = original;
+    for result in results {
+        let old = result
+            .replaced_wait
+            .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?;
+        assert_eq!(Some(old.wait_id), previous.wait_id);
+        assert_eq!(Some(old.question_preview), previous.waiting_question);
+        assert_eq!(result.item.version, previous.version + 1);
+        previous = result.item;
+    }
+    store
+        .clear_waiting(&target, item.id, previous.wait_id, pre)
+        .await?;
     let alternate = board_core::SetWaiting {
         agent: actor_id(&other)?,
         ..ask.clone()

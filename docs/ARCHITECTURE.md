@@ -583,19 +583,21 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions?, replace? }` sets a wait or
-    replaces the asker's sole wait on the same recipient. To change the
-    recipient, the asker must send `replace: true` (`ask --replace`).
-    Otherwise a new question could silently remove an unrelated one.
-    Another asker's active wait always gives `conflict/wait_exists`, as
-    does a change of recipient without consent. The store checks the active
+    replaces the asker's own wait on that recipient. A new recipient adds
+    a separate question. `replace: true` (`ask --replace`) redirects the
+    sole wait or creates one if absent. It refuses a foreign wait first
+    (`conflict/wait_exists`), then multiple own waits (`conflict/ambiguous_wait`).
+    A rewrite returns `replaced_wait` beside `item`: the old `wait_id` and
+    `question_preview` (first 500 characters), including on keyed replay.
+    Never infer the new ID from the oldest wait. The store checks the active
     wait in the write transaction. Omitted and false have the same request
     fingerprint. True changes it. Older daemons ignore the field and can
     replace the asker's wait on another recipient even without the flag.
-    The CLI and MCP require `wait.guard` before sending `replace: true`.
+    The CLI and MCP require `wait.guard` for asks.
     This prevents an older daemon from committing a keyed replacement
     without `replace` in its fingerprint. A retry of such a request
-    after an upgrade would conflict. Plain asks retain legacy behavior
-    until the daemon upgrades. The CLI and daemon are installed together.
+    after an upgrade would conflict. Without `wait.multi`, a guarded daemon
+    refuses a second recipient without explicit replacement.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
@@ -652,8 +654,11 @@ that duplicate's board.
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
     or a local administrator can reactivate a withdrawal. It takes no late
-    answer. Forced, replaced, answered and unknown ends allow neither action.
-    `get_wait { item }` reads the oldest active row, else
+    answer. A forced end also refuses late answers. Only the asker, the
+    member who forced that clear or a local administrator can restore it,
+    with its explicit ID. Replaced, answered and unknown ends allow neither.
+    `get_wait { item, wait? }` selects that ID or returns all active `waits`
+    with `wait` set to the oldest active row, else
     the visible end with greatest `ended_seq`. Only items without rows
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
@@ -679,8 +684,8 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Reactivating the active wait writes nothing. In single-wait mode,
-    another active wait gives `conflict/wait_exists` for an eligible end.
+    Reactivating an active ID writes nothing. An occupied recipient gives
+    `conflict/wait_exists` for an eligible end. Other recipients stay active.
     An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     late answer with the same `wait_id`: it records the answer comment and
@@ -689,13 +694,21 @@ that duplicate's board.
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
-  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
+  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi`): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
-    mirror the oldest by `(since, wait_id)`. The daemon still uses single-wait
-    writes. The multi-wait store method `set_waiting_with_replace` replaces
-    only the caller's wait on that recipient. A different asker or a competing
+    mirror the oldest by `(since, wait_id)`. Older readers can miss other waits.
+    Match the recipient in `waits` (previews) or `active_waits` (detail),
+    even with `find_items { waiting_on, sort: "waiting" }`. `list_items`
+    refuses that sort. A different asker for the same recipient or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
-    an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    an untargeted clear or restore of several waits returns `conflict/ambiguous_wait`.
+    The 33rd slot gives `conflict/too_many_waits`. A comment ends only the
+    author's wait. `add_comment.clear_wait` checks its ID before writing.
+    `replace_wait`, recipient and asker selectors and clear reasons remain reserved.
+    Direct notices use `waiting_on` per ID: ask and restore to the recipient,
+    answer and recipient clear to the asker, withdrawal to the recipient,
+    force and duplicate to both. Redirect notifies both recipients; rewriting
+    the same slot sends only the new question. Self preferences still apply.
     PostgreSQL supports wait writes and recipient searches. It also serves
     `find_items`, `resolve_items` and `filter_catalog`, with member scoping
     for hosted reads.
@@ -7534,8 +7547,8 @@ is held back (manifest feature `delivery.urgency`).
   owner; `deps_cleared`; `mentioned`; `member_removed`; `role_changed`;
   the four delivery escalation topics. A `wait_requested` notice asks for
   a response, so the classifier always assigns it `immediate` urgency.
-  The protocol reserves `wait_requested` for `wait.multi`. Without this
-  feature, the daemon omits the topic from the manifest and rejects it
+  `wait_requested` stays reserved even with `wait.multi`. The daemon
+  does not send it, omits it from the manifest and rejects it
   in delivery preferences and inbox filters.
   `digest`: `comment`, `status` (to recipients
   other than the owner, and to the owner for every other category), `subscribe`, `item_created`, `board`, `duplicate`,

@@ -2454,6 +2454,7 @@ fn results() -> Vec<(String, Value)> {
                         notice: board_core::MentionNoticeStatus::Sent,
                     }],
                 },
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2693,6 +2694,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2706,6 +2708,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: Some(cleared_relation()),
             })
             .unwrap(),
@@ -2778,6 +2781,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2791,6 +2795,10 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: Some(board_core::wait::ReplacedWait {
+                    wait_id: "wqt_00000000000000000000000008".parse().unwrap(),
+                    question_preview: "Ready?".to_owned(),
+                }),
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2804,6 +2812,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2817,6 +2826,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2877,6 +2887,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2890,6 +2901,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2903,6 +2915,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -2915,6 +2928,7 @@ fn results() -> Vec<(String, Value)> {
                 cursor: cursor(),
                 replayed: false,
                 inbox_cursor: None,
+                replaced_wait: None,
                 cleared_relation: Some(cleared_relation()),
                 mentions: board_core::MentionOutcome::default(),
             })
@@ -2951,6 +2965,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: Some(cleared_relation()),
             })
             .unwrap(),
@@ -2964,6 +2979,7 @@ fn results() -> Vec<(String, Value)> {
                 replayed: false,
                 inbox_cursor: None,
                 mentions: board_core::MentionOutcome::default(),
+                replaced_wait: None,
                 cleared_relation: None,
             })
             .unwrap(),
@@ -3792,7 +3808,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             ("commented", WaitClearKind::Commented, true, true),
             ("duplicate", WaitClearKind::Duplicate, true, true),
             ("withdrawn", WaitClearKind::Withdrawn, false, true),
-            ("forced", WaitClearKind::Forced, false, false),
+            ("forced", WaitClearKind::Forced, false, true),
             ("replaced", WaitClearKind::Replaced, false, false),
             ("answered", WaitClearKind::Answered, false, false),
             ("future_end", WaitClearKind::Unknown, false, false),
@@ -3807,12 +3823,18 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             let end = read.clear_kind.unwrap();
             assert_eq!(end, kind);
             assert_eq!(end.allows_late_answer(), late);
-            assert_eq!(end.allows_reactivation(&member, Some(agent_id())), resume);
             assert_eq!(
-                end.allows_reactivation(&member, Some(subscriber_agent_id())),
+                end.allows_reactivation(&member, Some(agent_id()), None, true),
+                resume
+            );
+            assert_eq!(
+                end.allows_reactivation(&member, Some(subscriber_agent_id()), None, true),
                 late
             );
-            assert_eq!(end.allows_reactivation(&ActorRef::LocalAdmin, None), resume);
+            assert_eq!(
+                end.allows_reactivation(&ActorRef::LocalAdmin, None, None, true),
+                resume
+            );
             assert_eq!(round_trip(&read)["clear_kind"], kind.as_str());
         }
     }
@@ -3849,6 +3871,34 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         }))
         .unwrap(),
     );
+    let second_id = "wqt_00000000000000000000000004".parse().unwrap();
+    let later = Timestamp(1_799_999_976_000);
+    let mut questions = wait_questions();
+    questions[0].question = "Use GraphQL?".into();
+    questions[0].options[0].label = "GraphQL".into();
+    questions[0].options[0].description = None;
+    let (questions, rendered) = board_core::render_wait_questions(questions).unwrap();
+    let pair = |first: board_core::WaitView| {
+        let mut second = first.clone();
+        second.wait_id = second_id;
+        second.agent = agent_ref();
+        second.asker = Some(first.agent.clone());
+        second.since = Some(later);
+        second.questions = Some(questions.clone());
+        second.question = rendered.as_str().into();
+        vec![first, second]
+    };
+    let previews = |first: board_core::WaitCardEntry| {
+        let second = board_core::WaitCardEntry {
+            wait_id: second_id,
+            agent: agent_ref(),
+            asker: Some(first.agent.clone()),
+            since: later,
+            question_preview: rendered.as_str().into(),
+            ..first.clone()
+        };
+        vec![first, second]
+    };
     result_values.insert(
         "get_wait_multi".to_owned(),
         serde_json::to_value(GetWaitResult {
@@ -3870,7 +3920,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
                 reason: None,
                 target_expired: false,
             }),
-            waits: vec![board_core::WaitView {
+            waits: pair(board_core::WaitView {
                 state: board_core::WaitState::Active,
                 wait_id: wait_id(),
                 agent: AgentRef {
@@ -3887,7 +3937,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
                 clear_kind: None,
                 reason: None,
                 target_expired: false,
-            }],
+            }),
             cursor: cursor(),
         })
         .unwrap(),
@@ -3897,7 +3947,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         round_trip(&ItemInfo {
             item: ItemDetail {
                 card: ItemCard {
-                    waits: vec![board_core::WaitCardEntry {
+                    waits: previews(board_core::WaitCardEntry {
                         wait_id: wait_id(),
                         agent: AgentRef {
                             id: subscriber_agent_id(),
@@ -3910,10 +3960,10 @@ fn wire_contract_golden_snapshots_and_round_trips() {
                         question_truncated: false,
                         question_count: Some(1),
                         target_expired: false,
-                    }],
+                    }),
                     ..waiting_item_card()
                 },
-                active_waits: vec![board_core::WaitView {
+                active_waits: pair(board_core::WaitView {
                     state: board_core::WaitState::Active,
                     wait_id: wait_id(),
                     agent: AgentRef {
@@ -3930,7 +3980,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
                     clear_kind: None,
                     reason: None,
                     target_expired: false,
-                }],
+                }),
                 ..item_detail()
             },
             cursor: cursor(),
@@ -4364,6 +4414,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
         feature::WAIT_GUARD,
+        feature::WAIT_MULTI,
         feature::TASK_WAIT_MISSED,
         feature::ITEM_RESOLVE_REFS,
     ] {

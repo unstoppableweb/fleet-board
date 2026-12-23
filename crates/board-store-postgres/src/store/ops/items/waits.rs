@@ -621,7 +621,7 @@ pub(in crate::store) fn set_waiting(
         Option<WaitId>,
         Precondition,
     ),
-) -> Result<ItemCard> {
+) -> Result<board_store::WaitSet> {
     let waiting = waiting.validate()?;
     let mut t = item(m, id, false)?;
     if let Some(questions) = waiting.questions.as_deref() {
@@ -719,7 +719,12 @@ pub(in crate::store) fn set_waiting(
     };
     m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
-    Ok(t.card)
+    Ok(board_store::WaitSet::new(
+        t.card,
+        existing
+            .as_ref()
+            .map(|old| (old.wait_id, old.question.as_str())),
+    ))
 }
 
 /// Clears one targeted active wait of an item.
@@ -727,6 +732,9 @@ pub(in crate::store) fn clear_waiting(
     m: &mut Mutation<'_, '_>,
     (id, clear, pre): (ItemId, ClearWaiting, Precondition),
 ) -> Result<ItemCard> {
+    if clear.force && clear.wait.is_none() {
+        return Err(invalid("force requires wait"));
+    }
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(invalid)?;
     let mut t = item(m, id, true)?;
@@ -840,6 +848,10 @@ pub(in crate::store) fn reactivate_wait(
         }
     };
 
+    let ended_by = stored_row
+        .as_ref()
+        .and_then(|row| row.ended_by)
+        .or_else(|| fallback_ended.as_ref().and_then(|end| end.ended_by));
     let (wait_id, snapshot, kind) = if let Some(row) = &stored_row {
         (row.wait_id, row.to_snapshot(), row.effective_clear_kind())
     } else if let Some(ended) = fallback_ended {
@@ -848,7 +860,9 @@ pub(in crate::store) fn reactivate_wait(
         return Err(gone());
     };
     let asker_id = snapshot.asker.as_deref().map(|a| a.id);
-    if !kind.is_some_and(|kind| kind.allows_reactivation(&m.ctx.actor, asker_id)) {
+    if !kind.is_some_and(|kind| {
+        kind.allows_reactivation(&m.ctx.actor, asker_id, ended_by, expected.is_some())
+    }) {
         return Err(gone());
     }
     check_wait_slot(match mode {

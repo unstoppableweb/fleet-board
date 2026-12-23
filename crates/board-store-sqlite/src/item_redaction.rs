@@ -1332,6 +1332,7 @@ fn scrub_item_object(map: &mut Map<String, Value>) -> bool {
     for key in [
         "waiting_question",
         "waiting_questions",
+        "replaced_wait",
         "waits",
         "active_waits",
         "mentions",

@@ -990,13 +990,38 @@ async fn task_answer(
     let snapshot = client.call::<GetItemMethod>(GetItemParams { item }).await?;
     let card = snapshot.item.card;
     let card_id = card.id;
-    let (wait_id, questions) = if card.waiting_on.is_some() {
+    let caller = client
+        .welcome()
+        .agent
+        .as_ref()
+        .ok_or_else(|| ApiError::forbidden("answer as the recipient"))?
+        .id;
+    let (wait_id, questions) = if expected_wait.is_some()
+        && client
+            .welcome()
+            .manifest
+            .has_feature(board_protocol::feature::WAIT_MULTI)
+    {
+        let (id, group) = latest_wait(client, card_id, expected_wait, caller).await?;
+        (Some(id), group)
+    } else if !snapshot.item.active_waits.is_empty() && expected_wait.is_none() {
+        let mine = snapshot
+            .item
+            .active_waits
+            .into_iter()
+            .find(|entry| entry.agent.id == caller)
+            .ok_or_else(|| ApiError::forbidden("no active wait addressed to you"))?;
+        (Some(mine.wait_id), mine.questions)
+    } else if let Some(recipient) = card.waiting_on {
         if expected_wait.is_some() && expected_wait != card.wait_id {
             return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
         }
+        if recipient.id != caller {
+            return Err(ApiError::forbidden("wait addressed to another recipient").into());
+        }
         (card.wait_id, card.waiting_questions)
     } else {
-        let (wait_id, questions) = latest_wait(client, card_id, expected_wait).await?;
+        let (wait_id, questions) = latest_wait(client, card_id, expected_wait, caller).await?;
         (Some(wait_id), questions)
     };
     let Some(questions) = questions else {
@@ -1035,13 +1060,11 @@ async fn task_answer(
     .await
 }
 
-/// Reads the latest wait for a task with no active wait so an unkeyed
-/// `task answer` can answer an eligible wait when the
-/// daemon announces `wait.reactivate`.
 async fn latest_wait(
     client: &Client,
     item_id: board_core::ItemId,
     expected_wait: Option<board_core::WaitId>,
+    caller: board_core::AgentId,
 ) -> Result<(board_core::WaitId, Option<Vec<WaitQuestion>>)> {
     if !client
         .welcome()
@@ -1054,7 +1077,12 @@ async fn latest_wait(
         .call::<rpc::GetWaitMethod>(rpc::GetWaitParams {
             item: ItemRef::Id(item_id),
             kind: Some(ItemKind::Task),
-            wait: None,
+            wait: expected_wait.filter(|_| {
+                client
+                    .welcome()
+                    .manifest
+                    .has_feature(board_protocol::feature::WAIT_MULTI)
+            }),
             agent: None,
             asker: None,
         })
@@ -1071,6 +1099,9 @@ async fn latest_wait(
     }
     if expected_wait.is_some_and(|expected| expected != wait.wait_id) {
         return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    if wait.agent.id != caller {
+        return Err(ApiError::forbidden("wait addressed to another recipient").into());
     }
     Ok((wait.wait_id, wait.questions))
 }

@@ -1584,7 +1584,7 @@ pub struct SetWaitingParams {
     #[serde(default, skip_serializing_if = "is_false")]
     pub replace: bool,
     /// Replace only this existing active wait by the same asker for the same
-    /// recipient (feature `wait.multi`). A missing or mismatched wait is
+    /// recipient (reserved). A missing or mismatched wait is
     /// `conflict/wait_cleared` and writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
@@ -1644,18 +1644,18 @@ pub struct ClearWaitingParams {
     /// RPC, and `--if-version` in the CLI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,
-    /// Target recipient whose active wait is cleared (feature `wait.multi`).
+    /// Target recipient whose active wait is cleared (reserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub agent: Option<AgentLookup>,
-    /// Target asker whose active wait is cleared or withdrawn (feature `wait.multi`).
+    /// Target asker whose active wait is cleared or withdrawn (reserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub asker: Option<AgentLookup>,
     /// Deliberately clear another user's named wait (feature `wait.guard`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub force: bool,
-    /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+    /// Optional reason recorded on a deliberate clear (reserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub reason: Option<String>,
@@ -1713,13 +1713,12 @@ pub struct GetWaitParams {
     pub kind: Option<ItemKind>,
     /// Specific wait id to inspect (feature `wait.multi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub wait: Option<WaitId>,
-    /// Filter active waits by recipient (feature `wait.multi`).
+    /// Filter active waits by recipient (reserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub agent: Option<AgentLookup>,
-    /// Filter active waits by asker (feature `wait.multi`).
+    /// Filter active waits by asker (reserved).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub asker: Option<AgentLookup>,
@@ -2071,7 +2070,6 @@ pub struct AddCommentParams {
     /// Clear this exact active wait addressed to the commenting agent in the
     /// same transaction (feature `wait.multi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub clear_wait: Option<WaitId>,
 }
 
@@ -2576,6 +2574,8 @@ pub struct LabelWritten {
 /// Result of creating, updating, moving, claiming or releasing an item.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ItemWritten {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_wait: Option<board_core::wait::ReplacedWait>,
     /// Current item card.
     pub item: ItemCard,
     /// Whether this call created the item.

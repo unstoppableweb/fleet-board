@@ -431,7 +431,7 @@ asker replaces the wait before the answer arrives, the answer fails with
 of the new question group.
 
 ```bash
-WAIT_ID=$(board task show "web/$RUN/api" --json | jq -r .item.wait_id)
+WAIT_ID=$(board task show "web/$RUN/api" --json | jq -er '.item.waits[] | select(.agent.name == "alice") | .wait_id')
 ```
 
 ```json
@@ -455,7 +455,7 @@ question that has no options. `board task ask "web/$RUN/api" --clear`
 clears a sole wait as its recipient or withdraws it as its asker. Others,
 including administrators, must specify `--wait WAIT_ID --force`. Any member can
 clear a named wait after an answer outside the board. Check the ID first.
-To change the recipient of your own wait, use `ask --replace`.
+Ask another recipient to add a wait. Use `ask --replace` only to redirect your sole wait.
 
 ### An owner has gone quiet
 

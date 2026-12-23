@@ -196,6 +196,10 @@ for a comment that was later deleted returns the tombstone, never the text. A co
 
 ## Structured waits
 
+With `wait.multi`, match `item.waits[]` by `agent.id` even on filtered cards.
+`show` has full `item.active_waits[]`. Singular fields mirror the oldest wait.
+Rewriting your question returns `replaced_wait` beside `item`, with the old
+`wait_id` and `question_preview` (first 500 characters). A new slot omits it.
 An active wait adds `wait_id` to the item card, and an active structured
 wait also adds `waiting_questions`. The clear contract: A non-null `wait`
 turns on the identity check: another wait, or no wait, is
@@ -246,7 +250,8 @@ actor, `forced: true` and `clear_kind: "forced"` in the event.
 An active structured wait accepts answers. For `state: cleared`,
 check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
 allow late answers and reactivation. Only the asker or local administrator
-can reactivate `withdrawn`. A forced, replaced, answered or unknown end
+can reactivate `withdrawn`. Only the asker, forcing member or local administrator
+can restore `forced`, with `--wait ID`, before an answer. A replaced, answered or unknown end
 allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require

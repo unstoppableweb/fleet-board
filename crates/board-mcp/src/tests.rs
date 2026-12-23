@@ -116,7 +116,7 @@ fn tools_list_golden() {
     let manifest = Manifest::current();
     let listed: Vec<Value> = tools::listed(Toolsets::ALL, &manifest)
         .map(|spec| {
-            let mut tool = serde_json::to_value(spec.tool()).unwrap();
+            let mut tool = serde_json::to_value(spec.tool_for(&manifest)).unwrap();
             tool.as_object_mut()
                 .unwrap()
                 .insert("x-toolset".to_owned(), json!(spec.toolset.name()));
