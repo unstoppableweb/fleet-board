@@ -319,8 +319,9 @@ messages and enforces ownership.
   grant. A message that names a board and no item (a join, instructions or
   role notice) follows the grant on that board in the same way. The removal
   notice (`member_removed`) keeps its board reference and subject. In hosted
-  mode the store writes its text with the number of the recipient's claims
-  and no task key or title. Every hosted read and every hosted delivery
+  mode the store writes its text with the number of all the recipient's open
+  claims on the board and no task key or title. A notice stored with a cut
+  list reads as "more than" the number of its lines. Every hosted read and every hosted delivery
   summary gives a stored text in that form, also while the recipient holds a
   grant on the board. The unread count includes these rows. A notice that is
   not a direct message and stored a board that the

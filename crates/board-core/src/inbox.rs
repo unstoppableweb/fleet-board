@@ -1815,19 +1815,30 @@ pub const HIDDEN_BOARD_ONLY_NOTICE_BODY: &str =
     "This notice is about a board that you cannot read.";
 
 /// The body of a removal notice without its claim lines: a count of them
-/// ends the line before them, so no task key or title stays. A body with no
-/// claim line stays as it is.
+/// ends the line before them, so no task key or title stays. A list that was
+/// cut gives "more than" the number of its lines. A body with no claim line
+/// stays as it is.
 #[must_use]
 pub fn removal_notice_without_claims(body: &str) -> String {
-    let Some((head, claims)) = body.split_once("\n- ") else {
+    let Some((_, claims)) = body.split_once("\n- ") else {
         return body.to_owned();
     };
-    let head = head.strip_suffix(':').unwrap_or(head);
     // The last line of a long list says that there are more claims.
     let more = claims.contains("\n- And more ");
     let count = claims.split("\n- ").count() - usize::from(more);
     let more = if more { "more than " } else { "" };
-    format!("{head}: {more}{count}.")
+    removal_notice_with_claim_count(body, format_args!("{more}{count}"))
+}
+
+/// The body of a removal notice with `count` in place of its claim lines. A
+/// body with no claim line stays as it is.
+#[must_use]
+pub fn removal_notice_with_claim_count(body: &str, count: impl std::fmt::Display) -> String {
+    let Some((head, _)) = body.split_once("\n- ") else {
+        return body.to_owned();
+    };
+    let head = head.strip_suffix(':').unwrap_or(head);
+    format!("{head}: {count}.")
 }
 
 /// The topic counts of an overflow digest body: the text before the
@@ -2377,12 +2388,15 @@ mod tests {
                 "more than 2",
             ),
         ] {
-            let body = removal_notice_without_claims(&format!("{head}:{claims}"));
-            assert_eq!(body, format!("{head}: {count}."));
-            assert_eq!(removal_notice_without_claims(&body), body);
+            let listed = format!("{head}:{claims}");
+            let body = removal_notice_without_claims(&listed);
+            assert!(body == format!("{head}: {count}."), "count {count}");
+            assert!(removal_notice_without_claims(&body) == body, "repeat");
+            let total = removal_notice_with_claim_count(&listed, 40);
+            assert!(total == format!("{head}: 40."), "total");
         }
         let none = "@a removed you from board web.\nYou have no open claims on this board.";
-        assert_eq!(removal_notice_without_claims(none), none);
+        assert!(removal_notice_without_claims(none) == none, "no claims");
     }
 
     #[test]

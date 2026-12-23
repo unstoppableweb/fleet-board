@@ -184,8 +184,8 @@ board task list --project "web/$RUN" --blocked
   to the moved task and stays reserved on the source board; a keyed retry
   there returns that task on a fingerprint match and `key_exists` otherwise.
 - Admin removal sends the removed agent a `member_removed` notice with the
-  admin's name and up to ten open claims (on a hosted daemon, only their
-  number). Use `--release` to hand those claims off transactionally; when
+  admin's name and up to ten open claims (on a hosted daemon, only the
+  number of all of them). Use `--release` to hand those claims off transactionally; when
   removed yourself, do not rejoin and hand any remaining claims to a board admin.
 - You are subscribed to what you create at `all` by default, so comments on
   the project and tasks you file (an owner's question, a delegate's report)

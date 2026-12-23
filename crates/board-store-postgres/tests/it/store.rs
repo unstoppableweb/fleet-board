@@ -4126,7 +4126,7 @@ mod statements {
                 let scoped = store.scope_inbox_items(reader, page.clone()).await?;
                 let lookups = recording.take()?;
                 assert_eq!(lookups.len(), 2, "{rows} rows: {lookups:?}");
-                assert_eq!(scoped, page, "the reader holds the grant");
+                assert!(scoped == page, "{rows} rows: the reader holds the grant");
             }
             Ok(())
         }))
