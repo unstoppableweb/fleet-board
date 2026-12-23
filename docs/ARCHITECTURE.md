@@ -3101,7 +3101,7 @@ generation right before they send:
   A hosted board or inbox SSE stream waits up to 5 s for the credential
   decision. A stream task owns the wait. The producer and the response
   body share its end signal. The task stops when both drop the signal,
-  even if a credential change is still in progress. A refused
+  also during a pending credential change. A refused
   change keeps the stream open. A revocation, an unknown outcome or a
   timeout ends it. The client resumes with its last `Last-Event-ID`.
   An open `/mcp` `events/stream` does not end when
@@ -3377,59 +3377,26 @@ generation right before they send:
   a prefix and the child exits with zero, the attempt ends as
   `maybe_started` (§8.5): the worker records it and retries with the usual
   backoff. A nonzero exit or timeout keeps its failure outcome.
-  The daemon keeps a disable epoch per agent in memory. A disable marks
-  the epoch pending before the store call. In hosted mode the epoch rises
-  at the end of the call unless the store refused the disable. Locally it
-  rises at the start. The worker waits until no disable of the receiver is
-  pending and notes the epoch before it reads the agent's state and
-  `expires_at`. A batch reuses that expiry and notes the epoch again
-  before a retry renews its lease. When shutdown begins, a delivery or
-  probe that has not begun to send does not send.
-  At handoff the check compares the epoch and stops at or after
-  `expires_at`, without waiting for the sweep. The sweep raises the epoch
-  of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state.
+  The daemon raises the receiver's disable epoch before the store call.
+  The worker waits for pending disables to settle before it notes the epoch.
+  The expiry sweep raises the epoch of each due agent with a live entry
+  before its store call. The worker also checks `expires_at` at handoff.
 
-  **Hosted delivery handoff contract.** The worker renews the lease and
-  settles any pending fleet repoint before it prepares the payload. Repoint
-  settlement can wait for the channel, both session lookups, their reaps,
-  the store decision and the final channel read. Each attempt then uses
-  one absolute 5 s deadline for payload preparation. These waits share it:
+  **Hosted delivery.** Each preparation has one 5 s deadline. It covers
+  authorization settlement, receiver and claim checks, redaction settlement,
+  frozen payload reload, item scope, mention lookup and lease renewal.
+  After an authorization wait or a preparation retry, the worker sends only
+  on the active receiver's claimed channel with the same registration, no
+  pending repoint and a current claim.
+  On timeout the worker records `Wait` on the current claim and starts no
+  transport. A retry keeps the batch key and message IDs.
 
-  1. On the first attempt, wait for the disable epoch. Read the receiver
-     and check the claim.
-  2. Wait for redaction to settle. Reload the frozen payload. Repeat both
-     steps while the generation differs.
-  3. Register the visibility watch. Scope the items and read any fleet
-     mention. On a retry, wait for the disable epoch. Renew the lease.
-     On a retry, check the destination and claim.
-
-  If preparation expires, the worker starts no transport. It records `Wait`
-  on the current claim. A retry keeps the batch key and message IDs.
-  A manual probe waits for the epoch, requester and receiver checks. A
-  recovery probe waits for the epoch, receiver and any repoint settlement.
-  Probes have no batch or stored message text.
-
-  | Transport and handoff | Possible waits after preparation, in order |
-  | --- | --- |
-  | Webhook, either format: `CheckedBody::poll_frame` returns one data frame to hyper | DNS, client setup, optional secret read, start gate, HTTP connection, TLS handshake, body poll, frame gate |
-  | Exec: `process::write_checked` calls `poll_write` on stdin | Start gate, then the write gate after spawn. A partial write or a pending pipe requires a new gate decision. |
-  | Fleet: the same stdin write for each `session send` | Start gate, then the same waits as exec. A retry without steering waits for the first command. The older CLI path can also wait for `session show`. Each command can wait for input, exit, output drain and cleanup. |
-
-  Spawn is synchronous. Exec arguments contain only registration data and
-  optional agent, count and session metadata. `session show` has empty input.
-  No other worker transport transfers payload bytes.
-
-  One `SendCheck` gate controls transport start and each write or frame.
-  Every hosted handoff checks the destination again, even if an earlier
-  check waited and then succeeded. The gate waits for pending disables and
-  grants. It checks the active receiver, channel, registration and absence
-  of a pending repoint. It checks the batch claim last. If another wait is
-  necessary, the gate repeats the checks. Each decision has at most 5 s,
-  within the absolute transport and command deadlines. The gate checks the
-  epoch, grants, redaction generation, expiry and deadline without an await
-  before each transfer. A decision permits only one transfer. Local mode
-  keeps its synchronous release checks and sets no hosted preparation deadline.
+  `SendCheck` makes a synchronous decision before each start, stdin write
+  and webhook frame. A pending or ended grant, a changed disable epoch or
+  redaction generation, credential expiry or a transport or command deadline
+  stops the attempt. The worker waits outside the transport and prepares
+  the payload again after a rollback. Shutdown stops new starts. A manual
+  probe also requires a connected caller and time for the command and cleanup.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap

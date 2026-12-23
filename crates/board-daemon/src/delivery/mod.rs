@@ -205,7 +205,11 @@ async fn attempt_checked(
             // A process channel checks right before the start, and again
             // after it, right before it writes the payload.
             DeliveryChannelRegistration::Exec { .. } => {
-                check.current().await?;
+                #[cfg(test)]
+                check.hold(PauseAt::BeforeTheCheck).await;
+                check.current()?;
+                #[cfg(test)]
+                check.hold(PauseAt::AfterTheCheck).await;
                 exec.deliver_checked(registration, agent, payload, check)
                     .await
             }
@@ -256,65 +260,13 @@ async fn preparation<T>(hosted: bool, read: impl Future<Output = T>) -> Option<T
     (tokio::time::Instant::now() < by).then_some(result)
 }
 
-enum Destination {
-    Batch(Arc<DeliveryBatch>),
-    Probe(AgentId, Box<board_core::DeliveryChannel>),
+fn hosted_deadline(store: &dyn Store, channel: &board_core::DeliveryChannel) -> Option<Instant> {
+    store.admin_grants_only().then(|| {
+        Instant::now() + Duration::from_secs(u64::from(channel.registration.timeout_secs()))
+    })
 }
 
-/// All polls of an attempt share its destination and transport deadline.
-struct HostedHandoff {
-    store: Arc<dyn Store>,
-    destination: Destination,
-    deadline: Instant,
-}
-
-impl HostedHandoff {
-    fn new(store: Arc<dyn Store>, destination: Destination) -> Arc<Self> {
-        let channel = match &destination {
-            Destination::Batch(batch) => &batch.channel,
-            Destination::Probe(_, channel) => channel,
-        };
-        let timeout = Duration::from_secs(u64::from(channel.registration.timeout_secs()));
-        Arc::new(Self {
-            store,
-            destination,
-            deadline: Instant::now() + timeout,
-        })
-    }
-
-    fn probe(
-        store: &Arc<dyn Store>,
-        agent: AgentId,
-        channel: &board_core::DeliveryChannel,
-    ) -> Option<Arc<Self>> {
-        store.admin_grants_only().then(|| {
-            Self::new(
-                Arc::clone(store),
-                Destination::Probe(agent, Box::new(channel.clone())),
-            )
-        })
-    }
-
-    async fn current(&self) -> bool {
-        match &self.destination {
-            Destination::Batch(batch) => {
-                current_destination(self.store.as_ref(), batch, None).await
-            }
-            Destination::Probe(agent, channel) => {
-                latest_delivery_channel(self.store.as_ref(), *agent, &channel.id)
-                    .await
-                    .is_some_and(|latest| {
-                        latest.state == channel.state
-                            && latest.registration == channel.registration
-                            && latest.pending_session.is_none()
-                    })
-            }
-        }
-    }
-}
-
-/// One decision permits one start, pipe write or HTTP frame. Each hosted
-/// decision reads the destination again, including after a rollback.
+/// One synchronous decision permits one start, pipe write or HTTP frame.
 pub(crate) struct SendCheck<'a> {
     /// `None`: the payload holds no comment text (a channel probe).
     store: Option<Arc<dyn Store>>,
@@ -328,7 +280,8 @@ pub(crate) struct SendCheck<'a> {
     /// items, watched since before the attempt read its item names and its
     /// comment preview. An end of any of them makes the attempt stale.
     reads: Option<Arc<board_store::ReadWatch>>,
-    hosted: Option<Arc<HostedHandoff>>,
+    deadline: Option<Instant>,
+    shutdown: Option<&'a watch::Receiver<bool>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -339,90 +292,37 @@ impl SendCheck<'_> {
         disable: None,
         expires_at: None,
         reads: None,
-        hosted: None,
+        deadline: None,
+        shutdown: None,
         pause: None,
     };
 
-    pub(crate) async fn current(&self) -> Result<(), Stale> {
-        self.hold(PauseAt::BeforeTheCheck).await;
-        if !self.is_current(None).await {
+    pub(crate) fn current(&self) -> Result<(), Stale> {
+        if self.shutdown.is_some_and(|shutdown| *shutdown.borrow()) || !self.is_current() {
             return Err(Stale);
         }
-        self.hold(PauseAt::AfterTheCheck).await;
         Ok(())
     }
 
-    async fn is_current(&self, command_deadline: Option<Instant>) -> bool {
-        self.is_current_with_disable(self.disable, command_deadline)
-            .await
+    pub(crate) fn is_current(&self) -> bool {
+        self.is_current_with_disable(self.disable)
     }
 
-    fn decision_deadline(&self, command_deadline: Option<Instant>) -> Instant {
-        let mut by = Instant::now() + DECISION_BUDGET;
-        if let Some(hosted) = &self.hosted {
-            by = by.min(hosted.deadline);
-            if let Some(deadline) = command_deadline {
-                by = by.min(deadline);
-            }
-        }
-        by
-    }
-
-    async fn is_current_with_disable(
-        &self,
-        disable: Option<(&Hold, u64)>,
-        command_deadline: Option<Instant>,
-    ) -> bool {
-        let by = self.decision_deadline(command_deadline);
-        let mut destination_due = self.hosted.as_ref();
-        loop {
-            if Instant::now() >= by {
-                return false;
-            }
-            if let Some((hold, noted)) = disable {
-                let state = &hold.epochs().state;
-                let current = *state.borrow();
-                if current.epoch != noted {
-                    return false;
-                }
-                if current.pending != 0 {
-                    let mut receiver = state.subscribe();
-                    let settled = receiver.wait_for(|state| state.pending == 0);
-                    if !matches!(tokio::time::timeout_at(by, settled).await, Ok(Ok(_))) {
-                        return false;
-                    }
-                    destination_due = self.hosted.as_ref();
-                    continue;
-                }
-            }
-            if let Some(watch) = &self.reads
-                && !watch.is_open()
-            {
-                if tokio::time::timeout_at(by, watch.revoked()).await != Ok(false) {
-                    return false;
-                }
-                destination_due = self.hosted.as_ref();
-                continue;
-            }
-            if let Some(hosted) = destination_due.take() {
-                if tokio::time::timeout_at(by, hosted.current()).await != Ok(true) {
-                    return false;
-                }
-                continue;
-            }
-            return self
-                .store
-                .as_ref()
-                .is_none_or(|store| store.redaction_generation().started == self.generation)
-                && self.expires_at.is_none_or(|at| Timestamp::now() < at)
-                && Instant::now() < by;
-        }
+    fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
+        self.store
+            .as_ref()
+            .is_none_or(|store| store.redaction_generation().started == self.generation)
+            && disable
+                .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
+            && self.expires_at.is_none_or(|at| Timestamp::now() < at)
+            && self.reads.as_ref().is_none_or(|watch| watch.is_open())
+            && self.deadline.is_none_or(|by| Instant::now() < by)
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
     /// transport polls the body.
     /// The check keeps its agent's registry entry while it is alive.
-    pub(crate) fn owned(&self) -> impl Future<Output = bool> + Send + 'static + use<> {
+    pub(crate) fn owned(&self) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
         let disable = self
             .disable
             .map(|(hold, noted)| (hold.registry.hold(hold.agent), noted));
@@ -432,14 +332,11 @@ impl SendCheck<'_> {
             disable: None,
             expires_at: self.expires_at,
             reads: self.reads.clone(),
-            hosted: self.hosted.clone(),
+            deadline: self.deadline,
+            shutdown: None,
             pause: None,
         };
-        async move {
-            check
-                .is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)), None)
-                .await
-        }
+        move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
     }
 
     /// The pause's hold for the webhook body, when it holds there: the body
@@ -450,6 +347,7 @@ impl SendCheck<'_> {
             .and_then(|pause| pause.slot.lock().ok().and_then(|mut slot| slot.take()))
     }
 
+    #[cfg(test)]
     async fn hold(&self, at: PauseAt) {
         if let Some(pause) = self.pause
             && pause.at == at
@@ -460,8 +358,8 @@ impl SendCheck<'_> {
 }
 
 /// The disable epochs of the agents, kept in memory by the daemon. A disable
-/// marks its agent pending before its store commit. A hosted disable
-/// raises the epoch on commit or an unknown outcome. The delivery worker notes
+/// raises its agent's epoch, and marks it pending, before its store commit;
+/// it ends pending when the store call returns. The delivery worker notes
 /// the epoch, once no disable is pending, before it reads the agent's state
 /// in the store, and [`SendCheck`] compares it at each hand-off: so a disable
 /// that commits after that read is seen there, with no await. A restart
@@ -471,9 +369,11 @@ impl SendCheck<'_> {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Disables(Arc<std::sync::Mutex<HashMap<AgentId, Arc<Epochs>>>>);
 
-/// One snapshot covers both the epoch and the pending count.
+/// One agent's disable state: the epoch that the send check reads with no
+/// lock, and the same state on a watch channel for a worker that waits.
 #[derive(Debug)]
 struct Epochs {
+    epoch: Arc<AtomicU64>,
     state: watch::Sender<DisableState>,
 }
 
@@ -489,6 +389,7 @@ impl Epochs {
         self.state.send_modify(|state| {
             state.epoch += 1;
             state.pending += pending;
+            self.epoch.store(state.epoch, Ordering::SeqCst);
         });
     }
 }
@@ -503,6 +404,7 @@ impl Disables {
     fn hold(&self, agent: AgentId) -> Hold {
         let epochs = Arc::clone(self.entries().entry(agent).or_insert_with(|| {
             Arc::new(Epochs {
+                epoch: Arc::default(),
                 state: watch::channel(DisableState::default()).0,
             })
         }));
@@ -533,13 +435,7 @@ impl Disables {
     pub(crate) fn begin(&self, agent: AgentId) -> DisableGuard {
         let hold = self.hold(agent);
         hold.epochs().raise(1);
-        DisableGuard { hold, raise: false }
-    }
-
-    pub(crate) fn begin_hosted(&self, agent: AgentId) -> DisableGuard {
-        let hold = self.hold(agent);
-        hold.epochs().state.send_modify(|state| state.pending += 1);
-        DisableGuard { hold, raise: true }
+        DisableGuard(hold)
     }
 
     /// Raises the epoch of `agent` if its registry entry is held.
@@ -595,7 +491,7 @@ struct EpochWatch {
 }
 
 impl EpochWatch {
-    /// The settled epoch, or `None` at shutdown.
+    /// The agent's epoch once no disable is pending, or `None` on shutdown.
     async fn settled(&mut self) -> Option<u64> {
         tokio::select! {
             biased;
@@ -609,23 +505,14 @@ impl EpochWatch {
 
 /// One disable in flight ([`Disables::begin`]).
 #[derive(Debug)]
-pub(crate) struct DisableGuard {
-    hold: Hold,
-    raise: bool,
-}
-
-impl DisableGuard {
-    pub(crate) fn refused(mut self) {
-        self.raise = false;
-    }
-}
+pub(crate) struct DisableGuard(Hold);
 
 impl Drop for DisableGuard {
     fn drop(&mut self) {
-        self.hold.epochs().state.send_modify(|state| {
-            state.pending = state.pending.saturating_sub(1);
-            state.epoch += u64::from(self.raise);
-        });
+        self.0
+            .epochs()
+            .state
+            .send_modify(|state| state.pending = state.pending.saturating_sub(1));
     }
 }
 
@@ -641,9 +528,11 @@ enum PauseAt {
     #[cfg(test)]
     Scope,
     /// Right before the check that runs before the transport starts.
+    #[cfg(test)]
     BeforeTheCheck,
     /// After that check: the time that a connect or a process start takes,
     /// before the transport takes the payload.
+    #[cfg(test)]
     AfterTheCheck,
     /// In the webhook body's first poll, before its check: hyper polls the
     /// body only once it has a connection (after the connect and a TLS
@@ -711,6 +600,7 @@ impl SendPause {
         (due_receiver, resume)
     }
 
+    #[cfg(test)]
     async fn hold(&self) {
         Self::take_and_hold(&self.slot).await;
     }
@@ -741,103 +631,12 @@ fn retry_delay(attempt: u32) -> Duration {
     Duration::from_millis(rand::random_range(0..=cap))
 }
 
-struct PreparedPayload {
+struct PreparedAttempt {
+    generation: u64,
+    epoch: u64,
+    expires_at: Option<Timestamp>,
     reads: Option<Arc<board_store::ReadWatch>>,
     mention_source: Option<board_core::CommentBody>,
-}
-
-async fn prepare_payload(
-    store: &dyn Store,
-    batch: &mut Arc<DeliveryBatch>,
-    generation: &mut u64,
-    #[cfg(test)] pause: Option<&SendPause>,
-) -> Option<PreparedPayload> {
-    while store.redaction_generation().started != *generation {
-        #[cfg(test)]
-        if let Some(pause) = pause
-            && pause.at == PauseAt::Redaction
-        {
-            pause.hold().await;
-        }
-        *generation = crate::hub::settled_generation(store).await;
-        #[cfg(test)]
-        if let Some(pause) = pause
-            && pause.at == PauseAt::Reload
-        {
-            pause.hold().await;
-        }
-        let stored = store
-            .delivery_batch(&batch.channel.id, &batch.key)
-            .await
-            .ok()??;
-        if stored.channel.id != batch.channel.id
-            || stored.key != batch.key
-            || stored.attempt != batch.attempt
-            || stored.agent.id != batch.agent.id
-            || stored.payload.agent.id != batch.agent.id
-        {
-            return None;
-        }
-        let batch = Arc::make_mut(batch);
-        let session = std::mem::take(&mut batch.payload.session);
-        batch.payload = stored.payload;
-        batch.payload.session = session;
-    }
-    let reads = if store.admin_grants_only() {
-        #[cfg(test)]
-        if let Some(pause) = pause
-            && pause.at == PauseAt::Scope
-        {
-            pause.hold().await;
-        }
-        let mut items: Vec<_> = batch
-            .payload
-            .messages
-            .iter()
-            .filter_map(|message| message.reference.as_ref()?.item)
-            .collect();
-        items.sort_unstable();
-        items.dedup();
-        let scope =
-            VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
-        let watch = store.watch_visibility(scope).await.ok()?;
-        let content = batch.channel.registration.content();
-        let payload = store
-            .scope_delivery_items(batch.agent.id, batch.payload.clone(), content)
-            .await
-            .ok()?;
-        Arc::make_mut(batch).payload = payload;
-        Some(watch)
-    } else {
-        None
-    };
-    let mention_source = if matches!(
-        batch.channel.registration,
-        DeliveryChannelRegistration::Fleet {
-            content: DeliveryContent::Summary,
-            format_json: false,
-            ..
-        }
-    ) && let Some((_, comment)) =
-        batch.payload.newest_summary_comment(Topic::Mentioned)
-    {
-        if reads.is_some() {
-            store
-                .get_comment_for_member(comment, batch.agent.id)
-                .await
-                .ok()
-                .filter(|comment| !comment.is_deleted() && !comment.redacted)
-                .map(|comment| comment.body)
-        } else {
-            store.get_live_comment_body(comment).await.ok().flatten()
-        }
-    } else {
-        None
-    };
-    Some(PreparedPayload {
-        reads,
-        mention_source,
-    })
 }
 
 /// One claimed batch: its attempts and its outcome. `Some`: a child of the
@@ -886,57 +685,164 @@ async fn deliver_batch(
         RepointSettlement::Ready(None) => {}
     }
     let hosted = store.admin_grants_only();
-    let mut batch = Arc::new(batch);
-    let mut expires_at = None;
-    let mut retry = false;
-    let result = loop {
-        let prepare = async {
-            #[cfg(test)]
-            if let Some(pause) = &pause
-                && pause.at == PauseAt::BeforeEpoch
-            {
-                pause.hold().await;
-            }
-            let initial_epoch = if retry {
-                None
-            } else {
-                let epoch = epochs.settled().await?;
-                let receiver = store
-                    .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
-                    .await
-                    .ok()?;
-                if receiver.state != board_core::AgentState::Active
-                    || !store.delivery_is_current(&batch).await.ok()?
-                {
-                    return None;
+    let mut prepare = async |batch: &mut DeliveryBatch,
+                             epochs: &mut EpochWatch,
+                             previous: Option<PreparedAttempt>| {
+        #[cfg(test)]
+        if let Some(pause) = &pause
+            && pause.at == PauseAt::BeforeEpoch
+        {
+            pause.hold().await;
+        }
+        let retry = previous.is_some();
+        let store = store.as_ref();
+        let (epoch, expires_at) = if let Some(previous) = previous {
+            let epoch = if let Some(watch) = previous.reads {
+                tokio::select! {
+                    biased;
+                    _ = epochs.shutdown.wait_for(|stopping| *stopping) => return None,
+                    _ = watch.revoked() => {}
                 }
-                expires_at = receiver.expires_at;
-                Some(epoch)
+                Some(epochs.settled().await?)
+            } else {
+                None
             };
-            let payload = prepare_payload(
-                store.as_ref(),
-                &mut batch,
-                &mut generation,
-                #[cfg(test)]
-                pause.as_deref(),
-            )
-            .await?;
-            let epoch = match initial_epoch {
-                Some(epoch) => epoch,
-                None => epochs.settled().await?,
-            };
-            if !store.renew_delivery(&batch, Timestamp::now()).await.ok()?
-                || (retry && !current_destination(store.as_ref(), &batch, pause.as_deref()).await)
+            (epoch, previous.expires_at)
+        } else {
+            let epoch = epochs.settled().await?;
+            let receiver = store
+                .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
+                .await
+                .ok()?;
+            if receiver.state != board_core::AgentState::Active
+                || (hosted
+                    && !receiver.delivery_channels.iter().any(|channel| {
+                        channel.id == batch.channel.id
+                            && channel.registration == batch.channel.registration
+                            && channel.pending_session.is_none()
+                    }))
+                || !store.delivery_is_current(batch).await.ok()?
             {
                 return None;
             }
-            Some((epoch, payload))
+            (Some(epoch), receiver.expires_at)
         };
-        let Some(prepared) = preparation(hosted, prepare).await else {
+        while store.redaction_generation().started != generation {
+            #[cfg(test)]
+            if let Some(pause) = &pause
+                && pause.at == PauseAt::Redaction
+            {
+                pause.hold().await;
+            }
+            generation = crate::hub::settled_generation(store).await;
+            #[cfg(test)]
+            if let Some(pause) = &pause
+                && pause.at == PauseAt::Reload
+            {
+                pause.hold().await;
+            }
+            match store.delivery_batch(&batch.channel.id, &batch.key).await {
+                Ok(Some(stored))
+                    if stored.channel.id == batch.channel.id
+                        && stored.key == batch.key
+                        && stored.attempt == batch.attempt
+                        && stored.agent.id == batch.agent.id
+                        && stored.payload.agent.id == batch.agent.id =>
+                {
+                    let session = std::mem::take(&mut batch.payload.session);
+                    batch.payload = stored.payload;
+                    batch.payload.session = session;
+                }
+                Ok(Some(_) | None) | Err(_) => return None,
+            }
+        }
+        // Hosted mode: the watch on the recipient's grants and on the
+        // boards of the payload's items is registered before the item names
+        // and the comment preview are read for this attempt. A grant end or
+        // an item move after these reads makes the attempt stale.
+        let reads = if store.admin_grants_only() {
+            #[cfg(test)]
+            if let Some(pause) = &pause
+                && pause.at == PauseAt::Scope
+            {
+                pause.hold().await;
+            }
+            let mut items: Vec<_> = batch
+                .payload
+                .messages
+                .iter()
+                .filter_map(|message| message.reference.as_ref()?.item)
+                .collect();
+            items.sort_unstable();
+            items.dedup();
+            let scope =
+                VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
+            let Ok(watch) = store.watch_visibility(scope).await else {
+                return None;
+            };
+            let payload = batch.payload.clone();
+            let content = batch.channel.registration.content();
+            match store
+                .scope_delivery_items(batch.agent.id, payload, content)
+                .await
+            {
+                Ok(payload) => batch.payload = payload,
+                Err(_) => return None,
+            }
+            Some(watch)
+        } else {
+            None
+        };
+        let mention_source = if matches!(
+            batch.channel.registration,
+            DeliveryChannelRegistration::Fleet {
+                content: DeliveryContent::Summary,
+                format_json: false,
+                ..
+            }
+        ) && let Some((_, comment)) =
+            batch.payload.newest_summary_comment(Topic::Mentioned)
+        {
+            // Hosted mode reads the body only through the recipient's
+            // current grant on the comment's board.
+            if reads.is_some() {
+                store
+                    .get_comment_for_member(comment, batch.agent.id)
+                    .await
+                    .ok()
+                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                    .map(|comment| comment.body)
+            } else {
+                store.get_live_comment_body(comment).await.ok().flatten()
+            }
+        } else {
+            None
+        };
+        let epoch = match epoch {
+            Some(epoch) => epoch,
+            None => epochs.settled().await?,
+        };
+        if !store.renew_delivery(batch, Timestamp::now()).await.ok()?
+            || (retry && !current_destination(store, batch, pause.as_deref()).await)
+        {
+            return None;
+        }
+        Some(PreparedAttempt {
+            generation,
+            epoch,
+            expires_at,
+            reads,
+            mention_source,
+        })
+    };
+    let mut previous = None;
+    let result = loop {
+        let Some(prepared) = preparation(hosted, prepare(&mut batch, &mut epochs, previous)).await
+        else {
             break Attempt::Wait;
         };
-        let (epoch, payload) = prepared?;
-        retry = true;
+        let prepared = prepared?;
+        let expires_at = prepared.expires_at;
         // An expired receiver gets nothing more. The expiry sweep cancels
         // its deliveries in its disable transaction, but only when it runs:
         // from `expires_at` on, this check and the send check stop it first.
@@ -945,16 +851,14 @@ async fn deliver_batch(
         }
         let check = SendCheck {
             store: Some(Arc::clone(&store)),
-            generation,
-            disable: Some((&epochs.hold, epoch)),
+            generation: prepared.generation,
+            disable: Some((&epochs.hold, prepared.epoch)),
             expires_at,
-            reads: payload.reads,
-            hosted: hosted.then(|| {
-                HostedHandoff::new(Arc::clone(&store), Destination::Batch(Arc::clone(&batch)))
-            }),
+            reads: prepared.reads.clone(),
+            deadline: hosted_deadline(store.as_ref(), &batch.channel),
+            shutdown: hosted.then_some(&epochs.shutdown),
             pause: pause.as_deref(),
         };
-        let by = check.decision_deadline(None);
         match attempt_checked(
             &exec,
             &webhook,
@@ -964,7 +868,7 @@ async fn deliver_batch(
             &batch.agent,
             &batch.payload,
             &batch.key,
-            payload
+            prepared
                 .mention_source
                 .as_ref()
                 .map(board_core::CommentBody::as_str),
@@ -974,18 +878,45 @@ async fn deliver_batch(
         {
             Ok(result) => break result,
             Err(Halt::Stale) => {
-                if let Some(watch) = &check.reads
-                    && (tokio::time::timeout_at(by, watch.revoked()).await.is_err()
-                        || tokio::time::Instant::now() >= by)
-                {
+                if check.deadline.is_some_and(|by| Instant::now() >= by) {
                     break Attempt::Wait;
                 }
+                previous = Some(prepared);
             }
             // A child is not reaped: record nothing (no retry can overlap it).
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
     };
-    record_attempt(store.as_ref(), &batch, result).await;
+    let now = Timestamp::now();
+    let failure = result.failure().cloned();
+    let outcome = match result {
+        Attempt::Delivered => DeliveryOutcome::Delivered,
+        Attempt::Dead(_) => DeliveryOutcome::Dead,
+        Attempt::Retry { retry_after, .. } => {
+            let delay = retry_delay(batch.attempt).max(retry_after.unwrap_or_default());
+            let delay = i64::try_from(delay.as_millis()).unwrap_or(300_000);
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(now.0.saturating_add(delay)),
+            }
+        }
+        Attempt::Wait => {
+            let cap = Duration::from_millis(u64::try_from(WAIT_BACKOFF_CAP_MS).unwrap_or(u64::MAX));
+            let delay = retry_delay(batch.attempt).min(cap);
+            let delay = i64::try_from(delay.as_millis()).unwrap_or(WAIT_BACKOFF_CAP_MS);
+            DeliveryOutcome::Wait {
+                next_at: Timestamp(now.0.saturating_add(delay)),
+            }
+        }
+    };
+    if store
+        .finish_delivery_with_failure(&batch, outcome, failure, now)
+        .await
+        .is_err()
+    {
+        // The durable in-flight lease is reclaimed later or on restart. Do not
+        // log store error text, which can contain registration parameters.
+        tracing::error!(channel = batch.channel.id, "delivery.record.failed");
+    }
     None
 }
 
@@ -1010,39 +941,6 @@ async fn current_destination(
         pause.hold_retry().await;
     }
     unchanged && store.delivery_is_current(batch).await.unwrap_or(false)
-}
-
-async fn record_attempt(store: &dyn Store, batch: &DeliveryBatch, result: Attempt) {
-    let now = Timestamp::now();
-    let failure = result.failure().cloned();
-    let outcome = match result {
-        Attempt::Delivered => DeliveryOutcome::Delivered,
-        Attempt::Dead(_) => DeliveryOutcome::Dead,
-        Attempt::Retry { retry_after, .. } => {
-            let delay = retry_delay(batch.attempt).max(retry_after.unwrap_or_default());
-            let delay = i64::try_from(delay.as_millis()).unwrap_or(300_000);
-            DeliveryOutcome::Retry {
-                next_at: Timestamp(now.0.saturating_add(delay)),
-            }
-        }
-        Attempt::Wait => {
-            let cap = Duration::from_millis(u64::try_from(WAIT_BACKOFF_CAP_MS).unwrap_or(u64::MAX));
-            let delay = retry_delay(batch.attempt).min(cap);
-            let delay = i64::try_from(delay.as_millis()).unwrap_or(WAIT_BACKOFF_CAP_MS);
-            DeliveryOutcome::Wait {
-                next_at: Timestamp(now.0.saturating_add(delay)),
-            }
-        }
-    };
-    if store
-        .finish_delivery_with_failure(batch, outcome, failure, now)
-        .await
-        .is_err()
-    {
-        // The durable in-flight lease is reclaimed later or on restart. Do not
-        // log store error text, which can contain registration parameters.
-        tracing::error!(channel = batch.channel.id, "delivery.record.failed");
-    }
 }
 
 enum RepointSettlement {
@@ -1344,6 +1242,7 @@ async fn deliver_probe(
                     && agent.delivery_channels.iter().any(|channel| {
                         channel.id == probe.channel.id
                             && channel.registration == probe.channel.registration
+                            && (!store.admin_grants_only() || channel.pending_session.is_none())
                     })
             })
     } else {
@@ -1361,7 +1260,8 @@ async fn deliver_probe(
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
             reads: None,
-            hosted: HostedHandoff::probe(&store, probe.agent.id, &probe.channel),
+            deadline: hosted_deadline(store.as_ref(), &probe.channel),
+            shutdown: store.admin_grants_only().then_some(&epochs.shutdown),
             pause: None,
         };
         match attempt(
@@ -1482,7 +1382,8 @@ async fn deliver_channel_probe(
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
         reads: None,
-        hosted: HostedHandoff::probe(&store, probe.agent.id, &channel),
+        deadline: hosted_deadline(store.as_ref(), &channel),
+        shutdown: store.admin_grants_only().then_some(&epochs.shutdown),
         pause: None,
     };
     let result = match attempt(

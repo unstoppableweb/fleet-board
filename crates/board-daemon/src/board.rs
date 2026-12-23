@@ -1459,13 +1459,8 @@ impl Board {
             // Flags set before the commit, so a check after it never passes.
             let mut pending = PendingRevocation::begin(&board, agent)?;
             let disabling = matches!(&change, CredentialChange::Disable);
-            let delivery_stop = disabling.then(|| {
-                if board.store.admin_grants_only() {
-                    board.disables.begin_hosted(agent)
-                } else {
-                    board.disables.begin(agent)
-                }
-            });
+            // Raise the receiver epoch before the store call.
+            let delivery_stop = disabling.then(|| board.disables.begin(agent));
             #[cfg(feature = "test-support")]
             if let Some((held, release)) = board.hooks().take_change_hold() {
                 let _ = held.send(());
@@ -1485,6 +1480,10 @@ impl Board {
                     CredentialChange::Disable => board.store.disable_agent(&ctx, agent).await,
                 }
             };
+            // The store call returned (committed, refused or failed): a
+            // retry reads the outcome in the store, so it does not wait for
+            // the post-commit reads below.
+            drop(delivery_stop);
             let written = match written {
                 Ok(written) => written,
                 // A refusal rolls the transaction back: nothing committed.
@@ -1498,9 +1497,6 @@ impl Board {
                     | StoreError::SchemaMismatch(_)
                     | StoreError::LocalAdminRequired),
                 ) => {
-                    if let Some(stop) = delivery_stop {
-                        stop.refused();
-                    }
                     // Flags clear before the lock goes, so no frame decides
                     // on a flag of a change that never committed.
                     pending.known = true;
@@ -1511,7 +1507,6 @@ impl Board {
                 // Any other failure may follow a commit: unknown (fail closed).
                 Err(error) => return Err(map_store_error(error)),
             };
-            drop(delivery_stop);
             #[cfg(feature = "test-support")]
             if let Some((committed, release)) = board.hooks().take_commit_hold() {
                 let _ = committed.send(());

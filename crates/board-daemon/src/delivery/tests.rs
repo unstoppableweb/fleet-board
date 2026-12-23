@@ -15,52 +15,20 @@ fn inactive_shutdown() -> watch::Receiver<bool> {
     SHUTDOWN.subscribe()
 }
 
-#[tokio::test(start_paused = true)]
-async fn hosted_stream_decision_keeps_the_delivery_attempt_across_grant_rollbacks() {
+#[test]
+fn hosted_start_and_frame_require_an_open_grant() {
     let grant = Arc::new(board_store::ReadWatch::default());
+    assert!(grant.begin_end());
     let check = SendCheck {
-        reads: Some(Arc::clone(&grant)),
+        reads: Some(grant.clone()),
         ..SendCheck::ALWAYS
     };
-    let decision = check.current();
-    tokio::pin!(decision);
-    for _ in 0..2 {
-        assert!(grant.begin_end());
-        assert!(futures::poll!(&mut decision).is_pending());
-        grant.finish_end(true, false, &[]);
-    }
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), decision)
-            .await
-            .unwrap()
-            .is_ok()
-    );
-    assert!(grant.begin_end());
-    let pending = check.current();
-    tokio::pin!(pending);
-    assert!(futures::poll!(&mut pending).is_pending());
-    tokio::time::advance(Duration::from_secs(6)).await;
-    grant.finish_end(true, false, &[]);
-    assert!(matches!(
-        futures::poll!(&mut pending),
-        std::task::Poll::Ready(Err(_))
-    ));
-}
-
-#[tokio::test(start_paused = true)]
-async fn hosted_stream_decision_bounds_the_receiver_wait() {
-    let disables = Disables::default();
-    let receiver = AgentId::new();
-    let mut epochs = disables.watch(receiver, inactive_shutdown());
-    let _held = disables.begin(receiver);
-    let decision = preparation(true, epochs.settled());
-    tokio::pin!(decision);
-    assert!(futures::poll!(&mut decision).is_pending());
-    tokio::time::advance(Duration::from_secs(6)).await;
-    assert!(matches!(
-        futures::poll!(&mut decision),
-        std::task::Poll::Ready(None)
-    ));
+    let frame = check.owned();
+    assert!(matches!(check.current(), Err(Stale)));
+    assert!(!frame());
+    grant.finish_end(true, true, &[None]);
+    assert!(matches!(check.current(), Err(Stale)));
+    assert!(!frame());
 }
 
 fn agent() -> AgentRef {
@@ -2442,11 +2410,6 @@ async fn process_payload_after_a_grant_end_after_launch_has_no_preview() -> Test
     delete_across_a_claimed_batch(DeleteAt::MentionGrantEndAfterLaunch).await
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_stream_decision_keeps_the_process_after_a_refused_disable() -> TestResult {
-    delete_across_a_claimed_batch(DeleteAt::MentionRefusedDisable).await
-}
-
 /// Hosted mode: the task of the mention moves to a board without a grant
 /// for the receiver after the fleet channel's check. The send carries no
 /// preview of the comment and no name of the task.
@@ -2819,7 +2782,7 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
 
     async fn owned_check(
         watch: &mut EpochWatch,
-    ) -> impl Future<Output = bool> + Send + 'static + use<> {
+    ) -> impl Fn() -> bool + Send + Sync + 'static + use<> {
         let noted = watch.settled().await.unwrap();
         SendCheck {
             disable: Some((&watch.hold, noted)),
@@ -2887,12 +2850,9 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
     drop(watch);
     assert_eq!(daemon.disables.len(), 1, "the owned check keeps its entry");
     let guard = daemon.disables.begin(agent.id);
-    tokio::pin!(check);
-    assert!(
-        matches!(futures::poll!(&mut check), std::task::Poll::Ready(false)),
-        "a disable after the worker's hold is seen"
-    );
+    assert!(!check(), "a disable after the worker's hold is seen");
     drop(guard);
+    drop(check);
     assert_eq!(
         daemon.disables.len(),
         0,
@@ -2972,7 +2932,6 @@ enum DeleteAt {
     /// Hosted mode: the receiver's board grant ends after the fleet
     /// channel's check, while its `send` process starts.
     MentionGrantEndAfterLaunch,
-    MentionRefusedDisable,
     /// Hosted mode: the task moves to a board without a grant for the
     /// receiver after the fleet channel's check, while its `send` starts.
     MentionMoveAfterLaunch,
@@ -3063,7 +3022,6 @@ impl DeleteAt {
                 | Self::MentionRetryAfterDelete
                 | Self::MentionPurgeAfterLaunch
                 | Self::MentionGrantEndAfterLaunch
-                | Self::MentionRefusedDisable
                 | Self::MentionMoveAfterLaunch
         )
     }
@@ -3427,9 +3385,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     };
     if matches!(
         at,
-        DeleteAt::MentionGrantEndAfterLaunch
-            | DeleteAt::MentionMoveAfterLaunch
-            | DeleteAt::MentionRefusedDisable
+        DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
     ) {
         store.set_admin_grants_only(true);
     }
@@ -3532,7 +3488,6 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::MentionDeleteAfterLaunch
         | DeleteAt::MentionPurgeAfterLaunch
         | DeleteAt::MentionGrantEndAfterLaunch
-        | DeleteAt::MentionRefusedDisable
         | DeleteAt::MentionMoveAfterLaunch
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
@@ -3557,7 +3512,6 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::MentionDeleteAfterLaunch
             | DeleteAt::MentionPurgeAfterLaunch
             | DeleteAt::MentionGrantEndAfterLaunch
-            | DeleteAt::MentionRefusedDisable
             | DeleteAt::MentionMoveAfterLaunch
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
@@ -3572,9 +3526,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     );
     let retry_hold = matches!(
         at,
-        DeleteAt::AfterTheFleetStartThenMarkRead
-            | DeleteAt::RefusedDisableAfterTheFleetStart
-            | DeleteAt::MentionRefusedDisable
+        DeleteAt::AfterTheFleetStartThenMarkRead | DeleteAt::RefusedDisableAfterTheFleetStart
     )
     .then(|| pause.hold_the_retry());
     let pause = paused.then(|| Arc::new(pause));
@@ -3748,7 +3700,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
                     .await?;
             }
-            DeleteAt::RefusedDisableAfterTheFleetStart | DeleteAt::MentionRefusedDisable => {
+            DeleteAt::RefusedDisableAfterTheFleetStart => {
                 crate::test_support::refuse_next_credential_change(&daemon);
                 let refused = daemon
                     .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
@@ -3813,11 +3765,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                         .await?
                         .expires_at,
                     ..SendCheck::ALWAYS
-                };
-                assert!(
-                    check.owned().await,
-                    "the check accepts the receiver before the sweep"
-                );
+                }
+                .owned();
+                assert!(check(), "the check accepts the receiver before the sweep");
                 let ready = Arc::new(tokio::sync::Notify::new());
                 let release = Arc::new(tokio::sync::Notify::new());
                 let sweep = tokio::spawn(crate::board::SWEEP_HOLD.scope(
@@ -3828,7 +3778,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     },
                 ));
                 tokio::time::timeout(Duration::from_secs(30), ready.notified()).await?;
-                let current = check.owned().await;
+                let current = check();
                 release.notify_one();
                 let expired = tokio::time::timeout(Duration::from_secs(30), sweep).await???;
                 assert!(!current, "the check stops before the sweep store call");
@@ -3932,9 +3882,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     }
     if let Some((due, resume)) = retry_hold {
         let reached = tokio::time::timeout(Duration::from_secs(30), due).await?;
-        if matches!(at, DeleteAt::MentionRefusedDisable) {
-            assert!(reached.is_err(), "the original process sends the payload");
-        } else if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
+        if matches!(at, DeleteAt::RefusedDisableAfterTheFleetStart) {
             assert!(
                 reached.is_ok(),
                 "a refused disable makes the first attempt stale, and the retry starts"
@@ -4079,17 +4027,14 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         assert_eq!(sent.len(), 1, "one send, with the reloaded payload");
         if matches!(
             at,
-            DeleteAt::MentionLive
-                | DeleteAt::MentionPurgeAfterLaunch
-                | DeleteAt::MentionRefusedDisable
+            DeleteAt::MentionLive | DeleteAt::MentionPurgeAfterLaunch
         ) {
-            let first_line =
-                if matches!(at, DeleteAt::MentionLive | DeleteAt::MentionRefusedDisable) {
-                    format!("@claimed-receiver\\t{SECRET}")
-                } else {
-                    assert!(!sent[0].contains(SECRET), "the mention quotes removed text");
-                    "Current visible text".to_owned()
-                };
+            let first_line = if matches!(at, DeleteAt::MentionLive) {
+                format!("@claimed-receiver\\t{SECRET}")
+            } else {
+                assert!(!sent[0].contains(SECRET), "the mention quotes removed text");
+                "Current visible text".to_owned()
+            };
             let label = format!(
                 "Preview for message {newest} · comment {}: {first_line}",
                 comment.id
@@ -4845,19 +4790,83 @@ async fn claimed_channel(
 }
 
 #[tokio::test]
-async fn hosted_handoff_checks_the_webhook_frame_after_a_disable_rollback() -> TestResult {
-    check_webhook_handoff(true).await
+async fn hosted_start_prepares_again_after_grant_rollback() -> TestResult {
+    grant_rollback(false).await
 }
 
 #[tokio::test]
-async fn hosted_handoff_checks_the_webhook_frame_after_connect() -> TestResult {
-    check_webhook_handoff(false).await
+async fn hosted_start_stops_on_shutdown_during_grant_settlement() -> TestResult {
+    grant_rollback(true).await
 }
 
-async fn check_webhook_handoff(suspend: bool) -> TestResult {
+async fn grant_rollback(stopping: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (store, batch) =
+        claimed_exec(dir.path(), Path::new("/record"), Path::new("output")).await?;
+    store.set_admin_grants_only(true);
+    let (shutdown, stop) = watch::channel(false);
+    let epochs = Disables::default().watch(batch.agent.id, stop);
+    let recorded = Arc::new(RecordedExec::default());
+    let (pause, due, resume) = SendPause::new();
+    let (retry, release) = pause.hold_the_retry();
+    let transports = transports(dir.path());
+    let mut delivery = std::pin::pin!(deliver_batch(
+        store.clone(),
+        ExecChannel::with_runner(recorded.clone()),
+        transports.webhook,
+        transports.fleet,
+        batch,
+        store.redaction_generation().finished,
+        epochs,
+        Some(Arc::new(pause)),
+    ));
+    let by = tokio::time::Instant::now() + Duration::from_secs(10);
+    tokio::select! {
+        result = tokio::time::timeout_at(by, due) => result??,
+        _ = &mut delivery => return Err("expected start".into()),
+    }
+    let grant = board_store_sqlite::test_support::latest_watch(&store)
+        .await
+        .ok_or("grant watch")?;
+    assert!(grant.begin_end());
+    resume.send(()).map_err(|()| "start")?;
+    assert!(futures::poll!(&mut delivery).is_pending());
+    if stopping {
+        shutdown.send_replace(true);
+    }
+    grant.finish_end(true, false, &[]);
+    if !stopping {
+        tokio::select! {
+            result = tokio::time::timeout_at(by, retry) => result??,
+            _ = &mut delivery => return Err("expected fresh preparation".into()),
+        }
+        assert_eq!(recorded.starts.load(Ordering::SeqCst), 0);
+        release.send(()).map_err(|()| "retry")?;
+    }
+    assert!(tokio::time::timeout_at(by, delivery).await?.is_none());
+    assert_eq!(
+        recorded.starts.load(Ordering::SeqCst),
+        usize::from(!stopping)
+    );
+    assert_eq!(
+        recorded
+            .inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|bytes| !bytes.is_empty())
+            .count(),
+        usize::from(!stopping)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_webhook_uses_the_claimed_channel_after_authorization() -> TestResult {
     let (url, stop, counter) = body_counter().await?;
     let channel = registration(serde_json::json!({"kind":"webhook","url":url,"timeout_secs":3}));
-    let result = check_resumed_handoff(channel, PauseAt::AtTheBody, suspend).await;
+    let result =
+        check_resumed_handoff(channel, PauseAt::AtTheBody, Change::ReplaceDuringDisable).await;
     let _ = stop.send(());
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(10), counter).await???,
@@ -4867,141 +4876,123 @@ async fn check_webhook_handoff(suspend: bool) -> TestResult {
 }
 
 #[tokio::test]
-async fn hosted_handoff_checks_exec_input_after_a_disable_rollback() -> TestResult {
+async fn hosted_exec_uses_the_claimed_channel_after_authorization() -> TestResult {
     let channel = registration(serde_json::json!({"kind":"exec","argv":["/record"]}));
-    check_resumed_handoff(channel, PauseAt::AfterTheCheck, true).await
+    check_resumed_handoff(
+        channel.clone(),
+        PauseAt::AfterTheCheck,
+        Change::ReplaceDuringDisable,
+    )
+    .await?;
+    check_resumed_handoff(channel, PauseAt::AfterTheCheck, Change::ReplaceDuringGrant).await
 }
 
 #[tokio::test]
-async fn hosted_handoff_checks_fleet_input_after_a_disable_rollback() -> TestResult {
+async fn hosted_start_requires_an_active_receiver_after_settlement() -> TestResult {
+    let channel = registration(serde_json::json!({"kind":"exec","argv":["/record"]}));
+    check_resumed_handoff(channel, PauseAt::BeforeTheCheck, Change::Disable).await
+}
+
+#[tokio::test]
+async fn hosted_fleet_uses_the_claimed_channel_after_authorization() -> TestResult {
     let channel = registration(serde_json::json!({"kind":"fleet","session":"ses_claimed"}));
-    check_resumed_handoff(channel, PauseAt::AfterTheCheck, true).await
+    check_resumed_handoff(channel, PauseAt::AfterTheCheck, Change::ReplaceDuringGrant).await
+}
+
+enum Change {
+    Disable,
+    ReplaceDuringGrant,
+    ReplaceDuringDisable,
 }
 
 async fn check_resumed_handoff(
     channel: DeliveryChannelRegistration,
     at: PauseAt,
-    suspend: bool,
+    change: Change,
 ) -> TestResult {
     let dir = tempfile::tempdir()?;
     let (store, batch) = claimed_channel(dir.path(), channel).await?;
     store.set_admin_grants_only(true);
     let agent = batch.agent.id;
     let disables = Disables::default();
-    let hold = disables.hold(agent);
-    let (pause, due, resume) = SendPause::at(at);
-    let check = SendCheck {
-        store: Some(store.clone()),
-        generation: store.redaction_generation().finished,
-        disable: Some((&hold, 0)),
-        reads: Some(Arc::default()),
-        hosted: Some(HostedHandoff::new(
-            store.clone(),
-            Destination::Batch(Arc::new(batch.clone())),
-        )),
-        pause: Some(&pause),
-        ..SendCheck::ALWAYS
-    };
     let recorded = Arc::new(RecordedExec::default());
     let scripted = Arc::new(ScriptedFleet::default());
-    let exec = ExecChannel::with_runner(recorded.clone());
-    let fleet = FleetChannel::with_runner(scripted.clone());
-    let webhook = transports(dir.path()).webhook;
-    let mut attempt = std::pin::pin!(attempt_checked(
-        &exec,
-        &webhook,
-        &fleet,
-        &batch.channel.registration,
-        &batch.channel.id,
-        &batch.agent,
-        &batch.payload,
-        &batch.key,
-        None,
-        &check,
-    ));
-    let by = tokio::time::Instant::now() + Duration::from_secs(10);
-    if suspend {
-        let pending = disables.begin_hosted(agent);
-        let waiting = async {
-            while hold.epochs().state.receiver_count() == 0 {
-                tokio::task::yield_now().await;
-            }
-        };
-        tokio::select! {
-            result = tokio::time::timeout_at(by, waiting) => result?,
-            _ = &mut attempt => return Err("expected a pending disable".into()),
-        }
-        pending.refused();
-    }
-    tokio::select! {
-        result = tokio::time::timeout_at(by, due) => result??,
-        _ = &mut attempt => return Err("expected the handoff".into()),
-    }
-    store
-        .update_agent(
-            &board_store::WriteCtx {
-                actor: board_core::ActorRef::LocalAdmin,
-                now: Timestamp::now(),
-                idempotency: None,
-                surface: None,
-                client_session: None,
-            },
-            agent,
-            board_core::AgentPatch {
-                delivery_channels: Some(Vec::new()),
-                ..Default::default()
-            },
-        )
-        .await?;
-    assert!(!store.delivery_is_current(&batch).await?);
-    resume.send(()).map_err(|()| "handoff")?;
-    let result = tokio::time::timeout_at(by, attempt).await?;
-    assert!(recorded.inputs.lock().unwrap().iter().all(Vec::is_empty));
-    assert!(scripted.sent.lock().unwrap().is_empty());
-    assert!(matches!(result, Err(Halt::Stale)));
-    Ok(())
-}
-
-#[tokio::test]
-async fn hosted_handoff_requires_time_for_each_pipe_write() -> TestResult {
-    let dir = tempfile::tempdir()?;
-    let channel =
-        registration(serde_json::json!({"kind":"exec","argv":["/record"],"timeout_secs":1}));
-    let (store, batch) = claimed_channel(dir.path(), channel).await?;
-    store.set_admin_grants_only(true);
-    let disables = Disables::default();
-    let agent = batch.agent.id;
-    let recorded = Arc::new(RecordedExec::default());
-    let (pause, due, resume) = SendPause::after_the_check();
-    let transports = transports(dir.path());
+    let (pause, due, resume) = SendPause::at(at);
     let mut delivery = std::pin::pin!(deliver_batch(
         store.clone(),
         ExecChannel::with_runner(recorded.clone()),
-        transports.webhook,
-        transports.fleet,
-        batch,
+        transports(dir.path()).webhook,
+        Arc::new(FleetChannel::with_runner(scripted.clone())),
+        batch.clone(),
         store.redaction_generation().finished,
         disables.watch(agent, inactive_shutdown()),
         Some(Arc::new(pause)),
     ));
+    let by = tokio::time::Instant::now() + Duration::from_secs(10);
     tokio::select! {
-        result = tokio::time::timeout(Duration::from_secs(10), due) => result??,
-        _ = &mut delivery => return Err("expected the write check".into()),
+        result = tokio::time::timeout_at(by, due) => result??,
+        _ = &mut delivery => return Err("expected the handoff".into()),
     }
-    tokio::time::pause();
-    let pending = disables.begin_hosted(agent);
-    resume.send(()).map_err(|()| "write check")?;
+    let watch = board_store_sqlite::test_support::latest_watch(&store)
+        .await
+        .ok_or("grant watch")?;
+    let grant = matches!(change, Change::ReplaceDuringGrant);
+    let pending = (!grant).then(|| disables.begin(agent));
+    if grant {
+        assert!(watch.begin_end());
+    }
+    resume.send(()).map_err(|()| "handoff")?;
     assert!(futures::poll!(&mut delivery).is_pending());
-    assert_eq!(recorded.starts.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_secs(1)).await;
-    pending.refused();
-    tokio::time::resume();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(10), delivery)
-            .await?
-            .is_none()
-    );
+    let admin = board_store::WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    if matches!(change, Change::Disable) {
+        assert_eq!(recorded.starts.load(Ordering::SeqCst), 0);
+        store.disable_agent(&admin, agent).await?;
+    } else {
+        store
+            .update_agent(
+                &admin,
+                agent,
+                board_core::AgentPatch {
+                    delivery_channels: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+    }
+    assert!(!store.delivery_is_current(&batch).await?);
+    if grant {
+        watch.finish_end(true, false, &[]);
+    }
+    drop(pending);
+    assert!(tokio::time::timeout_at(by, delivery).await?.is_none());
     assert!(recorded.inputs.lock().unwrap().iter().all(Vec::is_empty));
+    assert!(scripted.sent.lock().unwrap().is_empty());
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn hosted_handoff_requires_time_for_each_pipe_write() -> TestResult {
+    let duration = Duration::from_secs(1);
+    let check = SendCheck {
+        deadline: Some(Instant::now() + duration),
+        ..SendCheck::ALWAYS
+    };
+    let (mut pipe, mut reader) = tokio::io::duplex(1);
+    let input = process::Input::checked(b"ab", &check);
+    let mut write = std::pin::pin!(process::write_checked(&mut pipe, input));
+    assert!(futures::poll!(&mut write).is_pending());
+    tokio::time::advance(duration).await;
+    assert_eq!(reader.read_u8().await?, b'a');
+    assert_eq!(
+        tokio::time::timeout(duration, write).await??,
+        process::Feed::Cut
+    );
     Ok(())
 }
 
@@ -5011,76 +5002,7 @@ async fn hosted_handoff_includes_the_frozen_reload_in_preparation() -> TestResul
 }
 
 #[tokio::test]
-async fn hosted_stream_decision_resumes_only_on_the_claimed_destination() -> TestResult {
-    for grant in [false, true] {
-        let dir = tempfile::tempdir()?;
-        let (store, batch) =
-            claimed_exec(dir.path(), Path::new("/record"), Path::new("output")).await?;
-        store.set_admin_grants_only(true);
-        let agent = batch.agent.id;
-        let disables = Disables::default();
-        let recorded = Arc::new(RecordedExec::default());
-        let (pause, due, resume) = SendPause::after_the_check();
-        let transports = transports(dir.path());
-        let mut delivery = std::pin::pin!(deliver_batch(
-            store.clone(),
-            ExecChannel::with_runner(recorded.clone()),
-            transports.webhook,
-            transports.fleet,
-            batch,
-            store.redaction_generation().finished,
-            disables.watch(agent, inactive_shutdown()),
-            Some(Arc::new(pause))
-        ));
-        tokio::select! {
-            result = tokio::time::timeout(Duration::from_secs(10), due) => result??,
-            _ = &mut delivery => return Err("expected the write check".into()),
-        }
-        let watch = board_store_sqlite::test_support::latest_watch(&store)
-            .await
-            .ok_or("grant watch")?;
-        let pending = (!grant).then(|| disables.begin_hosted(agent));
-        if grant {
-            assert!(watch.begin_end());
-        }
-        resume.send(()).map_err(|()| "write check")?;
-        assert!(futures::poll!(&mut delivery).is_pending());
-        store
-            .update_agent(
-                &board_store::WriteCtx {
-                    actor: board_core::ActorRef::LocalAdmin,
-                    now: Timestamp::now(),
-                    idempotency: None,
-                    surface: None,
-                    client_session: None,
-                },
-                agent,
-                board_core::AgentPatch {
-                    delivery_channels: Some(Vec::new()),
-                    ..Default::default()
-                },
-            )
-            .await?;
-        if let Some(disable) = pending {
-            disable.refused();
-        } else {
-            watch.finish_end(true, false, &[]);
-        }
-        assert!(
-            tokio::time::timeout(Duration::from_secs(10), delivery)
-                .await?
-                .is_none()
-        );
-        assert!(
-            recorded.inputs.lock().unwrap().iter().all(Vec::is_empty),
-            "only the active destination can receive bytes"
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn hosted_stream_decision_returns_the_claim_to_wait_until_retry() -> TestResult {
+async fn hosted_preparation_timeout_records_one_wait() -> TestResult {
     for at in [
         PauseAt::BeforeEpoch,
         PauseAt::Redaction,
@@ -5093,7 +5015,7 @@ async fn hosted_stream_decision_returns_the_claim_to_wait_until_retry() -> TestR
 }
 
 #[tokio::test]
-async fn local_stream_decision_waits_for_the_receiver_until_settlement() -> TestResult {
+async fn local_preparation_waits_for_receiver_settlement() -> TestResult {
     decision_retry(PauseAt::BeforeEpoch, false).await
 }
 
@@ -5127,13 +5049,8 @@ async fn decision_retry(at: PauseAt, hosted: bool) -> TestResult {
         result = tokio::time::timeout(Duration::from_secs(10), due) => result??,
         _ = &mut delivery => return Err("expected a decision".into()),
     }
-    let pending = matches!(at, PauseAt::BeforeEpoch | PauseAt::AfterTheCheck).then(|| {
-        if hosted {
-            disables.begin_hosted(agent)
-        } else {
-            disables.begin(agent)
-        }
-    });
+    let pending =
+        matches!(at, PauseAt::BeforeEpoch | PauseAt::AfterTheCheck).then(|| disables.begin(agent));
     tokio::time::pause();
     if pending.is_some() {
         let _ = resume.send(());
@@ -5160,9 +5077,7 @@ async fn decision_retry(at: PauseAt, hosted: bool) -> TestResult {
         assert_eq!(recorded.inputs.lock().unwrap().len(), 1);
         return Ok(());
     }
-    if let Some(disable) = pending {
-        disable.refused();
-    }
+    drop(pending);
     tokio::time::resume();
     assert!(
         tokio::time::timeout(Duration::from_secs(10), delivery)
@@ -5177,6 +5092,9 @@ async fn decision_retry(at: PauseAt, hosted: bool) -> TestResult {
         recorded.inputs.lock().unwrap().iter().all(Vec::is_empty),
         "the deadline precedes all data at {at:?}"
     );
+    if at != PauseAt::AfterTheCheck {
+        assert_eq!(recorded.starts.load(Ordering::SeqCst), 0);
+    }
     let database = dir.path().join("backstop.db");
     let waits = tokio::task::spawn_blocking(move || {
         rusqlite::Connection::open(database)?.query_row(

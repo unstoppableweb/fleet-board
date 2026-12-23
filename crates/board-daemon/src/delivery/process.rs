@@ -308,9 +308,15 @@ impl<'a> Input<'a> {
         }
     }
 
-    async fn is_current(self) -> bool {
+    fn is_current(self) -> bool {
         match self.current {
-            Some(check) => check.is_current(self.deadline).await,
+            Some(check) => {
+                check.is_current()
+                    && (check.deadline.is_none()
+                        || self
+                            .deadline
+                            .is_none_or(|by| tokio::time::Instant::now() < by))
+            }
             None => true,
         }
     }
@@ -336,10 +342,9 @@ pub(super) async fn write_checked(
     input: Input<'_>,
 ) -> std::io::Result<Feed> {
     let mut rest = input.bytes;
-    let mut decision = std::pin::pin!(input.is_current());
     std::future::poll_fn(|cx| {
         while !rest.is_empty() {
-            if !std::task::ready!(decision.as_mut().poll(cx)) {
+            if !input.is_current() {
                 let feed = if rest.len() == input.bytes.len() {
                     Feed::Stale
                 } else {
@@ -347,9 +352,7 @@ pub(super) async fn write_checked(
                 };
                 return std::task::Poll::Ready(Ok(feed));
             }
-            let written = std::pin::Pin::new(&mut *writer).poll_write(cx, rest);
-            decision.set(input.is_current());
-            match written {
+            match std::pin::Pin::new(&mut *writer).poll_write(cx, rest) {
                 std::task::Poll::Ready(Ok(0)) => {
                     return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
                 }
