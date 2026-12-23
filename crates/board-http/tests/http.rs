@@ -4417,6 +4417,302 @@ async fn stream_attachment(harness: &Harness) -> TestResult<(String, Bytes)> {
 }
 
 #[tokio::test]
+async fn local_stream_decision_ends_both_feeds_and_keeps_the_open_download() -> TestResult {
+    use tower::ServiceExt as _;
+    within(async {
+        let harness = Harness::start_gated(
+            Some(1 << 20),
+            None,
+            "127.0.0.1:0",
+            McpMode::Off,
+            None,
+            false,
+        )
+        .await?;
+        let token = event_test_boards(&harness, &["granted"]).await?;
+        event_test_write(&harness, "granted").await?;
+        let (path, bytes) = stream_attachment(&harness).await?;
+        let router = board_http::router(Arc::clone(&harness.board), board_http::Transport::Unix);
+        let open = |path: &str| -> TestResult<_> {
+            let mut request = get(path)?;
+            request
+                .headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse()?);
+            Ok(router.clone().oneshot(request))
+        };
+        let mut board = open("/api/v1/events")?.await?.into_body();
+        let mut inbox = open("/api/v1/inbox/events")?.await?.into_body();
+        let download = open(&path)?.await?.into_body();
+        let (pending, release) =
+            board_daemon::test_support::hold_next_credential_change(&harness.board);
+        board_daemon::test_support::refuse_next_credential_change(&harness.board);
+        let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+        let frames = async {
+            pending.await?;
+            assert!(matches!(
+                futures::poll!(board.frame()),
+                std::task::Poll::Ready(None)
+            ));
+            assert!(matches!(
+                futures::poll!(inbox.frame()),
+                std::task::Poll::Ready(None)
+            ));
+            assert_eq!(download.collect().await?.to_bytes(), bytes);
+            release.send(()).map_err(|()| "rotation stopped")?;
+            TestResult::Ok(())
+        };
+        let (status, frames) = tokio::join!(harness.rpc_as(false, None, rotate), frames);
+        frames?;
+        assert_ne!(status?.0, StatusCode::OK);
+        drop((board, inbox));
+        harness.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_releases_the_lock_with_only_an_idle_body() -> TestResult {
+    within(async {
+        let (harness, _, token) = start_hosted_guard().await?;
+        let mut auth = harness
+            .board
+            .authenticate(&token)
+            .await
+            .map_err(|_| "auth")?;
+        let (change, pending) = tokio::sync::watch::channel(true);
+        auth.revoked = pending;
+        let held = auth.credential.try_decide().ok_or("lock")?;
+        tokio::time::pause();
+        let body = board_http::test_support::stream_revocation(&auth, true);
+        drop(auth.revoked);
+        let mut producer = Box::pin(body.clone());
+        assert!(futures::poll!(&mut producer).is_pending());
+        drop(producer);
+        tokio::time::timeout(Duration::from_millis(5_010), change.closed()).await?;
+        drop(held);
+        let next = auth.credential.try_decide();
+        assert!(next.is_some(), "the next credential change can proceed");
+        drop(next);
+        assert!(futures::FutureExt::now_or_never(body).is_some());
+        tokio::time::resume();
+        harness.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_ends_at_the_board_filter_deadline() -> TestResult {
+    use tower::ServiceExt as _;
+    within(async {
+        let (harness, _, token) = start_hosted_guard().await?;
+        let (gate, mut queued) = board_http::test_support::EgressGate::new();
+        let router =
+            board_http::test_support::gated_router(Arc::clone(&harness.board), Arc::clone(&gate));
+        let mut request = get("/api/v1/events")?;
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        let cursor = harness.board.store().head().await?;
+        let mut body = router.clone().oneshot(request).await?.into_body();
+        event_test_write(&harness, "other").await?;
+        queued.recv().await.ok_or("board event")?;
+        harness
+            .fixture_membership("remove_member", "other", "event-reader")
+            .await?;
+        let next = event_test_write(&harness, "granted").await?;
+        let (mut checked, release) = gate.hold_next_row();
+        gate.open();
+        let mut frame = body.frame();
+        tokio::select! {
+            result = &mut checked => result?,
+            _ = &mut frame => return Err("expected a grant read".into()),
+        }
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(5)).await;
+        release.send(()).map_err(|()| "membership read")?;
+        assert!(
+            matches!(futures::poll!(&mut frame), std::task::Poll::Ready(None)),
+            "the filtered event ends the stream at the deadline"
+        );
+        tokio::time::resume();
+        drop(body);
+        let mut request = get("/api/v1/events")?;
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {token}").parse()?);
+        request
+            .headers_mut()
+            .insert("Last-Event-ID", cursor.to_string().parse()?);
+        let mut resumed = router.oneshot(request).await?.into_body();
+        let bytes = resumed
+            .frame()
+            .await
+            .ok_or("replay")??
+            .into_data()
+            .map_err(|_| "data")?;
+        assert_eq!(
+            SseParser::new()
+                .feed(&bytes)
+                .pop()
+                .and_then(|event| event.id),
+            Some(next)
+        );
+        drop(resumed);
+        harness.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_resumes_the_board_from_the_last_sent_id() -> TestResult {
+    resume_after_decision_deadline(false).await
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_resumes_the_inbox_from_the_last_sent_id() -> TestResult {
+    resume_after_decision_deadline(true).await
+}
+
+async fn resume_after_decision_deadline(inbox: bool) -> TestResult {
+    use tower::ServiceExt as _;
+    within(async {
+        let (harness, gate, token) = start_hosted_guard().await?;
+        let auth = harness
+            .board
+            .authenticate(&token)
+            .await
+            .map_err(|_| "auth")?;
+        let router =
+            board_http::test_support::gated_router(Arc::clone(&harness.board), Arc::clone(&gate));
+        let path = if inbox {
+            "/api/v1/inbox/events"
+        } else {
+            "/api/v1/events"
+        };
+        let open = |cursor: Option<&str>| -> TestResult<_> {
+            let mut request = get(path)?;
+            request
+                .headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse()?);
+            if let Some(cursor) = cursor {
+                request
+                    .headers_mut()
+                    .insert("Last-Event-ID", cursor.parse()?);
+            }
+            Ok(router.clone().oneshot(request))
+        };
+        let send = || async {
+            if inbox {
+                let sent = harness
+                    .fixture_rpc(
+                        "send_message",
+                        json!({"recipients":["event-reader"],"body":"test"}),
+                    )
+                    .await?;
+                Ok(sent["result"]["ids"][0].clone())
+            } else {
+                TestResult::Ok(json!(event_test_write(&harness, "granted").await?))
+            }
+        };
+        let mut body = open(None)?.await?.into_body();
+        send().await?;
+        let first = body
+            .frame()
+            .await
+            .ok_or("first frame")??
+            .into_data()
+            .map_err(|_| "data")?;
+        let cursor = SseParser::new()
+            .feed(&first)
+            .pop()
+            .and_then(|event| event.id)
+            .ok_or("first cursor")?;
+        let second = send().await?;
+        let (mut checked, release) = gate.hold_next_row();
+        let mut frame = body.frame();
+        tokio::select! {
+            result = &mut checked => result?,
+            _ = &mut frame => return Err("expected a frame check".into()),
+        }
+        let held = auth.credential.try_decide().ok_or("lock")?;
+        tokio::time::pause();
+        release.send(()).map_err(|()| "frame check")?;
+        assert!(futures::poll!(&mut frame).is_pending());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        drop(held);
+        assert!(frame.await.is_none());
+        tokio::time::resume();
+        drop(body);
+        let third = send().await?;
+        let mut resumed = open(Some(&cursor))?.await?.into_body();
+        for expected in [second, third] {
+            let bytes = resumed
+                .frame()
+                .await
+                .ok_or("replay")??
+                .into_data()
+                .map_err(|_| "data")?;
+            let event = SseParser::new().feed(&bytes).pop().ok_or("event")?;
+            let value: Value = serde_json::from_str(&event.data)?;
+            let actual = if inbox {
+                &value["data"]["message"]["id"]
+            } else {
+                &value["cursor"]
+            };
+            assert!(
+                !expected.is_null() && actual == &expected,
+                "the next event is replayed once in sequence"
+            );
+        }
+        drop(resumed);
+        harness.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_restarts_the_download_after_the_chunk_deadline() -> TestResult {
+    use tower::ServiceExt as _;
+    within(async {
+        let (harness, gate, token) = start_hosted_guard().await?;
+        let (path, bytes) = stream_attachment(&harness).await?;
+        let router =
+            board_http::test_support::gated_router(Arc::clone(&harness.board), Arc::clone(&gate));
+        let open = || -> TestResult<_> {
+            let mut request = get(&path)?;
+            request
+                .headers_mut()
+                .insert("Authorization", format!("Bearer {token}").parse()?);
+            Ok(router.clone().oneshot(request))
+        };
+        let mut body = open()?.await?.into_body();
+        let (mut reached, release) = gate.hold_next_body_read();
+        let mut chunk = body.frame();
+        tokio::select! {
+            result = &mut reached => result?,
+            _ = &mut chunk => return Err("expected a chunk check".into()),
+        }
+        let watch = board_store_sqlite::test_support::latest_watch(&harness.sqlite)
+            .await
+            .ok_or("grant watch")?;
+        assert!(watch.begin_end());
+        tokio::time::pause();
+        release.send(()).map_err(|()| "chunk check")?;
+        assert!(futures::poll!(&mut chunk).is_pending());
+        tokio::time::advance(Duration::from_secs(5)).await;
+        watch.finish_end(true, false, &[]);
+        assert!(chunk.await.is_none());
+        tokio::time::resume();
+        assert_eq!(
+            open()?.await?.into_body().collect().await?.to_bytes(),
+            bytes
+        );
+        harness.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn hosted_stream_decision_opens_the_download_after_a_grant_rollback() -> TestResult {
     use tower::ServiceExt as _;
     within(async {

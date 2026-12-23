@@ -53,7 +53,7 @@ async fn hosted_stream_decision_bounds_the_receiver_wait() {
     let receiver = AgentId::new();
     let mut epochs = disables.watch(receiver, inactive_shutdown());
     let _held = disables.begin(receiver);
-    let decision = epochs.settled();
+    let decision = preparation(true, epochs.settled());
     tokio::pin!(decision);
     assert!(futures::poll!(&mut decision).is_pending());
     tokio::time::advance(Duration::from_secs(6)).await;
@@ -4755,8 +4755,6 @@ async fn backstop_case(
     DeliveryBatch,
     std::path::PathBuf,
 )> {
-    use board_core::{ActorRef, AgentKind, MessageBody, NewAgent, TokenDigest};
-    use board_store::{SendMessage, WriteCtx};
     let path = dir.join("relay.sh");
     let pid_file = dir.join("child.pid");
     script(
@@ -4764,8 +4762,19 @@ async fn backstop_case(
         "#!/bin/sh\necho $$ > \"$1.tmp\"\n/bin/mv \"$1.tmp\" \"$1\"\nexec /bin/sleep 30\n",
     )
     .await?;
+    let (store, batch) = claimed_exec(dir, &path, &pid_file).await?;
+    Ok((store, batch.agent.id, batch, pid_file))
+}
+
+async fn claimed_exec(
+    dir: &Path,
+    path: &Path,
+    pid_file: &Path,
+) -> TestResult<(Arc<board_store_sqlite::SqliteStore>, DeliveryBatch)> {
+    use board_core::{ActorRef, AgentKind, MessageBody, NewAgent, TokenDigest};
+    use board_store::{SendMessage, WriteCtx};
     let db_path = dir.join("backstop.db");
-    let store: Arc<dyn Store> = Arc::new(
+    let store = Arc::new(
         tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&db_path))
             .await??,
     );
@@ -4817,20 +4826,211 @@ async fn backstop_case(
             },
         )
         .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let batch = loop {
-        if let Some(batch) = store
-            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
-            .await?
-        {
-            break batch;
+    let batch = store
+        .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("exec claim")?;
+    Ok((store, batch))
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_resumes_only_on_the_claimed_destination() -> TestResult {
+    for grant in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (store, batch) =
+            claimed_exec(dir.path(), Path::new("/record"), Path::new("output")).await?;
+        store.set_admin_grants_only(true);
+        let agent = batch.agent.id;
+        let disables = Disables::default();
+        let recorded = Arc::new(RecordedExec::default());
+        let (pause, due, resume) = SendPause::after_the_check();
+        let transports = transports(dir.path());
+        let mut delivery = std::pin::pin!(deliver_batch(
+            store.clone(),
+            ExecChannel::with_runner(recorded.clone()),
+            transports.webhook,
+            transports.fleet,
+            batch,
+            store.redaction_generation().finished,
+            disables.watch(agent, inactive_shutdown()),
+            Some(Arc::new(pause))
+        ));
+        tokio::select! {
+            result = tokio::time::timeout(Duration::from_secs(10), due) => result??,
+            _ = &mut delivery => return Err("expected the write check".into()),
         }
-        if tokio::time::Instant::now() >= deadline {
-            return Err("the batch was never claimed".into());
+        let watch = board_store_sqlite::test_support::latest_watch(&store)
+            .await
+            .ok_or("grant watch")?;
+        let pending = (!grant).then(|| disables.begin_hosted(agent));
+        if grant {
+            assert!(watch.begin_end());
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        resume.send(()).map_err(|()| "write check")?;
+        assert!(futures::poll!(&mut delivery).is_pending());
+        store
+            .update_agent(
+                &board_store::WriteCtx {
+                    actor: board_core::ActorRef::LocalAdmin,
+                    now: Timestamp::now(),
+                    idempotency: None,
+                    surface: None,
+                    client_session: None,
+                },
+                agent,
+                board_core::AgentPatch {
+                    delivery_channels: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        if let Some(disable) = pending {
+            disable.refused();
+        } else {
+            watch.finish_end(true, false, &[]);
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), delivery)
+                .await?
+                .is_none()
+        );
+        assert!(
+            recorded.inputs.lock().unwrap().iter().all(Vec::is_empty),
+            "only the active destination can receive bytes"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn hosted_stream_decision_returns_the_claim_to_wait_until_retry() -> TestResult {
+    for at in [
+        PauseAt::BeforeEpoch,
+        PauseAt::Redaction,
+        PauseAt::Scope,
+        PauseAt::AfterTheCheck,
+    ] {
+        decision_retry(at, true).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_stream_decision_waits_for_the_receiver_until_settlement() -> TestResult {
+    decision_retry(PauseAt::BeforeEpoch, false).await
+}
+
+async fn decision_retry(at: PauseAt, hosted: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let (store, batch) =
+        claimed_exec(dir.path(), Path::new("/record"), Path::new("output")).await?;
+    store.set_admin_grants_only(hosted);
+    let agent = batch.agent.id;
+    let disables = Disables::default();
+    let recorded = Arc::new(RecordedExec::default());
+    let (pause, due, resume) = SendPause::at(at);
+    let deliver = |batch, pause| {
+        let transports = transports(dir.path());
+        Box::pin(deliver_batch(
+            store.clone(),
+            ExecChannel::with_runner(recorded.clone()),
+            transports.webhook,
+            transports.fleet,
+            batch,
+            store.redaction_generation().finished,
+            disables.watch(agent, inactive_shutdown()),
+            pause,
+        ))
     };
-    Ok((store, agent.id, batch, pid_file))
+    let mut delivery = deliver(batch.clone(), Some(Arc::new(pause)));
+    if at == PauseAt::Redaction {
+        board_store_sqlite::test_support::advance_redaction_generation(&store);
+    }
+    tokio::select! {
+        result = tokio::time::timeout(Duration::from_secs(10), due) => result??,
+        _ = &mut delivery => return Err("expected a decision".into()),
+    }
+    let pending = matches!(at, PauseAt::BeforeEpoch | PauseAt::AfterTheCheck).then(|| {
+        if hosted {
+            disables.begin_hosted(agent)
+        } else {
+            disables.begin(agent)
+        }
+    });
+    tokio::time::pause();
+    if pending.is_some() {
+        let _ = resume.send(());
+        assert!(futures::poll!(&mut delivery).is_pending());
+    }
+    tokio::time::advance(Duration::from_secs(5)).await;
+    if !hosted {
+        assert!(
+            futures::poll!(&mut delivery).is_pending(),
+            "local settlement has no hosted deadline"
+        );
+        drop(pending);
+        tokio::time::resume();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), delivery)
+                .await?
+                .is_none()
+        );
+        assert_eq!(recorded.inputs.lock().unwrap().len(), 1);
+        return Ok(());
+    }
+    if let Some(disable) = pending {
+        disable.refused();
+    }
+    tokio::time::resume();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), delivery)
+            .await?
+            .is_none()
+    );
+    assert!(
+        !store.delivery_is_current(&batch).await?,
+        "the wait releases the claim at {at:?}"
+    );
+    assert!(
+        recorded.inputs.lock().unwrap().iter().all(Vec::is_empty),
+        "the deadline precedes all data at {at:?}"
+    );
+    let database = dir.path().join("backstop.db");
+    let waits = tokio::task::spawn_blocking(move || {
+        rusqlite::Connection::open(database)?.query_row(
+            "SELECT waits FROM deliveries WHERE state='retrying'",
+            [],
+            |row| row.get::<_, u32>(0),
+        )
+    })
+    .await??;
+    assert_eq!(waits, 1, "the claim records one wait at {at:?}");
+    let due = Timestamp(Timestamp::now().0 + WAIT_BACKOFF_CAP_MS);
+    let excluded = board_store::ChannelExclusion::new();
+    let retry = store
+        .claim_delivery(due, &excluded)
+        .await?
+        .ok_or("waiting batch")?;
+    assert_eq!(retry.key, batch.key);
+    assert_eq!(retry.payload.message_ids, batch.payload.message_ids);
+    assert_eq!(retry.failing_ms, 0);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), deliver(retry, None))
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        recorded
+            .inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|bytes| !bytes.is_empty())
+            .count(),
+        1
+    );
+    assert!(store.claim_delivery(due, &excluded).await?.is_none());
+    Ok(())
 }
 
 #[tokio::test]

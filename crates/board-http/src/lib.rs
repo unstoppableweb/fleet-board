@@ -952,11 +952,12 @@ fn stream_revocation(
     hosted: bool,
 ) -> impl Future<Output = ()> + Clone + use<> {
     let mut receiver = auth.revoked.clone();
-    let credential = hosted.then(|| Arc::clone(&auth.credential));
-    async move {
-        let Some(lock) = credential else {
-            return wait_revoked(receiver).await;
-        };
+    if !hosted {
+        return wait_revoked(receiver).shared();
+    }
+    let lock = Arc::clone(&auth.credential);
+    let (end, ended) = watch::channel(false);
+    let monitor = async move {
         loop {
             if *receiver.borrow_and_update() {
                 let by = release_deadline();
@@ -971,8 +972,14 @@ fn stream_revocation(
                 return;
             }
         }
-    }
-    .shared()
+    };
+    tokio::spawn(async move {
+        tokio::select! {
+            () = end.closed() => (),
+            () = monitor => (),
+        }
+    });
+    wait_revoked(ended).shared()
 }
 
 fn protocol_error(
@@ -2842,8 +2849,6 @@ async fn events(
     };
     let actor = authentication.actor();
     let hosted = state.board.hosted_read_member(&actor).is_some();
-    let revoked = stream_revocation(&authentication, hosted);
-    let stream_revoked = revoked.clone();
     let params = match event_query(&uri) {
         Ok(params) => params,
         Err(error) => return api_error(error),
@@ -2934,6 +2939,8 @@ async fn events(
         Err(error) => return api_error(error),
     };
     let hosted_stream = hosted_slot.map(|slot| slot.for_boards(filter.boards.clone()));
+    let revoked = stream_revocation(&authentication, hosted);
+    let stream_revoked = revoked.clone();
     let subscription = state.board.hub().subscribe_tagged(filter, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -3374,10 +3381,13 @@ async fn hosted_egress(
         }
         HostedScope::Boards(selected) => {
             let read = board_chunk(store, auth, selected, chunk, gate);
-            let Some(checked) = tokio::time::timeout_at(deadline, read)
+            let checked = tokio::time::timeout_at(deadline, read)
                 .await
-                .map_err(|_| ())??
-            else {
+                .map_err(|_| ())??;
+            if tokio::time::Instant::now() >= deadline {
+                return Err(());
+            }
+            let Some(checked) = checked else {
                 return Ok(None);
             };
             checked
@@ -3535,6 +3545,13 @@ pub mod test_support {
         Step as McpStep, snapshot_step as mcp_snapshot_step,
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
+
+    pub fn stream_revocation(
+        auth: &board_daemon::Authenticated,
+        hosted: bool,
+    ) -> impl Future<Output = ()> + Clone + use<> {
+        super::stream_revocation(auth, hosted)
+    }
 
     /// The reply to a stream that could not start ([`super::stream_start_error`]).
     #[must_use]

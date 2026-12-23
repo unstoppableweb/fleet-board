@@ -596,7 +596,7 @@ impl WebhookChannel {
 /// Its exact size keeps the `Content-Length` header.
 struct CheckedBody<F> {
     bytes: Option<bytes::Bytes>,
-    current: std::pin::Pin<Box<F>>,
+    current: tokio::sync::Mutex<std::pin::Pin<Box<F>>>,
     stale: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// A test's hold before the check (`SendPause::at_the_body`): it
     /// reports the poll, then waits until the test lets it go.
@@ -611,7 +611,7 @@ impl<F> CheckedBody<F> {
         let stale = std::sync::Arc::default();
         let body = Self {
             bytes: Some(bytes.into()),
-            current: Box::pin(current),
+            current: tokio::sync::Mutex::new(Box::pin(current)),
             stale: std::sync::Arc::clone(&stale),
             hold: None,
         };
@@ -644,7 +644,7 @@ impl<F: Future<Output = bool>> http_body::Body for CheckedBody<F> {
         if self.bytes.is_none() {
             return std::task::Poll::Ready(None);
         }
-        let current = std::task::ready!(self.current.as_mut().poll(cx));
+        let current = std::task::ready!(self.current.get_mut().as_mut().poll(cx));
         let bytes = self.bytes.take();
         if !current {
             self.stale.store(true, std::sync::atomic::Ordering::SeqCst);

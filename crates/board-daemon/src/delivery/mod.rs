@@ -246,6 +246,15 @@ async fn attempt_checked(
 
 const DECISION_BUDGET: Duration = Duration::from_secs(5);
 
+async fn preparation<T>(hosted: bool, read: impl Future<Output = T>) -> Option<T> {
+    if !hosted {
+        return Some(read.await);
+    }
+    let by = tokio::time::Instant::now() + DECISION_BUDGET;
+    let result = tokio::time::timeout_at(by, read).await.ok()?;
+    (tokio::time::Instant::now() < by).then_some(result)
+}
+
 /// Checks, right before a channel hands a payload off, that no comment
 /// delete or purge began after the worker read or checked it: the
 /// webhook's DNS lookup, client set-up and secret load can take seconds, and
@@ -267,6 +276,7 @@ pub(crate) struct SendCheck<'a> {
     /// items, watched since before the attempt read its item names and its
     /// comment preview. An end of any of them makes the attempt stale.
     reads: Option<Arc<board_store::ReadWatch>>,
+    claim: Option<Arc<DeliveryBatch>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -277,6 +287,7 @@ impl SendCheck<'_> {
         disable: None,
         expires_at: None,
         reads: None,
+        claim: None,
         pause: None,
     };
 
@@ -295,6 +306,7 @@ impl SendCheck<'_> {
 
     async fn is_current_with_disable(&self, disable: Option<(&Hold, u64)>) -> bool {
         let by = tokio::time::Instant::now() + DECISION_BUDGET;
+        let mut suspended = false;
         loop {
             if tokio::time::Instant::now() >= by {
                 return false;
@@ -311,6 +323,7 @@ impl SendCheck<'_> {
                     if !matches!(tokio::time::timeout_at(by, settled).await, Ok(Ok(_))) {
                         return false;
                     }
+                    suspended = true;
                     continue;
                 }
             }
@@ -320,6 +333,15 @@ impl SendCheck<'_> {
                 if tokio::time::timeout_at(by, watch.revoked()).await != Ok(false) {
                     return false;
                 }
+                suspended = true;
+                continue;
+            }
+            if suspended && let (Some(store), Some(batch)) = (&self.store, &self.claim) {
+                let current = current_destination(store.as_ref(), batch, None);
+                if tokio::time::timeout_at(by, current).await != Ok(true) {
+                    return false;
+                }
+                suspended = false;
                 continue;
             }
             return self
@@ -344,6 +366,7 @@ impl SendCheck<'_> {
             disable: None,
             expires_at: self.expires_at,
             reads: self.reads.clone(),
+            claim: self.claim.clone(),
             pause: None,
         };
         async move {
@@ -506,15 +529,13 @@ struct EpochWatch {
 }
 
 impl EpochWatch {
-    /// The settled epoch, or `None` at shutdown or the decision deadline.
+    /// The settled epoch, or `None` at shutdown.
     async fn settled(&mut self) -> Option<u64> {
-        let by = tokio::time::Instant::now() + DECISION_BUDGET;
         tokio::select! {
             biased;
             _ = self.shutdown.wait_for(|stopping| *stopping) => None,
-            () = tokio::time::sleep_until(by) => None,
             state = self.state.wait_for(|state| state.pending == 0) => {
-                state.ok().filter(|_| tokio::time::Instant::now() < by).map(|state| state.epoch)
+                state.ok().map(|state| state.epoch)
             }
         }
     }
@@ -545,6 +566,12 @@ impl Drop for DisableGuard {
 /// Where a test's [`SendPause`] holds an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PauseAt {
+    #[cfg(test)]
+    BeforeEpoch,
+    #[cfg(test)]
+    Redaction,
+    #[cfg(test)]
+    Scope,
     /// Right before the check that runs before the transport starts.
     BeforeTheCheck,
     /// After that check: the time that a connect or a process start takes,
@@ -694,7 +721,18 @@ async fn deliver_batch(
     // Noted before the store reads the agent's state (below and in
     // `delivery_is_current`), so a disable that commits after them is seen
     // at the hand-off. The expiry never changes after the registration.
-    let mut epoch = epochs.settled().await?;
+    #[cfg(test)]
+    if let Some(pause) = &pause
+        && pause.at == PauseAt::BeforeEpoch
+    {
+        pause.hold().await;
+    }
+    let hosted = store.admin_grants_only();
+    let Some(epoch) = preparation(hosted, epochs.settled()).await else {
+        record_attempt(store.as_ref(), &batch, Attempt::Wait).await;
+        return None;
+    };
+    let mut epoch = epoch?;
     let expires_at = match store
         .get_agent(&board_core::AgentLookup::Id(batch.agent.id))
         .await
@@ -711,14 +749,22 @@ async fn deliver_batch(
     // settles, and keep the session that the repoint settlement chose.
     // A stopped attempt is retried in full while the batch is current.
     let mut retry = false;
-    let result = loop {
+    let mut batch = Arc::new(batch);
+    let result = 'attempt: loop {
         while store.redaction_generation().started != generation {
-            generation = tokio::time::timeout(
-                DECISION_BUDGET,
-                crate::hub::settled_generation(store.as_ref()),
-            )
-            .await
-            .ok()?;
+            let settled = async {
+                #[cfg(test)]
+                if let Some(pause) = &pause
+                    && pause.at == PauseAt::Redaction
+                {
+                    pause.hold().await;
+                }
+                crate::hub::settled_generation(store.as_ref()).await
+            };
+            let Some(current) = preparation(hosted, settled).await else {
+                break 'attempt Attempt::Wait;
+            };
+            generation = current;
             match store.delivery_batch(&batch.channel.id, &batch.key).await {
                 Ok(Some(stored))
                     if stored.channel.id == batch.channel.id
@@ -727,6 +773,7 @@ async fn deliver_batch(
                         && stored.agent.id == batch.agent.id
                         && stored.payload.agent.id == batch.agent.id =>
                 {
+                    let batch = Arc::make_mut(&mut batch);
                     let session = std::mem::take(&mut batch.payload.session);
                     batch.payload = stored.payload;
                     batch.payload.session = session;
@@ -738,7 +785,7 @@ async fn deliver_batch(
         // boards of the payload's items is registered before the item names
         // and the comment preview are read for this attempt. A grant end or
         // an item move after these reads makes the attempt stale.
-        let reads = if store.admin_grants_only() {
+        let reads = if hosted {
             let mut items: Vec<_> = batch
                 .payload
                 .messages
@@ -750,6 +797,12 @@ async fn deliver_batch(
             let scope =
                 VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
             let read = async {
+                #[cfg(test)]
+                if let Some(pause) = &pause
+                    && pause.at == PauseAt::Scope
+                {
+                    pause.hold().await;
+                }
                 let watch = store.watch_visibility(scope).await.ok()?;
                 let content = batch.channel.registration.content();
                 let payload = store
@@ -758,8 +811,11 @@ async fn deliver_batch(
                     .ok()?;
                 Some((watch, payload))
             };
-            let (watch, payload) = tokio::time::timeout(DECISION_BUDGET, read).await.ok()??;
-            batch.payload = payload;
+            let Some(scoped) = preparation(hosted, read).await else {
+                break Attempt::Wait;
+            };
+            let (watch, payload) = scoped?;
+            Arc::make_mut(&mut batch).payload = payload;
             Some(watch)
         } else {
             None
@@ -778,9 +834,10 @@ async fn deliver_batch(
             // current grant on the comment's board.
             if reads.is_some() {
                 let read = store.get_comment_for_member(comment, batch.agent.id);
-                tokio::time::timeout(DECISION_BUDGET, read)
-                    .await
-                    .ok()?
+                let Some(visible) = preparation(hosted, read).await else {
+                    break Attempt::Wait;
+                };
+                visible
                     .ok()
                     .filter(|comment| !comment.is_deleted() && !comment.redacted)
                     .map(|comment| comment.body)
@@ -800,21 +857,16 @@ async fn deliver_batch(
         // cancelled batch is never sent, and a reclaimed one is sent only by
         // its new claim.
         if std::mem::replace(&mut retry, true) {
-            epoch = epochs.settled().await?;
-            let unchanged = store
+            let Some(settled) = preparation(hosted, epochs.settled()).await else {
+                break Attempt::Wait;
+            };
+            epoch = settled?;
+            if !store
                 .renew_delivery(&batch, Timestamp::now())
                 .await
                 .unwrap_or(false)
-                && latest_delivery_channel(store.as_ref(), batch.agent.id, &batch.channel.id)
-                    .await
-                    .is_some_and(|latest| {
-                        latest.registration == batch.channel.registration
-                            && latest.pending_session.is_none()
-                    });
-            if let Some(pause) = &pause {
-                pause.hold_retry().await;
-            }
-            if !unchanged || !store.delivery_is_current(&batch).await.unwrap_or(false) {
+                || !current_destination(store.as_ref(), &batch, pause.as_deref()).await
+            {
                 return None;
             }
         } else if !store
@@ -838,6 +890,7 @@ async fn deliver_batch(
             disable: Some((&epochs.hold, epoch)),
             expires_at,
             reads: reads.clone(),
+            claim: hosted.then(|| Arc::clone(&batch)),
             pause: pause.as_deref(),
         };
         let by = tokio::time::Instant::now() + DECISION_BUDGET;
@@ -858,7 +911,8 @@ async fn deliver_batch(
             Ok(result) => break result,
             Err(Halt::Stale) => {
                 if let Some(watch) = &reads
-                    && tokio::time::timeout_at(by, watch.revoked()).await.is_err()
+                    && (tokio::time::timeout_at(by, watch.revoked()).await.is_err()
+                        || tokio::time::Instant::now() >= by)
                 {
                     break Attempt::Wait;
                 }
@@ -867,6 +921,31 @@ async fn deliver_batch(
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
     };
+    record_attempt(store.as_ref(), &batch, result).await;
+    None
+}
+
+async fn current_destination(
+    store: &dyn Store,
+    batch: &DeliveryBatch,
+    pause: Option<&SendPause>,
+) -> bool {
+    let unchanged = latest_delivery_channel(store, batch.agent.id, &batch.channel.id)
+        .await
+        .is_some_and(|latest| {
+            matches!(
+                latest.state,
+                board_core::DeliveryChannelState::Ok | board_core::DeliveryChannelState::Retrying
+            ) && latest.registration == batch.channel.registration
+                && latest.pending_session.is_none()
+        });
+    if let Some(pause) = pause {
+        pause.hold_retry().await;
+    }
+    unchanged && store.delivery_is_current(batch).await.unwrap_or(false)
+}
+
+async fn record_attempt(store: &dyn Store, batch: &DeliveryBatch, result: Attempt) {
     let now = Timestamp::now();
     let failure = result.failure().cloned();
     let outcome = match result {
@@ -889,7 +968,7 @@ async fn deliver_batch(
         }
     };
     if store
-        .finish_delivery_with_failure(&batch, outcome, failure, now)
+        .finish_delivery_with_failure(batch, outcome, failure, now)
         .await
         .is_err()
     {
@@ -897,7 +976,6 @@ async fn deliver_batch(
         // log store error text, which can contain registration parameters.
         tracing::error!(channel = batch.channel.id, "delivery.record.failed");
     }
-    None
 }
 
 enum RepointSettlement {
@@ -1176,7 +1254,9 @@ async fn deliver_probe(
     let epoch = if too_late(&probe) {
         None
     } else {
-        epochs.settled().await
+        preparation(store.admin_grants_only(), epochs.settled())
+            .await
+            .flatten()
     };
     let Some(epoch) = epoch else {
         answer_late(&store, probe).await;
@@ -1214,6 +1294,7 @@ async fn deliver_probe(
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
             reads: None,
+            claim: None,
             pause: None,
         };
         match attempt(
@@ -1299,7 +1380,7 @@ async fn deliver_channel_probe(
     probe: ChannelProbe,
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
-    let epoch = epochs.settled().await?;
+    let epoch = preparation(store.admin_grants_only(), epochs.settled()).await??;
     let receiver = store
         .get_agent(&board_core::AgentLookup::Id(probe.agent.id))
         .await
@@ -1334,6 +1415,7 @@ async fn deliver_channel_probe(
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
         reads: None,
+        claim: None,
         pause: None,
     };
     let result = match attempt(

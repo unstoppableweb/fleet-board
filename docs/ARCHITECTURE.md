@@ -3099,7 +3099,9 @@ generation right before they send:
   with a 401 (a confirmed revocation); a retryable error of its credential
   check stays retryable. A local SSE stream ends when the flag is set.
   A hosted board or inbox SSE stream waits up to 5 s for the credential
-  decision. The producer and the response body share this wait. A refused
+  decision. A stream task owns the wait. The producer and the response
+  body share its end signal. The task stops when both drop the signal,
+  even if a credential change is still in progress. A refused
   change keeps the stream open. A revocation, an unknown outcome or a
   timeout ends it. The client resumes with its last `Last-Event-ID`.
   An open `/mcp` `events/stream` does not end when
@@ -3378,7 +3380,7 @@ generation right before they send:
   The daemon keeps a disable epoch per agent in memory. A disable marks
   the epoch pending before the store call. In hosted mode the epoch rises
   at the end of the call unless the store refused the disable. Locally it
-  rises at the start. The worker waits up to 5 s until no disable of the receiver is
+  rises at the start. The worker waits until no disable of the receiver is
   pending and notes the epoch before it reads the agent's state and
   `expires_at`. A batch reuses that expiry and notes the epoch again
   before a retry renews its lease. When shutdown begins, a delivery or
@@ -3386,10 +3388,16 @@ generation right before they send:
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state. At each hosted handoff,
+  restart, the worker reads the stored agent state. In hosted mode each
+  wait for the epoch, redaction, grant scope or mention read has a 5 s
+  limit. At the limit, the worker records `Wait` for the current claim
+  if no transport is outstanding and no bytes went out. The next attempt
+  uses the same batch key and messages. At each hosted handoff,
   the worker waits up to 5 s for pending grants and disables, within the
-  transport deadline. After a rollback it checks the same payload again
-  before it starts the transport or sends more bytes.
+  transport deadline. After a wait that ends in a rollback, the worker
+  checks the active agent, channel, registration and absence of a pending
+  repoint. It checks the claim last. It then checks the epoch, grants,
+  redaction, expiry and deadline without an await before the handoff.
   `process::write_checked` checks before it writes bytes to the pipe.
   The webhook body checks in `poll_frame`, right before it returns the
   frame to hyper.
@@ -3782,7 +3790,8 @@ appends `comment_revisions_purged` when it removed anything.
   The store registers a scoped watch before each check and marks matching
   grant losses pending before commit. Board and inbox SSE use the hosted
   reply check for each chunk. The board check keeps the same watch across
-  rollbacks. The board reads and the decision share a 5 s deadline. At the
+  rollbacks. The board reads and the decision share a 5 s deadline, also
+  when the filter selects no frame. At the
   deadline the stream ends. A committed grant loss closes the stream or withholds
   the RPC event page, including a page read by stdio MCP. Hosted
   `activity` and `item_history` check the current board and filter events in
