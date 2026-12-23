@@ -594,7 +594,10 @@ pub fn delivery_lanes_race_contract(new: NewFixture<'_>) -> TestResult {
 }
 
 pub fn mentions_notice_routing_and_hourly_cap_contract(new: NewFixture<'_>) -> TestResult {
-    conformance_case(new, conformance::mentions_notice_routing_and_hourly_cap_contract)
+    conformance_case(
+        new,
+        conformance::mentions_notice_routing_and_hourly_cap_contract,
+    )
 }
 
 pub fn sole_admin_departure_contract(new: NewFixture<'_>) -> TestResult {
