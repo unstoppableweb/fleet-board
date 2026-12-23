@@ -7113,7 +7113,7 @@ pending | retrying → cancelled
   stuck in uninterruptible I/O takes longer). A cut after a delivery child was
   spawned records `maybe_started`, not `timeout`; a cut before any spawn
   stays `timeout`. Past the bound the worker logs `delivery.reap_overdue`
-  (the channel id only), records nothing (no retry, no failure) and leaves
+  (no channel id for status or scope checks), records nothing (no retry, no failure) and leaves
   the batch in flight: the store's reclaim of the expired lease decides its
   outcome, by the reclaim rule. The reap task keeps running. If boardd's process ends during the wait, nothing is
   recorded either; a graceful stop joins the worker's tasks, so the
@@ -7183,10 +7183,10 @@ pending | retrying → cancelled
   Before that channel's next send, the delivery worker runs
   `fleet --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
-  and `project_id`. A failed daemon check, failed lookup or incomplete
-  or invalid scope reply leaves the repoint pending for retry. Only a
-  successful lookup with a complete scope can establish a mismatch.
-  On mismatch, the channel keeps its session and records
+  and `project_id`. A complete `NotFound` reply means `session_unknown`.
+  Other lookup errors, incomplete or invalid replies and failed status checks
+  leave the repoint pending for retry.
+  On refusal, the channel keeps its session and records
   `repoint_refused { at, reason: other_worktree | session_unknown }`. Either
   outcome writes `agent_updated` and notifies the escalation target on
   `delivery_repointed` or `delivery_repoint_refused` (`ref { agent,
@@ -7202,12 +7202,16 @@ pending | retrying → cancelled
   test starts with one `fleet daemon status` using the same executable and
   home as the session commands. It precedes lease renewal, route reads and
   authorization. Only exit 0 permits session commands. Exit 3 (not running)
-  is a wait. Other status failures and timeouts cause a retry. A deferred
-  probe records no health change. Status and lookup children are reaped but
-  cannot deliver: setup or wait errors report `spawn_failed`, not `maybe_started`.
+  is a wait. Other status failures and timeouts cause a retry. A failed probe
+  check updates `last_error` without changing health. A wait changes neither.
+  Status and lookup children are reaped but cannot deliver: setup or wait
+  errors report `spawn_failed`, not `maybe_started`.
   The status check, lookups and fallback sends share one 60-second deadline.
+  Sends need at least 15 seconds left. The worker retries if the fallback
+  lookup lacks a state or exit 5 has empty or truncated stderr.
   If fleetd stops after the check, any session command during the rest of
   that job can still restart it.
+  Use a `fleet` channel. An `exec` channel that runs `fleet` skips the check and can start fleetd without `--no-start`.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
   program did not start), `maybe_started` (it may have started and the same

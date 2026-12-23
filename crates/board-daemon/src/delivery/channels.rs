@@ -677,6 +677,7 @@ const NO_STEERING_RECHECK: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FleetExit5Refusal {
+    Incomplete,
     OlderFleet,
     NoSteering,
 }
@@ -726,6 +727,10 @@ fn fleet_failure(channel_id: &str, session: &str, output: &process::ProcessOutpu
 
 fn classify_fleet_exit5(stderr: &[u8]) -> FleetExit5Refusal {
     fleet_exit5_json(stderr).unwrap_or_else(|| {
+        let text = stderr.trim_ascii();
+        if text.is_empty() || text.starts_with(b"{") || !stderr.ends_with(b"\n") {
+            return FleetExit5Refusal::Incomplete;
+        }
         if stderr
             .windows(b"send_turn.options".len())
             .any(|window| window == b"send_turn.options")
@@ -808,7 +813,7 @@ impl FleetChannel {
         input: process::Input<'_>,
         timeout: Duration,
     ) -> Result<Result<process::ProcessOutput, process::RunError>, Stale> {
-        if timeout.is_zero() {
+        if timeout.is_zero() || (input.can_deliver && timeout < Duration::from_secs(15)) {
             return Ok(Err(process::RunError::Timeout));
         }
         let output = match &self.runner {
@@ -1059,6 +1064,15 @@ impl FleetJob<'_> {
             .await
             .map_err(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))?
             .map_err(|error| Attempt::retry(run_failure(error)))?;
+        if output.code == Some(FLEET_FAILURE)
+            && let Ok(stderr) = std::str::from_utf8(&output.stderr)
+            && let Some(message) = stderr.strip_prefix("fleet: get session: NotFound: ")
+            && let Some(message) = message.strip_suffix('\n')
+            && !message.trim().is_empty()
+            && !message.contains(['\r', '\n'])
+        {
+            return Ok(None);
+        }
         FleetChannel::session_scope(&output)
             .filter(|(tree, project)| !tree.trim().is_empty() && !project.trim().is_empty())
             .map(Some)
@@ -1147,6 +1161,9 @@ impl FleetJob<'_> {
                     // harness that rejects steering; only the former is a
                     // per-daemon compatibility decision.
                     Some(FLEET_NO_SEND_OPTIONS) => match classify_fleet_exit5(&output.stderr) {
+                        FleetExit5Refusal::Incomplete => {
+                            return Ok(fleet_failure(channel_id, session, &output));
+                        }
                         FleetExit5Refusal::OlderFleet => self.fleet.mark_old(),
                         FleetExit5Refusal::NoSteering => {
                             self.fleet.mark_no_steering(channel_id);
@@ -1216,6 +1233,7 @@ impl FleetJob<'_> {
             .or_else(|| value.pointer("/session/state"))
             .and_then(|state| state.as_str().or_else(|| state.get("state")?.as_str()));
         let allowed = match state {
+            None => return Ok(Attempt::retry(exit_failure(&output))),
             Some("idle") => wake.contains(&FleetSessionState::Idle),
             Some("parked") => wake.contains(&FleetSessionState::Parked),
             Some("stopped") => wake.contains(&FleetSessionState::Stopped),

@@ -1137,12 +1137,8 @@ async fn late_answer_pause(probe: &Probe) {
     }
 }
 
-/// A late or deferred probe answers only while its caller waits and the store can supply a cursor.
-async fn answer_retry(
-    store: &Arc<dyn Store>,
-    probe: Probe,
-    failure: Option<board_core::DeliveryFailure>,
-) {
+/// A late probe answers retrying only while its caller waits and the store can supply a cursor.
+async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
     #[cfg(test)]
     late_answer_pause(&probe).await;
     if !probe.reply.is_closed()
@@ -1162,7 +1158,7 @@ async fn answer_retry(
             cursor,
             replayed: false,
             fleet_bin,
-            failure,
+            failure: None,
         }));
     }
 }
@@ -1177,23 +1173,19 @@ async fn deliver_probe(
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
     let fleet = match start_job(&fleet, &probe.channel.registration).await {
-        Ok(Ok(job)) => job,
-        Ok(Err(attempt)) => {
-            answer_retry(&store, probe, attempt.failure().cloned()).await;
-            return None;
-        }
+        Ok(job) => job,
         Err(overdue) => {
-            answer_retry(&store, probe, None).await;
+            answer_late(&store, probe).await;
             return Some(overdue);
         }
     };
-    let epoch = if too_late(&probe, Some(&fleet)) {
-        None
-    } else {
-        epochs.settled().await
+    let late = || match &fleet {
+        Ok(job) => too_late(&probe, Some(job)),
+        Err(_) => probe.reply.is_closed() || tokio::time::Instant::now() >= probe.deadline,
     };
+    let epoch = if late() { None } else { epochs.settled().await };
     let Some(epoch) = epoch else {
-        answer_retry(&store, probe, None).await;
+        answer_late(&store, probe).await;
         return None;
     };
     let mut payload =
@@ -1216,12 +1208,12 @@ async fn deliver_probe(
     } else {
         None
     };
-    if receiver.is_some() && too_late(&probe, Some(&fleet)) {
-        answer_retry(&store, probe, None).await;
+    if receiver.is_some() && late() {
+        answer_late(&store, probe).await;
         return None;
     }
     let mut overdue = None;
-    let transport = if let Some(receiver) = receiver {
+    let transport = if let (Some(receiver), Ok(job)) = (&receiver, &fleet) {
         let check = SendCheck {
             store: None,
             generation: 0,
@@ -1232,7 +1224,7 @@ async fn deliver_probe(
         };
         match attempt(
             &webhook,
-            &fleet,
+            job,
             &probe.channel.registration,
             &probe.channel.id,
             &probe.agent,
@@ -1249,7 +1241,7 @@ async fn deliver_probe(
             }
         }
     } else {
-        None
+        receiver.and(fleet.err())
     };
     let mut outcome = match &transport {
         Some(Attempt::Delivered) => TestDeliveryOutcome::Delivered,
@@ -1314,8 +1306,7 @@ async fn deliver_channel_probe(
     mut epochs: EpochWatch,
 ) -> Option<process::Overdue> {
     let fleet = match start_job(&fleet, &probe.channel.registration).await {
-        Ok(Ok(job)) => job,
-        Ok(Err(_)) => return None,
+        Ok(job) => job,
         Err(overdue) => return Some(overdue),
     };
     let epoch = epochs.settled().await?;
@@ -1332,6 +1323,16 @@ async fn deliver_channel_probe(
             && channel.state == board_core::DeliveryChannelState::Degraded
             && channel.registration == probe.channel.registration
     })?;
+    let fleet = match fleet {
+        Ok(job) => job,
+        Err(attempt) => {
+            let failure = attempt.failure()?.clone();
+            let _ = store
+                .delivery_probe_failed(probe.agent.id, &channel.id, failure, Timestamp::now())
+                .await;
+            return None;
+        }
+    };
     if channel.pending_session.is_some() {
         match settle_pending_repoint(store.as_ref(), &fleet, probe.agent.id, &mut channel).await {
             RepointSettlement::Ready(_) => {}
@@ -1629,7 +1630,7 @@ async fn drain_probes(
         shutdown,
     ));
     for probe in late {
-        answer_retry(store, probe, None).await;
+        answer_late(store, probe).await;
     }
 }
 

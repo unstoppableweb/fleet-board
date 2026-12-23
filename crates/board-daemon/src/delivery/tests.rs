@@ -541,6 +541,7 @@ if [ -f "$FLEET_HOME/down" ]; then : > "$FLEET_HOME/started"; fi
 printf '%s\n' "$*" >> "$FLEET_HOME/argv"
 state=$(/bin/cat "$FLEET_HOME/state")
 if [ "$3" = show ]; then
+ if [ -f "$FLEET_HOME/scopes/$4.err" ]; then /bin/cat "$FLEET_HOME/scopes/$4.err" >&2; exit 1; fi
  if [ -f "$FLEET_HOME/scopes/$4" ]; then
   /bin/cat "$FLEET_HOME/scopes/$4"
   exit 0
@@ -740,6 +741,18 @@ async fn fleet_status_must_succeed_before_a_session_command() {
             assert_ne!(reason, DeliveryFailureReason::MaybeStarted);
         }
     }
+    let fleet = FleetChannel::with_runner(Arc::new(FleetStatus(Ok(0))));
+    let mut job = fleet.start_job(&channel).await.unwrap();
+    job.deadline = tokio::time::Instant::now() + Duration::from_secs(14);
+    let result = job
+        .deliver_checked(&channel, "test", &payload, None, &SendCheck::ALWAYS)
+        .await
+        .unwrap();
+    assert!(matches!(result, Attempt::Retry { .. }));
+    assert_eq!(
+        result.failure().unwrap().reason,
+        DeliveryFailureReason::Timeout
+    );
 }
 
 #[tokio::test]
@@ -841,6 +854,7 @@ async fn repoint_worker_case(
     current_project: &str,
     pending_project: &str,
     wait_then_retry: bool,
+    pending_error: Option<&str>,
 ) -> TestResult<(Vec<String>, board_core::DeliveryChannel)> {
     let dir = tempfile::tempdir()?;
     let scopes = dir.path().join("scopes");
@@ -865,6 +879,9 @@ async fn repoint_worker_case(
     )
     .await?;
 
+    if let Some(stderr) = pending_error {
+        tokio::fs::write(scopes.join("ses_pending.err"), stderr).await?;
+    }
     let now = Timestamp::now();
     let (store, agent_id, channel_id, batch) = repoint_fixture(dir.path(), now).await?;
     let fleet = Arc::new(fake_fleet(dir.path()).await?);
@@ -929,6 +946,7 @@ async fn worker_accepts_same_worktree_fleet_repoint_before_sending() -> TestResu
         "project-one",
         "project-one",
         true,
+        None,
     )
     .await?;
     assert!(matches!(
@@ -1365,6 +1383,28 @@ async fn daemon_status_counts_held_channels_and_unresolved_reaps() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_complete_not_found_refuses_a_pending_session() -> TestResult {
+    let missing = "fleet: get session: NotFound: ses_pending not found\n";
+    let other = "fleet: get session: Internal: NotFound: no such session\n";
+    let oversized = format!("{missing}{}", "x".repeat(8192));
+    for reply in ["", missing.trim_end(), other, &oversized] {
+        let (args, channel) = repoint_worker_case("w", "w", "p", "p", false, Some(reply)).await?;
+        assert_eq!(args.len(), 2);
+        assert_eq!(channel.pending_session.as_deref(), Some("ses_pending"));
+        assert!(channel.repoint_refused.is_none());
+        assert_eq!(channel.last_error.unwrap().exit_code, Some(1));
+    }
+    let (args, channel) = repoint_worker_case("w", "w", "p", "p", false, Some(missing)).await?;
+    assert!(channel.pending_session.is_none());
+    assert_eq!(
+        channel.repoint_refused.unwrap().reason,
+        board_core::RepointRefusedReason::SessionUnknown
+    );
+    assert_eq!(args[2], "--json session send ses_current - --if-state idle");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_refuses_other_worktree_and_keeps_sending_to_current_session() -> TestResult {
     let (args, channel) = repoint_worker_case(
         "worktree-one",
@@ -1372,6 +1412,7 @@ async fn worker_refuses_other_worktree_and_keeps_sending_to_current_session() ->
         "project-one",
         "project-one",
         false,
+        None,
     )
     .await?;
     assert!(matches!(
@@ -1405,6 +1446,7 @@ async fn worker_refuses_different_project_in_same_worktree() -> TestResult {
         "project-one",
         "project-two",
         false,
+        None,
     )
     .await?;
     assert!(matches!(
@@ -1541,6 +1583,10 @@ async fn fleet_state_mismatch_and_fallback_show_are_waits() -> TestResult {
         ]
     );
     assert!(!sent);
+    tokio::fs::create_dir(old_dir.path().join("scopes")).await?;
+    tokio::fs::write(old_dir.path().join("scopes/ses_test"), "{}").await?;
+    let (result, _, sent) = fleet_attempt(&old_fleet, old_dir.path(), "idle", None).await?;
+    assert!(matches!(result, Attempt::Retry { .. }) && !sent);
     Ok(())
 }
 
@@ -1611,6 +1657,14 @@ async fn an_older_fleet_falls_back_to_show_then_send_and_is_remembered() -> Test
 async fn steering_refusal_retries_without_steer_and_is_channel_local() -> TestResult {
     let dir = tempfile::tempdir()?;
     let fleet = fake_fleet(dir.path()).await?;
+    for stderr in ["", &"x".repeat(8193), "fleet: cut", "{\"code\":\n"] {
+        tokio::fs::write(dir.path().join("refusal"), stderr).await?;
+        let (result, args, sent) =
+            fleet_attempt_for_channel(&fleet, "channel-a", dir.path(), "idle", None).await?;
+        assert!(matches!(result, Attempt::Retry { .. }) && !sent);
+        assert_eq!(args.len(), 1);
+        assert!(args[0].contains("--steer"));
+    }
     tokio::fs::write(
         dir.path().join("refusal"),
         "fleet: harness cannot steer a running turn\n",
@@ -2226,8 +2280,13 @@ esac
         Disables::default().watch(recipient.id, inactive_shutdown()),
     )
     .await;
-    let reason = last_reason(&store, recipient.id).await?;
-    assert_eq!(reason, before);
+    let lookup = board_core::AgentLookup::Id(recipient.id);
+    let channel = &store.get_agent(&lookup).await?.delivery_channels[0];
+    assert_eq!(channel.state, board_core::DeliveryChannelState::Degraded);
+    assert_eq!(channel.pending_session.as_deref(), Some("ses_replacement"));
+    let failure = channel.last_error.as_ref().unwrap();
+    assert_eq!(failure.reason, DeliveryFailureReason::ExitStatus);
+    assert_eq!(failure.exit_code, Some(2));
 
     let (_probe_sender, probes) = mpsc::channel(32);
     let (nudge_sender, nudges) = mpsc::channel(16);
@@ -2697,6 +2756,8 @@ async fn a_recovery_probe_started_by_the_worker_checks_the_receiver_before_hando
 
 #[tokio::test]
 async fn fleet_probes_check_after_status() -> TestResult {
+    probe_case(false, false, ProbePath::Failed).await?;
+    probe_case(true, false, ProbePath::Failed).await?;
     let delayed = probe_case(false, false, ProbePath::Delayed);
     process::SEAMS
         .scope(process::Seams::default(), delayed)
@@ -2707,6 +2768,7 @@ async fn fleet_probes_check_after_status() -> TestResult {
 }
 
 enum ProbePath {
+    Failed,
     Delayed,
     Direct,
     Worker,
@@ -2844,7 +2906,12 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
         leave_show: Mutex::new(Some(released)),
         sent: std::sync::Mutex::default(),
     });
-    let fleet = Arc::new(FleetChannel::with_runner(scripted.clone()));
+    let failed = matches!(path, ProbePath::Failed);
+    let fleet = Arc::new(if failed {
+        FleetChannel::with_runner(Arc::new(FleetStatus(Err(process::RunError::Timeout))))
+    } else {
+        FleetChannel::with_runner(scripted.clone())
+    });
     let webhook = transports(dir.path()).webhook;
     let channel = agent.delivery_channels[0].clone();
     let channel_id = channel.id.clone();
@@ -2934,7 +3001,7 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
                 .rotate_agent_token(&ctx, agent.id, TokenDigest::new([93; 32]))
                 .await?;
         }
-    } else if !expired && !delayed {
+    } else if !expired && !delayed && !failed {
         tokio::time::timeout(Duration::from_secs(10), showing).await??;
         daemon
             .dispatch(disable_receiver()?, &ActorRef::LocalAdmin)
@@ -2947,6 +3014,14 @@ async fn probe_case(recovery: bool, expired: bool, path: ProbePath) -> TestResul
             .is_none()
     );
     let _ = stop.send(());
+    if failed {
+        let current = &writer.get_agent(&lookup).await?.delivery_channels[0];
+        assert_eq!(current.state, agent.delivery_channels[0].state);
+        assert_eq!(
+            current.last_error.as_ref().unwrap().reason,
+            DeliveryFailureReason::Timeout
+        );
+    }
     if delayed {
         let result = answer.unwrap().await??;
         assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
@@ -6935,7 +7010,7 @@ async fn a_late_waiter_is_not_answered_busy_or_started() -> TestResult {
         assert!(!reservations.busy("free"));
         assert_eq!(reservations.busy("live"), with_live);
         let probe = late.pop().ok_or("the late waiter is returned")?;
-        answer_retry(&store, probe, None).await;
+        answer_late(&store, probe).await;
         assert_eq!(answer.try_recv()??.outcome, TestDeliveryOutcome::Retrying);
     }
     Ok(())
