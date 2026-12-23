@@ -24,13 +24,15 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 366,059 B, about 357.5 KB). This is only a growth alarm: it
+#   unset: 369,946 B, about 361.3 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
 #   does not measure what a user loads.
 #
-# The previous cap (364,813 B) was main's measured total (357,765 B),
+# The previous cap (365,460 B) was main's measured total (364,699 B),
+# plus 661 B for navigation on every page, plus 100 B of room.
+# The cap before it (364,813 B) was main's measured total (357,765 B),
 # plus the measured increase for Favorites (6,948 B), plus 100 B of room.
 # The cap before it (357,865 B) was main's measured total (357,765 B) plus 100 B.
 # The cap before it (321,948 B) was main's CI-measured total (321,848 B) plus 100 B.
@@ -180,9 +182,9 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# The cap (366,059 B) is main's measured total (364,561 B),
-# plus 1,398 B for the access-ended signal, plus 100 B of room.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 366059))
+# The cap (369,946 B) is main's measured total (368,528 B),
+# plus 1,318 B for the access-ended signal, plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 369946))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"

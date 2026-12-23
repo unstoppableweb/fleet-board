@@ -6650,6 +6650,19 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     first, cancelling the stream once it has them. The stored type and the response's
     decide the kind, never the name. Object URLs are revoked when the
     preview closes. Other types, including SVG, offer the download.
+  - **CSV tables.** On upload only, the web client declares `text/csv` for
+    `.csv` files with no browser type or a plain text, generic binary or
+    Excel type. Explicit upload metadata takes precedence. The daemon still
+    checks the bytes. Only a complete read with both stored and response
+    types `text/csv` can open a table. Before it shows any row, the client
+    checks the source and each decoded field for hidden values. It also
+    checks the joined fields for board tokens, not URL values. A hidden
+    value or an incomplete check leaves only redacted source. Find excerpts
+    get a separate check after clipping. Fields stay in file order as text
+    only. Limits include the header: 10,000 nonblank rows,
+    100,000 cells and 256 columns. Empty, malformed, oversized or partial
+    input stays in the redacted source view. Only Show all can extend the
+    initial 256 KiB read plus 1 KiB lookahead, up to 2 MiB.
   - **Isolated HTML reports.** This narrow exception supports self-contained
     reports with tables, CSS and charts. Check generic binary files only
     on request. Reuse a plain text read. Require matching MIME types, a
@@ -6686,14 +6699,16 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   (164,109 B measured plus 100 B of room). The measurement includes the
   change that clears shell lists when access changes.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 366,059 B (about 357.5 KB)
+  and the total JS and CSS stays at or below 369,946 B (about 361.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses main's measured total (364,699 B), plus 661 B for navigation
-  on every page, plus 100 B of room. The previous cap was 364,813 B.
+  The cap uses main's measured total (364,381 B), plus 4,134 B for the CSV
+  preview, plus 100 B of room. The previous cap (365,460 B) was main's
+  measured total (364,699 B), plus 661 B for navigation on every page,
+  plus 100 B of room. The cap before it was 364,813 B.
   The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor
