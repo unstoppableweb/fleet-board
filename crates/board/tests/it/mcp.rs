@@ -1605,6 +1605,14 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
         .and_then(|rest| rest.split('"').next())
         .context("a wait_id on the plain wait")?
         .to_owned();
+    let replace = mcp.request(
+        "tools/call",
+        json!({"name":"board_item_set_waiting", "arguments":{
+            "item":"web#2", "agent":"bob", "question":"Ready?", "replace":true}}),
+    )?;
+    assert_eq!(replace["error"]["code"], -32602, "{replace}");
+    let message = replace["error"]["message"].to_string();
+    assert!(message.contains("wait.guard") && message.contains("board daemon status"));
     let guarded_clear = mcp.request(
         "tools/call",
         json!({
@@ -1621,9 +1629,9 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
     );
     let requests = older.requests();
     assert!(
-        !requests
-            .iter()
-            .any(|request| request.contains("clear_waiting")),
+        !requests.iter().any(
+            |request| request.contains("clear_waiting") || request.contains("\"replace\":true")
+        ),
         "the older daemon got the guarded clear: {requests:?}"
     );
 
@@ -1645,6 +1653,11 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
     // the server reconnects and sends the urgent message once, and never
     // reports an unknown outcome.
     older.pass_next(usize::MAX);
+    let named = json!({"item":"web#2", "wait":wait_id, "force":true});
+    mcp.ok("board_item_clear_waiting", named)?;
+    assert!(older.requests().iter().any(|request| {
+        request.contains("clear_waiting") && request.contains("\"force\":true")
+    }));
     older.cut_hello(0, Cut::Close);
     mcp.ok(
         "board_inbox_send",
@@ -2025,6 +2038,11 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
         .to_owned();
     refused(
         Some("alice"),
+        &["task", "ask", "web#2", "bob", "ready?", "--replace"],
+        "wait.guard",
+    )?;
+    refused(
+        Some("alice"),
         &["task", "ask", "web#2", "--clear", "--wait", &wait_id],
         "wait.identity",
     )?;
@@ -2035,6 +2053,7 @@ fn cli_urgent_requests_check_the_daemon_that_runs_them() -> Result<()> {
                 || request.contains("set_settings")
                 || request.contains("add_comment")
                 || request.contains("clear_waiting")
+                || request.contains("\"replace\":true")
                 || request.contains("update_agent")
                 || request.contains("repoint_fleet_channel")
         }),
@@ -2337,6 +2356,7 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                         "delivery.urgency",
                         "comment.if_version",
                         "wait.identity",
+                        "wait.guard",
                         "delivery.lanes",
                     ]
                     .contains(&feature.as_str().unwrap_or_default())

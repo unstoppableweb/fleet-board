@@ -5879,15 +5879,16 @@ impl Store for SqliteStore {
         })
         .await
     }
-    async fn set_waiting(
+    async fn set_waiting_single(
         &self,
         ctx: &WriteCtx,
         id: ItemId,
         waiting: SetWaiting,
+        replace: bool,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
         self.write(ctx, move |m| {
-            set_waiting(m, id, waiting, WaitMode::Single, None, pre)
+            set_waiting(m, id, waiting, WaitMode::Single { replace }, None, pre)
         })
         .await
     }
@@ -5948,7 +5949,7 @@ impl Store for SqliteStore {
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
         self.write(ctx, move |m| {
-            reactivate_wait(m, id, expected, WaitMode::Single, pre)
+            reactivate_wait(m, id, expected, WaitMode::Single { replace: false }, pre)
         })
         .await
     }
@@ -9319,7 +9320,7 @@ fn check_wait_question_contexts(
 
 #[derive(Clone, Copy)]
 enum WaitMode {
-    Single,
+    Single { replace: bool },
     Multiple,
 }
 
@@ -9359,13 +9360,16 @@ fn set_waiting(
             check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
             current
         }
-        WaitMode::Single => {
+        WaitMode::Single { replace } => {
             let mut rows = crate::waits::active_for_item(m.conn, id)?;
             check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
                     count: u64::try_from(rows.len()).map_err(db::invalid)?,
                 }));
+            }
+            if !replace {
+                check_wait_slot(rows.first().filter(|row| row.agent_id != waiting.agent))?;
             }
             rows.pop()
         }
@@ -9729,7 +9733,7 @@ fn reactivate_wait(
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
     check_wait_slot(match mode {
-        WaitMode::Single => active.first(),
+        WaitMode::Single { .. } => active.first(),
         WaitMode::Multiple => active.iter().find(|row| row.agent_id == snapshot.agent.id),
     })?;
     if active.len() >= board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM {

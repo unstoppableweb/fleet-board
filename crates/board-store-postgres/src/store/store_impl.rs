@@ -991,12 +991,12 @@ impl Store for PgStore {
         .await
         .map(|w| w.value)
     }
-    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Single, None, pre), items::set_waiting).await }
+    #[rustfmt::skip]    async fn set_waiting_single(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, replace: bool, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Single { replace }, None, pre), items::set_waiting).await }
     #[rustfmt::skip]    async fn set_waiting_with_replace(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, replace_wait: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, items::WaitMode::Multiple, replace_wait, pre), items::set_waiting).await }
     #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.clear_waiting_with_options(ctx, item, board_store::ClearWaiting { wait: expected, ..board_store::ClearWaiting::default() }, pre).await }
     #[rustfmt::skip]    async fn clear_waiting_with_options(&self, ctx: &WriteCtx, item: ItemId, clear: board_store::ClearWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, clear, pre), items::clear_waiting).await }
     #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, items::WaitMode::Multiple, pre), items::reactivate_wait).await }
-    #[rustfmt::skip]    async fn reactivate_wait_single(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, items::WaitMode::Single, pre), items::reactivate_wait).await }
+    #[rustfmt::skip]    async fn reactivate_wait_single(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, items::WaitMode::Single { replace: false }, pre), items::reactivate_wait).await }
     #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.get_wait_filtered(item, board_store::WaitFilter::default()).await }
     #[rustfmt::skip]    async fn get_wait_filtered(&self, item: ItemId, filter: board_store::WaitFilter) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, filter, None))).await }
     // A hosted reader resolves, checks and reads in one snapshot; an item

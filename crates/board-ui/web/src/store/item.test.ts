@@ -1255,6 +1255,27 @@ describe("ItemController", () => {
     expect(await current).toBe("missing");
   });
 
+  it("limits Ask someone else to the question that opened the form", async () => {
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", { ...asked, wait_id: "wqt_current" }), cursor: cursor(5) }),
+      set_waiting: () => ({ item: card(8), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    controller.store.applyWritten(card(8, { ...asked, wait_id: "wqt_current" }));
+    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
+    expect(fake.calls.find((call) => call.method === "set_waiting")?.params).toEqual({
+      item: itemId, agent: "agt_other", question: "Ready?", replace: true, if_version: 8,
+    });
+    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_new" }));
+    expect(await controller.setWaiting("agt_other", "Ready?", "wqt_current")).toBe("wqt_new");
+    expect(fake.calls.filter((call) => call.method === "set_waiting")).toHaveLength(1);
+    controller.store.applyWritten(card(10));
+    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
+    expect(fake.calls.filter((call) => call.method === "set_waiting")[1]?.params).toMatchObject({ replace: false, if_version: 10 });
+  });
+
   it("guards Clear with the loaded version", async () => {
     const fake = fakeRpc({
       ...waitReads,

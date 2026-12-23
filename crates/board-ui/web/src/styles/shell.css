@@ -55,12 +55,10 @@
   background: var(--fg-destructive);
 }
 
-#nav-boards span,
 .signed-in-name {
   min-width: 0;
 }
 
-#nav-boards span,
 .signed-in-name,
 .board-name,
 .board-slug {
