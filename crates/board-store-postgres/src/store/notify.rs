@@ -947,6 +947,11 @@ fn member_removed_notification(
             });
         }
     }
+    // The removed member holds no grant on the board: a hosted notice gives
+    // the number of the claims, not the tasks.
+    if m.admin_grants_only {
+        body = board_core::removal_notice_without_claims(&body);
+    }
     Ok(Notification {
         recipient,
         topic: Topic::MemberRemoved,

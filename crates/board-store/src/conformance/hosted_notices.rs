@@ -9,10 +9,10 @@ use crate::{
     write_scope::{Target, run},
 };
 use board_core::{
-    ActorRef, AgentId, AgentLookup, AgentName, AgentPatch, AttachmentId, BoardId, BoardRef,
-    BoardSlug, DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody,
-    MessageRef, MessageSubject, PageRequest, Position, Precondition, SetWaiting, TaskId, Timestamp,
-    Topic, WaitingQuestion,
+    ActorRef, AgentId, AgentLookup, AgentName, AgentPatch, AttachmentId, BoardId, BoardPatch,
+    BoardRef, BoardRole, BoardSlug, DeliveryChannelRegistration, DeliveryContent, Instructions,
+    ItemId, ItemRef, MessageBody, MessageRef, MessageSubject, PageRequest, Position, Precondition,
+    SetWaiting, TaskId, Timestamp, Topic, WaitingQuestion,
 };
 use std::sync::Arc;
 
@@ -1066,9 +1066,11 @@ pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseRes
 /// grant keeps its item and board reference and its subject. After the
 /// grant ended, or after the item moved to a board without a grant, the
 /// message has no item and board reference, a board-generated notice has no
-/// subject, and a direct message keeps its subject. A message with no item
-/// stays as it is. The names return with the grant. The result has the
-/// length and the order of the input.
+/// subject, and a direct message keeps its subject. A message that names a
+/// board and no item follows the grant on that board in the same way; the
+/// removal notice keeps its board and subject and only marks its text
+/// hidden. A message with no reference stays as it is. The names return
+/// with the grant. The result has the length and the order of the input.
 #[doc(hidden)]
 pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let s = store.as_ref();
@@ -1085,6 +1087,29 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     for board in [kept, closed] {
         grant(s, board, reader_id).await?;
     }
+    // With the join notice of each grant, these notices name a board and no
+    // item.
+    for board in [kept, closed] {
+        let patch = BoardPatch {
+            instructions: Some(Instructions::parse("Board rules")?),
+            ..BoardPatch::default()
+        };
+        s.update_board(&owner, board, patch).await?;
+        let member = AgentLookup::Id(reader_id);
+        s.set_member_role(&owner, board, member, BoardRole::Admin)
+            .await?;
+    }
+    let about_board = SendMessage {
+        recipients: vec![reader_id],
+        subject: Some(MessageSubject::parse("Direct about a board")?),
+        body: MessageBody::parse("about")?,
+        reference: Some(MessageRef {
+            board: Some(closed),
+            ..MessageRef::default()
+        }),
+        urgent: false,
+    };
+    s.send_message(&reader, about_board).await?;
     let mut tasks = Vec::new();
     for (board, title) in [(kept, "Kept"), (closed, "Closed"), (kept, "Away")] {
         let item = task(s, &owner, board, title, vec![reader_id]).await?;
@@ -1116,6 +1141,7 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let quoted = hosted_inbox_quoted_task_setup(s, &owner, reader_id).await?;
     let moving = hosted_inbox_moved_board_setup(s, &owner).await?;
     let recorded = hosted_inbox_recorded_board_setup(s, &owner).await?;
+    let removal = hosted_inbox_removal_setup(s, &owner).await?;
     store.set_admin_grants_only(true);
 
     let listed = || async {
@@ -1144,8 +1170,39 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
     assert_eq!(scoped.len(), stored.len(), "no row is dropped");
     let (mut notices, mut directs, mut kept_rows) = (0, 0, 0);
+    let (mut hidden_topics, mut shown_topics) = (Vec::new(), Vec::new());
+    let (mut board_directs, mut removals) = (0, 0);
     for (before, after) in stored.iter().zip(&scoped) {
         let item = before.reference.as_ref().and_then(|r| r.item);
+        let named = before.reference.as_ref().and_then(|r| r.board);
+        if item.is_none()
+            && let Some(named) = named
+        {
+            if named != closed && named != away {
+                assert_eq!(after, before);
+                if named == kept {
+                    shown_topics.push(before.topic);
+                }
+                continue;
+            }
+            if before.topic == Some(Topic::MemberRemoved) {
+                assert_eq!(after.reference, before.reference);
+                assert_eq!(after.subject, before.subject);
+                assert!(after.text_hidden, "{after:?}");
+                removals += 1;
+                continue;
+            }
+            let board = after.reference.as_ref().and_then(|r| r.board);
+            assert!(board.is_none(), "{after:?}");
+            if before.kind == board_core::MessageKind::Direct {
+                assert_eq!(after.subject, before.subject);
+                board_directs += 1;
+            } else {
+                assert!(after.subject.is_none() && after.text_hidden, "{after:?}");
+                hidden_topics.push(before.topic);
+            }
+            continue;
+        }
         if item != Some(closed_item) && item != Some(away_item) {
             assert_eq!(after, before);
             kept_rows += usize::from(item == Some(kept_item));
@@ -1167,6 +1224,18 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         notices >= 2 && directs == 2 && kept_rows >= 2,
         "{notices} {directs} {kept_rows}"
     );
+    for topic in [
+        Topic::BoardJoined,
+        Topic::InstructionsChanged,
+        Topic::RoleChanged,
+    ] {
+        assert!(hidden_topics.contains(&Some(topic)), "{hidden_topics:?}");
+        assert!(shown_topics.contains(&Some(topic)), "{shown_topics:?}");
+    }
+    assert!(
+        board_directs == 1 && removals > 0,
+        "{board_directs} {removals}"
+    );
     let plain = stored.iter().find(|row| row.reference.is_none());
     assert!(plain.is_some_and(|row| row.subject.is_some()));
 
@@ -1183,8 +1252,12 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let scoped = s.scope_inbox_items(reader_id, answered.clone()).await?;
     let mut dropped = 0;
     for (before, after) in answered.iter().zip(&scoped) {
-        let item = |row: &board_core::MessageSummary| row.reference.as_ref().and_then(|r| r.item);
-        let cleared = item(before).is_some() && item(after).is_none();
+        let names = |row: &board_core::MessageSummary| {
+            row.reference
+                .as_ref()
+                .is_some_and(|r| r.item.is_some() || r.board.is_some())
+        };
+        let cleared = names(before) && !names(after);
         let notice = before.kind != board_core::MessageKind::Direct;
         assert_eq!(after.answers.is_none(), cleared && notice, "{after:?}");
         dropped += usize::from(after.answers.is_none());
@@ -1196,13 +1269,54 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
     for (before, after) in stored.iter().zip(&scoped) {
         let item = before.reference.as_ref().and_then(|r| r.item);
-        if item != Some(away_item) {
+        let board = before.reference.as_ref().and_then(|r| r.board);
+        let away_notice = item.is_none() && board == Some(away);
+        if item != Some(away_item) && !away_notice {
             assert_eq!(after, before, "the names return with the grant");
         }
     }
+    hosted_inbox_removal_text(s, removal).await?;
     hosted_inbox_moved_board_scope(s, moving).await?;
     hosted_inbox_recorded_board_scope(s, recorded).await?;
     hosted_inbox_quoted_task_scope(s, reader_id, quoted).await
+}
+
+/// A reader that owns two tasks on a board. Returns the reader and the board.
+async fn hosted_inbox_removal_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+) -> CaseResult<(AgentId, BoardId)> {
+    let reader = id_of(&context_as(s, "inbox-removed-reader", 1).await?)?;
+    let left = board(s, owner, "hl-left").await?;
+    grant(s, left, reader).await?;
+    for title in ["First claim", "Second claim"] {
+        let mut new = item_input(left, None, title, Position::default(), None, None)?;
+        new.owner = Some(reader);
+        s.create_item(owner, new, None).await?;
+    }
+    Ok((reader, left))
+}
+
+/// The removal notice that a hosted store writes gives the board and the
+/// number of the reader's claims, with no task key or title.
+async fn hosted_inbox_removal_text(
+    s: &dyn Store,
+    (reader, left): (AgentId, BoardId),
+) -> CaseResult {
+    s.remove_member(&admin(), left, AgentLookup::Id(reader), false)
+        .await?;
+    let filter = InboxFilter {
+        topic: Some(Topic::MemberRemoved),
+        ..InboxFilter::default()
+    };
+    let page = s.list_inbox(reader, filter, PageRequest::first()).await?;
+    let body = page.items.first().map_or("", |row| row.body.as_str());
+    assert!(body.contains("board hl-left"), "{body}");
+    assert!(body.ends_with("on this board: 2."), "{body}");
+    for hidden in ["hl-left#", "First claim", "Second claim"] {
+        assert!(!body.contains(hidden), "{body}");
+    }
+    Ok(())
 }
 
 /// A reader with a grant on one board gets a message about a task on a board

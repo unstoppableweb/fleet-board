@@ -677,7 +677,8 @@ pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
 /// Applies hosted read scoping to `messages`: clears item and board
 /// references when `member` has no grant on the item's current board,
 /// and sets `text_hidden` when only the generated text names an
-/// ungranted board.
+/// ungranted board. A message that names a board and no item follows the
+/// grant on that board; the removal notice keeps its board.
 pub(super) fn scope_names(
     c: &mut Conn<'_, '_>,
     messages: &mut [board_core::MessageSummary],
@@ -692,6 +693,24 @@ pub(super) fn scope_names(
             continue;
         };
         let Some(item) = reference.item else {
+            // A notice that names a board and no item follows the grant on
+            // that board.
+            if let Some(board) = reference.board
+                && !scope_board_member(c, board, member)?
+            {
+                if message.topic == Some(Topic::MemberRemoved) {
+                    // The removal notice keeps its board and subject, which
+                    // the web shell shows. Only its text is hidden.
+                    message.text_hidden = true;
+                } else {
+                    reference.board = None;
+                    if message.kind != MessageKind::Direct {
+                        message.subject = None;
+                        message.answers = None;
+                        message.text_hidden = true;
+                    }
+                }
+            }
             continue;
         };
         let current = scope_item_board(c, &mut item_cache, item, member)?;

@@ -10360,6 +10360,129 @@ async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_t
     Ok(())
 }
 
+/// A join, instruction or role notice names a board and no item. After the
+/// grant on that board ends, `read_messages` (a first run and a keyed
+/// replay), `inbox_hook`, `list_inbox` and `inbox_after` give no board
+/// reference, subject, text or saved instructions. A member with the grant
+/// reads each notice as stored. The removal notice keeps its board and
+/// gives the number of the claims with no task key or title, also for a row
+/// stored in local mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_hides_a_board_notice_after_the_grant_on_its_board_ends() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let board = h.create_fixture_board("briefed").await?["result"]["board"]["id"].clone();
+    assert!(board.is_string());
+    let list = json!({"method":"list_inbox","params":{}});
+    let before = h.rpc_as(true, Some(&token), list.clone()).await?.1["result"]["cursor"].clone();
+    let rules = |text: &str| json!({"board":"briefed","instructions":text});
+    h.fixture_rpc("update_board", rules("Secret rules one"))
+        .await?;
+    h.fixture_membership("add_member", "briefed", "event-reader")
+        .await?;
+    h.fixture_rpc("update_board", rules("Secret rules two"))
+        .await?;
+    let role = json!({"board":"briefed","agent":"event-reader","role":"admin"});
+    h.fixture_rpc("set_member_role", role).await?;
+    let task = json!({"kind":"task","board":"briefed","title":"Secret claim"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let claim = json!({"method":"claim_item","params":{"item":item}});
+    let claimed = h.rpc_as(true, Some(&token), claim).await?;
+    assert_eq!(claimed.0, StatusCode::OK, "{}", claimed.1);
+    let listed = h.rpc_as(true, Some(&token), list.clone()).await?.1;
+    let ids: Vec<Value> = listed["result"]["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .filter(|row| row["ref"]["board"] == board)
+        .map(|row| row["id"].clone())
+        .collect();
+    assert_eq!(ids.len(), 3, "{listed}");
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let mut keyed = read.clone();
+    keyed["meta"] = json!({"idempotency_key":"board-read"});
+    let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+    let shown = first["result"]["messages"].as_array().ok_or("messages")?;
+    let saved = shown.iter().filter(|row| row["instructions"].is_string());
+    assert_eq!(saved.count(), 2, "{first}");
+    for row in shown {
+        assert_eq!(row["ref"]["board"], board, "{row}");
+        assert!(row["subject"].is_string(), "{row}");
+        assert_ne!(row["body"], board_core::HIDDEN_BOARD_ONLY_NOTICE_BODY);
+    }
+    // The row is stored with the claim lines, as a local daemon writes it.
+    h.board.store().set_admin_grants_only(false);
+    h.fixture_membership("remove_member", "briefed", "event-reader")
+        .await?;
+    h.board.store().set_admin_grants_only(true);
+
+    let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+    assert_eq!(replay["result"]["replayed"], true, "{replay}");
+    let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let after = json!({"method":"inbox_after","params":{"after":before}});
+    let batch = h.rpc_as(true, Some(&token), after).await?.1;
+    let events = batch["result"]["events"].as_array().ok_or("events")?;
+    let streamed: Vec<Value> = events
+        .iter()
+        .filter(|event| event["kind"] == "message_received")
+        .map(|event| event["data"]["message"].clone())
+        .collect();
+    let full = [&replay, &fresh].map(|reply| (reply["result"]["messages"].as_array(), true));
+    let summaries = [
+        (listed["result"]["items"].as_array(), false),
+        (Some(&streamed), false),
+    ];
+    for (rows, has_body) in full.into_iter().chain(summaries) {
+        let rows: Vec<&Value> = rows
+            .ok_or("rows")?
+            .iter()
+            .filter(|row| ids.contains(&row["id"]))
+            .collect();
+        assert_eq!(rows.len(), ids.len(), "{rows:?}");
+        for row in rows {
+            assert!(row["ref"].get("board").is_none(), "{row}");
+            assert!(row.get("subject").is_none(), "{row}");
+            assert!(row.get("instructions").is_none(), "{row}");
+            assert!(!row.to_string().contains("briefed"), "{row}");
+            if has_body {
+                assert_eq!(row["body"], board_core::HIDDEN_BOARD_ONLY_NOTICE_BODY);
+            }
+        }
+    }
+    let removed = listed["result"]["items"]
+        .as_array()
+        .ok_or("items")?
+        .iter()
+        .find(|row| row["topic"] == "member_removed")
+        .ok_or("removal notice")?;
+    assert_eq!(removed["ref"]["board"], board, "{removed}");
+    let removal = json!({"method":"read_messages","params":{"ids":[removed["id"]]}});
+    // A second join and removal: its notices are unread for the hook.
+    h.fixture_membership("add_member", "briefed", "event-reader")
+        .await?;
+    h.fixture_membership("remove_member", "briefed", "event-reader")
+        .await?;
+    let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
+    let hooked = h.rpc_as(true, Some(&token), hook).await?.1;
+    let hooked = hooked["result"]["messages"].as_array().ok_or("messages")?;
+    let joined = hooked
+        .iter()
+        .rfind(|row| row["topic"] == "board_joined")
+        .ok_or("join notice")?;
+    assert!(joined["ref"].get("board").is_none(), "{joined}");
+    assert_eq!(joined["body"], board_core::HIDDEN_BOARD_ONLY_NOTICE_BODY);
+    let read = h.rpc_as(true, Some(&token), removal).await?.1;
+    let notice = &read["result"]["messages"][0];
+    assert_eq!(notice["ref"]["board"], board, "{read}");
+    let text = notice["body"].as_str().ok_or("body")?;
+    assert!(text.contains("board briefed"), "{text}");
+    assert!(
+        text.ends_with("Your open claims on this board: 1."),
+        "{text}"
+    );
+    h.finish().await
+}
+
 /// `inbox_hook` gives no item names of a task after a move or a grant end,
 /// and keeps the subject of the direct message.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

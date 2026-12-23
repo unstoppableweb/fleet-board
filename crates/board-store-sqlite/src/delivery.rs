@@ -547,10 +547,16 @@ fn scope_item_names_checked(
     Ok(())
 }
 
-/// Sets the item names of hosted inbox messages from the current state for
-/// `member`. A message that references an item keeps its item reference when
-/// `member` holds a grant on the item's current board; `ref.board` is then
-/// that board. A duplicate or move notice must also come from an event of a
+/// Sets the item and board names of hosted inbox messages from the current
+/// state for `member`. A message that names a board and no item keeps the
+/// board when `member` holds a grant on it. Otherwise it has no board
+/// reference, and a notice has no subject and no answers and has
+/// `text_hidden`; the removal notice keeps its board and subject and only
+/// has `text_hidden`.
+///
+/// A message that references an item keeps its item reference when `member`
+/// holds a grant on the item's current board; `ref.board` is then that
+/// board. A duplicate or move notice must also come from an event of a
 /// kind that fits its topic, read at its `ref.seq`; a missing or ill-fitting
 /// event hides the notice. When the event names a task or board that
 /// `member` cannot read, the notice keeps its readable task and sets
@@ -573,6 +579,24 @@ pub(crate) fn scope_inbox_names(
             continue;
         };
         let Some(item) = reference.item else {
+            // A notice that names a board and no item follows the grant on
+            // that board.
+            if let Some(board) = reference.board
+                && !db::is_board_member(conn, board, member)?
+            {
+                if message.topic == Some(Topic::MemberRemoved) {
+                    // The removal notice keeps its board and subject, which
+                    // the web shell shows. Only its text is hidden.
+                    message.text_hidden = true;
+                } else {
+                    reference.board = None;
+                    if message.kind != MessageKind::Direct {
+                        message.subject = None;
+                        message.answers = None;
+                        message.text_hidden = true;
+                    }
+                }
+            }
             continue;
         };
         let current = item_readable(conn, &mut readable, item, member)?;
