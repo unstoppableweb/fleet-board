@@ -7,9 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
-    AgentId, AgentRef, Board, BoardId, Event, EventBody, HandOffReason, InboxEventBody, ItemCard,
-    ItemChange, ItemDetail, ItemId, Message, MessageId, MessageKind, MoveReason,
-    NotificationItemState, SubscriptionLevel, TaskId, Topic, inbox::clip_notification_subject,
+    AgentId, AgentRef, Board, BoardId, Event, EventBody, HandOffReason, ItemCard, ItemChange,
+    ItemDetail, ItemId, Message, MessageId, MessageKind, MoveReason, NotificationItemState,
+    SubscriptionLevel, Topic, inbox::clip_notification_subject,
 };
 use board_store::StoreError;
 
@@ -75,43 +75,25 @@ fn take_notice(m: &mut Mutation<'_, '_>, event: &Event) -> Notice {
     found.map_or_else(Notice::default, |at| m.notices.remove(at).2)
 }
 
-/// Whether the agent holds a grant on the board.
-fn is_member(c: &mut Conn<'_, '_>, board: BoardId, agent: AgentId) -> Result<bool> {
-    c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2)",
-        &[&board.to_string(), &agent.to_string()],
-    )
-}
-
-/// A hosted store sends no notice about a board to an agent without a grant
-/// on it.
-fn has_notice_board_access(
+/// The grants for one event, including any board quoted in its notices.
+fn grants(
     m: &mut Mutation<'_, '_>,
-    board: BoardId,
-    recipient: AgentId,
-) -> Result<bool> {
-    Ok(!m.admin_grants_only || is_member(&mut m.c, board, recipient)?)
-}
-
-/// Checks the recipient for a grant on every board that holds, or held in this
-/// write, a blocker of the task.
-fn has_blocker_board_access(
-    m: &mut Mutation<'_, '_>,
-    task: TaskId,
-    recipient: AgentId,
-) -> Result<bool> {
-    if !m.admin_grants_only {
-        return Ok(true);
+    boards: &BTreeSet<BoardId>,
+    recipients: &BTreeSet<AgentId>,
+) -> Result<impl Fn(BoardId, AgentId) -> bool + use<>> {
+    let hosted = m.admin_grants_only;
+    let mut granted = BTreeSet::<(BoardId, AgentId)>::new();
+    if hosted {
+        let agents: Vec<_> = recipients.iter().map(ToString::to_string).collect();
+        let boards: Vec<_> = boards.iter().map(ToString::to_string).collect();
+        for row in m.c.rows(
+            "SELECT board_id,agent_id FROM @.board_members WHERE board_id=ANY($1::text[]) AND agent_id=ANY($2::text[])",
+            &[&boards, &agents],
+        )? {
+            granted.insert((col::<&str>(&row,0)?.parse().map_err(invalid)?, col::<&str>(&row,1)?.parse().map_err(invalid)?));
+        }
     }
-    let mut boards = blocker_boards(&mut m.c, task)?;
-    if let Some(earlier) = m.blocker_boards.get(&task) {
-        boards.extend(earlier);
-    }
-    let mut granted = true;
-    for board in boards {
-        granted &= has_notice_board_access(m, board, recipient)?;
-    }
-    Ok(granted)
+    Ok(move |board, agent| !hosted || granted.contains(&(board, agent)))
 }
 
 /// The subscriber ids of an item and the level of each, in id order.
@@ -461,6 +443,27 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
         EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),
         _ => None,
     };
+    let mut blockers = BTreeSet::new();
+    let mut boards = BTreeSet::from([board_id]);
+    boards.extend(move_source);
+    boards.extend(related_board_id);
+    for notification in notifications.iter().chain(&board_watch_notifications) {
+        candidates.insert(notification.recipient);
+        boards.extend(notification.reference.board);
+    }
+    if m.admin_grants_only
+        && let Some(ItemId::Task(task)) = notifications
+            .iter()
+            .find(|notice| notice.topic == Topic::DepsCleared)
+            .and_then(|notice| notice.reference.item)
+    {
+        blockers = blocker_boards(&mut m.c, task)?;
+        if let Some(earlier) = m.blocker_boards.get(&task) {
+            blockers.extend(earlier);
+        }
+        boards.extend(&blockers);
+    }
+    let allowed = grants(m, &boards, &candidates)?;
     // A board watch covers recipients without an admissible item notice.
     // An addressed mention below takes precedence over either notice.
     let mut notified = notifications
@@ -476,7 +479,7 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
             let Some(source) = move_source else {
                 continue;
             };
-            if has_notice_board_access(m, source, recipient)? {
+            if allowed(source, recipient) {
                 continue;
             }
         }
@@ -487,29 +490,22 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
     // is sent gets only that one, while one whose notice is coalesced or
     // rate-limited keeps its ordinary subscriber or owner notice. Notices
     // sent earlier in this event count toward the per-mentioner cap.
-    let mut mention_decisions = Vec::new();
-    if let Some(item) = &mention_item {
-        let mut sent_in_event = 0_u64;
-        for (recipient, agent) in mention_recipients {
-            if Some(recipient) == event.actor
-                || !active_agents.contains(&recipient)
-                || !has_notice_board_access(m, board_id, recipient)?
-            {
-                continue;
-            }
-            let status = mention_notice_status(m, event, item.id, recipient, sent_in_event)?;
-            if status == board_core::MentionNoticeStatus::Sent {
-                sent_in_event += 1;
-            }
-            mention_decisions.push((recipient, agent, status));
-        }
-    }
+    mention_recipients.retain(|recipient, _| {
+        Some(*recipient) != event.actor
+            && active_agents.contains(recipient)
+            && allowed(board_id, *recipient)
+    });
+    let mention_decisions = match &mention_item {
+        Some(item) => mention_decisions(m, event, item.id, mention_recipients)?,
+        None => Vec::new(),
+    };
     notifications.retain(|notification| {
         !mention_decisions.iter().any(|(recipient, _, status)| {
             *recipient == notification.recipient && *status == board_core::MentionNoticeStatus::Sent
         })
     });
     let mut without_counterpart = None;
+    let mut messages = Vec::new();
     for mut notification in notifications {
         let mut quoted_board = match notification.topic {
             Topic::Duplicate if notification.reference.board != Some(board_id) => Some(board_id),
@@ -521,7 +517,7 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
         // recipient with a grant on that board.
         if notification.topic == Topic::Duplicate
             && let Some(board) = quoted_board
-            && !has_notice_board_access(m, board, notification.recipient)?
+            && !allowed(board, notification.recipient)
         {
             let hidden = without_counterpart.get_or_insert_with(|| {
                 board_core::notifications(board_core::NotificationChange {
@@ -539,15 +535,35 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
             notification = own.clone();
             quoted_board = None;
         }
-        let message = notification_message(m, notification);
-        admit(m, message, quoted_board)?;
+        let recipient = notification.recipient;
+        let reference = notification.reference.board;
+        if (notification.topic != Topic::MemberRemoved
+            && reference.is_some_and(|board| !allowed(board, recipient)))
+            || (quoted_board != reference
+                && quoted_board.is_some_and(|board| !allowed(board, recipient)))
+            || (notification.topic == Topic::DepsCleared
+                && !blockers.iter().all(|board| allowed(*board, recipient)))
+        {
+            continue;
+        }
+        messages.push(notification_message(m, notification));
     }
-    if let Some(item) = mention_item {
-        send_mentions(
+    let notice_agents = if let Some(item) = mention_item {
+        append_mentions(
             m,
             event,
             (&board, &item, mention_comment),
             mention_decisions,
+            &mut messages,
+        )?
+    } else {
+        Vec::new()
+    };
+    inbox::insert(m, &mut messages)?;
+    if !notice_agents.is_empty() {
+        m.c.exec(
+            "UPDATE @.mention_events SET notice_agents=$1 WHERE seq=$2",
+            &[&encode(&notice_agents)?, &integer(event.seq.0)?],
         )?;
     }
     Ok(())
@@ -555,12 +571,13 @@ pub(super) fn notify(m: &mut Mutation<'_, '_>, event: &Event) -> Result<()> {
 
 /// The `mentioned` notices of one event, and the record of the agents that
 /// got one (the rate limits read it).
-fn send_mentions(
+fn append_mentions(
     m: &mut Mutation<'_, '_>,
     event: &Event,
     (board, item, comment): (&Board, &ItemCard, Option<&board_core::Comment>),
     decisions: Vec<(AgentId, AgentRef, board_core::MentionNoticeStatus)>,
-) -> Result<()> {
+    messages: &mut Vec<Message>,
+) -> Result<Vec<String>> {
     let board_id = board.id;
     let mut notice_agents = Vec::new();
     for (recipient, agent, status) in decisions {
@@ -617,7 +634,7 @@ fn send_mentions(
                 urgency: None,
                 urgent: false,
             };
-            admit(m, message, None)?;
+            messages.push(message);
             notice_agents.push(recipient.to_string());
         }
         m.mention_notices.push(board_core::MentionNotice {
@@ -625,13 +642,7 @@ fn send_mentions(
             notice: status,
         });
     }
-    if !notice_agents.is_empty() {
-        m.c.exec(
-            "UPDATE @.mention_events SET notice_agents=$1 WHERE seq=$2",
-            &[&encode(&notice_agents)?, &integer(event.seq.0)?],
-        )?;
-    }
-    Ok(())
+    Ok(notice_agents)
 }
 
 /// The agents of `candidates` that are active at the write, in id order.
@@ -706,7 +717,6 @@ fn notify_expiry_marker(m: &mut Mutation<'_, '_>, event: &Event, board_id: Board
         .ok_or(StoreError::NotFound { what: "board" })?;
     let slug: &str = col(&row, 0)?;
     let slug = board_core::BoardSlug::parse(slug).map_err(invalid)?;
-    let active = active_agents(m, &BTreeSet::from([asker.id]))?;
     // The notice reads the id and the slug of the board only; the other
     // fields of the summary are not read for a marker.
     let summary = board_core::BoardSummary {
@@ -722,30 +732,51 @@ fn notify_expiry_marker(m: &mut Mutation<'_, '_>, event: &Event, board_id: Board
         created_at: event.at,
         updated_at: event.at,
     };
+    notify_on_board(
+        m,
+        &summary,
+        std::slice::from_ref(event),
+        &BTreeSet::from([asker.id]),
+    )
+}
+
+pub(super) fn notify_on_board(
+    m: &mut Mutation<'_, '_>,
+    summary: &board_core::BoardSummary,
+    events: &[Event],
+    candidates: &BTreeSet<AgentId>,
+) -> Result<()> {
+    let active = active_agents(m, candidates)?;
+    let allowed = grants(m, &BTreeSet::from([summary.id]), candidates)?;
     let notify_self = settings(&mut m.c)?.inbox.notify_self;
-    let notifications = board_core::notifications(board_core::NotificationChange {
-        event: &event.body,
-        board: &summary,
-        related_board_slug: None,
-        duplicate_canonical: None,
-        duplicate_canonical_owner: None,
-        before: None,
-        after: None,
-        members: &[],
-        active_agents: &active,
-        thread_participants: &[],
-        reaction_recipient: None,
-        actor: m.ctx.actor.id(),
-        actor_name: &event.actor_name,
-        notify_self,
-        seq: event.seq,
-        counterpart_hidden: false,
-    });
-    for notification in notifications {
-        let message = notification_message(m, notification);
-        admit(m, message, None)?;
+    let mut messages = Vec::new();
+    for event in events {
+        let notifications = board_core::notifications(board_core::NotificationChange {
+            event: &event.body,
+            board: summary,
+            related_board_slug: None,
+            duplicate_canonical: None,
+            duplicate_canonical_owner: None,
+            before: None,
+            after: None,
+            members: &[],
+            active_agents: &active,
+            thread_participants: &[],
+            reaction_recipient: None,
+            actor: m.ctx.actor.id(),
+            actor_name: &event.actor_name,
+            notify_self,
+            seq: event.seq,
+            counterpart_hidden: false,
+        });
+        messages.extend(
+            notifications
+                .into_iter()
+                .filter(|notice| allowed(summary.id, notice.recipient))
+                .map(|notice| notification_message(m, notice)),
+        );
     }
-    Ok(())
+    inbox::insert(m, &mut messages)
 }
 
 /// Returns the root author, reply authors and agents mentioned in one thread.
@@ -1044,205 +1075,169 @@ fn mention_context<'a>(c: &mut Conn<'_, '_>, body: &'a EventBody) -> Result<Ment
     })
 }
 
-/// Whether a `mentioned` notice to `recipient` is sent, coalesced or
-/// rate-limited; `sent_in_event` counts the notices this event already sends
-/// (they are recorded in `mention_events` only after the event's loop).
-///
-/// The one-minute coalescing window and the one-hour caps read the time
-/// of the caller (`ctx.now`), as the SQLite store does, and never the
-/// write time (`now_at_write`). Each `mention_events` row holds the
-/// time of its event, which is `ctx.now`, so both sides of the compare
-/// use one clock. The contract cases move this window with their own
-/// `ctx.now` values. The write time is for agent expiry only.
-fn mention_notice_status(
+/// The caller clock sets both mention windows. Earlier notices in this event count toward the sender limit.
+fn mention_decisions(
     m: &mut Mutation<'_, '_>,
     event: &Event,
     item: ItemId,
-    recipient: AgentId,
-    sent_in_event: u64,
-) -> Result<board_core::MentionNoticeStatus> {
+    recipients: BTreeMap<AgentId, AgentRef>,
+) -> Result<Vec<(AgentId, AgentRef, board_core::MentionNoticeStatus)>> {
+    use board_core::MentionNoticeStatus::{Coalesced, RateLimited, Sent};
+    if recipients.is_empty() {
+        return Ok(Vec::new());
+    }
     let actor = event
         .actor
         .ok_or_else(|| StoreError::Internal("mention notice requires an agent actor".into()))?;
-    let (actor, item, recipient) = (actor.to_string(), item.to_string(), recipient.to_string());
     let minute = m.ctx.now.0.saturating_sub(60_000);
-    let recent_item_notice = m.c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.mention_events e, \
-         jsonb_array_elements_text(e.notice_agents::jsonb) AS n(value) \
-         WHERE e.actor=$1 AND e.item=$2 AND e.at>$3 AND n.value=$4)",
-        &[&actor, &item, &minute, &recipient],
-    )?;
-    if recent_item_notice {
-        return Ok(board_core::MentionNoticeStatus::Coalesced);
-    }
     let hour = m.ctx.now.0.saturating_sub(3_600_000);
-    let recent_pair_count = unsigned(col(
-        &m.c.row(
-            "SELECT COUNT(*) FROM @.mention_events e, \
-             jsonb_array_elements_text(e.notice_agents::jsonb) AS n(value) \
-             WHERE e.actor=$1 AND e.at>$2 AND n.value=$3",
-            &[&actor, &hour, &recipient],
-        )?,
-        0,
-    )?)?;
-    let recent_sender_count = unsigned(col(
-        &m.c.row(
-            "SELECT COALESCE(SUM(jsonb_array_length(notice_agents::jsonb)),0)::int8 \
-             FROM @.mention_events WHERE actor=$1 AND at>$2",
-            &[&actor, &hour],
-        )?,
-        0,
-    )?)?;
-    if recent_pair_count >= 30 || recent_sender_count.saturating_add(sent_in_event) >= 300 {
-        return Ok(board_core::MentionNoticeStatus::RateLimited);
-    }
-    Ok(board_core::MentionNoticeStatus::Sent)
-}
-
-/// Stores a notice, unless its recipient has no grant on the board that it
-/// names. A recipient with a full inbox gets the notice folded into its
-/// overflow digest instead.
-pub(super) fn admit(
-    m: &mut Mutation<'_, '_>,
-    mut message: Message,
-    quoted_board: Option<BoardId>,
-) -> Result<()> {
-    let agent = message.recipient;
-    let reference_board = message
-        .reference
-        .as_ref()
-        .and_then(|reference| reference.board);
-    if message.topic != Some(Topic::MemberRemoved)
-        && let Some(board) = reference_board
-        && !has_notice_board_access(m, board, agent)?
-    {
-        return Ok(());
-    }
-    if let Some(board) = quoted_board
-        && Some(board) != reference_board
-        && !has_notice_board_access(m, board, agent)?
-    {
-        return Ok(());
-    }
-    if message.topic == Some(Topic::DepsCleared)
-        && let Some(ItemId::Task(task)) = message.reference.as_ref().and_then(|r| r.item)
-        && !has_blocker_board_access(m, task, agent)?
-    {
-        return Ok(());
-    }
-    if inbox::regular_unread(&mut m.c, agent)? < inbox::UNREAD_LIMIT {
-        return inbox::insert(m, &mut message);
-    }
-    fold(m, message)
-}
-
-/// Counts the notice in the overflow tables of its recipient and replaces
-/// the recipient's unread digest by one that holds the new counts.
-fn fold(m: &mut Mutation<'_, '_>, mut message: Message) -> Result<()> {
-    let agent = message.recipient;
-    let recipient = agent.to_string();
-    let topic = message
-        .topic
-        .as_ref()
-        .map(enum_text)
-        .transpose()?
-        .unwrap_or_else(|| "unknown".into());
-    m.c.exec(
-        "INSERT INTO @.inbox_overflow_topics AS t(recipient,topic,count) VALUES($1,$2,1) \
-         ON CONFLICT(recipient,topic) DO UPDATE SET count=t.count+1",
-        &[&recipient, &topic],
+    let ids: Vec<_> = recipients.keys().map(ToString::to_string).collect();
+    let rows = m.c.rows(
+        "WITH recent AS (SELECT n.value, count(*) AS pair_count, bool_or(e.item=$2 AND e.at>$3) AS coalesced \
+         FROM @.mention_events e, jsonb_array_elements_text(e.notice_agents::jsonb) AS n(value) \
+         WHERE e.actor=$1 AND e.at>$4 GROUP BY n.value) \
+         SELECT coalesce(r.pair_count,0),coalesce(r.coalesced,false), \
+         (SELECT coalesce(sum(pair_count),0)::int8 FROM recent) \
+         FROM unnest($5::text[]) WITH ORDINALITY u(id,ord) LEFT JOIN recent r ON r.value=u.id ORDER BY ord",
+        &[&actor.to_string(), &item.to_string(), &minute, &hour, &ids],
     )?;
-    if let Some(item) = message.reference.as_ref().and_then(|r| r.item) {
-        // The digest needs the board slug and the item number only.
-        let row =
-            m.c.opt(
-                "SELECT b.slug,i.number FROM @.items i JOIN @.boards b ON b.id=i.board_id \
-                 WHERE i.id=$1",
-                &[&item.to_string()],
-            )?
-            .ok_or(StoreError::NotFound { what: "item" })?;
-        let (slug, number): (String, i64) = (col(&row, 0)?, col(&row, 1)?);
-        let item = item.to_string();
-        let added = m.c.exec(
-            "INSERT INTO @.inbox_overflow_items(recipient,item,board_slug,number,count) \
-             VALUES($1,$2,$3,$4,0) ON CONFLICT DO NOTHING",
-            &[&recipient, &item, &slug, &number],
-        )?;
-        m.c.exec(
-            "UPDATE @.inbox_overflow_items SET count=count+1 WHERE recipient=$1 AND item=$2",
-            &[&recipient, &item],
-        )?;
-        if added > 0 {
-            m.c.exec(
-                "UPDATE @.agents SET overflow_item_count=overflow_item_count+1 WHERE id=$1",
-                &[&recipient],
-            )?;
+    let mut decisions = Vec::with_capacity(recipients.len());
+    let mut sent = 0;
+    for ((recipient, agent), row) in recipients.into_iter().zip(&rows) {
+        let status = if col::<bool>(row, 1)? {
+            Coalesced
+        } else if col::<i64>(row, 0)? >= 30 || col::<i64>(row, 2)?.saturating_add(sent) >= 300 {
+            RateLimited
+        } else {
+            sent += 1;
+            Sent
+        };
+        decisions.push((recipient, agent, status));
+    }
+    Ok(decisions)
+}
+
+/// Each full inbox gets one new digest. The next notice for that inbox sees this digest.
+pub(super) fn fold(
+    m: &mut Mutation<'_, '_>,
+    messages: &mut [Message],
+    overflow: &BTreeMap<AgentId, (usize, Option<MessageId>)>,
+) -> Result<()> {
+    let mut recipients = Vec::new();
+    let mut topics = Vec::new();
+    let mut items = Vec::new();
+    let mut superseded = Vec::new();
+    let mut replaced = Vec::new();
+    for (agent, &(index, old)) in overflow {
+        let message = &messages[index];
+        recipients.push(agent.to_string());
+        topics.push(
+            message
+                .topic
+                .as_ref()
+                .map(enum_text)
+                .transpose()?
+                .unwrap_or_else(|| "unknown".into()),
+        );
+        items.push(
+            message
+                .reference
+                .as_ref()
+                .and_then(|reference| reference.item)
+                .map(|id| id.to_string()),
+        );
+        if let Some(old) = old {
+            superseded.push(old.to_string());
+            replaced.push(agent.to_string());
         }
     }
-    let old = m.c.opt(
-        "SELECT id FROM @.messages WHERE recipient=$1 AND topic='overflow' AND read_at IS NULL",
-        &[&recipient],
+    m.c.exec(
+        "INSERT INTO @.inbox_overflow_topics AS t(recipient,topic,count) \
+         SELECT *,1 FROM unnest($1::text[],$2::text[]) \
+         ON CONFLICT(recipient,topic) DO UPDATE SET count=t.count+1",
+        &[&recipients, &topics],
     )?;
-    if let Some(row) = old {
-        let id: MessageId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
-        super::delivery::cancel_message(&mut m.c, id, m.ctx.now)?;
-        m.c.exec("DELETE FROM @.messages WHERE id=$1", &[&id.to_string()])?;
-        super::delivery::cancel_agent(&mut m.c, agent, m.ctx.now)?;
+    let item_count = items.iter().flatten().count();
+    if item_count > 0 {
+        let added = m.c.rows(
+            "INSERT INTO @.inbox_overflow_items(recipient,item,board_slug,number,count) \
+             SELECT u.agent,i.id,b.slug,i.number,0 FROM unnest($1::text[],$2::text[]) u(agent,item) \
+             JOIN @.items i ON i.id=u.item JOIN @.boards b ON b.id=i.board_id \
+             ON CONFLICT DO NOTHING RETURNING recipient",
+            &[&recipients, &items],
+        )?;
+        let changed = m.c.exec(
+            "UPDATE @.inbox_overflow_items t SET count=count+1 FROM unnest($1::text[],$2::text[]) u(agent,item) \
+             WHERE t.recipient=u.agent AND t.item=u.item AND EXISTS(SELECT 1 FROM @.items WHERE id=u.item)",
+            &[&recipients, &items],
+        )?;
+        if usize::try_from(changed).map_err(invalid)? != item_count {
+            return Err(StoreError::NotFound { what: "item" });
+        }
+        let new = added
+            .iter()
+            .map(|row| col::<&str>(row, 0))
+            .collect::<Result<Vec<_>>>()?;
+        m.c.exec("UPDATE @.agents SET overflow_item_count=overflow_item_count+1 WHERE id=ANY($1::text[])", &[&new])?;
+    }
+    if !superseded.is_empty() {
+        super::delivery::cancel_messages(&mut m.c, &superseded, m.ctx.now)?;
         m.c.exec(
-            "UPDATE @.agents SET unread_count=unread_count-1 WHERE id=$1",
-            &[&recipient],
+            "DELETE FROM @.messages WHERE id=ANY($1::text[])",
+            &[&superseded],
         )?;
-        inbox::emit(
-            m,
-            agent,
-            InboxEventBody::MessagesRemoved {
-                ids: vec![id],
-                reason: board_core::MessageRemovalReason::Superseded,
-            },
-        )?;
+        super::delivery::cancel_agents(&mut m.c, &replaced, m.ctx.now)?;
     }
-    let mut topics = BTreeMap::new();
+    let mut counts = BTreeMap::<AgentId, BTreeMap<Topic, u64>>::new();
     for row in m.c.rows(
-        "SELECT topic,count FROM @.inbox_overflow_topics WHERE recipient=$1 ORDER BY topic",
-        &[&recipient],
+        "SELECT recipient,topic,count FROM @.inbox_overflow_topics WHERE recipient=ANY($1::text[])",
+        &[&recipients],
     )? {
-        let topic: String = col(&row, 0)?;
-        topics.insert(decode::<Topic>(&encode(&topic)?)?, unsigned(col(&row, 1)?)?);
+        let agent = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        let topic: String = col(&row, 1)?;
+        counts
+            .entry(agent)
+            .or_default()
+            .insert(decode(&encode(&topic)?)?, unsigned(col(&row, 2)?)?);
     }
-    let items =
-        m.c.rows(
-            "SELECT item,board_slug,number,count FROM @.inbox_overflow_items \
-             WHERE recipient=$1 ORDER BY count DESC,item LIMIT 50",
-            &[&recipient],
-        )?
-        .iter()
-        .map(|row| {
-            Ok(board_core::OverflowItemCount {
-                item: col::<&str>(row, 0)?.parse().map_err(invalid)?,
-                board: col::<&str>(row, 1)?.parse().map_err(invalid)?,
-                number: unsigned(col(row, 2)?)?,
-                count: unsigned(col(row, 3)?)?,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let total_items = unsigned(col(
-        &m.c.row(
-            "SELECT overflow_item_count FROM @.agents WHERE id=$1",
-            &[&recipient],
-        )?,
-        0,
-    )?)?;
-    let body = board_core::inbox::overflow_digest_top(&topics, &items, total_items);
-    message.id = MessageId::new();
-    message.topic = Some(Topic::Overflow);
-    message.subject = Some(board_core::MessageSubject::parse(
-        "Inbox notification overflow",
-    )?);
-    message.body = body;
-    message.reference = None;
-    message.answers = None;
-    // The aggregate covers notices of many items and roles, so not the role
-    // of the last folded one; `member` keeps the overflow topic at digest.
-    message.role = Some(board_core::RecipientRole::Member);
-    inbox::insert(m, &mut message)
+    let mut top = BTreeMap::<AgentId, (u64, Vec<board_core::OverflowItemCount>)>::new();
+    for row in m.c.rows(
+        "SELECT a.id,a.overflow_item_count,i.item,i.board_slug,i.number,i.count FROM @.agents a \
+         LEFT JOIN LATERAL (SELECT item,board_slug,number,count FROM @.inbox_overflow_items \
+         WHERE recipient=a.id ORDER BY count DESC,item LIMIT 50) i ON true \
+         WHERE a.id=ANY($1::text[]) ORDER BY a.id,i.count DESC,i.item",
+        &[&recipients],
+    )? {
+        let agent = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        let (_, items) = top
+            .entry(agent)
+            .or_insert((unsigned(col(&row, 1)?)?, Vec::new()));
+        if let Some(item) = col::<Option<&str>>(&row, 2)? {
+            items.push(board_core::OverflowItemCount {
+                item: item.parse().map_err(invalid)?,
+                board: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
+                number: unsigned(col(&row, 4)?)?,
+                count: unsigned(col(&row, 5)?)?,
+            });
+        }
+    }
+    for (agent, &(index, _)) in overflow {
+        let message = &mut messages[index];
+        let (total, items) = top
+            .get(agent)
+            .ok_or(StoreError::NotFound { what: "agent" })?;
+        let topics = counts
+            .get(agent)
+            .ok_or_else(|| StoreError::Internal("missing overflow topic".into()))?;
+        message.id = MessageId::new();
+        message.topic = Some(Topic::Overflow);
+        message.subject = Some(board_core::MessageSubject::parse(
+            "Inbox notification overflow",
+        )?);
+        message.body = board_core::inbox::overflow_digest_top(topics, items, *total);
+        message.reference = None;
+        message.answers = None;
+        message.role = Some(board_core::RecipientRole::Member);
+    }
+    Ok(())
 }

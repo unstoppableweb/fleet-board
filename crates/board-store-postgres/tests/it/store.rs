@@ -56,6 +56,7 @@ cases! {
     writer_fence_refuses_a_mismatched_schema_version,
     lock_ordering_between_writer_and_migrator,
     writes_retry_serialization_failures,
+    write_round_trips_do_not_depend_on_recipient_count,
     sessions_close_after_the_store, close_waits_for_dropped_reads, close_gives_up_on_a_stalled_read,
     close_gives_up_on_a_stalled_writer, a_fence_stops_queued_writes_and_a_plain_close_drains,
     a_fence_covers_telemetry_and_a_close_in_progress, fenced_write_on_full_channel,

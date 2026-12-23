@@ -638,9 +638,22 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
         channel: Some("chn_123".into()),
         ..MessageRef::default()
     });
-    command.recipients.push(actor_id(&c)?);
+    let mut recipients = [actor_id(&b)?, actor_id(&c)?];
+    recipients.sort_unstable();
+    command.recipients = vec![recipients[1], recipients[0], recipients[1]];
     let sent = store.send_message(&a, command).await?;
     assert_eq!(sent.value.ids.len(), 2);
+    for (recipient, id) in recipients.into_iter().zip(&sent.value.ids) {
+        let inbox = store
+            .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+            .await?;
+        assert_eq!(inbox.items.len(), 1);
+        assert_eq!(
+            inbox.items[0].id, *id,
+            "message IDs follow distinct recipient order"
+        );
+        assert_eq!(inbox.items[0].thread, Some(sent.value.thread));
+    }
     assert_eq!(store.unread_count(actor_id(&b)?).await?, 1);
     let list = store
         .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
@@ -7767,6 +7780,18 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         .last()
         .copied()
         .ok_or_else(|| StoreError::Internal("overflow fixture has no items".into()))?;
+    let subscriber = context_as(store.as_ref(), "other-subscriber", 12).await?;
+    let other = actor_id(&subscriber)?;
+    store
+        .add_subscribers(
+            &a,
+            items[0],
+            vec![other],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store.mark_read(&subscriber, None).await?;
     store.join_board(&b, board.board.id).await?;
     store
         .set_waiting(
@@ -7813,6 +7838,11 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     assert_eq!(accepted, 10_000);
     assert_eq!(store.unread_count(recipient).await?, 10_000);
+    let mut send = direct(other)?;
+    send.recipients.push(recipient);
+    assert!(matches!(store.send_message(&a, send).await,
+        Err(StoreError::Conflict(ConflictReason::InboxFull { recipient: full })) if full == recipient));
+    assert_eq!(store.unread_count(other).await?, 0);
     let start = store.inbox_head(recipient).await?;
     for &item in &items {
         if item == answer_item {
@@ -7852,6 +7882,14 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     }
     assert_eq!(store.unread_count(recipient).await?, 10_001);
+    assert_eq!(
+        unread_topic_count(store.as_ref(), other, Topic::Comment).await?,
+        1
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), other, Topic::Overflow).await?,
+        0
+    );
     let page = store
         .list_inbox(
             recipient,

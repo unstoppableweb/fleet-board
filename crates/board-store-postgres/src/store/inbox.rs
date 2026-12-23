@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use board_core::{
     AgentId, AgentState, BoardId, Cursor, EventBody, EventTag, InboxEvent, InboxEventBody, ItemId,
     Message, MessageId, MessageKind, MessageRemovalReason, PageRequest, PageToken, Seq, StoreId,
-    Timestamp, Topic,
+    Topic,
 };
 use board_store::{
     ForbiddenReason, HookMessages, InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage,
@@ -217,18 +217,10 @@ pub(super) fn send(m: &mut Mutation<'_, '_>, mut command: SendMessage) -> Result
     if command.urgent {
         check_urgent_sender(&mut m.c, sender)?;
     }
-    for &recipient in &command.recipients {
-        require_active_agent(&mut m.c, recipient, m.now_at_write)?;
-        if regular_unread(&mut m.c, recipient)? >= UNREAD_LIMIT {
-            return Err(StoreError::Conflict(
-                board_core::ConflictReason::InboxFull { recipient },
-            ));
-        }
-    }
     let thread = MessageId::new();
-    let mut ids = Vec::with_capacity(command.recipients.len());
+    let mut messages = Vec::with_capacity(command.recipients.len());
     for recipient in command.recipients {
-        let mut message = Message {
+        messages.push(Message {
             id: MessageId::new(),
             recipient,
             thread: Some(thread),
@@ -245,10 +237,10 @@ pub(super) fn send(m: &mut Mutation<'_, '_>, mut command: SendMessage) -> Result
             role: Some(board_core::RecipientRole::Direct),
             urgency: None,
             urgent: command.urgent,
-        };
-        ids.push(message.id);
-        insert(m, &mut message)?;
+        });
     }
+    insert(m, &mut messages)?;
+    let ids = messages.iter().map(|message| message.id).collect();
     Ok(MessageSent { thread, ids })
 }
 
@@ -413,15 +405,6 @@ pub(super) fn ack_hook(m: &mut Mutation<'_, '_>, session: String, through: Seq) 
 }
 
 /// The unread messages of an agent, except its overflow digest.
-pub(super) fn regular_unread(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<u64> {
-    let has_digest = c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.messages \
-         WHERE recipient=$1 AND topic='overflow' AND read_at IS NULL)",
-        &[&agent.to_string()],
-    )?;
-    Ok(unread(c, agent)?.saturating_sub(u64::from(has_digest)))
-}
-
 fn clear_overflow(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<()> {
     c.exec(
         "UPDATE @.agents SET overflow_item_count=0 WHERE id=$1",
@@ -438,80 +421,204 @@ fn clear_overflow(c: &mut Conn<'_, '_>, agent: AgentId) -> Result<()> {
     Ok(())
 }
 
-/// Stores a message and its `message_received` event, and enqueues it
-/// for push delivery on the recipient's active channels.
-pub(super) fn insert(m: &mut Mutation<'_, '_>, message: &mut Message) -> Result<()> {
-    let human = message.kind == MessageKind::Notification
-        && message.topic != Some(Topic::Overflow)
-        && actor_is_human(m)?;
-    let moved_to = moved_to_category(&mut m.c, message)?;
-    message.urgency = Some(board_core::classify(
-        message.topic,
-        message.kind,
-        message.role.unwrap_or(board_core::RecipientRole::Unknown),
-        moved_to,
-        human,
-        message.urgent,
-    ));
-    let reference = message.reference.as_ref();
-    let board = reference.and_then(|r| r.board).map(|b| b.to_string());
-    let item = reference.and_then(|r| r.item).map(|i| i.to_string());
-    let comment = reference.and_then(|r| r.comment).map(|c| c.to_string());
-    let event_seq = reference
-        .and_then(|r| r.seq)
-        .map(|s| integer(s.0))
-        .transpose()?;
-    let instruction_version = reference
-        .and_then(|r| r.instruction_version)
-        .map(integer)
-        .transpose()?;
-    #[rustfmt::skip]
+struct Inbox {
+    regular: u64,
+    digest: Option<MessageId>,
+    seq: i64,
+}
+
+fn inboxes(m: &mut Mutation<'_, '_>, messages: &[Message]) -> Result<BTreeMap<AgentId, Inbox>> {
+    let recipients: Vec<_> = messages
+        .iter()
+        .map(|message| message.recipient.to_string())
+        .collect();
+    let direct = messages
+        .first()
+        .is_some_and(|message| message.kind == MessageKind::Direct);
+    let rows = m.c.rows(
+        "SELECT requested.id, a.unread_count, a.inbox_seq, digest.id, CASE WHEN $2 THEN a.data END \
+         FROM unnest($1::text[]) WITH ORDINALITY requested(id,ord) \
+         LEFT JOIN @.agents a ON a.id=requested.id \
+         LEFT JOIN @.messages digest ON digest.recipient=a.id AND digest.topic='overflow' AND digest.read_at IS NULL \
+         ORDER BY requested.ord",
+        &[&recipients, &direct],
+    )?;
+    let mut inboxes = BTreeMap::new();
+    for row in &rows {
+        let recipient = col::<&str>(row, 0)?.parse().map_err(invalid)?;
+        let missing = StoreError::NotFound { what: "agent" };
+        let unread = unsigned(col::<Option<i64>>(row, 1)?.ok_or(missing)?)?;
+        let digest = super::db::parsed(row, 3)?;
+        let regular = unread.saturating_sub(u64::from(digest.is_some()));
+        if direct {
+            let agent: board_core::Agent = decode(col(row, 4)?)?;
+            if agent.state != AgentState::Active
+                || agent.expires_at.is_some_and(|at| at <= m.now_at_write)
+            {
+                return Err(StoreError::Invalid(
+                    "owners, subscribers and waited-on agents must be active".into(),
+                ));
+            }
+            if regular >= UNREAD_LIMIT {
+                return Err(StoreError::Conflict(
+                    board_core::ConflictReason::InboxFull { recipient },
+                ));
+            }
+        }
+        inboxes.insert(
+            recipient,
+            Inbox {
+                regular,
+                digest,
+                seq: col(row, 2)?,
+            },
+        );
+    }
+    Ok(inboxes)
+}
+
+/// Keep message order. Only a second fold for the same inbox needs the previous batch's digest.
+pub(super) fn insert(m: &mut Mutation<'_, '_>, mut messages: &mut [Message]) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let mut inboxes = inboxes(m, messages)?;
+    while !messages.is_empty() {
+        let mut overflow = BTreeMap::new();
+        let mut end = messages.len();
+        for (index, message) in messages.iter().enumerate() {
+            let inbox = inboxes
+                .get_mut(&message.recipient)
+                .ok_or(StoreError::NotFound { what: "agent" })?;
+            if inbox.regular < UNREAD_LIMIT {
+                inbox.regular += 1;
+            } else if let std::collections::btree_map::Entry::Vacant(entry) =
+                overflow.entry(message.recipient)
+            {
+                entry.insert((index, inbox.digest));
+            } else {
+                end = index;
+                break;
+            }
+        }
+        let (batch, rest) = messages.split_at_mut(end);
+        if !overflow.is_empty() {
+            super::notify::fold(m, batch, &overflow)?;
+        }
+        let human = batch.iter().any(|message| {
+            message.kind == MessageKind::Notification && message.topic != Some(Topic::Overflow)
+        }) && actor_is_human(m)?;
+        let moved_to = moved_to_category(&mut m.c, batch)?;
+        for message in &mut *batch {
+            message.urgency = Some(board_core::classify(
+                message.topic,
+                message.kind,
+                message.role.unwrap_or(board_core::RecipientRole::Unknown),
+                moved_to.filter(|_| message.topic == Some(Topic::Status)),
+                human && message.topic != Some(Topic::Overflow),
+                message.urgent,
+            ));
+        }
+        insert_rows(&mut m.c, batch)?;
+        receive(m, batch, &mut inboxes)?;
+        super::delivery::enqueue(m, batch, human)?;
+        messages = rest;
+    }
+    Ok(())
+}
+
+fn insert_rows(conn: &mut Conn<'_, '_>, messages: &[Message]) -> Result<()> {
+    let mut data = Vec::with_capacity(messages.len());
+    for message in messages {
+        if let Some(reference) = &message.reference {
+            reference.seq.map(|seq| integer(seq.0)).transpose()?;
+            reference.instruction_version.map(integer).transpose()?;
+        }
+        data.push(encode(message)?);
+    }
+    conn.exec(
+        "INSERT INTO @.messages(id,recipient,sender,kind,topic,board,item,created_at,read_at,data,\
+         thread,subject,body,comment,event_seq,instruction_version) \
+         SELECT msg.id,msg.recipient,NULLIF(msg.sender,'system'),msg.kind,msg.topic,\
+         msg.ref->>'board',msg.ref->>'item',msg.created_at,msg.read_at,src.data,msg.thread,\
+         msg.subject,msg.body,msg.ref->>'comment',(msg.ref->>'seq')::bigint,(msg.ref->>'instruction_version')::bigint \
+         FROM unnest($1::text[]) WITH ORDINALITY src(data,ord), \
+         json_to_record(src.data::json) AS msg(id text,recipient text,sender text,kind text,topic text,\
+         ref json,created_at bigint,read_at bigint,thread text,subject text,body text) ORDER BY src.ord",
+        &[&data],
+    )?;
+    Ok(())
+}
+
+fn receive(
+    m: &mut Mutation<'_, '_>,
+    messages: &[Message],
+    inboxes: &mut BTreeMap<AgentId, Inbox>,
+) -> Result<()> {
+    let mut recipients = Vec::new();
+    let mut seqs = Vec::new();
+    let mut tags = Vec::new();
+    let mut kinds = Vec::new();
+    let mut data = Vec::new();
+    let mut ids = Vec::new();
+    let mut positions = Vec::new();
+    for message in messages {
+        let recipient = message.recipient;
+        let inbox = inboxes
+            .get_mut(&recipient)
+            .ok_or(StoreError::NotFound { what: "agent" })?;
+        let mut append = |body| -> Result<()> {
+            inbox.seq = inbox
+                .seq
+                .checked_add(1)
+                .ok_or_else(|| StoreError::Internal("PostgreSQL error (SQLSTATE 22003)".into()))?;
+            let event = InboxEvent {
+                recipient,
+                seq: Seq(unsigned(inbox.seq)?),
+                tag: EventTag(rand::random()),
+                at: m.ctx.now,
+                redacted: false,
+                body,
+            };
+            recipients.push(recipient.to_string());
+            seqs.push(inbox.seq);
+            tags.push(i64::from(event.tag.0));
+            kinds.push(event.body.kind());
+            data.push(encode(&event)?);
+            m.inbox_events.push(Arc::new(event));
+            Ok(())
+        };
+        if message.topic == Some(Topic::Overflow)
+            && let Some(old) = inbox.digest.replace(message.id)
+        {
+            append(InboxEventBody::MessagesRemoved {
+                ids: vec![old],
+                reason: MessageRemovalReason::Superseded,
+            })?;
+        }
+        append(InboxEventBody::MessageReceived {
+            message: board_core::MessageSummary::from(message),
+        })?;
+        ids.push(message.id.to_string());
+        positions.push(inbox.seq);
+    }
     m.c.exec(
-        "INSERT INTO @.messages(\
-           id,recipient,sender,kind,topic,board,item,created_at,read_at,data,\
-           thread,subject,body,comment,event_seq,instruction_version\
-         ) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)",
-        &[
-            &message.id.to_string(),
-            &message.recipient.to_string(),
-            &message.sender.map(|v| v.to_string()),
-            &enum_text(&message.kind)?,
-            &message.topic.as_ref().map(enum_text).transpose()?,
-            &board,
-            &item,
-            &message.created_at.0,
-            &message.read_at.map(|v| v.0),
-            &encode(message)?,
-            &message.thread.map(|id| id.to_string()),
-            &message.subject.as_ref().map(board_core::MessageSubject::as_str),
-            &message.body.as_str(),
-            &comment,
-            &event_seq,
-            &instruction_version,
-        ],
+        "UPDATE @.agents a SET inbox_seq=u.seq,inbox_tag=u.tag,unread_count=a.unread_count+u.delta \
+         FROM (SELECT recipient,max(seq) seq,(array_agg(tag ORDER BY seq DESC))[1] tag,\
+         sum(CASE WHEN kind='message_received' THEN 1 ELSE -1 END) delta \
+         FROM unnest($1::text[],$2::int8[],$3::int8[],$4::text[]) events(recipient,seq,tag,kind) \
+         GROUP BY recipient) u WHERE a.id=u.recipient",
+        &[&recipients, &seqs, &tags, &kinds],
     )?;
     m.c.exec(
-        "UPDATE @.agents SET unread_count=unread_count+1 WHERE id=$1",
-        &[&message.recipient.to_string()],
+        "INSERT INTO @.inbox_events(recipient,seq,tag,kind,data,at) SELECT *, $6 \
+         FROM unnest($1::text[],$2::int8[],$3::int8[],$4::text[],$5::text[])",
+        &[&recipients, &seqs, &tags, &kinds, &data, &m.ctx.now.0],
     )?;
-    emit(
-        m,
-        message.recipient,
-        InboxEventBody::MessageReceived {
-            message: board_core::MessageSummary::from(&*message),
-        },
-    )?;
-    // Record the inbox sequence position after emit bumps it.
-    let inbox_seq_row = m.c.row(
-        "SELECT inbox_seq FROM @.agents WHERE id=$1",
-        &[&message.recipient.to_string()],
-    )?;
-    let cur_seq: i64 = col(&inbox_seq_row, 0)?;
     m.c.exec(
-        "UPDATE @.messages SET inbox_seq=$1 WHERE id=$2",
-        &[&cur_seq, &message.id.to_string()],
+        "UPDATE @.messages msg SET inbox_seq=u.seq FROM unnest($1::text[],$2::int8[]) u(id,seq) WHERE msg.id=u.id",
+        &[&ids, &positions],
     )?;
-    super::delivery::enqueue(m, message, human)?;
     Ok(())
 }
 
@@ -541,12 +648,12 @@ fn actor_is_human(m: &mut Mutation<'_, '_>) -> Result<bool> {
 
 fn moved_to_category(
     c: &mut Conn<'_, '_>,
-    message: &Message,
+    messages: &[Message],
 ) -> Result<Option<board_core::StatusCategory>> {
-    let item = match (message.topic, message.reference.as_ref()) {
-        (Some(Topic::Status), Some(reference)) => reference.item,
-        _ => None,
-    };
+    let item = messages
+        .iter()
+        .find(|message| message.topic == Some(Topic::Status))
+        .and_then(|message| message.reference.as_ref()?.item);
     let Some(item) = item else {
         return Ok(None);
     };
@@ -574,16 +681,6 @@ fn check_urgent_sender(c: &mut Conn<'_, '_>, sender: AgentId) -> Result<()> {
     } else {
         Err(StoreError::Forbidden(ForbiddenReason::UrgentSenderRequired))
     }
-}
-
-fn require_active_agent(c: &mut Conn<'_, '_>, id: AgentId, now: Timestamp) -> Result<()> {
-    let agent: board_core::Agent = c.data("agents", id, "agent")?;
-    if agent.state != AgentState::Active || agent.expires_at.is_some_and(|at| at <= now) {
-        return Err(StoreError::Invalid(
-            "owners, subscribers and waited-on agents must be active".into(),
-        ));
-    }
-    Ok(())
 }
 
 fn valid_hook_session(session: &str) -> Result<()> {

@@ -226,6 +226,55 @@ fn replay_key(
     })
 }
 
+fn initial_subscribers(
+    m: &mut Mutation<'_, '_>,
+    board: BoardId,
+    subscribers: &[board_core::AgentId],
+) -> Result<Vec<SubscriptionRef>> {
+    if subscribers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<_> = subscribers.iter().map(ToString::to_string).collect();
+    let rows = m.c.rows(
+        "SELECT a.data, member.agent_id IS NOT NULL FROM unnest($1::text[]) WITH ORDINALITY requested(id,ord) \
+         LEFT JOIN @.agents a ON a.id=requested.id LEFT JOIN @.board_members member \
+         ON member.board_id=$2 AND member.agent_id=requested.id ORDER BY requested.ord",
+        &[&ids,&board.to_string()],
+    )?;
+    let mut initial = Vec::with_capacity(rows.len());
+    let mut joins = Vec::new();
+    let mut count = 0;
+    for row in &rows {
+        let data = col::<Option<&str>>(row, 0)?.ok_or(StoreError::NotFound { what: "agent" })?;
+        let record: board_core::Agent = crate::store::db::decode(data)?;
+        if record.state != board_core::AgentState::Active {
+            return Err(invalid(
+                "owners, subscribers and waited-on agents must be active",
+            ));
+        }
+        let agent = board_core::AgentRef::from(&record);
+        if !col::<bool>(row, 1)? {
+            if joins.is_empty() {
+                if m.admin_grants_only {
+                    crate::store::ops::require_admin(m, board)?;
+                }
+                count = super::member_count(m, board)?;
+            }
+            let limit = board_core::limits::MAX_BOARD_MEMBERS;
+            if count + joins.len() >= limit {
+                return Err(invalid(format!("at most {limit} members per board")));
+            }
+            joins.push(agent.clone());
+        }
+        initial.push(SubscriptionRef {
+            agent,
+            level: SubscriptionLevel::Status,
+        });
+    }
+    super::join_subscribers(m, board, joins)?;
+    Ok(initial)
+}
+
 pub(in crate::store) fn create_item(
     m: &mut Mutation<'_, '_>,
     (new, fingerprint): (NewItem, Option<Fingerprint>),
@@ -268,16 +317,8 @@ pub(in crate::store) fn create_item(
     if let Some(owner) = &owner {
         join(m, new.board, owner.id, true)?;
     }
-    let mut subscribers = Vec::new();
-    for agent in new.subscribers {
-        active_agent(&mut m.c, agent)?;
-        if owner.as_ref().is_none_or(|o| o.id != agent) {
-            join(m, new.board, agent, true)?;
-            subscribers.push(agent);
-        }
-    }
-    subscribers.sort();
-    subscribers.dedup();
+    let mut subscribers = new.subscribers;
+    let mut initial = initial_subscribers(m, new.board, &subscribers)?;
     // The creator follows what it creates (at its level, or the setting's),
     // unless it owns it. At the cap it is reported, not refused.
     let creator = m.ctx.actor.as_agent().ok_or(StoreError::Unauthorized)?;
@@ -288,12 +329,14 @@ pub(in crate::store) fn create_item(
         None => setting(&mut m.c)?.subscription.creator_level,
     };
     let level = level.subscription();
-    let mut creator_level = None;
     if let Some(level) = level
         && owner.as_ref().is_none_or(|o| o.id != creator.id)
     {
-        if subscribers.contains(&creator.id) {
-            creator_level = Some(level);
+        if let Some(found) = initial
+            .iter_mut()
+            .find(|subscription| subscription.agent.id == creator.id)
+        {
+            found.level = level;
         } else if subscribers.len() >= board_core::limits::MAX_SUBSCRIBERS {
             outcome.not_subscribed.push(board_core::NotSubscribed {
                 agent: creator.clone(),
@@ -302,17 +345,12 @@ pub(in crate::store) fn create_item(
         } else {
             subscribers.push(creator.id);
             subscribers.sort();
-            creator_level = Some(level);
+            initial.push(SubscriptionRef {
+                agent: active_agent(&mut m.c, creator.id)?,
+                level,
+            });
+            initial.sort_by_key(|subscription| subscription.agent.id);
         }
-    }
-    let mut initial = Vec::with_capacity(subscribers.len());
-    for agent in &subscribers {
-        let level = creator_level.filter(|_| *agent == creator.id);
-        let level = level.unwrap_or(SubscriptionLevel::Status);
-        initial.push(SubscriptionRef {
-            agent: active_agent(&mut m.c, *agent)?,
-            level,
-        });
     }
     let labels = apply_labels(
         m,

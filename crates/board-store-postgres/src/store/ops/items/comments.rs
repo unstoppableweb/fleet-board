@@ -528,6 +528,7 @@ pub(super) fn subscribe_mentioned(
 ) -> Result<()> {
     let board = t.card.board_id;
     let mut count: Option<usize> = None;
+    let mut joins = Vec::new();
     for agent in added {
         if Some(agent.id) == m.ctx.actor.id()
             || t.card.owner.as_ref().is_some_and(|o| o.id == agent.id)
@@ -544,21 +545,17 @@ pub(super) fn subscribe_mentioned(
         if !members.contains(&agent.id) {
             let known = match count {
                 Some(known) => known,
-                None => usize::try_from(col::<i64>(
-                    &m.c.row(
-                        "SELECT count(*) FROM @.board_members WHERE board_id=$1",
-                        &[&board.to_string()],
-                    )?,
-                    0,
-                )?)
-                .map_err(invalid)?,
+                None => super::member_count(m, board)?,
             };
             if known >= board_core::limits::MAX_BOARD_MEMBERS {
                 count = Some(known);
                 not_subscribed(outcome, agent, NotSubscribedReason::MembershipLimit);
                 continue;
             }
-            join(m, board, agent.id, true)?;
+            if joins.is_empty() && m.admin_grants_only {
+                crate::store::ops::require_admin(m, board)?;
+            }
+            joins.push(agent.clone());
             count = Some(known + 1);
         }
         t.card.subscriber_ids.push(agent.id);
@@ -567,6 +564,7 @@ pub(super) fn subscribe_mentioned(
             level: SubscriptionLevel::Status,
         });
     }
+    super::join_subscribers(m, board, joins)?;
     t.card.subscriber_ids.sort_unstable();
     t.card.subscriber_ids.dedup();
     t.subscribers.sort_by_key(|s| s.agent.id);

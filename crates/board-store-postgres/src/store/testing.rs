@@ -1803,6 +1803,7 @@ pub fn host_lists_follow_the_driver_rules(new: NewFixture<'_>) -> TestResult {
 #[derive(Clone)]
 enum Startup {
     Normal,
+    Count(Arc<AtomicUsize>),
     CaptureWriter(Arc<OnceLock<TcpStream>>),
     Notice,
     StallSetup,
@@ -1812,8 +1813,9 @@ enum Startup {
 }
 
 #[derive(Clone, Copy)]
-enum Ready {
+enum Ready<'a> {
     Forward,
+    Count(&'a AtomicUsize),
     Notice,
     Cancel,
     Delay(Duration),
@@ -1824,7 +1826,7 @@ enum Ready {
 fn through_ready(
     server: &mut impl io::Read,
     client: &mut TcpStream,
-    ready: Ready,
+    ready: Ready<'_>,
 ) -> io::Result<()> {
     loop {
         let mut header = [0; 5];
@@ -1852,6 +1854,10 @@ fn through_ready(
                     None
                 }
                 Ready::Forward => None,
+                Ready::Count(count) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    None
+                }
                 Ready::Reject(payload) => Some((b'E', payload)),
             };
             if let Some((tag, payload)) = extra {
@@ -1904,6 +1910,12 @@ fn forward(
         thread::spawn(move || -> io::Result<u64> {
             match startup {
                 Startup::Normal => {}
+                Startup::Count(count) => {
+                    let mut from_server = io::BufReader::new(from_server);
+                    loop {
+                        through_ready(&mut from_server, &mut to_client, Ready::Count(&count))?;
+                    }
+                }
                 Startup::CaptureWriter(writer) => {
                     if writer.get().is_none() {
                         let _ = writer.set(to_client.try_clone()?);
@@ -2131,6 +2143,103 @@ impl Drop for Proxy {
             }
         }
     }
+}
+
+/// Each `ReadyForQuery` ends one round trip. Warm the cache before comparing writes.
+pub fn write_round_trips_do_not_depend_on_recipient_count(new: NewFixture<'_>) -> TestResult {
+    use board_core::{
+        CommentBody, CommentKind, StatusCategory, SubscriptionLevel,
+        input::{ClaimItem, MoveTo, Position, Precondition},
+    };
+    let workspace = new()?;
+    let count = Arc::new(AtomicUsize::new(0));
+    let proxy = Proxy::listen(
+        &workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::Count(count.clone()),
+    )?;
+    let config = proxy.config(&workspace, "127.0.0.1", Duration::from_secs(10));
+    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    run(async move {
+        let actor = agent(&store, "sender").await?;
+        let owner = actor.actor.id().ok_or("sender")?;
+        let mut agents = Vec::new();
+        for name in ["ann", "bert", "clara", "daniela", "emmanuel"] {
+            agents.push(agent(&store, name).await?);
+        }
+        let take = || count.swap(0, Ordering::Relaxed);
+        let mut counts = Vec::new();
+        for (index, size) in [5, 1, 5].into_iter().enumerate() {
+            let made = store
+                .create_board(&actor, board(&format!("counts-{index}"))?)
+                .await?
+                .value;
+            let review = made
+                .task_statuses
+                .iter()
+                .find(|status| status.category == StatusCategory::Review)
+                .ok_or("review")?;
+            let recipients = agents[..size]
+                .iter()
+                .map(|ctx| ctx.actor.id().ok_or("recipient"))
+                .collect::<Result<Vec<_>, _>>()?;
+            let task = serde_json::from_value::<board_core::input::NewItem>(serde_json::json!({
+                "board": made.board.id, "kind": "task", "title": "Task", "creator_level": "none", "subscribers": recipients
+            }))?;
+            take();
+            store.create_item(&actor, task.clone(), None).await?;
+            let enrolling = take();
+            let item = store.create_item(&actor, task, None).await?.value.item.id;
+            let create = take();
+            let pre = Precondition::default();
+            for recipient in &recipients {
+                store
+                    .set_subscription_level(&actor, item, *recipient, SubscriptionLevel::All, pre)
+                    .await?;
+            }
+            take();
+            store
+                .add_comment(
+                    &actor,
+                    item,
+                    CommentBody::parse("Update")?,
+                    CommentKind::Comment,
+                    None,
+                    pre,
+                )
+                .await?;
+            let comment = take();
+            let claim = ClaimItem {
+                owner,
+                to_status: None,
+                message: None,
+                steal: false,
+                reopen: false,
+            };
+            store.claim_item(&actor, item, claim, pre).await?;
+            let claim = take();
+            let target = MoveTo {
+                status: review.id,
+                position: Position::Bottom,
+            };
+            store.move_item(&actor, item, target, None, pre).await?;
+            let moved = take();
+            let send = board_store::SendMessage {
+                recipients,
+                subject: None,
+                body: board_core::MessageBody::parse("Update")?,
+                reference: None,
+                urgent: false,
+            };
+            store.send_message(&actor, send).await?;
+            counts.push([create, comment, claim, moved, take(), enrolling]);
+        }
+        assert_eq!(
+            counts[1], counts[2],
+            "warm round trips: create, comment, claim, move, send, create with enrollment"
+        );
+        Ok(())
+    })
 }
 
 /// A session that comes back after the store is dropped (a read or a
