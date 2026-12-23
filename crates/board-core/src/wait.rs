@@ -124,10 +124,15 @@ impl WaitClearKind {
         self,
         actor: &crate::ActorRef,
         asker: Option<crate::AgentId>,
+        ended_by: Option<crate::AgentId>,
+        explicit: bool,
     ) -> bool {
-        self.allows_late_answer()
-            || (self == Self::Withdrawn
-                && (actor.is_local_admin() || asker.is_some_and(|id| actor.id() == Some(id))))
+        let own = actor.is_local_admin() || asker.is_some_and(|id| actor.id() == Some(id));
+        match self {
+            Self::Forced => explicit && (own || ended_by.is_some_and(|id| actor.id() == Some(id))),
+            Self::Withdrawn => own,
+            _ => self.allows_late_answer(),
+        }
     }
 
     /// Stable wire spelling.
@@ -143,6 +148,12 @@ impl WaitClearKind {
             Self::Unknown => "unknown",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplacedWait {
+    pub wait_id: WaitId,
+    pub question_preview: String,
 }
 
 /// Compact summary of one active wait carried on an [`crate::ItemCard`].
@@ -256,7 +267,7 @@ pub struct WaitView {
     pub comment: Option<CommentId>,
     /// A recipient clear, comment or duplicate end after reopening allows
     /// a late answer and reactivation. Only the asker or local administrator
-    /// can reactivate a withdrawal. Other kinds allow neither action.
+    /// can reactivate a withdrawal. Forced clears need an explicit ID.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_kind: Option<WaitClearKind>,
     /// Optional reason recorded on a deliberate clear.

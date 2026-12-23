@@ -196,9 +196,13 @@ for a comment that was later deleted returns the tombstone, never the text. A co
 
 ## Structured waits
 
-An active wait adds `wait_id` to the item card, and an active structured
-wait also adds `waiting_questions`. The clear contract: A non-null `wait`
-turns on the identity check: another wait, or no wait, is
+With `wait.multi`, match `item.waits[]` by `agent.id` even on filtered cards.
+`show` has full `item.active_waits[]`. Singular fields mirror the oldest wait.
+Rewriting your question returns `replaced_wait` beside `item`, with the old
+`wait_id` and `question_preview` (first 500 characters). A new slot omits it.
+Use the matching entry’s `wait_id` and read its `questions` in `active_waits`.
+The clear contract: A non-null `wait` turns on the identity check.
+A missing or inactive named ID is
 `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns
 the check off. A clear without a target returns `conflict/ambiguous_wait`
 for multiple active waits. `if_version` works with or without `wait`, and
@@ -239,18 +243,19 @@ answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
 The handshake manifest lists these bounds. The recipient can clear without
-answering. The asker withdraws the wait. Others, including administrators,
+answering. The asker withdraws the wait. Other members, including board administrators,
 must specify `--wait WAIT_ID --force` (`forbidden/wait_clear_requires_force`, exit 7).
 The ID alone checks identity. A third-party clear records the
 actor, `forced: true` and `clear_kind: "forced"` in the event.
 An active structured wait accepts answers. For `state: cleared`,
 check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
-allow late answers and reactivation. Only the asker or local administrator
-can reactivate `withdrawn`. A forced, replaced, answered or unknown end
+allow late answers and reactivation. In the CLI only the asker can undo a withdrawal.
+Only the asker or forcing member can restore `forced` with `--wait ID` before an answer.
+A local administrator cannot clear and restores by ID via local RPC/HTTP only. A replaced, answered or unknown end
 allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
-same-key retries return the original result. The CLI always sends the current
-wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
-`wait` from the item (omission is `invalid_request`). The CLI limits structured
+same-key retries return the original result. The CLI sends `--wait` or your active ID.
+Only if no waits are active can it select the latest visible end if eligible.
+Direct `answer_wait` RPC calls require `wait` (omission is `invalid_request`). The CLI limits structured
 waits and answers to tasks. Both stores accept them on projects.
 
 A complete `--questions` file is a JSON array of one to ten questions. This

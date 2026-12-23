@@ -2704,7 +2704,8 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             .clear_waiting(&asker, item.id, None, Precondition::default())
             .await,
         Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
-            count: 2
+            count: 2,
+            ..
         }))
     ));
     let first_wait_id = first
@@ -3231,9 +3232,11 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         assert_eq!(ended.clear_kind, Some(board_core::WaitClearKind::Forced));
         assert_eq!(ended.reason.as_deref(), Some("Resolved elsewhere"));
         assert!(matches!(
-            store.reactivate_wait(&admin, item.id, wait, pre).await,
+            store.reactivate_wait(&admin, item.id, None, pre).await,
             Err(StoreError::Conflict(ConflictReason::WaitCleared))
         ));
+        store.reactivate_wait(&admin, item.id, wait, pre).await?;
+        store.clear_waiting(&target, item.id, wait, pre).await?;
     }
     store
         .set_waiting_with_replace(&asker, project.id, extra, None, pre)
@@ -3241,7 +3244,8 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(matches!(
         store.set_waiting(&asker, project.id, ask, pre).await,
         Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
-            count: 2
+            count: 2,
+            ..
         }))
     ));
     Ok(())
@@ -3488,6 +3492,13 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         force: true,
         ..Default::default()
     };
+    let mut unnamed = force.clone();
+    unnamed.wait = None;
+    let refused = store
+        .clear_waiting_with_options(&owner, item, unnamed, pre)
+        .await;
+    assert!(matches!(refused, Err(StoreError::Invalid(_))));
+    assert_eq!(store.head().await?, head);
     assert!(matches!(
         store
             .clear_waiting_with_options(&owner, item, force.clone(), stale)
@@ -3571,7 +3582,10 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         store.reactivate_wait(&local, item, Some(wait), pre).await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
-    let active = store.set_waiting(&asker, item, request, pre).await?.value;
+    let active = store
+        .set_waiting(&asker, item, request.clone(), pre)
+        .await?
+        .value;
     let clear = crate::ClearWaiting {
         wait: active.wait_id,
         force: true,
@@ -3596,10 +3610,33 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(ended.reason.as_deref(), Some("Resolved"));
     assert!(matches!(
         store
-            .reactivate_wait(&asker, item, active.wait_id, pre)
+            .reactivate_wait(&recipient, item, active.wait_id, pre)
             .await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
+    let restored = store
+        .reactivate_wait(&asker, item, active.wait_id, pre)
+        .await?;
+    let ask = |agent, redirect| {
+        let mut next = request.clone();
+        next.agent = agent;
+        store.ask(&owner, item, next, redirect, pre)
+    };
+    let target = actor_id(&asker)?;
+    let before = ask(target, false).await?.value.item;
+    let mine = before.waits.iter().find(|entry| entry.agent.id == target);
+    let old = mine
+        .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?
+        .wait_id;
+    let head = store.head().await?;
+    assert!(matches!(ask(target, true).await,
+        Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })) if wait_id == old));
+    assert_eq!(store.head().await?, head);
+    let moved = ask(actor_id(&outsider)?, true).await?.value;
+    assert_eq!(moved.item.version, before.version + 1);
+    assert_eq!(moved.replaced_wait.map(|entry| entry.wait_id), Some(old));
+    assert_eq!(moved.item.waits.len(), 2);
+    assert!(moved.item.waits.contains(&restored.value.waits[0]));
     Ok(())
 }
 
@@ -5233,6 +5270,102 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         questions: None,
     };
     let other_ask = || store.set_waiting_with_replace(&other, item.id, ask.clone(), None, pre);
+    let sibling = actor_id(&other)?;
+    let (questions, rendered) = board_core::render_wait_questions(structured_questions())?;
+    let structured = board_core::SetWaiting {
+        question: rendered,
+        questions: Some(questions.clone()),
+        ..ask.clone()
+    };
+    let head = store.head().await?;
+    let (added, parallel) = tokio::try_join!(
+        store.set_waiting_with_replace(&asker, item.id, structured, None, pre),
+        set(sibling, None)
+    )?;
+    assert_ne!(added.value.version, parallel.value.version);
+    assert_eq!(store.head().await?.seq.0, head.seq.0 + 2);
+    let slot = |card: &board_core::ItemCard, agent| {
+        card.waits
+            .iter()
+            .find(|entry| entry.agent.id == agent)
+            .map(|entry| entry.wait_id)
+            .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))
+    };
+    let id = slot(&added.value, recipient)?;
+    let untouched = slot(&parallel.value, sibling)?;
+    let options = crate::ClearWaiting {
+        wait: Some(id),
+        force: true,
+        ..Default::default()
+    };
+    let submission = board_core::AnswerWait {
+        wait: Some(id),
+        answers: structured_answers(),
+    };
+    let force = || store.clear_waiting_with_options(&other, item.id, options.clone(), pre);
+    let answer = || store.answer_wait(&target, item.id, submission.clone(), pre);
+    force().await?;
+    assert!(matches!(
+        answer().await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    let (restored, retry) = tokio::try_join!(
+        resume(id),
+        store.reactivate_wait(&other, item.id, Some(id), pre)
+    )?;
+    assert_eq!(restored.events.len() + retry.events.len(), 1);
+    assert_eq!(restored.value.waits.len(), 2);
+    let filter = crate::WaitFilter {
+        wait: Some(id),
+        ..Default::default()
+    };
+    let read = store.get_wait_filtered(item.id, filter).await?.wait;
+    assert_eq!(read.and_then(|view| view.questions), Some(questions));
+    force().await?;
+    let (winner, reason) = one_winner(tokio::join!(resume(id), other_ask()))?;
+    assert!(matches!(reason, ConflictReason::WaitExists { .. }));
+    if slot(&winner, recipient)? != id {
+        clear(slot(&winner, recipient)?).await?;
+        resume(id).await?;
+    }
+    let (end, reply) = tokio::join!(force(), answer());
+    let lost = Some(StoreError::Conflict(ConflictReason::WaitCleared));
+    assert_ne!(end.is_ok(), reply.is_ok());
+    assert_eq!(end.err().or_else(|| reply.err()), lost);
+    assert_eq!(
+        store.get_item(item.id).await?.value.card.wait_id,
+        Some(untouched)
+    );
+    store
+        .clear_waiting(&other, item.id, Some(untouched), pre)
+        .await?;
+    let original = set(recipient, None).await?.value;
+    let rewrite = |ctx, question| {
+        let mut next = ask.clone();
+        next.question = question;
+        store.ask(ctx, item.id, next, false, pre)
+    };
+    let left = keyed(asker.clone(), "left", "set_waiting", 51)?;
+    let right = keyed(asker.clone(), "right", "set_waiting", 52)?;
+    let (left_result, right_result) = tokio::try_join!(
+        rewrite(&left, WaitingQuestion::parse("When?")?),
+        rewrite(&right, WaitingQuestion::parse("Where?")?)
+    )?;
+    let mut results = [left_result.value, right_result.value];
+    results.sort_by_key(|result| result.item.version);
+    let mut previous = original;
+    for result in results {
+        let old = result
+            .replaced_wait
+            .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?;
+        assert_eq!(Some(old.wait_id), previous.wait_id);
+        assert_eq!(Some(old.question_preview), previous.waiting_question);
+        assert_eq!(result.item.version, previous.version + 1);
+        previous = result.item;
+    }
+    store
+        .clear_waiting(&target, item.id, previous.wait_id, pre)
+        .await?;
     let alternate = board_core::SetWaiting {
         agent: actor_id(&other)?,
         ..ask.clone()

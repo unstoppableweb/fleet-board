@@ -15398,6 +15398,13 @@ async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestR
     assert_eq!(read["result"]["item"]["wait_id"], wait);
     let forced = clear(json!({"item":item,"wait":wait,"force":true}));
     h.mcp(true, Some(&token), &forced).await?.tool_ok();
+    let method = "reactivate_wait";
+    let bare = json!({"item":item});
+    h.expect_rpc(None, StatusCode::UNAUTHORIZED, method, bare)
+        .await?;
+    let named = json!({"item":item,"wait":wait});
+    let restored = h.expect_rpc(None, StatusCode::OK, method, named).await?;
+    assert_eq!(restored["result"]["item"]["wait_id"], wait);
     h.finish().await
 }
 
@@ -15408,11 +15415,14 @@ async fn wait_options_reject_a_stale_comment_target_without_a_write() -> TestRes
     let params = json!({"item":item,"body":"Done","clear_wait":board_core::WaitId::new()});
     let request = json!({"method":"add_comment","params":params});
     let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply["error"]["code"], "invalid_request");
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
     let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
     assert_eq!(read["result"]["item"]["wait_id"], wait);
     assert_eq!(read["result"]["item"]["comment_count"], 0);
+    let params = json!({"item":item,"body":"Done","clear_wait":wait});
+    h.expect_rpc(Some(&token), StatusCode::OK, "add_comment", params)
+        .await?;
     h.finish().await
 }
 
@@ -15420,8 +15430,11 @@ async fn wait_options_reject_a_stale_comment_target_without_a_write() -> TestRes
 async fn wait_options_reject_unsupported_read_filters() -> TestResult {
     let h = Harness::start().await?;
     let (item, _, wait) = active_wait(&h).await?;
+    let selected = h
+        .fixture_rpc("get_wait", json!({"item":item,"wait":wait}))
+        .await?;
+    assert_eq!(selected["result"]["wait"]["wait_id"], wait);
     for params in [
-        json!({"item":item,"wait":board_core::WaitId::new()}),
         json!({"item":item,"agent":"test-agent"}),
         json!({"item":item,"asker":"responder"}),
     ] {
@@ -15464,6 +15477,24 @@ async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResu
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_rpc_resolves_the_recipient_for_waiting_sort() -> TestResult {
     let h = Harness::start().await?;
+    let token = Some(h.token.as_str());
+    let params = json!({"kind":"task","board":"missing","sort":"waiting"});
+    let error = h
+        .expect_rpc(token, StatusCode::BAD_REQUEST, "list_items", params)
+        .await?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(
+        error["error"]["message"],
+        "waiting sort requires find_items with waiting_on"
+    );
+    let params = json!({"sort":"waiting","owner":"test-agent"});
+    let error = h
+        .expect_rpc(token, StatusCode::BAD_REQUEST, "find_items", params)
+        .await?;
+    assert_eq!(
+        error["error"]["message"],
+        "sort waiting requires waiting_on"
+    );
     let item = create_item(&h, "waiting").await?;
     h.fixture_agent("responder").await?;
     let wait = json!({"item":item,"agent":"responder","question":"Ready?"});

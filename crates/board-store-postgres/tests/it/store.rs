@@ -3661,6 +3661,8 @@ mod graph {
             let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
             let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
             assert!([&late, &back].iter().all(|r| matches!(r, Err(StoreError::Conflict(ConflictReason::WaitCleared)))), "{late:?} {back:?}");
+            let restored = store.reactivate_wait(&local, waited, Some(wait_id), NONE).await;
+            assert!(matches!(restored, Err(StoreError::Conflict(ConflictReason::WaitCleared))));
             // An agent's parent is an agent, not an item.
             let new = input(json!({ "name": "r1-delegate", "kind": "agent", "parent": oid }))?;
             let delegate = store.register_agent(&local, new, board_core::TokenDigest::new([144; 32])).await?.value.id;

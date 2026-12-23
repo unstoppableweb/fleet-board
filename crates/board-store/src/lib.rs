@@ -595,6 +595,27 @@ pub struct CommentOptions {
     pub clear_wait: Option<board_core::WaitId>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitSet {
+    #[serde(flatten)]
+    pub item: ItemCard,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_wait: Option<board_core::wait::ReplacedWait>,
+}
+
+impl WaitSet {
+    pub fn new(item: ItemCard, previous: Option<(board_core::WaitId, &str)>) -> Self {
+        let replaced_wait = previous.map(|(wait_id, question)| board_core::wait::ReplacedWait {
+            wait_id,
+            question_preview: board_core::wait_question_preview(question).0,
+        });
+        Self {
+            item,
+            replaced_wait,
+        }
+    }
+}
+
 /// Target and options for [`Store::clear_waiting_with_options`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClearWaiting {
@@ -667,6 +688,7 @@ pub fn wait_clear_kind(
 
 #[derive(Debug)]
 pub struct EndedWait {
+    pub ended_by: Option<AgentId>,
     pub snapshot: board_core::WaitingSnapshot,
     pub wait_id: board_core::WaitId,
     pub kind: board_core::WaitClearKind,
@@ -725,6 +747,7 @@ impl EndedWait {
             *comment,
         );
         Some(Self {
+            ended_by: event.actor,
             wait_id: snapshot.wait_id?,
             snapshot: snapshot.clone(),
             kind,
@@ -1961,6 +1984,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         level: board_core::SubscriptionLevel,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    async fn ask(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        waiting: board_core::SetWaiting,
+        replace: bool,
+        pre: Precondition,
+    ) -> Result<Written<WaitSet>, StoreError> {
+        let _ = (ctx, item, waiting, replace, pre);
+        Err(StoreError::Unsupported("multi-wait ask"))
+    }
     /// Sets a single wait or replaces the asker's wait on the same recipient.
     async fn set_waiting(
         &self,

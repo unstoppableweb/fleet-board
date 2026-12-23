@@ -1214,8 +1214,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     &body,
                     &reference,
                 );
-                if multi_wait
-                    && let Some(asker) = previous_wait.asker.as_ref()
+                if let Some(asker) = previous_wait.asker.as_ref()
                     && asker.id != previous_wait.agent.id
                 {
                     let asker_recipients = filter_recipients(&change, [asker.id]);

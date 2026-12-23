@@ -2410,6 +2410,7 @@ impl Board {
             inbox_cursor: written.inbox_cursor,
             replayed: written.replayed,
             mentions: written.value.mentions,
+            replaced_wait: None,
             cleared_relation: None,
         })
     }
@@ -2548,7 +2549,9 @@ impl Board {
             return self.require_favorites();
         }
         if actor.is_local_admin() {
-            if matches!(body.name(), "get_settings" | "set_settings") {
+            if matches!(body.name(), "get_settings" | "set_settings")
+                || matches!(body, RequestBody::ReactivateWait(params) if params.wait.is_some())
+            {
                 return Ok(());
             }
             if self.store.admin_grants_only()
@@ -2720,6 +2723,12 @@ impl Board {
         ctx: &WriteCtx,
         key_fingerprint: Option<Fingerprint>,
     ) -> Result<Value, ApiError> {
+        if matches!(&body, RequestBody::ListItems(params) if params.sort == board_core::ItemSort::Waiting)
+        {
+            return Err(ApiError::invalid_request(
+                "waiting sort requires find_items with waiting_on",
+            ));
+        }
         if let Some(value) = self.dispatch_inbox(&body, ctx).await? {
             return Ok(value);
         }
@@ -3463,10 +3472,9 @@ impl Board {
                 }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
-                let structured = params.questions.is_some();
-                item_written(
+                wait_written(
                     self.store
-                        .set_waiting_single(
+                        .ask(
                             ctx,
                             item,
                             SetWaiting {
@@ -3482,10 +3490,7 @@ impl Board {
                             },
                         )
                         .await
-                        .map_err(|error| {
-                            map_wait_error(error, item, ctx, Some((agent, structured)))
-                        })?,
-                    false,
+                        .map_err(|error| map_wait_error(error, item, ctx.actor.id()))?,
                 )
             }
             RequestBody::ClearWaiting(params) => {
@@ -3516,7 +3521,7 @@ impl Board {
                             },
                         )
                         .await
-                        .map_err(|error| map_wait_error(error, item, ctx, None))?,
+                        .map_err(|error| map_wait_error(error, item, ctx.actor.id()))?,
                     false,
                 )
             }
@@ -3524,7 +3529,7 @@ impl Board {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
-                        .reactivate_wait_single(
+                        .reactivate_wait(
                             ctx,
                             item,
                             params.wait,
@@ -3540,19 +3545,23 @@ impl Board {
                 )
             }
             RequestBody::GetWait(params) => {
-                if params.wait.is_some() || params.agent.is_some() || params.asker.is_some() {
+                if params.agent.is_some() || params.asker.is_some() {
                     return Err(ApiError::invalid_request(
-                        "get_wait does not support wait, agent or asker",
+                        "get_wait does not support agent or asker",
                     ));
                 }
+                let filter = board_store::WaitFilter {
+                    wait: params.wait,
+                    ..Default::default()
+                };
                 let member = self.hosted_read_member(&ctx.actor);
                 let read = if let Some(member) = member {
                     self.store
-                        .get_wait_for_member(&params.item, params.kind, member)
+                        .get_wait_filtered_for_member(&params.item, params.kind, filter, member)
                         .await
                 } else {
                     let item = self.item_of_kind(&params.item, params.kind).await?;
-                    self.store.get_wait(item).await
+                    self.store.get_wait_filtered(item, filter).await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
                 value_capped(&read)
@@ -3949,6 +3958,7 @@ impl Board {
                         inbox_cursor,
                         replayed,
                         mentions: created.mentions,
+                        replaced_wait: None,
                         cleared_relation: None,
                     })
                 }
@@ -3978,6 +3988,7 @@ impl Board {
                                     inbox_cursor: written.inbox_cursor,
                                     replayed: written.replayed,
                                     mentions: written.value.mentions,
+                                    replaced_wait: None,
                                     cleared_relation: None,
                                 }),
                                 Err(
@@ -4884,11 +4895,6 @@ impl Board {
                 })
             }
             RequestBody::AddComment(params) => {
-                if params.clear_wait.is_some() {
-                    return Err(ApiError::invalid_request(
-                        "add_comment does not support clear_wait",
-                    ));
-                }
                 let item = self
                     .store
                     .resolve_item(&params.item)
@@ -4909,7 +4915,7 @@ impl Board {
                                 if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
                             },
                             mentions_members_only: params.mentions_members_only,
-                            clear_wait: None,
+                            clear_wait: params.clear_wait,
                         },
                     )
                     .await
@@ -6457,40 +6463,27 @@ fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str
     }
 }
 
-fn map_wait_error(
-    error: StoreError,
-    item: ItemId,
-    ctx: &WriteCtx,
-    ask: Option<(AgentId, bool)>,
-) -> ApiError {
+fn map_wait_error(error: StoreError, item: ItemId, caller: Option<AgentId>) -> ApiError {
     let command = format!("board {} ask {item}", item.kind().as_str());
     let message = match &error {
         StoreError::Conflict(board_core::ConflictReason::WaitExists {
             wait_id,
             agent,
+            asker: Some(asker),
+        }) if Some(asker.id) == caller => format!(
+            "Wait {wait_id} already targets {agent}. Omit --replace to rewrite your question."
+        ),
+        StoreError::Conflict(board_core::ConflictReason::WaitExists {
+            wait_id,
+            agent,
             asker,
         }) => {
-            if let Some((target, structured)) = ask
-                && asker.as_ref().map(|who| who.id) == ctx.actor.id()
-            {
-                if structured && item.kind() == ItemKind::Project {
-                    format!(
-                        "Your wait {wait_id} on {item} is for {agent}. To change the recipient, send `replace: true` with `set_waiting`."
-                    )
-                } else {
-                    let input = if structured { "--questions -" } else { "-" };
-                    format!(
-                        "Your wait {wait_id} is for {agent}. To change the recipient, supply the question on stdin: `{command} {target} --replace {input}`."
-                    )
-                }
-            } else {
-                let who = asker
-                    .as_ref()
-                    .map_or_else(|| "The local administrator".to_owned(), ToString::to_string);
-                format!(
-                    "Wait {wait_id} on {item} is for {agent}. {who} asked the question. Please ask them or wait."
-                )
-            }
+            let who = asker
+                .as_ref()
+                .map_or_else(|| "The local administrator".to_owned(), ToString::to_string);
+            format!(
+                "Wait {wait_id} on {item} is for {agent}. {who} asked the question. Please ask them or wait."
+            )
         }
         StoreError::Forbidden(board_store::ForbiddenReason::WaitClearRequiresForce {
             wait_id,
@@ -6909,8 +6902,22 @@ fn label_written(written: Written<board_core::Label>) -> Result<Value, ApiError>
     })
 }
 
+fn wait_written(written: Written<board_store::WaitSet>) -> Result<Value, ApiError> {
+    value(&ItemWritten {
+        item: written.value.item,
+        replaced_wait: written.value.replaced_wait,
+        created: false,
+        cursor: written.cursor,
+        inbox_cursor: written.inbox_cursor,
+        replayed: written.replayed,
+        mentions: board_core::MentionOutcome::default(),
+        cleared_relation: None,
+    })
+}
+
 fn item_written(written: Written<board_core::ItemCard>, created: bool) -> Result<Value, ApiError> {
     value(&ItemWritten {
+        replaced_wait: None,
         item: written.value,
         created,
         cursor: written.cursor,
@@ -6931,6 +6938,7 @@ fn item_transition_written(
         inbox_cursor: written.inbox_cursor,
         replayed: written.replayed,
         mentions: board_core::MentionOutcome::default(),
+        replaced_wait: None,
         cleared_relation: written.value.cleared_relation,
     })
 }
@@ -6952,6 +6960,7 @@ fn item_updated_written(written: Written<board_store::ItemUpdated>) -> Result<Va
         inbox_cursor: written.inbox_cursor,
         replayed: written.replayed,
         mentions: written.value.mentions,
+        replaced_wait: None,
         cleared_relation: None,
     })
 }
@@ -7374,6 +7383,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
                 inbox_cursor: written.inbox_cursor,
                 replayed: true,
                 mentions: written.value.mentions,
+                replaced_wait: None,
                 cleared_relation: None,
             })
         }
@@ -7386,6 +7396,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
                 inbox_cursor: written.inbox_cursor,
                 replayed: true,
                 mentions: written.value.mentions,
+                replaced_wait: None,
                 cleared_relation: None,
             })
         }
@@ -7393,8 +7404,8 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
             item_transition_written(restored::<board_store::ItemTransition>(stored)?)
         }
         "move_item_board" => item_board_written(restored::<board_core::ItemBoardMoved>(stored)?),
+        "set_waiting" => wait_written(restored(stored)?),
         "set_owner"
-        | "set_waiting"
         | "clear_waiting"
         | "reactivate_wait"
         | "add_subscribers"
