@@ -200,6 +200,7 @@ impl Harness {
     /// A daemon whose SSE egress queues hold every chunk until the gate opens.
     fn start_with_egress_gate(
         gate: Arc<board_http::test_support::EgressGate>,
+        hosted: bool,
     ) -> impl std::future::Future<Output = TestResult<Self>> + Send {
         Box::pin(Self::start_gated(
             None,
@@ -207,7 +208,7 @@ impl Harness {
             "127.0.0.1:0",
             McpMode::Off,
             Some(gate),
-            false,
+            hosted,
         ))
     }
 
@@ -14837,6 +14838,41 @@ async fn read_until_end_or_quiet(
     }
 }
 
+async fn delete_at_gate(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    delete: impl Future<Output = TestResult<(StatusCode, Value)>>,
+    pending: bool,
+    check: impl Future<Output = TestResult>,
+) -> TestResult<StatusCode> {
+    if !pending {
+        let (status, _) = delete.await?;
+        gate.open();
+        return Ok(status);
+    }
+    let (started, release) = board_store_sqlite::test_support::hold_next_redaction(&h.sqlite);
+    let held = async {
+        let wait = Duration::from_secs(5);
+        tokio::task::spawn_blocking(move || started.recv_timeout(wait)).await??;
+        assert!(!h.board.store().redaction_generation().settled());
+        gate.open();
+        check.await?;
+        drop(release);
+        TestResult::Ok(())
+    };
+    let ((status, _), ()) = tokio::try_join!(delete, held)?;
+    Ok(status)
+}
+
+async fn assert_frame_waits(body: &mut Incoming) {
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), body.frame())
+            .await
+            .is_err(),
+        "the stream must hold its frame until the delete settles"
+    );
+}
+
 /// Security boundary: a slow SSE client leaves chunks in boardd's
 /// egress queue, after the hub checked them. A comment delete that commits
 /// while a chunk with its text waits there must not see that chunk sent
@@ -14845,9 +14881,48 @@ async fn read_until_end_or_quiet(
 /// every chunk in the queue until the delete commits; it stops no process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sse_egress_queues_drop_text_queued_before_a_comment_delete() -> TestResult {
+    check_sse_comment_delete(false, SseDelete::Commit).await?;
+    check_sse_comment_delete(true, SseDelete::Commit).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn board_sse_keeps_event_order_after_a_comment_rollback() -> TestResult {
+    check_sse_comment_delete(true, SseDelete::BoardRollback).await?;
+    check_sse_comment_delete(false, SseDelete::BoardRollback).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inbox_sse_keeps_event_order_after_a_comment_rollback() -> TestResult {
+    check_sse_comment_delete(true, SseDelete::InboxRollback).await?;
+    check_sse_comment_delete(false, SseDelete::InboxRollback).await
+}
+
+enum SseDelete {
+    Commit,
+    BoardRollback,
+    InboxRollback,
+}
+
+async fn check_sse_comment_delete(hosted: bool, outcome: SseDelete) -> TestResult {
+    sse_comment_delete(hosted, outcome, false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn board_and_inbox_sse_hold_frames_until_a_comment_delete_settles() -> TestResult {
+    for outcome in [
+        SseDelete::Commit,
+        SseDelete::BoardRollback,
+        SseDelete::InboxRollback,
+    ] {
+        sse_comment_delete(true, outcome, true).await?;
+    }
+    Ok(())
+}
+
+async fn sse_comment_delete(hosted: bool, outcome: SseDelete, pending: bool) -> TestResult {
     const SECRET: &str = "ghp_LVP08EgressQueueSecret012345";
     let (gate, mut queued) = board_http::test_support::EgressGate::new();
-    let h = Harness::start_with_egress_gate(Arc::clone(&gate)).await?;
+    let h = Harness::start_with_egress_gate(Arc::clone(&gate), hosted).await?;
     let (_, registration) = h
         .rpc_as(
             false,
@@ -14859,19 +14934,13 @@ async fn sse_egress_queues_drop_text_queued_before_a_comment_delete() -> TestRes
         .as_str()
         .ok_or("missing token")?
         .to_owned();
-    let (_, board) = h
-        .rpc(json!({"method":"create_board","params":{"slug":"egress"}}))
-        .await?;
+    let board = h.create_fixture_board("egress").await?;
     let start = board["result"]["cursor"]
         .as_str()
         .ok_or("missing cursor")?
         .to_owned();
-    h.rpc_as(
-        false,
-        Some(&reader),
-        json!({"method":"join_board","params":{"board":"egress"}}),
-    )
-    .await?;
+    h.fixture_membership("add_member", "egress", "egress-reader")
+        .await?;
     h.rpc(
         json!({"method":"create_item","params":{"kind":"task","board":"egress","title":"queued"}}),
     )
@@ -14931,12 +15000,12 @@ async fn sse_egress_queues_drop_text_queued_before_a_comment_delete() -> TestRes
         }
     };
     let reader_bearer = format!("Bearer {reader}");
-    let events = open(
+    let mut events = open(
         format!("/api/v1/events?after={start}&board=egress"),
         reader_bearer.clone(),
     )
     .await?;
-    let notices = open(
+    let mut notices = open(
         format!("/api/v1/inbox/events?after={inbox_start}"),
         h.bearer.clone(),
     )
@@ -14977,16 +15046,62 @@ async fn sse_egress_queues_drop_text_queued_before_a_comment_delete() -> TestRes
         seen.push(text);
     }
 
-    // The delete commits while both chunks with the text wait in the queues.
-    let (status, _) = h
-        .rpc_as(
-            false,
-            Some(&reader),
-            json!({"method":"delete_comment","params":{"comment":comment_id}}),
-        )
-        .await?;
+    if !matches!(outcome, SseDelete::Commit) {
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    }
+    let delete = h.rpc_as(
+        false,
+        Some(&reader),
+        json!({"method":"delete_comment","params":{"comment":comment_id}}),
+    );
+    let status = delete_at_gate(&h, &gate, delete, pending, async {
+        tokio::join!(
+            assert_frame_waits(events.body_mut()),
+            assert_frame_waits(notices.body_mut())
+        );
+        Ok(())
+    })
+    .await?;
+    if !matches!(outcome, SseDelete::Commit) {
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        let board = matches!(outcome, SseDelete::BoardRollback);
+        let (response, kind, field) = if board {
+            (events, "comment_added", "comment")
+        } else {
+            (notices, "message_received", "message")
+        };
+        let mut frames = Frames::new(response.into_body());
+        for chunk in seen {
+            for queued in SseParser::new().feed(chunk.as_bytes()) {
+                if queued.event.as_deref() == Some(kind) {
+                    let page = frames.read_through(kind).await?;
+                    let event = page.last().ok_or("queued event")?;
+                    assert_eq!(event["cursor"], queued.id.ok_or("queued cursor")?);
+                    if queued.data.contains(SECRET) {
+                        assert!(event.to_string().contains(SECRET));
+                    }
+                }
+            }
+        }
+        for marker in ["First marker", "Second marker"] {
+            let id = if board {
+                add_comment(&h, "egress#1", marker).await?
+            } else {
+                let send = json!({"method":"send_message","params":{"recipients":["test-agent"],"body":marker}});
+                let (status, sent) = h.rpc_as(false, Some(&reader), send).await?;
+                assert_eq!(status, StatusCode::OK);
+                sent["result"]["ids"][0]
+                    .as_str()
+                    .ok_or("message id")?
+                    .to_owned()
+            };
+            let next = frames.read_through(kind).await?;
+            assert_eq!(next.last().ok_or("event")?["data"][field]["id"], id);
+        }
+        drop(frames);
+        return h.finish().await;
+    }
     assert_eq!(status, StatusCode::OK, "delete_comment failed");
-    gate.open();
     for (name, response) in [("events", events), ("inbox", notices)] {
         let mut body = response.into_body();
         let (read, ended) = read_until_end_or_quiet(&mut body, Duration::from_secs(5)).await?;
@@ -20155,6 +20270,111 @@ async fn mcp_events_a_delete_ends_an_open_stream() -> TestResult {
     h.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_keeps_event_order_after_a_comment_rollback_and_stops_on_commit() -> TestResult {
+    mcp_comment_delete(DeleteTiming::Settled).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_holds_frames_until_a_comment_delete_settles() -> TestResult {
+    mcp_comment_delete(DeleteTiming::Pending).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_shutdown_ends_the_wait_for_a_comment_delete() -> TestResult {
+    mcp_comment_delete(DeleteTiming::Shutdown).await
+}
+
+#[derive(Clone, Copy)]
+enum DeleteTiming {
+    Settled,
+    Pending,
+    Shutdown,
+}
+
+async fn mcp_comment_delete(timing: DeleteTiming) -> TestResult {
+    let pending = !matches!(timing, DeleteTiming::Settled);
+    let shutdown = matches!(timing, DeleteTiming::Shutdown);
+    for hosted in [true, false] {
+        for commit in [true, false] {
+            within(async {
+                let (gate, mut queued) = board_http::test_support::EgressGate::new();
+                let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, Some(Arc::clone(&gate)), hosted).await?;
+                harness.create_fixture_board("stream").await?;
+                event_test_write(&harness, "stream").await?;
+                let params = json!({"name":"fleet_board.board_event", "arguments":{"kinds":["comment_added"]}, "cursor":null});
+                let mut stream = harness.open_stream(&harness.token, &params).await?;
+                let mut wait_for = async |text: &str| -> TestResult {
+                    while let Some(chunk) = queued.recv().await {
+                        if String::from_utf8_lossy(&chunk).contains(text) {
+                            return Ok(());
+                        }
+                    }
+                    Err("expected a queued frame".into())
+                };
+                wait_for("notifications/events/active").await?;
+                let comment = add_comment(&harness, "stream#1", "Queued comment").await?;
+                wait_for("Queued comment").await?;
+                if !commit {
+                    board_store_sqlite::test_support::fail_next_revoking_commit(&harness.sqlite);
+                }
+                let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+                let mut frames = gate.watch_lock();
+                let status = delete_at_gate(&harness, &gate, harness.rpc(delete), pending, async {
+                    assert_eq!(frames.recv().await, Some(false));
+                    assert_frame_waits(&mut stream.body).await;
+                    if shutdown {
+                        harness.board.request_shutdown();
+                        let end = tokio::time::timeout(Duration::from_secs(2), stream.body.frame()).await
+                            .map_err(|_| "shutdown must end the redaction wait")?;
+                        assert!(end.is_none(), "shutdown must withhold the queued frame");
+                    }
+                    Ok(())
+                }).await?;
+                if shutdown {
+                    assert_eq!(status, if commit { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE });
+                } else if commit {
+                    assert_eq!(status, StatusCode::OK);
+                    assert_mcp_stream_ends_with_no_event(&mut stream, "committed delete").await?;
+                } else {
+                    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+                    let queued = stream.next_where(|message| notification(message) == "notifications/events/event").await?;
+                    assert_eq!(queued["params"]["data"]["data"]["comment"]["id"], comment);
+
+                    // After the rollback, each new frame needs only one credential decision.
+                    let (first, release) = gate.pause_next_decision();
+                    let check = async {
+                        first.await?;
+                        let mut frames = gate.watch_lock();
+                        let (second, _release) = gate.pause_next_decision();
+                        drop(release);
+                        second.await?;
+                        assert_eq!(frames.try_recv(), Ok(false), "the next decision must be for a new frame");
+                        TestResult::Ok(())
+                    };
+                    let write = async {
+                        let next = add_comment(&harness, "stream#1", "Next comment").await?;
+                        let last = add_comment(&harness, "stream#1", "Last comment").await?;
+                        TestResult::Ok([next, last])
+                    };
+                    let ((), ids) = tokio::try_join!(check, write)?;
+                    for id in ids {
+                        let event = stream.next_where(|message| notification(message) == "notifications/events/event").await?;
+                        assert_eq!(event["params"]["data"]["data"]["comment"]["id"], id);
+                    }
+                    let (status, _) = harness.rpc(json!({"method":"delete_comment","params":{"comment":comment}})).await?;
+                    assert_eq!(status, StatusCode::OK);
+                    add_comment(&harness, "stream#1", "After commit").await?;
+                    assert_mcp_stream_ends_with_no_event(&mut stream, "commit after rollback").await?;
+                }
+                drop(stream);
+                harness.finish().await
+            }).await?;
+        }
+    }
+    Ok(())
+}
+
 /// #174 review run 2, R2-D02: a stream's wake check is a budgeted read, not
 /// an unbudgeted hub replay: with every query permit held, a waiting stream
 /// reports `query_busy` (retryable) instead of reading outside the budget.
@@ -20218,7 +20438,7 @@ async fn mcp_events_the_gate_notes_the_redaction_before_the_handler_runs() -> Te
         .rpc(json!({"method":"delete_comment","params":{"comment":comment_id}}))
         .await?;
     assert_eq!(status, StatusCode::OK, "delete_comment failed");
-    let body = gate.wrap(axum::body::Body::from(frame));
+    let body = gate.wrap(axum::body::Body::from(frame), h.board.shutdown_receiver());
     let left = body.collect().await?.to_bytes();
     assert!(
         left.is_empty(),
@@ -20243,7 +20463,10 @@ async fn mcp_events_a_frame_goes_from_its_last_check_to_hyper_without_an_await()
         "event: message\ndata: {}\n\n",
         json!({"jsonrpc":"2.0","method":"notifications/events/heartbeat","params":{}})
     );
-    let mut body = gate.wrap(axum::body::Body::from(frame.clone()));
+    let mut body = gate.wrap(
+        axum::body::Body::from(frame.clone()),
+        h.board.shutdown_receiver(),
+    );
     let first = body
         .frame()
         .now_or_never()
