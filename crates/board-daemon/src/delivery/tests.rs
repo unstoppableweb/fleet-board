@@ -1826,16 +1826,20 @@ async fn fleet_state_mismatch_and_fallback_show_are_waits() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_fleet_falls_back_to_show_then_send_and_is_remembered() -> TestResult {
     use FleetSessionState::{Idle, Parked, Stopped};
-    for old in ["5", "2"] {
+    for (old, name) in [("5", "fleet"), ("2", "fleet"), ("2", "fleet-old")] {
         let dir = tempfile::tempdir()?;
-        let fleet = fake_fleet(dir.path()).await?;
+        let mut fleet = fake_fleet(dir.path()).await?;
+        if name != "fleet" {
+            let bin = dir.path().join(name);
+            tokio::fs::symlink(dir.path().join("fleet"), &bin).await?;
+            fleet = FleetChannel::new(Some(bin));
+        }
         tokio::fs::write(dir.path().join("old"), old).await?;
         if old == "2" {
-            tokio::fs::write(
-                dir.path().join("legacy"),
-                "error: unexpected argument '--no-start' found\n\nUsage: fleet [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n",
-            )
-            .await?;
+            let usage = format!(
+                "error: unexpected argument '--no-start' found\n\nUsage: {name} [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n"
+            );
+            tokio::fs::write(dir.path().join("legacy"), usage).await?;
         }
         // First attempt: the guarded send is refused, then show and send.
         let (result, args, sent) = fleet_attempt(&fleet, dir.path(), "idle", None).await?;

@@ -707,18 +707,17 @@ fn fleet_daemon_down(output: &process::ProcessOutput) -> bool {
             .is_ok_and(|error| error["code"] == "daemon_not_running")
 }
 
-fn rejects_no_start(output: &process::ProcessOutput) -> bool {
-    const ERROR: &[u8] = b"error: unexpected argument '--no-start' found\n";
-    const USAGE: &[u8] =
-        b"\nUsage: fleet [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n";
+fn rejects_no_start(output: &process::ProcessOutput, bin: Option<&std::path::Path>) -> bool {
+    const ERROR: &str = "error: unexpected argument '--no-start' found\n";
+    let name = bin
+        .and_then(|path| path.file_name()?.to_str())
+        .unwrap_or("fleet");
     output.code == Some(FLEET_USAGE_ERROR)
         && !output.cut
         && output.stdout_complete
         && output.stdout.is_empty()
-        && output
-            .stderr
-            .strip_prefix(ERROR)
-            .is_some_and(|rest| rest.is_empty() || rest == USAGE)
+        && (output.stderr == ERROR.as_bytes()
+            || output.stderr == format!("{ERROR}\nUsage: {name} [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n").as_bytes())
 }
 
 /// A fleet command that exited without delivering. It is `unauthorized_caller`
@@ -1088,7 +1087,8 @@ impl FleetJob<'_> {
             self.fleet.run_fleet(command, input, remaining.min(limit))
         };
         let result = run(true).await?;
-        if result.as_ref().is_ok_and(rejects_no_start) {
+        let bin = self.fleet.fleet_bin.as_deref();
+        if result.as_ref().is_ok_and(|out| rejects_no_start(out, bin)) {
             check.current()?;
             return run(false).await;
         }
