@@ -707,17 +707,20 @@ fn fleet_daemon_down(output: &process::ProcessOutput) -> bool {
             .is_ok_and(|error| error["code"] == "daemon_not_running")
 }
 
-fn rejects_no_start(output: &process::ProcessOutput, bin: Option<&std::path::Path>) -> bool {
+fn rejects_no_start(output: &process::ProcessOutput) -> bool {
     const ERROR: &str = "error: unexpected argument '--no-start' found\n";
-    let name = bin
-        .and_then(|path| path.file_name()?.to_str())
-        .unwrap_or("fleet");
+    const SUFFIX: &str = " [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n";
+    let stderr = std::str::from_utf8(&output.stderr).unwrap_or_default();
+    let name = stderr
+        .strip_prefix(ERROR)
+        .and_then(|rest| rest.strip_prefix("\nUsage: "))
+        .and_then(|usage| usage.strip_suffix(SUFFIX));
     output.code == Some(FLEET_USAGE_ERROR)
         && !output.cut
         && output.stdout_complete
         && output.stdout.is_empty()
-        && (output.stderr == ERROR.as_bytes()
-            || output.stderr == format!("{ERROR}\nUsage: {name} [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n").as_bytes())
+        && (stderr == ERROR
+            || name.is_some_and(|name| !name.is_empty() && !name.contains(char::is_whitespace)))
 }
 
 /// A fleet command that exited without delivering. It is `unauthorized_caller`
@@ -1087,8 +1090,7 @@ impl FleetJob<'_> {
             self.fleet.run_fleet(command, input, remaining.min(limit))
         };
         let result = run(true).await?;
-        let bin = self.fleet.fleet_bin.as_deref();
-        if result.as_ref().is_ok_and(|out| rejects_no_start(out, bin)) {
+        if result.as_ref().is_ok_and(rejects_no_start) {
             check.current()?;
             return run(false).await;
         }
