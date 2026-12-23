@@ -114,6 +114,8 @@ test("CSV cells and source are inert and redact tokens before display and copy",
   const formula = '=HYPERLINK("/csv-probe")';
   const source = `${markup},value\n"${formula.replaceAll('"', '""')}",1\n"${state.httpUrl}/#token=…",Adjacent\nhttps://example.org/csv-probe,2\n3,${"target".repeat(9)}&copy;`;
   await upload(state, { item: `${board}#1`, name: "data.csv", type: "text/csv" }, Buffer.from(source));
+  await upload(state, { item: `${board}#1`, name: "private.csv", type: "text/csv" },
+    Buffer.from(`Value\n${state.httpUrl}/#token=${SECRET}\nbat_${BOARD_TAIL}`));
   let release!: () => void;
   const held = new Promise<void>(resolve => { release = resolve; });
   await page.route("**/assets/tokenEntities-*.js", async route => { await held; await route.continue(); });
@@ -121,7 +123,7 @@ test("CSV cells and source are inert and redact tokens before display and copy",
   page.on("request", request => { if (request.url().includes("csv-probe")) requests++; });
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
-  await page.getByTestId("attachment-open").click();
+  await page.getByTestId("attachment-open").filter({ hasText: "data.csv" }).click();
   const body = page.getByTestId("preview-body");
   await expect(body.getByRole("button", { name: "Table" })).toBeDisabled();
   await expect(body.locator("table")).toHaveCount(0);
@@ -131,13 +133,17 @@ test("CSV cells and source are inert and redact tokens before display and copy",
   await showsText(body.locator("td"), "Adjacent", "contains", "URL scanning stops at the field boundary");
   const safe = async () => {
     await expect(body.locator("img, a, iframe, script")).toHaveCount(0);
-    expect(await tokenOnPage(page, [SECRET, BOARD_TAIL])).toEqual({ text: false, html: false, values: false, copied: false });
     expect(requests).toBe(0);
   };
   await safe();
   await body.getByRole("button", { name: "Source" }).click();
   await showsText(body.getByTestId("preview-text"), markup, "contains", "literal CSV source");
   await safe();
+  await page.getByTestId("attachment-open").filter({ hasText: "private.csv" }).click();
+  await expect(body).toHaveAccessibleName("private.csv");
+  await expect(body.getByRole("button", { name: "Table" })).toBeDisabled();
+  await showsText(body.getByTestId("preview-text"), `Value\n${state.httpUrl}/#token=…\nbat_…`, "equals", "masked CSV values");
+  expect(await tokenOnPage(page, [SECRET, BOARD_TAIL])).toEqual({ text: false, html: false, values: false, copied: false });
 });
 
 /**

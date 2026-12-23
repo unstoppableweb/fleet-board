@@ -348,7 +348,7 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await page.goto(`${boardUrl(state, board)}/i/1`);
   const files = section(page);
   const source = "ID,Name,One,Two,Three,Four,Five,Notes\n" + Array.from({ length: 5000 }, (_, index) =>
-    `${index},"West, region",1,2,3,4,5,Reviewed by the release team this morning${index === 3000 || index === 4500 ? " for Target" : ""}`,
+    `${index},"West, region",1,2,3,4,5,Reviewed by the release team this morning${index === 3000 ? " for Target and Target" : index === 4500 ? " for Target" : ""}`,
   ).join("\n");
   await files.getByTestId("attachment-input").setInputFiles({ name: "export.csv", mimeType: "application/vnd.ms-excel", buffer: Buffer.from(source) });
   const file = files.locator('[data-name="export.csv"]');
@@ -367,20 +367,24 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   const find = body.getByRole("searchbox", { name: "Find in CSV" });
   await expect(find).toBeFocused();
   await find.fill("target");
-  await expect(body.getByRole("status")).toHaveText("1 of 2");
+  await expect(body.getByRole("status")).toHaveText("1 of 2 cells");
+  await expect(table.locator("td.found mark")).toHaveCount(2);
   await expect(body.locator(".csv-match")).toContainText("for Target");
   await expect(body.locator(".csv-match")).toBeInViewport();
   await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
   await find.press("Shift+Enter");
-  await expect(body.getByRole("status")).toHaveText("2 of 2");
+  await expect(body.getByRole("status")).toHaveText("2 of 2 cells");
   await expect(table.locator('[aria-rowindex="4502"] td').last()).toBeInViewport();
   await find.press("Enter");
   await expect(table.locator('[aria-rowindex="3002"] td').last()).toBeInViewport();
-  await page.setViewportSize({ width: 390, height: 480 });
+  await page.setViewportSize({ width: 390, height: 420 });
   await expect(panel(page)).toHaveAttribute("data-split", "stack");
+  await find.press("Enter");
+  await expect(body.getByRole("status")).toHaveText("2 of 2 cells");
   await expect.poll(() => body.evaluate(element => {
     const cell = element.querySelector("td.found")?.getBoundingClientRect();
-    return !!cell && cell.top >= element.querySelector("thead")!.getBoundingClientRect().bottom && cell.bottom <= element.getBoundingClientRect().bottom;
+    const top = Math.max(element.querySelector(".csv-tools")!.getBoundingClientRect().bottom, element.querySelector("thead")!.getBoundingClientRect().bottom);
+    return !!cell && cell.top >= top && cell.bottom <= element.getBoundingClientRect().top + element.clientHeight;
   })).toBe(true);
   await page.setViewportSize({ width: 1200, height: 720 });
   await expect(table.getByRole("columnheader", { name: "Notes" })).toBeInViewport();
@@ -397,6 +401,7 @@ test("CSV preview searches virtual rows and keeps incomplete or invalid files in
   await panel(page).getByTestId("attachment-chip").click();
   await body.getByRole("button", { name: "Retry" }).click();
   await expect(body.getByRole("status")).toHaveText("Invalid CSV quotes. Showing source.");
+  await expect(body.getByRole("button", { name: "Table" })).toBeDisabled();
   await expect(body.getByTestId("preview-text")).toHaveText('name,value\n"unfinished');
   await page.getByRole("tab", { name: "export.csv" }).click();
   await expect.poll(position).toEqual(saved);

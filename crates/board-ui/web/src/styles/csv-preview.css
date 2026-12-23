@@ -5,7 +5,6 @@
 
 .csv-tools {
   position: sticky;
-  max-height: 50%;
   overflow-y: auto;
   top: 0;
   left: 0;
@@ -21,6 +20,18 @@
 
 .csv-tools .ui-search {
   flex: 1 1 9rem;
+}
+
+.csv-mode:has([aria-pressed="true"]) {
+  background: var(--bg-selected);
+  border-radius: var(--radius-md);
+}
+
+.csv-steps {
+  display: flex;
+  align-items: center;
+  gap: var(--space-tight);
+  padding-left: var(--space-tight);
 }
 
 .csv-match {
@@ -82,4 +93,9 @@
   background: var(--bg-accent-subtle);
   outline: 1px solid var(--line-focus);
   outline-offset: -1px;
+}
+
+.csv-table mark {
+  background: var(--bg-selected);
+  color: inherit;
 }

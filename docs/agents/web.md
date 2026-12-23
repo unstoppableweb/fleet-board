@@ -1938,8 +1938,10 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   visible rows plus six on each side. Source shows full values. Each tab
   keeps its view and scroll position. Switching views resets the position.
   With focus in Table, Ctrl+F or Cmd+F focuses Find in CSV. Two characters
-  start a case-insensitive search of all cells. Enter and Shift+Enter move
-  forward and back, with wrap. Escape clears the query first. With an empty
+  start a case-insensitive search. Find counts matching cells, not occurrences.
+  Enter and Shift+Enter move between cells, with wrap. The active cell marks
+  all matches up to 100. Above that, only the cell is highlighted to bound
+  the number of DOM nodes. Escape clears the query first. With an empty
   field it closes the preview and returns focus to the opener.
   Check the whole file before showing any row. Repeat the check when
   redaction refreshes. If it changes the source or a decoded field, disable

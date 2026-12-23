@@ -29,9 +29,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
   onMount(() => props.panel.scrollTo(props.tab.left, props.tab.top));
   return (
     <Show when={parsed().table} fallback={<>
-      <Show when={parsed().error === hiddenCsv.error}>
-        <Button size="sm" disabled ref={button => { button.title = hiddenCsv.error; }}>Table</Button>
-      </Show>
+      <Button size="sm" disabled ref={button => createEffect(() => { button.title = parsed().error ?? ""; })}>Table</Button>
       <p class="preview-cut" role="status">{parsed().error}</p>{raw()}
     </>}>
       {result => {
@@ -40,7 +38,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
         const first = () => result().header ? 1 : 0;
         const [query, setQuery] = createSignal("");
         const [index, setIndex] = createSignal(0, { equals: false });
-        const needle = createMemo(() => new RegExp(query().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "iu"));
+        const needle = createMemo(() => new RegExp(`(${query().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})`, "iu"));
         const matches = createMemo(() => {
           const found: number[] = [];
           if (query().length < 2) return found;
@@ -51,6 +49,12 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
           return found;
         });
         const current = () => matches()[index()];
+        const content = (field: string, cell: number) => {
+          if (cell !== current()) return field;
+          const maxMarks = 100;
+          const parts = field.split(needle(), 2 * maxMarks + 2);
+          return parts.length > 2 * maxMarks + 1 ? field : parts.map((part, index) => index % 2 ? <mark>{part}</mark> : part);
+        };
         const excerpt = () => {
           const cell = current();
           if (cell === undefined) return;
@@ -97,6 +101,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
             const measure = () => {
               const size = table.querySelector("tr[aria-rowindex]")?.getBoundingClientRect().height;
               if (size) setHeight(size);
+              tools.style.maxHeight = `${Math.max(0, panel.clientHeight - (first() + 1) * Math.ceil(height()) - 2)}px`;
               setToolbar(tools.offsetHeight);
               setViewport(panel.clientHeight);
               setWidth(panel.clientWidth);
@@ -111,6 +116,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
             scroll();
             onCleanup(() => {
               observer.disconnect();
+              tools.style.maxHeight = "";
               panel.removeEventListener("scroll", scroll);
             });
           });
@@ -131,7 +137,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
               style={{ "--csv-columns": String(columns()), "--csv-tools": `${toolbar()}px` }}>
               <Show when={result().header}>
                 <thead><tr aria-rowindex={1}>
-                  <For each={rows()[0]}>{(field, column) => <th scope="col" classList={{ found: current() === column() }}>{field}</th>}</For>
+                  <For each={rows()[0]}>{(field, column) => <th scope="col" classList={{ found: current() === column() }}>{content(field, column())}</th>}</For>
                 </tr></thead>
               </Show>
               <tbody>
@@ -140,7 +146,7 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
                   const line = () => start() + offset();
                   return (
                     <tr aria-rowindex={line() + 1}>
-                      <For each={row}>{(field, column) => <td classList={{ found: current() === line() * columns() + column() }}>{field}</td>}</For>
+                      <For each={row}>{(field, column) => <td classList={{ found: current() === line() * columns() + column() }}>{content(field, line() * columns() + column())}</td>}</For>
                     </tr>
                   );
                 }}</For>
@@ -151,11 +157,13 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
         }
 
         const toggle = (rawMode: boolean) => (
-          <Button size="sm" variant={source() === rawMode ? "secondary" : "ghost"}
-            ref={button => createEffect(() => button.setAttribute("aria-pressed", String(source() === rawMode)))}
-            onClick={() => { setQuery(""); setSource(rawMode); }}>
-            {rawMode ? "Source" : "Table"}
-          </Button>
+          <span class="csv-mode">
+            <Button size="sm" variant="ghost"
+              ref={button => createEffect(() => button.setAttribute("aria-pressed", String(source() === rawMode)))}
+              onClick={() => { setQuery(""); setSource(rawMode); }}>
+              {rawMode ? "Source" : "Table"}
+            </Button>
+          </span>
         );
         return (
           <>
@@ -165,9 +173,11 @@ export default function CsvPreview(props: CsvProps): JSX.Element {
                 <SearchField label="Find in CSV" placeholder="Find in CSV" ref={element => { input = element; }}
                   value={query()} onInput={value => { setIndex(0); setQuery(value); }} />
                 <Show when={query().length >= 2}>
-                  <span role="status">{matches().length ? `${index() + 1} of ${matches().length}` : "No matches"}</span>
-                  <Button size="sm" disabled={!matches().length} onClick={() => step(-1)}>Previous</Button>
-                  <Button size="sm" disabled={!matches().length} onClick={() => step(1)}>Next</Button>
+                  <div class="csv-steps">
+                    <span role="status">{matches().length ? `${index() + 1} of ${matches().length} ${matches().length === 1 ? "cell" : "cells"}` : "No matches"}</span>
+                    <Button size="sm" disabled={!matches().length} onClick={() => step(-1)}>Previous</Button>
+                    <Button size="sm" disabled={!matches().length} onClick={() => step(1)}>Next</Button>
+                  </div>
                   <Show when={excerpt()}>{text => <span class="csv-match">{text()}</span>}</Show>
                 </Show>
               </Show>
