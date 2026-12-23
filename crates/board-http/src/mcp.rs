@@ -716,14 +716,6 @@ pub(crate) static ENDED_BY_REDACTION: std::sync::atomic::AtomicU64 =
 /// wait retryable: the client keeps its token and sends again.
 const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The gate's decision on one frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    Keep,
-    Drop,
-    End,
-}
-
 /// The last check on a streamed `/mcp` response (#174 review runs 2 and 3,
 /// and the #174 gate, Table E). It decides each frame while it holds the
 /// agent's credential lock ([`board_daemon::CredentialLock`]) alone, and
@@ -817,14 +809,16 @@ impl EgressGate {
             #[cfg(not(feature = "test-support"))]
             Some(hold) => match hold {},
         };
-        let frames = frames
-            .then(move |frame| {
+        // Each frame starts at the last generation the gate confirmed.
+        let checked_frames =
+            futures::stream::unfold((frames, noted), move |(mut frames, mut checked)| {
                 let credential = Arc::clone(&credential);
                 let checkpoint = checkpoint.clone();
                 let revoked = revoked.clone();
                 let store = Arc::clone(&store);
                 let calls = calls.clone();
                 async move {
+                    let frame = frames.next().await?;
                     // One decision while this frame holds the lock alone; the
                     // guard drops at the end of this block, before the frame
                     // goes on, so it never waits for the client.
@@ -834,7 +828,6 @@ impl EgressGate {
                     // Grant checks, credential decisions and pending deletes
                     // share one deadline, also when the frame needs a new decision.
                     let mut bounded = calls.is_some();
-                    let mut checked = noted;
                     let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
@@ -845,13 +838,7 @@ impl EgressGate {
                             selected,
                             frame.as_deref().unwrap_or_default(),
                         );
-                        let Some(watch) = tokio::time::timeout_at(deadline, check)
-                            .await
-                            .ok()
-                            .flatten()
-                        else {
-                            return (frame, Verdict::End);
-                        };
+                        let watch = tokio::time::timeout_at(deadline, check).await.ok()??;
                         Some(watch)
                     } else {
                         None
@@ -865,23 +852,21 @@ impl EgressGate {
                             let left =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
                             if left.is_zero() {
-                                return (frame, Verdict::End);
+                                return None;
                             }
                             left
                         } else {
                             wait
                         };
-                        let Some(decision) = credential.decide(left).await else {
-                            return (frame, Verdict::End);
-                        };
+                        let decision = credential.decide(left).await?;
                         if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
                         }
                         if bounded && tokio::time::Instant::now() >= deadline {
-                            return (frame, Verdict::End);
+                            return None;
                         }
                         if credential.unknowns() != unknowns {
-                            return (frame, Verdict::End);
+                            return None;
                         }
                         // The redaction boundary (ARCHITECTURE "Buffered
                         // copies"): no await from here (the redaction and the
@@ -896,7 +881,7 @@ impl EgressGate {
                                 #[cfg(feature = "test-support")]
                                 ENDED_BY_REDACTION
                                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                return (frame, Verdict::End);
+                                return None;
                             };
                             checked = after;
                             bounded = true;
@@ -920,7 +905,7 @@ impl EgressGate {
                         }
                         let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
                         if !matches!(settled, Ok(false)) {
-                            return (frame, Verdict::End);
+                            return None;
                         }
                     };
                     let keep = match &frame {
@@ -929,20 +914,14 @@ impl EgressGate {
                         }
                         Err(_) => true,
                     };
-                    if keep {
-                        (frame, Verdict::Keep)
-                    } else {
-                        #[cfg(feature = "test-support")]
+                    #[cfg(feature = "test-support")]
+                    if !keep {
                         DROPPED_AFTER_REVOCATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        (frame, Verdict::Drop)
                     }
+                    Some((keep.then_some(frame), (frames, checked)))
                 }
-            })
-            .take_while(|(_, verdict)| std::future::ready(*verdict != Verdict::End))
-            .filter_map(|(frame, verdict)| {
-                std::future::ready((verdict == Verdict::Keep).then_some(frame))
             });
-        Body::from_stream(frames)
+        Body::from_stream(checked_frames.filter_map(std::future::ready))
     }
 }
 

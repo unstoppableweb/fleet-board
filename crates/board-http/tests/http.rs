@@ -19899,12 +19899,34 @@ async fn mcp_keeps_event_order_after_a_comment_rollback_and_stops_on_commit() ->
                     assert_mcp_stream_ends_with_no_event(&mut stream, "committed delete").await?;
                 } else {
                     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-                    let next = add_comment(&harness, "stream#1", "Next comment").await?;
-                    let last = add_comment(&harness, "stream#1", "Last comment").await?;
-                    for id in [comment, next, last] {
+                    let queued = stream.next_where(|message| notification(message) == "notifications/events/event").await?;
+                    assert_eq!(queued["params"]["data"]["data"]["comment"]["id"], comment);
+
+                    // After the rollback, each new frame needs only one credential decision.
+                    let (first, release) = gate.pause_next_decision();
+                    let check = async {
+                        first.await?;
+                        let mut frames = gate.watch_lock();
+                        let (second, _release) = gate.pause_next_decision();
+                        drop(release);
+                        second.await?;
+                        assert_eq!(frames.try_recv(), Ok(false), "the next decision must be for a new frame");
+                        TestResult::Ok(())
+                    };
+                    let write = async {
+                        let next = add_comment(&harness, "stream#1", "Next comment").await?;
+                        let last = add_comment(&harness, "stream#1", "Last comment").await?;
+                        TestResult::Ok([next, last])
+                    };
+                    let ((), ids) = tokio::try_join!(check, write)?;
+                    for id in ids {
                         let event = stream.next_where(|message| notification(message) == "notifications/events/event").await?;
                         assert_eq!(event["params"]["data"]["data"]["comment"]["id"], id);
                     }
+                    let (status, _) = harness.rpc(json!({"method":"delete_comment","params":{"comment":comment}})).await?;
+                    assert_eq!(status, StatusCode::OK);
+                    add_comment(&harness, "stream#1", "After commit").await?;
+                    assert_mcp_stream_ends_with_no_event(&mut stream, "commit after rollback").await?;
                 }
                 drop(stream);
                 harness.finish().await

@@ -6955,7 +6955,9 @@ its 250 ms budget is left out of that reply).
   for at most its 10 s wait cap, then it ends its response): it drops
   queued frames after a revocation or the credential's expiry time, and
   applies the event stream continuity rule (§5) to deletes and purges
-  since the gate noted `finished` before the handler ran.
+  since the gate noted `finished` before the handler ran. After a confirmed
+  rollback, the gate uses the confirmed generation for the frames that
+  follow, and checks `started` before it hands off each frame.
   A revoked or expired token, or a shutdown, ends every stream; on stdio
   `board mcp` reads its credential's expiry once at the connect, and a
   failed revocation watch ends the stream with a retryable error (ADR
