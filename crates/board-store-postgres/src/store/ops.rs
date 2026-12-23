@@ -550,9 +550,7 @@ pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<Bo
         Some(board.id),
         EventBody::BoardCreated {
             board: board.summary(),
-            fields: ["slug", "name", "description", "instructions", "move_policy"]
-                .map(String::from)
-                .into(),
+            fields: board.creation_fields(),
             instructions_version: board.instructions_version,
         },
     )?;

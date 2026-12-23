@@ -4766,13 +4766,7 @@ impl Store for SqliteStore {
                 None,
                 EventBody::BoardCreated {
                     board: board.summary(),
-                    fields: vec![
-                        "slug".into(),
-                        "name".into(),
-                        "description".into(),
-                        "instructions".into(),
-                        "move_policy".into(),
-                    ],
+                    fields: board.creation_fields(),
                     instructions_version: board.instructions_version,
                 },
             )?;

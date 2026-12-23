@@ -296,6 +296,20 @@ pub struct Board {
 }
 
 impl Board {
+    /// Fields initialized in the board creation event.
+    pub fn creation_fields(&self) -> Vec<String> {
+        let mut fields = ["slug", "name", "description", "instructions", "move_policy"]
+            .map(String::from)
+            .to_vec();
+        if self.icon.is_some() {
+            fields.push("icon".into());
+        }
+        if self.color.is_some() {
+            fields.push("color".into());
+        }
+        fields
+    }
+
     /// Returns the event-safe board projection, which never contains the
     /// potentially large orchestration instructions text.
     pub fn summary(&self) -> BoardSummary {

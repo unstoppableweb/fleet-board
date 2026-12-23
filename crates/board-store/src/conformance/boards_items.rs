@@ -1133,6 +1133,40 @@ async fn assert_scoped_item_links(
     Ok(())
 }
 
+async fn check_board_creation_fields(
+    store: &dyn Store,
+    admin: &WriteCtx,
+    events: &[Arc<board_core::Event>],
+) -> CaseResult {
+    let original_fields = ["slug", "name", "description", "instructions", "move_policy"];
+    assert!(events.iter().any(|event| matches!(
+        &event.body, EventBody::BoardCreated { fields, .. } if fields == &original_fields
+    )));
+    for (slug, icon, color, extra) in [
+        ("icon-only", Some("folder"), None, &["icon"][..]),
+        ("color-only", None, Some("#abc"), &["color"][..]),
+        (
+            "icon-and-color",
+            Some("folder"),
+            Some("#abc"),
+            &["icon", "color"][..],
+        ),
+    ] {
+        let mut input = super::board_input(slug, None)?;
+        input.icon = icon.map(String::from);
+        input.color = color.map(board_core::Color::parse).transpose()?;
+        let written = store.create_board(admin, input).await?;
+        let expected = [&original_fields[..], extra].concat();
+        assert!(
+            written.events.iter().any(|event| matches!(
+                &event.body, EventBody::BoardCreated { fields, .. } if fields == &expected
+            )),
+            "expected creation fields {expected:?}"
+        );
+    }
+    Ok(())
+}
+
 /// Board structure, instructions, roles, membership and revision purges are admin-only.
 pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> CaseResult {
     let admin = context(store.as_ref(), 1).await?;
@@ -1142,6 +1176,12 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
     let created = store
         .create_board(&admin, super::board_input("role-admin-ops", None)?)
         .await?;
+    Box::pin(check_board_creation_fields(
+        store.as_ref(),
+        &admin,
+        &created.events,
+    ))
+    .await?;
     let board = created.value;
     let board_id = board.board.id;
     let admin_id = id(&admin)?;
