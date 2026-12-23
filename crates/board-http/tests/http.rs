@@ -14356,7 +14356,7 @@ async fn active_wait(h: &Harness) -> TestResult<(String, String, Value)> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestResult {
-    let h = Harness::start().await?;
+    let h = Harness::start_with_mcp().await?;
     let (item, _, wait) = active_wait(&h).await?;
     let (_, token) = h.fixture_agent("other").await?;
     let join = json!({"board":"options"});
@@ -14371,6 +14371,13 @@ async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestR
     let command = format!("board task ask {item} --clear --wait {id}");
     assert!(message.contains("current board CLI"), "{message}");
     assert!(message.contains(&command), "{message}");
+    let clear = |args: Value| mcp_call(1, "board_item_clear_waiting", &args);
+    let named = clear(json!({"item":item,"wait":wait}));
+    let denied = h.mcp(true, Some(&token), &named).await?;
+    assert_eq!(denied.tool_error_code(), "forbidden");
+    let bare = clear(json!({"item":item,"force":true}));
+    let invalid = h.mcp(true, Some(&token), &bare).await?;
+    assert_eq!(invalid.tool_error_code(), "invalid_request");
     for params in [
         json!({"item":item,"agent":"test-agent"}),
         json!({"item":item,"asker":"responder"}),
@@ -14390,6 +14397,8 @@ async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestR
     assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
     let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
     assert_eq!(read["result"]["item"]["wait_id"], wait);
+    let forced = clear(json!({"item":item,"wait":wait,"force":true}));
+    h.mcp(true, Some(&token), &forced).await?.tool_ok();
     h.finish().await
 }
 

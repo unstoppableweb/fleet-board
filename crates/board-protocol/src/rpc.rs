@@ -1654,7 +1654,6 @@ pub struct ClearWaitingParams {
     pub asker: Option<AgentLookup>,
     /// Deliberately clear another user's named wait (feature `wait.guard`).
     #[serde(default, skip_serializing_if = "is_false")]
-    #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub force: bool,
     /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1653,7 +1653,7 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
     // the server reconnects and sends the urgent message once, and never
     // reports an unknown outcome.
     older.pass_next(usize::MAX);
-    let named = json!({"item":"web#2", "wait":wait_id});
+    let named = json!({"item":"web#2", "wait":wait_id, "force":true});
     mcp.ok("board_item_clear_waiting", named)?;
     assert!(older.requests().iter().any(|request| {
         request.contains("clear_waiting") && request.contains("\"force\":true")

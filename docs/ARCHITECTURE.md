@@ -644,8 +644,8 @@ that duplicate's board.
     A wait ID alone only guards identity. All others, including board and
     local administrators, must send both `wait` and `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
-    the CLI (`--clear --wait ID`) and MCP (`wait`) send both so any board
-    member can deliberately clear a specific wait. The web never sends
+    the CLI sends both for `--clear --wait ID`. MCP accepts `force` only
+    with `wait` and never sets it for the caller. The web never sends
     `force`. The event records the actor and, for a third party,
     `forced: true` and `clear_kind: "forced"`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate

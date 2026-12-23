@@ -3226,11 +3226,15 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "The recipient can clear without answering. The asker withdraws the wait. Any member can clear a specific wait. Other members and administrators must set `wait` to the card's `wait_id`. A different or absent wait returns `conflict/wait_cleared`.",
+    "description": "The recipient can clear without answering. The asker withdraws the wait. Other members and administrators must set `wait` to the card's `wait_id` and supply `force: true`. Use `force` only with `wait`. A different or absent named wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `clear_waiting`.",
       "properties": {
+        "force": {
+          "description": "Deliberately clear another user's named wait (feature `wait.guard`).",
+          "type": "boolean"
+        },
         "idempotency_key": {
           "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
           "type": "string"

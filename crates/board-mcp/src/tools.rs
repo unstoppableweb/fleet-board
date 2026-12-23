@@ -483,6 +483,12 @@ impl ToolSpec {
     /// an unknown field, at any depth, is refused (the wire params would
     /// silently ignore it), and a bad value names its field.
     pub(crate) fn check(&self, arguments: &JsonObject) -> Result<(), ApiError> {
+        if self.name == "board_item_clear_waiting"
+            && arguments.contains_key("force")
+            && arguments.get("wait").is_none_or(Value::is_null)
+        {
+            return Err(ApiError::malformed_request(Some("wait")));
+        }
         if let Some(missing) = self
             .required
             .iter()
@@ -645,7 +651,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc::<RemoveSubscribersMethod>(Core, "board_item_unsubscribe", "Unsubscribe agents from an item."),
         ToolSpec::rpc::<SetSubscriptionLevelMethod>(Core, "board_item_subscription_level", "Set which notifications a subscriber gets for an item."),
         ToolSpec::rpc::<SetWaitingMethod>(Core, "board_item_set_waiting", "Ask an agent a question on an item. Set `replace: true` to change the recipient of your own wait. Another asker's active wait returns `conflict/wait_exists`.").gate(&[("replace", board_protocol::feature::WAIT_GUARD)]),
-        ToolSpec::rpc::<ClearWaitingMethod>(Core, "board_item_clear_waiting", "The recipient can clear without answering. The asker withdraws the wait. Any member can clear a specific wait. Other members and administrators must set `wait` to the card's `wait_id`. A different or absent wait returns `conflict/wait_cleared`.").gate(&[("wait", board_protocol::feature::WAIT_IDENTITY)]).destructive(),
+        ToolSpec::rpc::<ClearWaitingMethod>(Core, "board_item_clear_waiting", "The recipient can clear without answering. The asker withdraws the wait. Other members and administrators must set `wait` to the card's `wait_id` and supply `force: true`. Use `force` only with `wait`. A different or absent named wait returns `conflict/wait_cleared`.").gate(&[("wait", board_protocol::feature::WAIT_IDENTITY), ("force", board_protocol::feature::WAIT_GUARD)]).destructive(),
         ToolSpec::rpc::<rpc::ReactivateWaitMethod>(Core, "board_item_reactivate_wait", "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, an eligible cleared wait returns `conflict/wait_exists`. A missing or ineligible wait returns `conflict/wait_cleared`."),
         ToolSpec::rpc::<rpc::GetWaitMethod>(Core, "board_item_get_wait", "Read `wait_id`, questions and `state` (`active`, `cleared` or `answered`). For `cleared`, check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening allow late answers and reactivation. `withdrawn` permits only reactivation by the asker or a local administrator. `forced`, `replaced`, `answered` and unknown kinds permit neither. No `wait` means no wait can be named."),
         ToolSpec::rpc::<AnswerWaitMethod>(Core, "board_item_answer_wait", "Answer a structured wait addressed to you while active or after a recipient clear, comment or reopening a duplicate. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.").require(&["wait"]),
