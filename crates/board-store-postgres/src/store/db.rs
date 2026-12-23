@@ -134,7 +134,7 @@ pub(crate) fn col<'r, T: FromSql<'r>>(row: &'r Row, index: usize) -> Result<T> {
     row.try_get(index).map_err(error)
 }
 /// A nullable id column, parsed.
-fn parsed<T: std::str::FromStr<Err: std::fmt::Display>>(
+pub(super) fn parsed<T: std::str::FromStr<Err: std::fmt::Display>>(
     row: &Row,
     index: usize,
 ) -> Result<Option<T>> {

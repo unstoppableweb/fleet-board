@@ -434,6 +434,52 @@ pub async fn delivery_lanes_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
+pub(super) async fn one_comment_uses_each_recipients_lane(store: &Arc<dyn Store>) -> CaseResult {
+    let lanes = Lanes::new(store, "recipient-lanes", digest_on(Vec::new())).await?;
+    let now = lanes.start()?;
+    let creator = context(store.as_ref(), now).await?;
+    let subscriber = creator.actor.id().ok_or(StoreError::Unauthorized)?;
+    store
+        .add_subscribers(
+            &creator,
+            lanes.item,
+            vec![subscriber],
+            Some(board_core::SubscriptionLevel::All),
+            Precondition::default(),
+        )
+        .await?;
+    store
+        .update_agent(
+            &admin(now),
+            subscriber,
+            AgentPatch {
+                delivery_channels: Some(vec![channel(None)]),
+                ..AgentPatch::default()
+            },
+        )
+        .await?;
+    let digest = lanes.comment(now + 1).await?;
+    let immediate = store
+        .list_inbox(subscriber, InboxFilter::default(), PageRequest::first())
+        .await?
+        .items
+        .into_iter()
+        .find(|message| {
+            message.created_at == Timestamp(now + 1) && message.topic == Some(Topic::Comment)
+        })
+        .ok_or(StoreError::NotFound {
+            what: "subscriber notice",
+        })?;
+    lanes
+        .deliver(now + 1, DeliveryLane::Immediate, &[immediate.id])
+        .await?;
+    lanes.nothing_due(now + 1).await?;
+    lanes
+        .deliver(lanes.due(now + 1)?, DeliveryLane::Digest, &[digest])
+        .await?;
+    Ok(())
+}
+
 /// Retries, leases, the failing budget and degrade per lane. A retrying
 /// digest batch does not hold back the immediate lane; a reclaimed lease
 /// retries its own batch; three dead batches in the digest lane degrade the

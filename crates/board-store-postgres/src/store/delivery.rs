@@ -71,76 +71,73 @@ const EXPIRED_LEASE: &str = "\
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
-/// Enqueues `message` on each active channel of its recipient.
-pub(super) fn enqueue(m: &mut Mutation<'_, '_>, message: &Message, human: bool) -> Result<()> {
-    let prefs_row = m.c.opt(
-        "SELECT data::jsonb->>'delivery_prefs' FROM @.agents WHERE id=$1",
-        &[&message.recipient.to_string()],
+/// Each active channel gets messages in inbox order, at its own delivery time.
+pub(super) fn enqueue(m: &mut Mutation<'_, '_>, messages: &[Message], human: bool) -> Result<()> {
+    let recipients: Vec<_> = messages
+        .iter()
+        .map(|message| message.recipient.to_string())
+        .collect();
+    let rows = m.c.rows(
+        "SELECT a.id,a.data::jsonb->>'delivery_prefs',c.id,COALESCE((c.data::jsonb->>'quiet_secs')::bigint,0) \
+         FROM @.agents a LEFT JOIN @.delivery_channels c ON c.agent=a.id AND c.active=1 AND a.state='active' \
+         WHERE a.id=ANY($1::text[]) ORDER BY a.id,c.id",
+        &[&recipients],
     )?;
-    let prefs: DeliveryPrefs = prefs_row
-        .as_ref()
-        .and_then(|row| col::<Option<String>>(row, 0).ok().flatten())
-        .as_deref()
-        .map(decode)
-        .transpose()?
-        .unwrap_or_default();
-    let lane = prefs.lane(message, human);
-    log::debug!(
-        "delivery.classified topic={} role={} urgency={} lane={}",
-        message.topic.map_or("direct", Topic::as_str),
-        message
-            .role
-            .map_or("unknown", board_core::RecipientRole::as_str),
-        message
-            .urgency
-            .map_or("unknown", board_core::Urgency::as_str),
-        lane.as_str(),
-    );
-    let digest = lane == DeliveryLane::Digest;
-    let due = if digest {
-        prefs.next_digest_at(message.recipient, m.ctx.now)
-    } else {
-        m.ctx.now
-    };
+    let mut routes = BTreeMap::new();
+    for row in &rows {
+        let agent: AgentId = col::<&str>(row, 0)?.parse().map_err(invalid)?;
+        let route = routes
+            .entry(agent)
+            .or_insert_with(|| (DeliveryPrefs::default(), Vec::new()));
+        if route.1.is_empty() {
+            route.0 = col::<Option<&str>>(row, 1)?
+                .map(decode)
+                .transpose()?
+                .unwrap_or_default();
+        }
+        if let Some(channel) = col::<Option<&str>>(row, 2)? {
+            route.1.push((channel, col::<i64>(row, 3)?));
+        }
+    }
+    let (mut channels, mut ids, mut times, mut lanes) = (vec![], vec![], vec![], vec![]);
+    let now = m.ctx.now;
+    for message in messages {
+        let (prefs, active) = routes
+            .get(&message.recipient)
+            .ok_or(StoreError::NotFound { what: "agent" })?;
+        let lane = prefs.lane(message, human && message.topic != Some(Topic::Overflow));
+        log::debug!(
+            "delivery.classified topic={} role={} urgency={} lane={}",
+            message.topic.map_or("direct", Topic::as_str),
+            message
+                .role
+                .map_or("unknown", board_core::RecipientRole::as_str),
+            message
+                .urgency
+                .map_or("unknown", board_core::Urgency::as_str),
+            lane.as_str(),
+        );
+        for &(channel, quiet_secs) in active {
+            let quiet_until = Timestamp(now.0.saturating_add(quiet_secs.saturating_mul(1_000)));
+            let due = match lane {
+                DeliveryLane::Digest if quiet_secs == 0 => {
+                    prefs.next_digest_at(message.recipient, now)
+                }
+                DeliveryLane::Digest => prefs.digest_due_at(message.recipient, now, quiet_until),
+                _ => quiet_until,
+            };
+            channels.push(channel);
+            ids.push(message.id.to_string());
+            times.push(due.0);
+            lanes.push(lane.as_str());
+        }
+    }
     m.c.exec(
         "INSERT INTO @.deliveries(channel_id,message_id,created_at,next_at,lane) \
-         SELECT c.id,$1,$2,$3,$4 \
-         FROM @.delivery_channels c JOIN @.agents a ON a.id=c.agent \
-         WHERE c.agent=$5 AND c.active=1 AND a.state='active'",
-        &[
-            &message.id.to_string(),
-            &m.ctx.now.0,
-            &due.0,
-            &lane.as_str(),
-            &message.recipient.to_string(),
-        ],
+         SELECT channel,id,$5,due,lane FROM unnest($1::text[],$2::text[],$3::int8[],$4::text[]) \
+         WITH ORDINALITY u(channel,id,due,lane,ord) ORDER BY ord",
+        &[&channels, &ids, &times, &lanes, &now.0],
     )?;
-    let channel_rows = m.c.rows(
-        "SELECT c.id, COALESCE((c.data::jsonb->>'quiet_secs')::bigint, 0) \
-         FROM @.delivery_channels c JOIN @.agents a ON a.id=c.agent \
-         WHERE c.agent=$1 AND c.active=1 AND a.state='active'",
-        &[&message.recipient.to_string()],
-    )?;
-    let channels: Vec<(String, i64)> = channel_rows
-        .iter()
-        .map(|row| Ok((col::<String>(row, 0)?, col::<i64>(row, 1)?)))
-        .collect::<Result<_>>()?;
-    for (channel_id, quiet_secs) in channels {
-        if quiet_secs == 0 {
-            continue;
-        }
-        let quiet_until = Timestamp(m.ctx.now.0.saturating_add(quiet_secs.saturating_mul(1_000)));
-        let next_at = if digest {
-            prefs.digest_due_at(message.recipient, m.ctx.now, quiet_until)
-        } else {
-            quiet_until
-        };
-        m.c.exec(
-            "UPDATE @.deliveries SET next_at=$1 \
-             WHERE channel_id=$2 AND message_id=$3 AND state='pending'",
-            &[&next_at.0, &channel_id, &message.id.to_string()],
-        )?;
-    }
     Ok(())
 }
 
@@ -238,8 +235,11 @@ pub(in crate::store) fn cancel_agent(
     agent: AgentId,
     now: Timestamp,
 ) -> Result<()> {
-    let agent_id = agent.to_string();
-    let scope = "channel_id IN (SELECT id FROM @.delivery_channels WHERE agent=$2)";
+    cancel_agents(c, &[agent.to_string()], now)
+}
+
+pub(super) fn cancel_agents(c: &mut Conn<'_, '_>, agents: &[String], now: Timestamp) -> Result<()> {
+    let scope = "channel_id IN (SELECT id FROM @.delivery_channels WHERE agent=ANY($2::text[]))";
     c.exec(
         &format!(
             "UPDATE @.deliveries SET state='cancelled',finished_at=$1 \
@@ -251,7 +251,7 @@ pub(in crate::store) fn cancel_agent(
                  WHERE c.active=0 OR a.state!='active'\
              )"
         ),
-        &[&now.0, &agent_id],
+        &[&now.0, &agents],
     )?;
     c.exec(
         &format!(
@@ -263,9 +263,9 @@ pub(in crate::store) fn cancel_agent(
                  WHERE m.id=deliveries.message_id AND m.read_at IS NULL\
              )"
         ),
-        &[&now.0, &agent_id],
+        &[&now.0, &agents],
     )?;
-    let agent_scope = "d.channel_id IN (SELECT id FROM @.delivery_channels WHERE agent=$2)";
+    let agent_scope = format!("d.{scope}");
     let drained = drained_batches(&format!(" AND {agent_scope}"));
     c.exec(
         &format!(
@@ -273,7 +273,7 @@ pub(in crate::store) fn cancel_agent(
              WHERE state = ANY(ARRAY['pending','retrying','in_flight']) \
              AND batch_key IN ({drained})"
         ),
-        &[&now.0, &agent_id],
+        &[&now.0, &agents],
     )?;
     Ok(())
 }
@@ -1233,15 +1233,15 @@ fn channel(c: &mut Conn<'_, '_>, id: &str) -> Result<DeliveryChannel> {
 
 /// Cancels pending unbatched deliveries of one message (for example a
 /// superseded overflow digest).
-pub(super) fn cancel_message(
+pub(super) fn cancel_messages(
     c: &mut Conn<'_, '_>,
-    message: MessageId,
+    messages: &[String],
     now: Timestamp,
 ) -> Result<()> {
     c.exec(
         "UPDATE @.deliveries SET state='cancelled',finished_at=$1 \
-         WHERE message_id=$2 AND state='pending' AND batch_key IS NULL",
-        &[&now.0, &message.to_string()],
+         WHERE message_id=ANY($2::text[]) AND state='pending' AND batch_key IS NULL",
+        &[&now.0, &messages],
     )?;
     Ok(())
 }
@@ -1463,9 +1463,9 @@ fn admit_escalation(
     let Some(recipient) = escalation_recipient(&mut m.c, channel)? else {
         return Ok(());
     };
-    super::notify::admit(
+    super::inbox::insert(
         m,
-        Message {
+        &mut [Message {
             id: MessageId::new(),
             recipient,
             thread: None,
@@ -1486,8 +1486,7 @@ fn admit_escalation(
             role: Some(board_core::RecipientRole::Escalation),
             urgency: None,
             urgent: false,
-        },
-        None,
+        }],
     )
 }
 

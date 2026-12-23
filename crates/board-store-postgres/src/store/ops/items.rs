@@ -530,6 +530,24 @@ fn emit_chunk(
     events: Vec<(BoardId, ItemId, EventBody)>,
     project: (bool, Option<&str>),
 ) -> Result<()> {
+    let events = insert_events(m, events, project)?;
+    let mut scopes = Vec::with_capacity(events.len());
+    for event in events {
+        scopes.push((integer(event.seq.0)?, event.board_scope()));
+        // The event is in the log before its notices read the write's state,
+        // as in the SQLite store.
+        record_mentions(m, &event)?;
+        crate::store::notify::notify(m, &event)?;
+        m.events.push(Arc::new(event));
+    }
+    crate::store::db::insert_event_scopes(&mut m.c, scopes)
+}
+
+fn insert_events(
+    m: &mut Mutation<'_, '_>,
+    events: Vec<(BoardId, impl Into<Option<ItemId>>, EventBody)>,
+    project: (bool, Option<&str>),
+) -> Result<Vec<board_core::Event>> {
     let (actor, surface, client_session) = (
         m.ctx.actor.id(),
         m.ctx.stored_surface(),
@@ -540,6 +558,7 @@ fn emit_chunk(
     let (mut tags, mut boards, mut items, mut froms, mut kinds, mut datas, mut rows) =
         (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
     for (board, item, body) in events {
+        let item = item.into();
         #[rustfmt::skip]
         let from_project = match &body {
             EventBody::ItemUpdated { changes: Some(changes), .. } => changes.iter().find_map(|change| {
@@ -554,7 +573,7 @@ fn emit_chunk(
         let tag = board_core::EventTag(rand::random());
         tags.push(i64::from(tag.0));
         boards.push(board.to_string());
-        items.push(item.to_string());
+        items.push(item.map(|id| id.to_string()));
         froms.push(from_project);
         kinds.push(body.kind().as_str().to_owned());
         datas.push(encode(&json["data"])?);
@@ -580,10 +599,9 @@ fn emit_chunk(
         .map(|row| Ok((col::<i64>(row, 0)?, col(row, 1)?)))
         .collect::<Result<Vec<(i64, Option<String>)>>>()?;
     seqs.sort_unstable();
-    let mut scopes = Vec::with_capacity(seqs.len());
+    let mut events = Vec::with_capacity(seqs.len());
     for ((seq, actor_parent), (tag, board, item, body)) in seqs.into_iter().zip(rows) {
-        scopes.push((seq, body.board_scope(Some(board))));
-        let event = board_core::Event {
+        events.push(board_core::Event {
             seq: board_core::Seq(crate::store::db::unsigned(seq)?),
             tag,
             at: m.ctx.now,
@@ -594,19 +612,61 @@ fn emit_chunk(
                 .transpose()?,
             via,
             board: Some(board),
-            item: Some(item),
+            item,
             body,
             surface,
             client_session: client_session.map(str::to_owned),
             redacted: false,
-        };
-        // The event is in the log before its notices read the write's state,
-        // as in the SQLite store.
-        record_mentions(m, &event)?;
-        crate::store::notify::notify(m, &event)?;
-        m.events.push(Arc::new(event));
+        });
     }
-    crate::store::db::insert_event_scopes(&mut m.c, scopes)
+    Ok(events)
+}
+
+fn member_count(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<usize> {
+    let row = m.c.row(
+        "SELECT count(*) FROM @.board_members WHERE board_id=$1",
+        &[&board.to_string()],
+    )?;
+    usize::try_from(col::<i64>(&row, 0)?).map_err(invalid)
+}
+
+fn join_subscribers(m: &mut Mutation<'_, '_>, board: BoardId, agents: Vec<AgentRef>) -> Result<()> {
+    if agents.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = agents.iter().map(|agent| agent.id.to_string()).collect();
+    m.c.exec(
+        "INSERT INTO @.board_members(board_id,agent_id,joined_at,role) \
+         SELECT $1,unnest($2::text[]),$3,'member'",
+        &[&board.to_string(), &ids, &m.ctx.now.0],
+    )?;
+    let recipients = agents.iter().map(|agent| agent.id).collect();
+    let joins = agents
+        .into_iter()
+        .map(|agent| {
+            (
+                board,
+                None,
+                EventBody::MemberJoined {
+                    board_id: board,
+                    agent,
+                    auto: true,
+                    admin: false,
+                    role: None,
+                },
+            )
+        })
+        .collect();
+    let events = insert_events(m, joins, (true, None))?;
+    let scopes = events
+        .iter()
+        .map(|event| Ok((integer(event.seq.0)?, event.board_scope())))
+        .collect::<Result<_>>()?;
+    crate::store::db::insert_event_scopes(&mut m.c, scopes)?;
+    let board: Board = m.c.data("boards", board, "board")?;
+    crate::store::notify::notify_on_board(m, &board.summary(), &events, &recipients)?;
+    m.events.extend(events.into_iter().map(Arc::new));
+    Ok(())
 }
 
 /// Records an event that changes mentions: the activity filter and the

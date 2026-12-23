@@ -1332,7 +1332,7 @@ pub async fn delivery_outbox_contract(store: Arc<dyn Store>) -> CaseResult {
         .maintain_deliveries(Timestamp(7 * 86_400_000 + 200))
         .await?;
     assert!(store.delivery_counts().await?.is_empty());
-    Ok(())
+    super::lanes::one_comment_uses_each_recipients_lane(&store).await
 }
 /// Hooks are independent by session, fetch is read-only, ack is monotonic,
 /// injected never means read, and a future ack cannot hide later messages.
