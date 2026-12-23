@@ -18,7 +18,7 @@ export default function LeftNav(props: {
   client: ApiClient;
   inbox: InboxUi | null;
   view: string | null;
-  route: { board?: { id?: string }; settings: string | null; item: number | null };
+  route: { board?: { id?: string }; settings: string | null; item: number | null; unifiedItem: { slug: string } | null };
   pageOpen?: boolean;
   wide: boolean;
   connection?: string;
@@ -31,6 +31,9 @@ export default function LeftNav(props: {
     ? new Set(saved.expandedIds.slice(0, 10000).filter((id): id is string => typeof id === "string")) : undefined);
   const route = createMemo((): BoardRoute | null => {
     const key = props.view;
+    if (props.pageOpen && props.route.unifiedItem) {
+      return { kind: key === "favorites/projects" ? "project" : "task", slug: props.route.unifiedItem.slug };
+    }
     if (!key) return null;
     const space = key.indexOf(" ");
     if (space < 0) return null;

@@ -59,14 +59,14 @@ export function Shell(props: {
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
   const [searchScope, setSearchScope] = createSignal(1);
-  const client = props.client;
+  const { client, inbox, identity, waiting, onUnauthorized } = props;
+  const { agent, manifest } = client;
   const pageOpen = () => account()?.pageOpen?.();
   const [requested, request] = createSignal(false);
   const loadBoards = () => request(true);
   const loaded = createMemo((before: boolean) => before || drawer() || (wide() && (requested() || (props.route.item === null && !props.listedItem) || !!account()?.unavailable)), false);
-  const view = () => pageOpen() && props.route.unifiedItem
-    ? `${props.route.view === "favorites/projects" ? "project" : "task"} ${props.route.unifiedItem.slug}` : props.route.view;
-  const taskLink = (scope: "mine" | "unified", label: string) => (
+  const view = () => !(pageOpen() && props.route.unifiedItem) && props.route.view?.split("/")[0];
+  const viewLink = (scope: "mine" | "unified" | "favorites", label: string) => (
     <a class="nav-row" href={`#/${scope}`} aria-current={view() === scope ? "page" : undefined}>{label}</a>
   );
   let nav!: HTMLElement;
@@ -82,7 +82,7 @@ export function Shell(props: {
   };
   const enter = (): void => {
     if (!wide()) {
-      props.inbox?.setOpen(false);
+      inbox?.setOpen(false);
       if (account()?.activity) account()?.toggle();
       setDrawer(true);
     }
@@ -98,9 +98,7 @@ export function Shell(props: {
     setWide(desktop.matches);
     setDrawer(false);
     if (!wide() && inside) close();
-    if (wide() && (active === opener || (inside && !active?.isConnected))) {
-      enter();
-    }
+    if (wide() && (active === opener || (inside && !active?.isConnected))) enter();
   };
   desktop.addEventListener("change", resize);
   onCleanup(() => desktop.removeEventListener("change", resize));
@@ -108,13 +106,12 @@ export function Shell(props: {
     .some((node) => !node.closest("[inert], [hidden]") && node.getClientRects().length);
   onCleanup(registerShortcut({
     id: "nav.focus", key: "[", scope: "global", label: "Focus navigation",
-    when: () => !drawer() && !nav.contains(document.activeElement) && !!(wide() ? nav : opener)?.getClientRects().length &&
-      !overlay() && !document.querySelector(".is-dragging"),
+    when: () => !drawer() && !nav.contains(document.activeElement) && !overlay() && !document.querySelector(".is-dragging"),
     run: enter,
   }));
   createEffect(on(() => props.route, () => {
     if (drawer() || nav.contains(document.activeElement)) {
-      props.inbox?.setOpen(false);
+      inbox?.setOpen(false);
       skip();
     }
   }, { defer: true }));
@@ -125,7 +122,7 @@ export function Shell(props: {
     }
   }));
   createEffect(() => {
-    if (props.inbox?.open() || account()?.activity) setDrawer(false);
+    if (inbox?.open() || account()?.activity) setDrawer(false);
   });
   const keyboard = (event: KeyboardEvent): void => {
     if (!drawer() || event.defaultPrevented || event.cancelBubble) return;
@@ -148,7 +145,7 @@ export function Shell(props: {
   onCleanup(() => document.removeEventListener("keydown", keyboard));
   return (
     <Navigation.Provider value={{
-      favoritesInbox: props.client.agent && hasFavorites(props.client.manifest) ? props.inbox : null,
+      favoritesInbox: agent && hasFavorites(manifest) ? inbox : null,
       bind(next, previous) { setAccount((current) => !previous || previous === current ? next : current); },
       loadBoards,
     }}>
@@ -156,39 +153,33 @@ export function Shell(props: {
         <div class="nav-slot" hidden={!drawer() && !wide()} role={drawer() ? "dialog" : undefined}
           ref={(slot) => slot.style.setProperty("--nav-width", `${navWidth(readPreference(WIDTH_KEY).widthPx, Infinity)}px`)}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
-          onClick={(event) => {
-            if (event.target === event.currentTarget && drawer()) close();
+          onClick={({ target, currentTarget }) => {
+            if (!drawer()) return;
+            const link = target instanceof Element && target.closest("a");
+            if (target === currentTarget || (link && props.isCurrent(link.hash))) close();
           }}>
-          <nav ref={nav} id="left-nav" class="left-nav" aria-label="Boards and views" data-testid="left-nav"
-            onClick={(event) => {
-              const link = event.target instanceof Element && event.target.closest("a");
-              if (drawer() && link && props.isCurrent(link.hash)) close();
-            }}>
+          <nav ref={nav} id="left-nav" class="left-nav" aria-label="Boards and views" data-testid="left-nav">
             <div class="nav-head">
               <a class="brand" href="#/" aria-label="Board list" title="All boards"><BoardsIcon />fleet-board</a>
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
-            <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-            {props.client.agent && taskLink("mine", "My tasks")}
-            <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
-            {taskLink("unified", "All tasks")}
+            {inbox && <InboxButton inbox={inbox} />}
+            {agent && viewLink("mine", "My tasks")}
+            <WaitingEntry waiting={waiting} identity={identity} manifest={manifest} current={view() === "waiting"} />
+            {viewLink("unified", "All tasks")}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
-            <Show when={hasPullRequests(client.manifest) && hasFindItems(client.manifest) && searchScope()} keyed>
-              {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(client.manifest?.features)} onUnauthorized={props.onUnauthorized} />}
+            <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchScope()} keyed>
+              {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
             </Show>
-            <Show when={client.agent && props.inbox && hasFavoritesView(client.manifest)}>
-              <a class="nav-row" href="#/favorites" aria-current={view() === "favorites" || view() === "favorites/projects" ? "page" : undefined}>Favorites</a>
-            </Show>
+            {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites")}
             <Show when={loaded()}>
-              <LeftNav client={client} inbox={props.inbox} view={props.alias ?? view()} route={props.route} wide={wide()} pageOpen={pageOpen()}
+              <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
                 connection={account()?.connection} setSearchScope={setSearchScope}
-                onUnauthorized={props.onUnauthorized} />
+                onUnauthorized={onUnauthorized} />
             </Show>
             <SettingsMenu />
-            <Show when={!client.agent}><SignedOut reconnecting={props.identity === "reconnecting"} /></Show>
-            <Show when={props.client.agent}>
-              {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}
-            </Show>
+            {agent ? <SignedIn agent={agent} activity={account()?.activity} toggle={() => account()?.toggle()} />
+              : <SignedOut reconnecting={identity === "reconnecting"} />}
             <Show when={account()?.connection}>
               {(state) => (
                 <span class="nav-row conn" data-testid="connection" data-state={state()} role="status" title={STATE_LABEL[state()]}>

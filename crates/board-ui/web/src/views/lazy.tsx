@@ -34,7 +34,6 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
   };
   const panel = (props: P): JSX.Element => {
     const [component, setComponent] = createSignal<Component<P> | undefined>(loaded);
-    const [failed, setFailed] = createSignal(false);
     const [shown, setShown] = createSignal(false);
     // Failed attempts in this panel; from the second on, Reload is offered.
     const [failures, setFailures] = createSignal(0);
@@ -50,9 +49,7 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
           if (alive) setComponent(() => c);
         },
         () => {
-          if (!alive) return;
-          setFailures((n) => n + 1);
-          setFailed(true);
+          if (alive) setFailures((n) => n + 1);
         },
       );
     };
@@ -63,12 +60,16 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
       attempt();
     }
     return (
-      <Switch>
+      <Switch fallback={
+        <p class="muted lazy-loading" role="status" data-testid={shown() ? "lazy-loading" : undefined}>
+          {shown() ? `Loading ${label}…` : ""}
+        </p>
+      }>
         {/* Called as Solid's createComponent does (untracked, the same props
             object): `Dynamic` and a props spread would pull more of the
             runtime into the first-load bundle than these panels weigh. */}
         <Match when={component()}>{(c) => untrack(() => c()(props))}</Match>
-        <Match when={failed()}>
+        <Match when={failures() > 0}>
           <p ref={() => onFailure?.()} class="notice error lazy-error" role="alert" data-testid="lazy-error">
             Could not load {label}.{" "}
             <button type="button" class="tool" data-testid="lazy-retry" onClick={attempt}>
@@ -82,11 +83,6 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
                 </button>
               </>
             ) : null}
-          </p>
-        </Match>
-        <Match when={!failed()}>
-          <p class="muted lazy-loading" role="status" data-testid={shown() ? "lazy-loading" : undefined}>
-            {shown() ? `Loading ${label}…` : ""}
           </p>
         </Match>
       </Switch>
