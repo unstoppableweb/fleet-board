@@ -107,6 +107,15 @@
   overflow-wrap: anywhere;
 }
 
+dialog.dialog {
+  border: 0;
+  color: inherit;
+}
+
+dialog.dialog::backdrop {
+  background: var(--overlay-scrim);
+}
+
 .dialog p {
   margin: 0 0 var(--space-item);
   overflow-wrap: anywhere;
