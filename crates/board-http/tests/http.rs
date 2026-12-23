@@ -7713,6 +7713,126 @@ async fn hosted_replays_require_current_grants_and_original_admin_role() -> Test
     h.finish().await
 }
 
+/// Uploads a one-byte file to `item`, or to `comment` on it, over TCP.
+async fn upload_to(
+    h: &Harness,
+    token: &str,
+    item: &str,
+    comment: Option<&str>,
+) -> TestResult<(StatusCode, Value)> {
+    let body = Full::new(Bytes::from_static(b"x"));
+    let mut request = upload_request(item, "note.txt", "text/plain", Some(1), body)?;
+    let headers = request.headers_mut();
+    headers.insert("Host", h.address.to_string().parse()?);
+    headers.insert("Authorization", format!("Bearer {token}").parse()?);
+    if let Some(comment) = comment {
+        headers.insert("x-board-comment", comment.parse()?);
+    }
+    let response = send(TcpStream::connect(h.address).await?, request).await?;
+    let status = response.status();
+    let reply = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    Ok((status, reply))
+}
+
+/// After an agent's grant on a board ends, it changes no owner there, adds no
+/// comment or reply and uploads no attachment to the task or a comment, over
+/// RPC, `/mcp` and the upload route. A take-over that names the owner that
+/// the agent saw before is refused too, and the task stays as it was. With
+/// the grant again the same routes accept such writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_writes_are_refused_after_the_grant_on_the_board_ends() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let item = "granted#1";
+    h.fixture_rpc("set_owner", json!({"item":item,"owner":"test-agent"}))
+        .await?;
+    let root = add_comment(&h, item, "Root note").await?;
+    // The agent sees this owner while it holds the grant.
+    let get = json!({"method":"get_item","params":{"item":item}});
+    let shown = h.rpc_as(true, Some(&token), get).await?.1;
+    let owner = &shown["result"]["item"]["owner"];
+    assert_eq!(owner["name"], "test-agent", "{shown}");
+    let seen = json!({"id":owner["id"],"name":owner["name"]});
+    let take = json!({"item":item,"owner":"event-reader","steal":true,"if_owner":seen});
+    let reply = json!({"item":item,"body":"Reply","reply_to":root});
+    let writes = [
+        ("set_owner", "board_item_set_owner", take.clone()),
+        (
+            "set_owner",
+            "board_item_set_owner",
+            json!({"item":item,"steal":true}),
+        ),
+        (
+            "claim_item",
+            "board_item_claim",
+            json!({"item":item,"steal":true,"if_owner":seen}),
+        ),
+        (
+            "release_item",
+            "board_item_release",
+            json!({"item":item,"steal":true}),
+        ),
+        (
+            "claim_next_task",
+            "board_task_claim_next",
+            json!({"board":"granted"}),
+        ),
+        (
+            "claim_next_owned_task",
+            "board_task_claim_next_owned",
+            json!({"board":"granted"}),
+        ),
+        (
+            "add_comment",
+            "board_comment_add",
+            json!({"item":item,"body":"New note"}),
+        ),
+        ("add_comment", "board_comment_add", reply.clone()),
+    ];
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+
+    for (id, (method, tool, params)) in (1..).zip(&writes) {
+        let request = json!({"method":method,"params":params});
+        let (status, refused) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{method}: {refused}");
+        assert_eq!(refused["error"]["code"], "not_found", "{method}");
+        let call = mcp_call(id, tool, params);
+        let called = h.mcp(true, Some(&token), &call).await?;
+        assert_eq!(called.tool_error_code(), "not_found", "{tool}");
+    }
+    for comment in [None, Some(root.as_str())] {
+        let (status, refused) = upload_to(&h, &token, item, comment).await?;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{refused}");
+        assert_eq!(refused["error"]["code"], "not_found");
+    }
+    let after = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(after["result"]["item"]["owner"]["name"], "test-agent");
+    assert_eq!(
+        after["result"]["item"]["version"],
+        shown["result"]["item"]["version"]
+    );
+    for (method, count) in [("list_comments", 1), ("list_attachments", 0)] {
+        let listed = h.fixture_rpc(method, json!({"item":item})).await?;
+        let rows = listed["result"]["items"].as_array().map(Vec::len);
+        assert_eq!(rows, Some(count), "{method}");
+    }
+
+    h.fixture_membership("add_member", "granted", "event-reader")
+        .await?;
+    for comment in [None, Some(root.as_str())] {
+        let (status, uploaded) = upload_to(&h, &token, item, comment).await?;
+        assert_eq!(status, StatusCode::OK, "{uploaded}");
+    }
+    let call = mcp_call(20, "board_comment_add", &reply);
+    h.mcp(true, Some(&token), &call).await?.tool_ok();
+    let request = json!({"method":"set_owner","params":take});
+    h.fixture_ok(Some(&token), request).await?;
+    let release = json!({"item":item,"steal":true});
+    let call = mcp_call(21, "board_item_release", &release);
+    h.mcp(true, Some(&token), &call).await?.tool_ok();
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn direct_read_scope_preserves_local_authority_and_default_reads() -> TestResult {
     for scoped in [false, true] {
