@@ -1462,9 +1462,12 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   a current grant on each board that a new notification references or quotes.
   The store admits the explicit `member_removed` notice after the grant ends.
 - **Read state.** `read_messages { ids }` returns the full messages and marks
-  them read; `mark_read` marks without returning, and can mark all unread
-  at once. Reading an already read message keeps its first `read_at`.
+  them read. `mark_read` returns the IDs of the messages it marks read.
+  Reading an already read message keeps its first `read_at`.
   Unread messages are kept until read.
+  Mark-all-read uses the unread rows in its write transaction. It can mark a
+  notice that arrived after the page's cursor. The private stream can still
+  replay that notice's `message_received` event before its `messages_read` event.
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as
@@ -1479,17 +1482,17 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   once an hour, in batches of 1,000 rows, writing a `messages_removed`
   (reason `expired`)
   inbox event for each affected agent.
-- **Admission, not eviction.** No unread message is ever dropped. Each agent
-  holds at most 10,000 unread messages:
-  - **Direct messages** beyond that bound are refused to the sender
-    (`conflict/inbox_full`).
-  - **Notifications** beyond it are folded into one per-agent **overflow
-    digest** message (topic `overflow`). The digest counts what was folded
-    in, by topic and item, and points to the item histories, which hold
-    every change.
-  - Direct messages and notifications both count toward the bound. The
-    digest is exempt (one per agent), so an inbox full of direct messages
-    still records every notification it could not take.
+- **Admission, not eviction.** No unread message is ever dropped. The limit for ordinary admission is 10,000 unread
+  rows per agent. Only the overflow digest is exempt from this count.
+  - At or above the limit, the store refuses **direct messages** with
+    `conflict/inbox_full`.
+  - The store always inserts a **removal notice** (`member_removed`) as its
+    own row and leaves the digest unchanged. Each unread removal notice
+    counts toward the limit. These notices can raise the count above it.
+  - At or above the limit, the store folds other **notifications** into one
+    per-agent **overflow digest** (topic `overflow`). The digest counts
+    folded notices by topic and item. It points to the item histories,
+    which hold every change.
   - Folding **replaces** the digest with a new message carrying the
     cumulative counts. In the same transaction, the old digest row is
     deleted and announced with `messages_removed { reason: superseded }`.
@@ -1499,8 +1502,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - The digest counts at most the 50 items with the most folded
     notifications, then "and N more items", which keeps it well under the
     16 KiB message limit.
-  - A transactionally maintained `unread_count` per agent feeds
-    `inbox_counts` and the `X-Board-Unread` notice without counting rows.
+  - The store updates `unread_count` in the same transaction as the rows.
+    This count includes every unread row, including the digest and each
+    removal notice. It feeds `inbox_counts` and `X-Board-Unread`.
     The daemon caches each agent's count in memory (5 s TTL, at most
     10,000 agents). A cache hit skips the store read entirely.
     A generation counter guards against stale writes: the reader
