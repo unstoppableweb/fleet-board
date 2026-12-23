@@ -200,9 +200,9 @@ With `wait.multi`, match `item.waits[]` by `agent.id` even on filtered cards.
 `show` has full `item.active_waits[]`. Singular fields mirror the oldest wait.
 Rewriting your question returns `replaced_wait` beside `item`, with the old
 `wait_id` and `question_preview` (first 500 characters). A new slot omits it.
-An active wait adds `wait_id` to the item card, and an active structured
-wait also adds `waiting_questions`. The clear contract: A non-null `wait`
-turns on the identity check: another wait, or no wait, is
+Use the matching entry’s `wait_id` and read its `questions` in `active_waits`.
+The clear contract: A non-null `wait` turns on the identity check.
+A missing or inactive named ID is
 `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns
 the check off. A clear without a target returns `conflict/ambiguous_wait`
 for multiple active waits. `if_version` works with or without `wait`, and
@@ -253,9 +253,9 @@ allow late answers and reactivation. Only the asker or local administrator
 can reactivate `withdrawn`. Only the asker, forcing member or local administrator
 can restore `forced`, with `--wait ID`, before an answer. A replaced, answered or unknown end
 allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
-same-key retries return the original result. The CLI always sends the current
-wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
-`wait` from the item (omission is `invalid_request`). The CLI limits structured
+same-key retries return the original result. The CLI sends `--wait` or your active ID.
+Only if no waits are active can it select the latest visible end if eligible.
+Direct `answer_wait` RPC calls require `wait` (omission is `invalid_request`). The CLI limits structured
 waits and answers to tasks. Both stores accept them on projects.
 
 A complete `--questions` file is a JSON array of one to ten questions. This

@@ -5888,7 +5888,7 @@ impl Store for SqliteStore {
         pre: Precondition,
     ) -> Result<Written<board_store::WaitSet>> {
         let mode = if replace {
-            WaitMode::Single { replace }
+            WaitMode::Redirect
         } else {
             WaitMode::Multiple
         };
@@ -9341,6 +9341,7 @@ fn check_wait_question_contexts(
 #[derive(Clone, Copy)]
 enum WaitMode {
     Single { replace: bool },
+    Redirect,
     Multiple,
 }
 
@@ -9380,11 +9381,29 @@ fn set_waiting(
             check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
             current
         }
+        WaitMode::Redirect => {
+            let rows = crate::waits::active_for_item(m.conn, id)?;
+            let mine = rows.iter().filter(|row| row.asker_id == asker_id);
+            let count = mine.clone().count();
+            if count > 1 {
+                let choices = mine
+                    .map(|row| format!("{} ({})", row.data.agent, row.wait_id))
+                    .collect::<Vec<_>>();
+                return Err(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(count).map_err(db::invalid)?,
+                    hint: Some(format!("your waits: {}", choices.join(", "))),
+                }
+                .into());
+            }
+            check_wait_slot(rows.iter().find(|row| row.agent_id == waiting.agent))?;
+            rows.into_iter().find(|row| row.asker_id == asker_id)
+        }
         WaitMode::Single { replace } => {
             let mut rows = crate::waits::active_for_item(m.conn, id)?;
             check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(rows.len()).map_err(db::invalid)?,
                 }));
             }
@@ -9734,6 +9753,7 @@ fn reactivate_wait(
                 return Ok(item.card);
             }
             return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                hint: None,
                 count: u64::try_from(active.len()).map_err(db::invalid)?,
             }));
         }
@@ -9765,7 +9785,9 @@ fn reactivate_wait(
     }
     check_wait_slot(match mode {
         WaitMode::Single { .. } => active.first(),
-        WaitMode::Multiple => active.iter().find(|row| row.agent_id == snapshot.agent.id),
+        WaitMode::Multiple | WaitMode::Redirect => {
+            active.iter().find(|row| row.agent_id == snapshot.agent.id)
+        }
     })?;
     if active.len() >= board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM {
         return Err(StoreError::Conflict(ConflictReason::TooManyWaits {
@@ -9886,6 +9908,7 @@ fn clear_waiting(
             1 => matched.swap_remove(0),
             count => {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(count).map_err(db::invalid)?,
                 }));
             }
@@ -9902,6 +9925,7 @@ fn clear_waiting(
                 .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?,
             count => {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(count).map_err(db::invalid)?,
                 }));
             }

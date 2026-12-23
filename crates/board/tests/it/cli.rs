@@ -2803,14 +2803,9 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         "When?",
     ];
     let changed = board.json(&rewrite)?;
-    assert_eq!(
-        changed["replaced_wait"],
-        json!({"wait_id":second,"question_preview":"Ready?"})
-    );
-    assert_eq!(
-        board.json(&rewrite)?["replaced_wait"],
-        changed["replaced_wait"]
-    );
+    let receipt = json!({"wait_id":second,"question_preview":"Ready?"});
+    assert_eq!(changed["replaced_wait"], receipt);
+    assert_eq!(board.json(&rewrite)?["replaced_wait"], receipt);
     let text = board.output(&rewrite, 0)?;
     assert!(String::from_utf8(text.stdout)?.contains(&format!("Replaced wait {second}: Ready?")));
     let new_id = changed["item"]["waits"][1]["wait_id"]
@@ -3001,6 +2996,7 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
             "id": "api-shape",
             "header": "API shape",
             "question": "Which API should we use?",
+            "multi_select": true,
             "options": [
                 {"label": "REST", "description": "Keep the existing endpoints"},
                 {"label": "GraphQL"}
@@ -3054,6 +3050,19 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     let missing_questions: Value = serde_json::from_slice(&missing_questions.stderr)?;
     assert_eq!(missing_questions["error"]["code"], "unavailable");
 
+    let older = board.json(&["task", "ask", tid, "wait-member", "Unrelated?"])?;
+    let source = questions_path.as_str();
+    let ask = ["task", "ask", tid, "wait-owner", "--questions", source];
+    let shown = board.output(&ask, 0)?;
+    let shown = String::from_utf8(shown.stdout)?;
+    assert!(!shown.contains("Unrelated?") && shown.contains("choose multiple options"));
+    let detail = String::from_utf8(board.output(&["task", "show", tid], 0)?.stdout)?;
+    assert!(detail.contains("\n    2. GraphQL\n    choose multiple options"));
+    let old = older["item"]["wait_id"].as_str().context("older wait")?;
+    let redirect = board.output(&["task", "ask", tid, "wait-member", "?", "--replace"], 4)?;
+    let message = String::from_utf8(redirect.stderr)?;
+    assert!(message.contains(old) && message.matches("wqt_").count() == 2);
+    board.json(&["task", "ask", tid, "--clear", "--wait", old])?;
     let structured_wait = board.json(&[
         "-b",
         "web",

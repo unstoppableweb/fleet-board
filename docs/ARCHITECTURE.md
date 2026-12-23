@@ -585,8 +585,9 @@ that duplicate's board.
   - `set_waiting { item, agent, question, questions?, replace? }` sets a wait or
     replaces the asker's own wait on that recipient. A new recipient adds
     a separate question. `replace: true` (`ask --replace`) redirects the
-    sole wait or creates one if absent. It refuses a foreign wait first
-    (`conflict/wait_exists`), then multiple own waits (`conflict/ambiguous_wait`).
+    asker's sole wait atomically or creates one if absent. Other askers keep
+    their waits. Multiple own waits give `conflict/ambiguous_wait` with their IDs.
+    An occupied destination, even your own, gives `conflict/wait_exists` with its ID.
     A rewrite returns `replaced_wait` beside `item`: the old `wait_id` and
     `question_preview` (first 500 characters), including on keyed replay.
     Never infer the new ID from the oldest wait. The store checks the active
@@ -633,7 +634,7 @@ that duplicate's board.
     `clear_waiting` takes an optional `wait` (the `wait_id` the caller
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the
-    identity check: another wait, or no wait, is `conflict/wait_cleared` and
+    identity check: a missing or inactive named ID is `conflict/wait_cleared` and
     writes nothing. A missing or null `wait` turns the check off. A clear
     without a target requires at most one active wait on the item.
     `if_version` works with or without `wait`, and a replacement wait

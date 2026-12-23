@@ -3442,7 +3442,13 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
                 asker: Some(Box::new(parent_agent_ref())),
             },
         ),
-        ("ambiguous_wait", ConflictReason::AmbiguousWait { count: 2 }),
+        (
+            "ambiguous_wait",
+            ConflictReason::AmbiguousWait {
+                count: 2,
+                hint: None,
+            },
+        ),
         ("too_many_waits", ConflictReason::TooManyWaits { limit: 32 }),
         ("comment_deleted", ConflictReason::CommentDeleted),
         (

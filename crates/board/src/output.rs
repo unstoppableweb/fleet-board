@@ -291,7 +291,10 @@ fn marks(
                 " waiting on @{}{expired}{asker} [{}]: {}",
                 text(&entry["agent"], "name"),
                 text(entry, "wait_id"),
-                text(entry, "question_preview")
+                entry["question_count"].as_u64().map_or_else(
+                    || text(entry, "question_preview"),
+                    |count| format!("{count} structured question(s)")
+                )
             );
         }
         summary
@@ -571,9 +574,15 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
             }
             if let Some(waits) = item["active_waits"].as_array() {
                 for wait in waits {
-                    println!("{}: {}", text(wait, "wait_id"), text(wait, "question"));
+                    let recipient = text(&wait["agent"], "name");
+                    println!("@{recipient} [{}]", text(wait, "wait_id"));
+                    if wait["questions"].is_array() {
+                        render_wait_questions(wait);
+                    } else {
+                        println!("{}", text(wait, "question"));
+                    }
                 }
-            } else if matches!(verb, "show" | "waiting") {
+            } else if matches!(verb, "show" | "asked") {
                 render_wait_questions(card);
             }
             if verb == "answered"
@@ -1015,6 +1024,7 @@ fn render_comment_thread_page(items: &[Value]) {
 fn render_wait_questions(item: &Value) {
     let Some(questions) = item
         .get("waiting_questions")
+        .or_else(|| item.get("questions"))
         .and_then(Value::as_array)
         .filter(|questions| !questions.is_empty())
     else {

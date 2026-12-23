@@ -2549,7 +2549,9 @@ impl Board {
             return self.require_favorites();
         }
         if actor.is_local_admin() {
-            if matches!(body.name(), "get_settings" | "set_settings") {
+            if matches!(body.name(), "get_settings" | "set_settings")
+                || matches!(body, RequestBody::ReactivateWait(params) if params.wait.is_some())
+            {
                 return Ok(());
             }
             if self.store.admin_grants_only()
@@ -3484,7 +3486,7 @@ impl Board {
                             },
                         )
                         .await
-                        .map_err(|error| map_wait_error(error, item))?,
+                        .map_err(|error| map_wait_error(error, item, ctx.actor.id()))?,
                 )
             }
             RequestBody::ClearWaiting(params) => {
@@ -3515,7 +3517,7 @@ impl Board {
                             },
                         )
                         .await
-                        .map_err(|error| map_wait_error(error, item))?,
+                        .map_err(|error| map_wait_error(error, item, ctx.actor.id()))?,
                     false,
                 )
             }
@@ -6457,9 +6459,16 @@ fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str
     }
 }
 
-fn map_wait_error(error: StoreError, item: ItemId) -> ApiError {
+fn map_wait_error(error: StoreError, item: ItemId, caller: Option<AgentId>) -> ApiError {
     let command = format!("board {} ask {item}", item.kind().as_str());
     let message = match &error {
+        StoreError::Conflict(board_core::ConflictReason::WaitExists {
+            wait_id,
+            agent,
+            asker: Some(asker),
+        }) if Some(asker.id) == caller => format!(
+            "Wait {wait_id} already targets {agent}. Omit --replace to rewrite your question."
+        ),
         StoreError::Conflict(board_core::ConflictReason::WaitExists {
             wait_id,
             agent,

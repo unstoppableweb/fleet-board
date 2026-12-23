@@ -3058,24 +3058,27 @@ async fn item_command(
                     let question = question.context("ask requires a question")?;
                     (WaitingQuestion::parse(&body(question).await?)?, None)
                 };
-                (
-                    value::<SetWaitingMethod>(
-                        client,
-                        SetWaitingParams {
-                            item,
-                            kind: Some(kind),
-                            agent,
-                            question,
-                            questions,
-                            replace,
-                            replace_wait: None,
-                            if_version: None,
-                            if_owner: None,
-                        },
-                    )
-                    .await?,
-                    "waiting",
-                )
+                let mut written = client
+                    .call::<SetWaitingMethod>(SetWaitingParams {
+                        item,
+                        kind: Some(kind),
+                        agent: agent.clone(),
+                        question,
+                        questions: questions.clone(),
+                        replace,
+                        replace_wait: None,
+                        if_version: None,
+                        if_owner: None,
+                    })
+                    .await?;
+                if !app.json {
+                    written.item.waits.retain(|entry| match &agent {
+                        AgentLookup::Id(id) => entry.agent.id == *id,
+                        AgentLookup::Name(name) => entry.agent.name == *name,
+                    });
+                    written.item.waiting_questions = questions;
+                }
+                (serde_json::to_value(written)?, "asked")
             }
         }
         Item::History {

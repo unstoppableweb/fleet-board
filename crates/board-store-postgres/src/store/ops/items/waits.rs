@@ -598,6 +598,7 @@ pub(in crate::store) fn wait_read(
 #[derive(Clone, Copy)]
 pub(in crate::store) enum WaitMode {
     Single { replace: bool },
+    Redirect,
     Multiple,
 }
 
@@ -637,11 +638,29 @@ pub(in crate::store) fn set_waiting(
             check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
             current
         }
+        WaitMode::Redirect => {
+            let rows = active_for_item(&mut m.c, id)?;
+            let mine = rows.iter().filter(|row| row.asker_id == asker_id);
+            let count = mine.clone().count();
+            if count > 1 {
+                let choices = mine
+                    .map(|row| format!("{} ({})", row.data.agent, row.wait_id))
+                    .collect::<Vec<_>>();
+                return Err(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(count).map_err(invalid)?,
+                    hint: Some(format!("your waits: {}", choices.join(", "))),
+                }
+                .into());
+            }
+            check_wait_slot(rows.iter().find(|row| row.agent_id == waiting.agent))?;
+            rows.into_iter().find(|row| row.asker_id == asker_id)
+        }
         WaitMode::Single { replace } => {
             let mut rows = active_for_item(&mut m.c, id)?;
             check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(rows.len()).map_err(invalid)?,
                 }));
             }
@@ -755,6 +774,7 @@ pub(in crate::store) fn clear_waiting(
     let count = selected.count() + 1;
     if count > 1 {
         return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            hint: None,
             count: u64::try_from(count).map_err(invalid)?,
         }));
     }
@@ -836,6 +856,7 @@ pub(in crate::store) fn reactivate_wait(
                 return Ok(t.card);
             }
             return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                hint: None,
                 count: u64::try_from(active_rows.len()).map_err(invalid)?,
             }));
         }
@@ -867,7 +888,7 @@ pub(in crate::store) fn reactivate_wait(
     }
     check_wait_slot(match mode {
         WaitMode::Single { .. } => active_rows.first(),
-        WaitMode::Multiple => active_rows
+        WaitMode::Multiple | WaitMode::Redirect => active_rows
             .iter()
             .find(|row| row.agent_id == snapshot.agent.id),
     })?;

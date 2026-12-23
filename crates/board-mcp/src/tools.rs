@@ -144,6 +144,8 @@ impl ToolSpec {
         match self.kind {
             Kind::Rpc { method, .. } => {
                 manifest.has_method(method)
+                    && (method != SetWaitingMethod::NAME
+                        || manifest.has_feature(board_protocol::feature::WAIT_GUARD))
                     && (!matches!(
                         method,
                         JoinBoardMethod::NAME | LeaveBoardMethod::NAME | CreateBoardMethod::NAME

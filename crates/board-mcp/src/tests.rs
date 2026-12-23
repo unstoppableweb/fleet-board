@@ -285,6 +285,7 @@ fn answer_wait_requires_wait() {
 fn wait_guard_arguments_explain_how_to_refresh_the_manifest() {
     let mut older = Manifest::current();
     older.features.retain(|feature| feature != "wait.guard");
+    assert!(!tools::tool_names(Toolsets::ALL, &older).contains(&"board_item_set_waiting"));
     for (name, argument) in [
         ("board_item_clear_waiting", "force"),
         ("board_item_set_waiting", "replace"),
