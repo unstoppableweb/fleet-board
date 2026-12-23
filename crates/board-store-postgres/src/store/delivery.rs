@@ -1149,6 +1149,12 @@ fn scope_item_names_checked(
 ) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
         let wait_target = message.wait_target.take();
+        // The status names and a notice's author name are text of its task.
+        message.status_from = None;
+        message.status_to = None;
+        if message.sender.is_none() {
+            message.sender_name = Some("fleet-board".to_owned());
+        }
         let Some(reference) = &message.reference else {
             continue;
         };
@@ -1162,19 +1168,41 @@ fn scope_item_names_checked(
             if !hides_item_title_checked(c, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
             }
-            if message.topic == Some(Topic::WaitingOn)
-                && message.item_title.is_some()
-                && let Some(source) = reference.board
-                && (source == board
-                    || is_board_member(c, source, member).map_err(HeadFailure::Store)?)
-            {
-                message.wait_target = wait_target;
-                if message.wait_target.is_none()
-                    && let Some(notice) = read_message_record(c, message.id)?
-                {
-                    message.wait_target =
-                        resolve_wait_target(c, &notice).map_err(HeadFailure::Store)?;
+            // Text that the notice took from its task also needs a grant on
+            // the board that it stored.
+            let Some(source) = reference.board else {
+                continue;
+            };
+            if source != board && !is_board_member(c, source, member).map_err(HeadFailure::Store)? {
+                continue;
+            }
+            match message.topic {
+                Some(Topic::WaitingOn) if message.item_title.is_some() => {
+                    message.wait_target = wait_target;
+                    if message.wait_target.is_none()
+                        && let Some(notice) = read_message_record(c, message.id)?
+                    {
+                        message.wait_target =
+                            resolve_wait_target(c, &notice).map_err(HeadFailure::Store)?;
+                    }
                 }
+                Some(Topic::Status) => {
+                    if let Some(seq) = seq_of(message)
+                        && let Some((from, to)) =
+                            event_transition(c, seq).map_err(HeadFailure::Store)?
+                    {
+                        message.status_from = Some(from);
+                        message.status_to = Some(to);
+                    }
+                }
+                Some(Topic::Comment | Topic::Mentioned) => {
+                    if let Some(notice) = read_message_record(c, message.id)?
+                        && let Some(author) = board_core::comment_notice_author(&notice)
+                    {
+                        message.sender_name = Some(author);
+                    }
+                }
+                _ => {}
             }
         }
     }

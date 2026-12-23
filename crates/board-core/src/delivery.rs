@@ -1113,7 +1113,10 @@ pub fn notification_body_preview(body: &str) -> Option<String> {
     (!line.is_empty()).then(|| clipped(&crate::text::escape_terminal_text(line), 128))
 }
 
-fn comment_notice_author(message: &Message) -> Option<String> {
+/// The `@name` of the comment author of a comment or mention notice: the
+/// `sender_name` of its delivery.
+#[must_use]
+pub fn comment_notice_author(message: &Message) -> Option<String> {
     if message.kind != MessageKind::Notification
         || !matches!(message.topic, Some(Topic::Comment | Topic::Mentioned))
     {

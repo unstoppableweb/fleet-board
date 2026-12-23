@@ -205,7 +205,7 @@ mod items {
         delivery_wait_accounting_contract,
         hosted_delivery_scope_contract, hosted_delivery_watch_contract,
         hosted_notice_scope_contract, hosted_duplicate_summary_contract,
-        wait_delivery_source_deletion_contract,
+        hosted_delivery_notice_text_contract, wait_delivery_source_deletion_contract,
         hosted_delivery_retry_scope_contract,
         hosted_wait_delivery_retry_contract,
         attachment_usage_contract, attachment_quota_contract, delete_blob_erasure_contract,

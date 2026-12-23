@@ -38,10 +38,11 @@ pub use lanes::{
 };
 mod hosted_notices;
 pub use hosted_notices::{
-    hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
-    hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
-    hosted_inbox_board_filter_contract, hosted_inbox_scope_contract, hosted_notice_scope_contract,
-    hosted_wait_delivery_retry_contract, wait_delivery_source_deletion_contract,
+    hosted_delivery_notice_text_contract, hosted_delivery_retry_scope_contract,
+    hosted_delivery_scope_contract, hosted_delivery_watch_contract,
+    hosted_duplicate_summary_contract, hosted_inbox_board_filter_contract,
+    hosted_inbox_scope_contract, hosted_notice_scope_contract, hosted_wait_delivery_retry_contract,
+    wait_delivery_source_deletion_contract,
 };
 mod delivery;
 pub use delivery::{
@@ -3805,6 +3806,7 @@ where
     Box::pin(hosted_wait_delivery_retry_contract(factory().await)).await?;
     hosted_inbox_board_filter_contract(factory().await).await?;
     hosted_delivery_scope_contract(factory().await).await?;
+    hosted_delivery_notice_text_contract(factory().await).await?;
     hosted_delivery_watch_contract(factory().await).await?;
     hosted_duplicate_summary_contract(factory().await).await?;
     hosted_inbox_scope_contract(factory().await).await?;
@@ -4849,6 +4851,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_delivery_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_notice_text_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_notice_text_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
