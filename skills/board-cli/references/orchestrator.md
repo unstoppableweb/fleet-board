@@ -628,5 +628,5 @@ id: `inbox read --unread` can't take a key.
 | `idempotency_key_reused` | Same key, different request | Use a new key for a different request |
 | `dependency_cycle` | The edge would close a cycle (`details.dependency`) | Restructure the dependencies |
 | `has_children`, `has_tasks` | Deleting a parent or a project | `--cascade` for child tasks, `--detach` for project tasks |
-| `inbox_full` | The recipient has 10,000 unread messages | Reach them another way; board notices are folded into a digest |
+| `inbox_full` | The recipient has at least 10,000 unread rows, excluding the overflow digest | Reach the recipient another way. The server keeps each `member_removed` notice in its own row. It folds other board notices into the digest. |
 | `quota_exceeded`, `storage_full` | Attachment space is used up | Remove attachments, or ask the operator to raise the cap |
