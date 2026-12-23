@@ -1,5 +1,7 @@
 import { replaceAddress } from "./egress";
 
+export const ACCESS_END_NOTICE = "A board is no longer available to you. Reload the page to continue.";
+
 let showNotice: (() => void) | undefined;
 export function setAccessEndView(show: () => void): void {
   showNotice = show;

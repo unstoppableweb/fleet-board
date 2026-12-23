@@ -1034,7 +1034,7 @@ test("a confirmed loss of access reloads the page and a failed connection keeps 
   await expect(page.getByTestId("connecting")).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
   releaseHello();
-  await expect(page.getByText("You no longer have access.", { exact: false })).toBeVisible();
+  await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
   await expect(draft).toHaveCount(0);
   expect(reloads).toBe(1);

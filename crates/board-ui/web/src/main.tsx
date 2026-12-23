@@ -1,5 +1,5 @@
 import { render } from "solid-js/web";
-import { setAccessEndView } from "./accessEnd";
+import { ACCESS_END_NOTICE, setAccessEndView } from "./accessEnd";
 import { App } from "./App";
 import { installCopyRedaction } from "./copyRedaction";
 import "./styles.css";
@@ -10,6 +10,6 @@ if (root) {
   const dispose = render(() => <App />, root);
   setAccessEndView(() => {
     dispose();
-    root.textContent = "You no longer have access.";
+    root.textContent = ACCESS_END_NOTICE;
   });
 }

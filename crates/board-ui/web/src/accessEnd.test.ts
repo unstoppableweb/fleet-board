@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { reloadOnAccessEnd, setAccessEndView, showAccessEndAfterHello } from "./accessEnd";
+import { ACCESS_END_NOTICE, reloadOnAccessEnd, setAccessEndView, showAccessEndAfterHello } from "./accessEnd";
 
 describe("reload after access ends", () => {
   const reload = vi.fn();
@@ -7,7 +7,7 @@ describe("reload after access ends", () => {
   beforeEach(() => {
     reload.mockClear();
     closePage.mockClear();
-    setAccessEndView(closePage);
+    setAccessEndView(() => closePage(ACCESS_END_NOTICE));
     vi.stubGlobal("location", { reload, origin: "https://example.test", pathname: "/" });
     const history = { state: null as unknown, replaceState(state: unknown) { this.state = state; } };
     vi.stubGlobal("history", history);
@@ -37,6 +37,7 @@ describe("reload after access ends", () => {
     reloadOnAccessEnd(true);
     expect(reload).toHaveBeenCalledOnce();
     expect(closePage).toHaveBeenCalledTimes(3);
+    expect(closePage).toHaveBeenLastCalledWith("A board is no longer available to you. Reload the page to continue.");
     vi.setSystemTime(160_000);
     reloadOnAccessEnd(true);
     expect(reload).toHaveBeenCalledTimes(2);
