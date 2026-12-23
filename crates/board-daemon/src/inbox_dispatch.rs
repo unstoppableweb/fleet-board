@@ -119,6 +119,17 @@ fn cut_overflow_items(row: &mut Value) {
     row["body"] = Value::String(counts);
 }
 
+/// Cuts the claim lines from the body of a removal notice: a hosted read
+/// gives the number of the claims, whatever grants the reader holds.
+fn cut_removal_claims(row: &mut Value) {
+    if row.get("topic").and_then(Value::as_str) != Some(Topic::MemberRemoved.as_str()) {
+        return;
+    }
+    if let Some(body) = row.get("body").and_then(Value::as_str) {
+        row["body"] = removal_notice_without_claims(body).into();
+    }
+}
+
 /// The message objects of a `list_inbox`, `read_messages`, `inbox_hook` or
 /// `inbox_after` result.
 fn message_rows<'a>(method: &str, result: &'a mut Value) -> Vec<&'a mut Value> {
@@ -171,13 +182,6 @@ fn write_scoped(rows: Vec<&mut Value>, scoped: Vec<MessageSummary>) -> Result<()
             row.insert("ref".into(), encode(&reference)?);
         }
         if !hidden || message.kind == MessageKind::Direct {
-            continue;
-        }
-        if message.topic == Some(Topic::MemberRemoved) {
-            if let Some(body) = row.get("body").and_then(Value::as_str) {
-                let body = removal_notice_without_claims(body);
-                row.insert("body".into(), body.into());
-            }
             continue;
         }
         // A notice about a readable task names a board that the caller
@@ -307,6 +311,7 @@ impl Board {
         let mut rows = message_rows(method, result);
         for row in &mut rows {
             cut_overflow_items(row);
+            cut_removal_claims(row);
         }
         rows.retain(|row| {
             row.pointer("/ref/item").is_some() || row.pointer("/ref/board").is_some()

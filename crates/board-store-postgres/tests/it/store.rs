@@ -4097,6 +4097,41 @@ mod statements {
             .map_err(|_| Box::<dyn std::error::Error>::from("the case took over 12 s"))?
     }
 
+    /// One inbox scoping read runs the same grant lookups for 1 and for 50
+    /// notices of each shape on one board: one for the boards and one for
+    /// the item.
+    #[test]
+    fn inbox_scoping_grant_lookups_do_not_grow_with_the_notices() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let owner = agent(&store, "grant-reader", 91).await?;
+            let reader = owner.actor.id().ok_or("agent")?;
+            let board = board(&store, &owner, "grant-page").await?;
+            let item = task(&store, &owner, board, "Item").await?;
+            let notice = |item: Option<ItemId>| {
+                serde_json::from_value::<board_core::MessageSummary>(json!({
+                    "id": board_core::MessageId::new(), "recipient": reader,
+                    "kind": "notification", "topic": "comment", "created_at": 1,
+                    "ref": {"board": board, "item": item},
+                }))
+            };
+            for rows in [1, 50] {
+                let mut page = Vec::new();
+                for _ in 0..rows {
+                    page.push(notice(None)?);
+                    page.push(notice(Some(item))?);
+                }
+                let recording = capture.start("board_members");
+                let scoped = store.scope_inbox_items(reader, page.clone()).await?;
+                let lookups = recording.take()?;
+                assert_eq!(lookups.len(), 2, "{rows} rows: {lookups:?}");
+                assert_eq!(scoped, page, "the reader holds the grant");
+            }
+            Ok(())
+        }))
+    }
+
     #[test]
     fn recipient_rank_plan_and_pages() -> TestResult {
         use board_store::{FindItemsQuery, ItemSearch};

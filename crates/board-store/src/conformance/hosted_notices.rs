@@ -1068,8 +1068,7 @@ pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseRes
 /// message has no item and board reference, a board-generated notice has no
 /// subject, and a direct message keeps its subject. A message that names a
 /// board and no item follows the grant on that board in the same way; the
-/// removal notice keeps its board and subject and only marks its text
-/// hidden. A message with no reference stays as it is. The names return
+/// removal notice stays as it is. A message with no reference stays as it is. The names return
 /// with the grant. The result has the length and the order of the input.
 #[doc(hidden)]
 pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
@@ -1178,18 +1177,16 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         if item.is_none()
             && let Some(named) = named
         {
+            if before.topic == Some(Topic::MemberRemoved) {
+                assert_eq!(after, before);
+                removals += usize::from(named == closed || named == away);
+                continue;
+            }
             if named != closed && named != away {
                 assert_eq!(after, before);
                 if named == kept {
                     shown_topics.push(before.topic);
                 }
-                continue;
-            }
-            if before.topic == Some(Topic::MemberRemoved) {
-                assert_eq!(after.reference, before.reference);
-                assert_eq!(after.subject, before.subject);
-                assert!(after.text_hidden, "{after:?}");
-                removals += 1;
                 continue;
             }
             let board = after.reference.as_ref().and_then(|r| r.board);
@@ -1276,6 +1273,7 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     }
     hosted_inbox_removal_text(s, removal).await?;
+    hosted_removal_summary(s, &owner).await?;
     hosted_inbox_moved_board_scope(s, moving).await?;
     hosted_inbox_recorded_board_scope(s, recorded).await?;
     hosted_inbox_quoted_task_scope(s, reader_id, quoted).await
@@ -1316,6 +1314,43 @@ async fn hosted_inbox_removal_text(
     for hidden in ["hl-left#", "First claim", "Second claim"] {
         assert!(!body.contains(hidden), "{body}");
     }
+    Ok(())
+}
+
+/// A removal notice stored with its claim lines: a hosted delivery summary
+/// gives the number of the claims with no task key or title, also while the
+/// reader holds a grant on the board again. Leaves the store hosted.
+async fn hosted_removal_summary(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    s.set_admin_grants_only(false);
+    let reader = context_as(s, "summary-removed-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    set_channel(s, reader_id, DeliveryContent::Summary).await?;
+    let left = board(s, owner, "hs-left").await?;
+    grant(s, left, reader_id).await?;
+    let mut new = item_input(left, None, "Summary claim", Position::default(), None, None)?;
+    new.owner = Some(reader_id);
+    s.create_item(owner, new, None).await?;
+    s.remove_member(&admin(), left, AgentLookup::Id(reader_id), false)
+        .await?;
+    // A join by the reader adds no notice: the removal stays the newest one.
+    s.join_board(&reader, left).await?;
+    s.set_admin_grants_only(true);
+    let batch = claim(s, 10).await?;
+    let newest = batch.payload.messages.last();
+    assert_eq!(
+        newest.and_then(|message| message.topic),
+        Some(Topic::MemberRemoved)
+    );
+    let text = batch
+        .payload
+        .summary
+        .map(|summary| summary.body_excerpt)
+        .unwrap_or_default();
+    assert!(text.ends_with("on this board: 1."), "{text}");
+    assert!(
+        !text.contains("hs-left#") && !text.contains("Summary claim"),
+        "{text}"
+    );
     Ok(())
 }
 

@@ -678,7 +678,7 @@ pub(super) fn prune(m: &mut Mutation<'_, '_>) -> Result<()> {
 /// references when `member` has no grant on the item's current board,
 /// and sets `text_hidden` when only the generated text names an
 /// ungranted board. A message that names a board and no item follows the
-/// grant on that board; the removal notice keeps its board.
+/// grant on that board; the removal notice stays as it is.
 pub(super) fn scope_names(
     c: &mut Conn<'_, '_>,
     messages: &mut [board_core::MessageSummary],
@@ -688,27 +688,24 @@ pub(super) fn scope_names(
         std::collections::HashMap::new();
     let mut event_cache: std::collections::HashMap<(Seq, Topic), Option<bool>> =
         std::collections::HashMap::new();
+    let granted = scope_granted_boards(c, messages, member)?;
     for message in messages {
         let Some(reference) = message.reference.as_mut() else {
             continue;
         };
         let Some(item) = reference.item else {
             // A notice that names a board and no item follows the grant on
-            // that board.
-            if let Some(board) = reference.board
-                && !scope_board_member(c, board, member)?
+            // that board. The removal notice keeps its board and subject,
+            // which the web shell shows; the board converts its text.
+            if message.topic != Some(Topic::MemberRemoved)
+                && let Some(board) = reference.board
+                && !granted.contains(&board)
             {
-                if message.topic == Some(Topic::MemberRemoved) {
-                    // The removal notice keeps its board and subject, which
-                    // the web shell shows. Only its text is hidden.
+                reference.board = None;
+                if message.kind != MessageKind::Direct {
+                    message.subject = None;
+                    message.answers = None;
                     message.text_hidden = true;
-                } else {
-                    reference.board = None;
-                    if message.kind != MessageKind::Direct {
-                        message.subject = None;
-                        message.answers = None;
-                        message.text_hidden = true;
-                    }
                 }
             }
             continue;
@@ -723,7 +720,7 @@ pub(super) fn scope_names(
         if visible
             && message.kind != MessageKind::Direct
             && let Some(stored) = reference.board
-            && !scope_board_member(c, stored, member)?
+            && !granted.contains(&stored)
         {
             if recorded_topic.is_some() {
                 visible = false;
@@ -763,6 +760,33 @@ pub(super) fn scope_names(
         }
     }
     Ok(())
+}
+
+/// The boards that `messages` name on which `member` holds a grant, read in
+/// one query however many messages name them.
+fn scope_granted_boards(
+    c: &mut Conn<'_, '_>,
+    messages: &[board_core::MessageSummary],
+    member: AgentId,
+) -> Result<std::collections::HashSet<BoardId>> {
+    let mut named: Vec<String> = messages
+        .iter()
+        .filter_map(|message| message.reference.as_ref()?.board)
+        .map(|board| board.to_string())
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    if named.is_empty() {
+        return Ok(std::collections::HashSet::new());
+    }
+    let rows = c.rows(
+        "SELECT board_id FROM @.board_members \
+         WHERE agent_id=$1 AND board_id = ANY($2)",
+        &[&member.to_string(), &named],
+    )?;
+    rows.iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect()
 }
 
 fn scope_item_board(

@@ -542,7 +542,7 @@ fn scope_item_names_checked(
     };
     if item_granted && board_granted {
         payload.summary = read_message_record(conn, newest.id)?
-            .map(|source| board_core::DeliverySummary::of(&source));
+            .map(|source| board_core::DeliverySummary::of_hosted(&source));
     }
     Ok(())
 }
@@ -551,8 +551,7 @@ fn scope_item_names_checked(
 /// state for `member`. A message that names a board and no item keeps the
 /// board when `member` holds a grant on it. Otherwise it has no board
 /// reference, and a notice has no subject and no answers and has
-/// `text_hidden`; the removal notice keeps its board and subject and only
-/// has `text_hidden`.
+/// `text_hidden`. The removal notice stays as it is.
 ///
 /// A message that references an item keeps its item reference when `member`
 /// holds a grant on the item's current board; `ref.board` is then that
@@ -580,21 +579,17 @@ pub(crate) fn scope_inbox_names(
         };
         let Some(item) = reference.item else {
             // A notice that names a board and no item follows the grant on
-            // that board.
-            if let Some(board) = reference.board
+            // that board. The removal notice keeps its board and subject,
+            // which the web shell shows; the board converts its text.
+            if message.topic != Some(Topic::MemberRemoved)
+                && let Some(board) = reference.board
                 && !db::is_board_member(conn, board, member)?
             {
-                if message.topic == Some(Topic::MemberRemoved) {
-                    // The removal notice keeps its board and subject, which
-                    // the web shell shows. Only its text is hidden.
+                reference.board = None;
+                if message.kind != MessageKind::Direct {
+                    message.subject = None;
+                    message.answers = None;
                     message.text_hidden = true;
-                } else {
-                    reference.board = None;
-                    if message.kind != MessageKind::Direct {
-                        message.subject = None;
-                        message.answers = None;
-                        message.text_hidden = true;
-                    }
                 }
             }
             continue;

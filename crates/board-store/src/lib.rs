@@ -1580,8 +1580,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// board-generated notice, which is built from the item. The subject of
     /// a direct message stays. A message that names a board and no item
     /// follows the grant on that board in the same way. The removal notice
-    /// keeps its board and subject and only has `text_hidden`. The result
-    /// has the same length and the same order as `messages`.
+    /// stays as it is: the board converts its text. The result has the same
+    /// length and the same order as `messages`.
     async fn scope_inbox_items(
         &self,
         agent: AgentId,

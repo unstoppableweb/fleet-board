@@ -320,8 +320,9 @@ messages and enforces ownership.
   role notice) follows the grant on that board in the same way. The removal
   notice (`member_removed`) keeps its board reference and subject. In hosted
   mode the store writes its text with the number of the recipient's claims
-  and no task key or title, and a read without the grant gives a stored
-  text in that form. The unread count includes these rows. A notice that is
+  and no task key or title. Every hosted read and every hosted delivery
+  summary gives a stored text in that form, also while the recipient holds a
+  grant on the board. The unread count includes these rows. A notice that is
   not a direct message and stored a board that the
   caller cannot read keeps the readable item but has no subject, no answers
   and a fixed body line; a duplicate or move notice with such a board is

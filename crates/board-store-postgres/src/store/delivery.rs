@@ -1197,7 +1197,7 @@ fn scope_item_names_checked(
     };
     if item_granted && board_granted {
         payload.summary = read_message_record(c, newest.id)?
-            .map(|source| board_core::DeliverySummary::of(&source));
+            .map(|source| board_core::DeliverySummary::of_hosted(&source));
     }
     Ok(())
 }

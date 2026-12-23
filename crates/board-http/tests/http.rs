@@ -10365,8 +10365,8 @@ async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_t
 /// replay), `inbox_hook`, `list_inbox` and `inbox_after` give no board
 /// reference, subject, text or saved instructions. A member with the grant
 /// reads each notice as stored. The removal notice keeps its board and
-/// gives the number of the claims with no task key or title, also for a row
-/// stored in local mode.
+/// subject and gives the number of the claims with no task key or title,
+/// also for a row stored in local mode and after the grant returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_inbox_hides_a_board_notice_after_the_grant_on_its_board_ends() -> TestResult {
     let (h, _gate, token) = start_hosted_guard().await?;
@@ -10457,12 +10457,25 @@ async fn hosted_inbox_hides_a_board_notice_after_the_grant_on_its_board_ends() -
         .ok_or("removal notice")?;
     assert_eq!(removed["ref"]["board"], board, "{removed}");
     let removal = json!({"method":"read_messages","params":{"ids":[removed["id"]]}});
-    // A second join and removal: its notices are unread for the hook.
+    // With the grant again, the stored notice still gives the number only.
     h.fixture_membership("add_member", "briefed", "event-reader")
         .await?;
+    let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
+    let hooked = h.rpc_as(true, Some(&token), hook.clone()).await?.1;
+    let again = h.rpc_as(true, Some(&token), removal.clone()).await?.1;
+    let hooked = hooked["result"]["messages"].as_array().ok_or("messages")?;
+    let hooked = hooked.iter().find(|row| row["id"] == removed["id"]);
+    for notice in [
+        hooked.ok_or("removal notice")?,
+        &again["result"]["messages"][0],
+    ] {
+        assert_eq!(notice["ref"]["board"], board, "{notice}");
+        assert!(notice["subject"].is_string(), "{notice}");
+        assert_count_only(notice)?;
+    }
+    // A second removal: the join notice is unread for the hook.
     h.fixture_membership("remove_member", "briefed", "event-reader")
         .await?;
-    let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
     let hooked = h.rpc_as(true, Some(&token), hook).await?.1;
     let hooked = hooked["result"]["messages"].as_array().ok_or("messages")?;
     let joined = hooked
@@ -10474,13 +10487,24 @@ async fn hosted_inbox_hides_a_board_notice_after_the_grant_on_its_board_ends() -
     let read = h.rpc_as(true, Some(&token), removal).await?.1;
     let notice = &read["result"]["messages"][0];
     assert_eq!(notice["ref"]["board"], board, "{read}");
+    assert_count_only(notice)?;
+    h.finish().await
+}
+
+/// The body of `notice` names board `briefed` and the number of the claims,
+/// with no task key or title.
+fn assert_count_only(notice: &Value) -> TestResult {
     let text = notice["body"].as_str().ok_or("body")?;
     assert!(text.contains("board briefed"), "{text}");
     assert!(
         text.ends_with("Your open claims on this board: 1."),
         "{text}"
     );
-    h.finish().await
+    assert!(
+        !text.contains("briefed#") && !text.contains("Secret claim"),
+        "{text}"
+    );
+    Ok(())
 }
 
 /// `inbox_hook` gives no item names of a task after a move or a grant end,
