@@ -3,6 +3,7 @@ import { PATH_ATTACHMENTS, type Agent, type AttachmentWritten, type ErrorBody, t
 import { scanTokens } from "../linkToken";
 import { here } from "../address";
 import { replaceAddress } from "../egress";
+import { Access } from "../store/access";
 
 export const PROTOCOL = "4";
 const TOKEN_KEY = "board.token";
@@ -66,6 +67,9 @@ const BUDGET_RETRY_MS: readonly number[] = [1000];
  * empties a list or flashes an error.
  */
 export const RETRY_BUSY_METHODS: ReadonlySet<MethodName> = new Set<MethodName>(["get_agent", "list_agents", "list_members"]);
+
+/** The methods that only read (the protocol's methods that mutate nothing). */
+const READS = /^(get|list|find|query|facet)_|_after$|^(activity|item_history|mentions_of|resolve_items|inbox_counts|parse_filter)$/;
 
 /**
  * The wait in ms before automatic retry number `attempt` (0 for the first)
@@ -257,6 +261,8 @@ export type AttachmentReader = (response: Response) => Promise<Blob>;
 
 export class ApiClient {
   readonly token: string;
+  /** This session's "access ended" signal (`store/access.ts`). */
+  readonly access = new Access(() => this.agent?.id ?? "");
   /** The human agent this token signs in as, once `hello` has answered. */
   agent: Agent | null = null;
   /** Called once per 401 so the app can show the "new link" page. */
@@ -304,21 +310,33 @@ export class ApiClient {
    * Sends one RPC. A read in `RETRY_BUSY_METHODS` that the daemon stopped at
    * its query budget is sent again after a jittered wait
    * (`queryStopRetryDelay`); the caller sees only the last answer.
+   *
+   * A read's answer is not published if access ended (`access`) after it was
+   * sent: the read is sent once more, and fails if access ended again.
    */
   readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
     const once = (): Promise<ResultOf<M>> =>
       this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
-    if (!RETRY_BUSY_METHODS.has(method)) return once();
-    for (let attempt = 0; ; attempt += 1) {
-      try {
-        return await once();
-      } catch (error) {
-        const delay = queryStopRetryDelay(error, attempt);
-        if (delay === undefined) throw error;
-        await wait(delay, signal);
+    const answer = async (): Promise<ResultOf<M>> => {
+      if (!RETRY_BUSY_METHODS.has(method)) return once();
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          return await once();
+        } catch (error) {
+          const delay = queryStopRetryDelay(error, attempt);
+          if (delay === undefined) throw error;
+          await wait(delay, signal);
+        }
       }
+    };
+    if (!READS.test(method)) return answer();
+    for (let again = false; ; again = true) {
+      const generation = this.access.generation;
+      const result = await answer();
+      if (generation === this.access.generation) return result;
+      if (again) throw new ApiError({ code: "unavailable", message: "access changed during the read; try again", retryable: true }, 0);
     }
   };
 

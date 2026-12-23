@@ -11,7 +11,7 @@
 // open) carries only the loader and its two slots: the page body is built
 // by the panel (`grid`, with this chunk's sections at the end of its
 // gutter), and the panel's comment section is shown before the activity list.
-import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Agent, EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
 import { withoutSubscriberPairs } from "../history";
@@ -115,7 +115,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const [loaded, setLoaded] = createSignal(false);
   const [capped, setCapped] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
-  const abort = new AbortController();
+  let abort = new AbortController();
   let reading = false;
   let dirty = false;
   let soon: ReturnType<typeof setTimeout> | undefined;
@@ -132,12 +132,13 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     }
     dirty = false;
     reading = true;
+    const { signal } = abort;
     try {
       const found = new Map<string, ItemCard>();
       let after: string | undefined;
       for (let remaining = PROGRESS_CAP; remaining > 0; remaining -= PAGE) {
-        const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) }, abort.signal);
-        if (abort.signal.aborted) return;
+        const page = await props.rpc("list_items", { board: props.boardId, kind: "task", project: projectId(), limit: Math.min(PAGE, remaining), ...(after === undefined ? {} : { after }) }, signal);
+        if (signal.aborted) return;
         for (const card of page.items) found.set(card.id, card);
         after = page.next;
         if (after === undefined) break;
@@ -147,12 +148,15 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       setFailed(false);
       setLoaded(true);
     } catch {
-      if (abort.signal.aborted) return;
+      if (signal.aborted) return;
       setFailed(true);
       setLoaded(true);
     } finally {
-      reading = false;
-      if (dirty && soon === undefined && !abort.signal.aborted) void read();
+      // A read that was cut off leaves the state to the one that replaced it.
+      if (!signal.aborted) {
+        reading = false;
+        if (dirty && soon === undefined) void read();
+      }
     }
   };
   void read();
@@ -198,6 +202,21 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       refreshActivity();
     }
   });
+
+  onCleanup(props.access.onEnd(() => {
+    // What was read is dropped and read again; a read in flight publishes nothing.
+    abort.abort();
+    abort = new AbortController();
+    reading = false;
+    batch(() => {
+      setTasks([]);
+      setLoaded(false);
+      setCapped(false);
+      setFailed(false);
+    });
+    refreshActivity();
+    void read();
+  }));
 
   onCleanup(
     props.tap((event) => {

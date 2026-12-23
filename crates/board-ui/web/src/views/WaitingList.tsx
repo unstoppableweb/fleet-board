@@ -126,6 +126,7 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
                 waitingOn={() => p.item.waiting_on?.id}
                 // `draftKey(agent, "list", item, wait)` in questions.ts, spelled out here.
                 storeKey={`${self}\nlist\n${p.item.id}\n${group.waitId ?? ""}`}
+                board={p.item.board_id}
                 onDraft={(typed) => markTyped(key, typed)}
                 submit={async (answers, idempotency) => {
                   // Sent from this lazy chunk, so the entry's feed carries no answer code.

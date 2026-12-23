@@ -4,6 +4,7 @@
 import { FIELDS, wrapTab } from "../ui/layers";
 import { createEffect, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import type { Cursor, ItemKind, MethodName, ParamsOf, ResultOf } from "../api/types";
+import type { Access } from "../store/access";
 import type { BoardStore } from "../store/board";
 import type { StatusSets } from "../store/statuses";
 import type { View } from "./bridge";
@@ -18,6 +19,7 @@ export const ROLE_UNKNOWN = "Your role on this board isn't confirmed yet, so thi
 export interface SettingsCtx {
   store: BoardStore;
   selfJoinAllowed: boolean;
+  access: Access;
   view: View;
   statuses: StatusSets;
   /** The board's id (requests name it, so a rename never breaks them). */

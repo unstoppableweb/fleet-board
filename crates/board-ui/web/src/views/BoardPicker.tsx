@@ -16,17 +16,48 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardSummary[]> {
-  const boards: BoardSummary[] = [];
-  let after: string | undefined;
-  for (let page = 0; page < MAX_PAGES; page += 1) {
-    signal?.throwIfAborted();
-    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
-    boards.push(...result.items);
-    if (!result.next) break;
-    after = result.next;
+export async function allBoards(client: Pick<ApiClient, "rpc"> & Partial<Pick<ApiClient, "access">>, signal?: AbortSignal, complete?: () => void): Promise<BoardSummary[]> {
+  // The pages are joined: a scan that an access end fell into is not returned, and starts again.
+  for (;;) {
+    const generation = client.access?.generation;
+    const ended = (): boolean => client.access?.generation !== generation;
+    const boards: BoardSummary[] = [];
+    let after: string | undefined;
+    let last = false;
+    try {
+      for (let page = 0; page < MAX_PAGES && !last; page += 1) {
+        signal?.throwIfAborted();
+        const result = await client.rpc("list_boards", { limit: 500, after }, signal);
+        boards.push(...result.items);
+        after = result.next;
+        last = !after;
+      }
+    } catch (error) {
+      if (!ended()) throw error;
+    }
+    if (ended()) continue;
+    if (last) complete?.();
+    return boards;
   }
-  return boards;
+}
+
+/** The boards of each client's last complete scan. */
+const listed = new WeakMap<ApiClient, Set<string>>();
+
+/** Ends the access to each board that the last complete scan listed and this one does not. */
+function noteInventory(client: ApiClient, boards: readonly BoardSummary[]): void {
+  let known = listed.get(client);
+  if (!known) {
+    const ids = (known = new Set<string>());
+    listed.set(client, ids);
+    // A board whose end is known already is not ended again here.
+    client.access.onEnd((board) => { if (board) ids.delete(board); });
+  }
+  const now = new Set(boards.map((board) => board.id));
+  const gone = [...known].filter((id) => !now.has(id));
+  known.clear();
+  for (const id of now) known.add(id);
+  for (const id of gone) client.access.end(id);
 }
 
 function inventory(client: ApiClient, inbox: InboxUi | null) {
@@ -39,9 +70,13 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     while (readers) {
       const controller = new AbortController();
       active = controller;
+      let complete = false;
       try {
-        const list = await allBoards(client, controller.signal);
-        if (!controller.signal.aborted) return list;
+        const list = await allBoards(client, controller.signal, () => { complete = true; });
+        if (!controller.signal.aborted) {
+          if (complete) noteInventory(client, list);
+          return list;
+        }
       } catch (error) {
         if (!controller.signal.aborted) throw error;
       } finally {

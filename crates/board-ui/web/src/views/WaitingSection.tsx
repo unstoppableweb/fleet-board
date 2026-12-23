@@ -13,6 +13,7 @@ import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
+import type { Access } from "../store/access";
 import { blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
@@ -63,6 +64,7 @@ function askRefusal(error: unknown): string | undefined {
  * reply.
  */
 export function WaitingSection(p: {
+  access: Access;
   controller: ItemController;
   track: () => void;
   write: Write;
@@ -149,6 +151,27 @@ export function WaitingSection(p: {
   const [replaced, setReplaced] = createSignal<readonly { held: Held; why: string }[]>([]);
   const [answered, setAnswered] = createSignal<string | null>(null);
   const formsKey = (): string => `${p.self ?? ""}\n${card()?.id ?? ""}`;
+  // The board shown here, noted for what is kept by item. After a known loss of it, the
+  // section shows nothing of that board and keeps nothing typed for it.
+  let board: string | undefined;
+  createEffect(() => {
+    board = card()?.board_id ?? board;
+    panelForms.note(formsKey(), board);
+    replyDrafts.note(formsKey(), board);
+  });
+  const [lost, setLost] = createSignal<string>();
+  const gone = (): boolean => lost() !== undefined && card()?.board_id === lost();
+  onCleanup(p.access.onEnd((ended) => {
+    if (ended === undefined || ended !== board) return;
+    batch(() => {
+      setLost(ended);
+      setHeld(null);
+      setReplaced([]);
+      setAnswered(null);
+      setQuestion("");
+      setAsking(false);
+    });
+  }));
   // Restored once the item is known (before the effect below adopts the card's group), then
   // written back on every change.
   let restored = false;
@@ -169,7 +192,7 @@ export function WaitingSection(p: {
   });
   createEffect(() => {
     const q = questions();
-    if (q === undefined || !mineToAnswer()) return;
+    if (gone() || q === undefined || !mineToAnswer()) return;
     const waitId = card()?.wait_id;
     const before = held();
     if (before !== null && before.waitId === waitId) return;
@@ -217,7 +240,7 @@ export function WaitingSection(p: {
     return out;
   };
   return (
-    <Show when={!readOnly() || card()?.waiting_on}>
+    <Show when={!gone() && (!readOnly() || card()?.waiting_on)}>
     <section class="item-section" aria-labelledby="item-waiting-head" data-testid="waiting-section" data-waiting={card()?.waiting_on ? "true" : "false"}>
       <div class="section-head">
         <h3 id="item-waiting-head">Waiting on</h3>
@@ -312,6 +335,7 @@ export function WaitingSection(p: {
                 waitingOn={() => card()?.waiting_on?.id}
                 // `draftKey(agent, "panel", item, wait)` in questions.ts, spelled out here.
                 storeKey={`${p.self ?? ""}\npanel\n${card()?.id ?? ""}\n${h.waitId ?? ""}`}
+                board={card()?.board_id}
                 openAttachment={p.openAttachment}
                 closed={() => entry()?.why ?? closedWhy()}
                 compactClosed

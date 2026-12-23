@@ -18,6 +18,7 @@
 import { createEffect, createRoot, createSignal, type Accessor, type Setter } from "solid-js";
 import { isApiError } from "../../api/client";
 import type { ItemCard } from "../../api/types";
+import { BoardMap } from "../../store/access";
 import type { PropertyKind } from "./model";
 import type { PropertyTarget } from "./target";
 
@@ -48,13 +49,15 @@ interface ItemQueue {
   picks: Accessor<ReadonlyMap<Prop, Pick>>;
   setPicks: Setter<ReadonlyMap<Prop, Pick>>;
 }
-const queues = new Map<string, ItemQueue>();
-function queueOf(item: string): ItemQueue {
-  let queue = queues.get(item);
+// A known loss of an item's board drops its queue: nothing of it is shown or sent again.
+const queues = new BoardMap<ItemQueue>((queue) => queue.setPicks(new Map()));
+const keyOf = (target: PropertyTarget): string => `${target.self ?? ""}\n${target.id}`;
+function queueOf(key: string): ItemQueue {
+  let queue = queues.get(key);
   if (queue === undefined) {
     const [picks, setPicks] = createSignal<ReadonlyMap<Prop, Pick>>(new Map());
     queue = { tail: Promise.resolve(), version: 0, picks, setPicks };
-    queues.set(item, queue);
+    queues.set(key, queue);
   }
   return queue;
 }
@@ -63,7 +66,7 @@ function queueOf(item: string): ItemQueue {
 export function shown(target: PropertyTarget, prop: Prop): Value {
   const card = target.card();
   const own = READ[prop]?.(card) ?? null;
-  const pick = queueOf(target.id).picks().get(prop);
+  const pick = queueOf(keyOf(target)).picks().get(prop);
   if (pick === undefined || (pick.version !== undefined && card !== undefined && card.version >= pick.version)) return own;
   return pick.value;
 }
@@ -103,10 +106,13 @@ function versionConflict(error: unknown): boolean {
  */
 export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: number, fresh: ItemCard | undefined) => Promise<ItemCard | void>, value?: Value): Promise<boolean> {
   if (target.unavailable?.()) return Promise.resolve(false);
-  const queue = queueOf(target.id);
+  const key = keyOf(target);
+  const queue = queueOf(key);
   const read = READ[prop];
   const base = value === undefined ? undefined : shown(target, prop);
   const board = target.card()?.board_id ?? target.boardId;
+  queues.note(key, board);
+  const unavailable = (): boolean => queues.get(key) !== queue || target.unavailable?.() === true;
   let mine: Pick | undefined;
   if (value !== undefined) {
     mine = { value };
@@ -129,13 +135,13 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
     await caughtUp(() => target.card(), queue.version);
     let fresh: ItemCard | undefined;
     for (let attempt = 0; ; attempt += 1) {
-      if (target.unavailable?.()) return { ok: false };
+      if (unavailable()) return { ok: false };
       let card = fresh ?? target.card();
       try {
         // Not shown, or older than what the queue knows (its board may be out of date): read it.
         if (card === undefined || card.version < queue.version) card = (await target.rpc("get_item", { item: target.id })).item;
       } catch (error) {
-        target.report(error, prop);
+        if (!unavailable()) target.report(error, prop);
         return { ok: false };
       }
       if (card.board_id !== board) {
@@ -143,13 +149,13 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
         return { ok: false };
       }
       const ifVersion = Math.max(card.version, queue.version);
-      if (target.unavailable?.()) return { ok: false };
+      if (unavailable()) return { ok: false };
       try {
         const written = await send(ifVersion, fresh);
         if (written) queue.version = Math.max(queue.version, written.version);
         return { ok: true, version: written ? written.version : undefined };
       } catch (error) {
-        if (target.unavailable?.()) return { ok: false };
+        if (unavailable()) return { ok: false };
         if (!versionConflict(error) || attempt > 0) {
           target.report(error, prop);
           if (versionConflict(error)) target.refresh?.();

@@ -306,7 +306,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
     const controller = new BoardController(props.client.rpc, summary.id, {
-      kind, self: props.client.agent?.id ?? null, roles,
+      kind, self: props.client.agent?.id ?? null, roles, access: props.client.access,
       onUnavailable: selfJoinAllowed ? undefined : () => {
         props.client.onBoardsChanged?.();
         stream.queueRestart();
@@ -1673,7 +1673,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         )}
       </Show>
       <Show when={paletteOpen()}>
-        <Palette providers={paletteProviders} placeholder={`Find a ${kind} or board`} onClose={() => setPaletteOpen(false)} />
+        <Palette providers={paletteProviders} placeholder={`Find a ${kind} or board`} onClose={() => setPaletteOpen(false)} access={props.client.access} />
       </Show>
       {picker.menu()}
       {toast()}

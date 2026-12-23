@@ -19,6 +19,7 @@ import type { WaitAnswer, WaitQuestion } from "../api/types";
 import { countEdits, registerDraft } from "../navGuard";
 import { clearChoice, contextHref, contextText, draftStore, draftText, initialDraft, isAttachmentRef, pick, previewLines, problems, questionCount, setFreeform, toAnswers, type GroupDraft } from "../questions";
 import { redactText } from "../safeLinks";
+import { BoardMap } from "../store/access";
 import { Button } from "../ui/Button";
 import { uid } from "../ui/ids";
 import { Markdown } from "./Markdown";
@@ -52,6 +53,8 @@ export interface QuestionGroupFormProps {
   waitingOn?: Accessor<string | undefined>;
   /** Where the draft is kept while the form is closed (`draftKey(item, wait)`): it outlives the form. */
   storeKey?: string;
+  /** The item's board: a known loss of it drops the kept draft. */
+  board?: string;
   /** Opens an attachment named as a question's context (the panel's preview); false when it isn't found. */
   openAttachment?: (id: string) => boolean;
   /** Told whether the draft holds anything the user typed or picked beyond the defaults. */
@@ -81,7 +84,7 @@ class AnswerKey {
     this.current = null;
   }
 }
-const draftKeys = new Map<string, AnswerKey>();
+const draftKeys = new BoardMap<AnswerKey>();
 
 export function dropDraft(key: string): void {
   draftStore.drop(key);
@@ -101,7 +104,11 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
   // The idempotency key goes with the kept draft: a retry after the form was closed and opened
   // again (a lost reply) resends the same key.
   const keys = p.storeKey !== undefined ? (draftKeys.get(p.storeKey) ?? new AnswerKey()) : new AnswerKey();
-  if (p.storeKey !== undefined) draftKeys.set(p.storeKey, keys);
+  if (p.storeKey !== undefined) {
+    draftKeys.set(p.storeKey, keys);
+    draftKeys.note(p.storeKey, p.board);
+    draftStore.note(p.storeKey, p.board);
+  }
   let form: HTMLFormElement | undefined;
 
   const closed = (): string | null => p.closed() ?? (refusedAsCleared() ? "This wait was already answered or replaced." : null);

@@ -190,6 +190,7 @@ export function BoardView(props: {
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
+    access: props.client.access,
     onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
       props.client.onBoardsChanged?.();
       closeStream();
@@ -1195,6 +1196,7 @@ export function BoardView(props: {
       <Show when={openDrawer() === "activity" && loaded() && !deleted() && board()}>
         {(b) => (
           <BoardActivityPanel
+            access={props.client.access}
             rpc={props.client.rpc}
             agents={agents}
             viewer={props.client.agent}
@@ -1228,6 +1230,7 @@ export function BoardView(props: {
       <Show when={loaded() && !deleted() && props.item() !== null ? `${props.item()} ${panelMount()}` : null} keyed>
         {(key) => (
           <ItemPanel
+            access={props.client.access}
             number={Number(key.split(" ")[0])}
             mount={Number(key.split(" ")[1])}
             boardId={store.board()?.id ?? props.slug}

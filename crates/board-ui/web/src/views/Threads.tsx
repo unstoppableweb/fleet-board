@@ -331,12 +331,12 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
       .write("reply", ui.setSending, async () => {
         const written = await env.controller.addReply(p.root, text, env.self(), key);
         ui.keys.settle(key);
-        if (chosen.length === 0 || env.attach === undefined) return;
+        if (chosen.length === 0 || env.attach === undefined || ui.ended) return;
         ui.owed.push({ reply: written.id, files: chosen.map((file) => ({ file, key: newIdempotencyKey() })) });
         await payOwed(env, ui);
       })
       .then((ok) => {
-        if (ok) return;
+        if (ok || ui.ended) return;
         // Refused: no ghost reply stays (the store dropped it); the text and files come back (no newer
         // draft can exist: the box stayed closed), and a retry of the same text reuses its key.
         ui.setDraft(text);
@@ -457,7 +457,7 @@ export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
   for (const owed of [...ui.owed]) {
     if (owed.busy === true) continue;
     owed.busy = true;
-    while (owed.files.length > 0 && !env.frozen() && !env.controller.isDisposed) {
+    while (owed.files.length > 0 && !ui.ended && !env.frozen() && !env.controller.isDisposed) {
       const result = await attachFiles(env, owed.reply, owed.files);
       owed.files = result.left;
       if (result.refusal !== undefined) {

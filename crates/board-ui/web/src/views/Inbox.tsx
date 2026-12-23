@@ -44,6 +44,8 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   const eventListeners = new Set<(event: InboxEventEnvelope) => void>();
   const resetListeners = new Set<(board?: string) => void>();
   const reset = (board?: string) => {
+    // Access ends only where a board needs a grant. The signal comes first, so what reads again reads after it.
+    if (!allowsBoardSelfJoin(client.manifest?.features)) client.access.end(board);
     for (const fn of [...resetListeners]) {
       try { fn(board); } catch { /* A listener cannot interrupt the inbox stream. */ }
     }
@@ -65,7 +67,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
           const message = envelope.kind === "message_received" && inboxEventMessage(envelope.data);
           if (message && (message.topic === "member_removed" || message.topic === "overflow") && !allowsBoardSelfJoin(client.manifest?.features)) {
             controller.store.reset(envelope.cursor);
-            reset(message.ref?.board);
+            reset(message.topic === "member_removed" ? message.ref?.board : undefined);
           } else controller.applyEvent(envelope);
           for (const fn of eventListeners) {
             try { fn(envelope); } catch { /* A listener cannot interrupt the inbox stream. */ }

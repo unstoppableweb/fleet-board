@@ -497,6 +497,8 @@ function Members(props: {
     void removal.run(async () => {
       const result = await props.ctx.write(`remove:${id}`, "remove_member", { board: props.ctx.board(), agent: id }, removal.setError);
       if (result === undefined) return;
+      // Leaving sends no notice: where a board needs a grant, this is where its access ends.
+      if (id === props.self && !props.ctx.selfJoinAllowed) props.ctx.access.end(props.ctx.board());
       if (props.ctx.accept(result)) {
         props.list.applyLeft(id, result.cursor);
         // Removing oneself is leaving: the page turns read-only.
@@ -964,6 +966,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const ctx: SettingsCtx = {
     store,
     selfJoinAllowed,
+    access: props.client.access,
     view: props.view,
     statuses,
     board: id,

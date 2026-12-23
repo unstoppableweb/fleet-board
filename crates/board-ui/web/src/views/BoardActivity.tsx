@@ -16,6 +16,7 @@ import { markdownText } from "../markdownText";
 import { redactText } from "../safeLinks";
 import { itemHash } from "../route";
 import { allBoards } from "./BoardPicker";
+import type { Access } from "../store/access";
 import "./panelStyles";
 
 const EXCERPT = 280;
@@ -122,6 +123,7 @@ function ActivityEntry(p: {
  */
 export type ActivityPanelProps = {
   rpc: Rpc;
+  access: Access;
   agents?: () => readonly Agent[] | undefined;
   viewer?: Agent | null;
   close: () => void;
@@ -171,6 +173,8 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
     void feed.setFilters(boards, projects, kinds);
   };
   let pending: AbortController | undefined;
+  /** The boards last read, also while the list is hidden: the access to one missing from the next read ended. */
+  let listed: readonly string[] = [];
   const readBoards = async (): Promise<void> => {
     if (pending) return;
     pending = new AbortController();
@@ -179,7 +183,8 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
       const list = await allBoards(props, signal);
       if (signal.aborted) return;
       const next = new Map(list.map((board) => [board.id, board]));
-      const lost = new Set([...boards().keys()].filter((id) => !next.has(id)));
+      const lost = new Set(listed.filter((id) => !next.has(id)));
+      listed = [...next.keys()];
       setBoards(next);
       setBoardsError(false);
       if (lost.size) {
@@ -190,9 +195,28 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
     } catch {
       if (!signal.aborted) setBoardsError(true);
     } finally {
-      pending = undefined;
+      if (pending?.signal === signal) pending = undefined;
     }
   };
+  onCleanup(props.access.onEnd((ended) => {
+    // The feed drops its events and references and reads them again.
+    if (!mine) return void feed.reload();
+    pending?.abort();
+    pending = undefined;
+    let projects = selectedProjects();
+    let shown: [string, BoardSummary][] = [];
+    if (ended === undefined) {
+      // Which access ended is unknown: every board name and project title is not shown before a new read.
+      for (const item of projectLabels.values()) item.label = "Selected project";
+    } else {
+      projects = projects.filter((id) => projectLabels.get(id)?.data?.board !== ended);
+      shown = [...boards()].filter(([id]) => id !== ended);
+    }
+    setBoards(new Map(shown));
+    changeScope(selectedBoards(), projects);
+    resetProjects();
+    void readBoards();
+  }));
   let focusSeq: string | undefined;
   if (mine) {
     const refresh = (): void => {

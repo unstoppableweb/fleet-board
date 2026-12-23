@@ -182,7 +182,7 @@ export function Shell(props: {
             {viewLink("unified", "All tasks")}
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={hasPullRequests(manifest) && hasFindItems(manifest) && searchKey()} keyed>
-              {(_scope) => <FindPr rpc={client.rpc} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
+              {(_scope) => <FindPr rpc={client.rpc} access={client.access} remember={allowsBoardSelfJoin(manifest?.features)} onUnauthorized={onUnauthorized} />}
             </Show>
             {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites")}
             <Show when={loaded()}>

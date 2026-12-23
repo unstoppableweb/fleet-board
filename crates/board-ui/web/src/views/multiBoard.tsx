@@ -433,6 +433,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
   });
   return (
     <ItemPanel
+      access={props.client.access}
       number={props.number}
       mount={props.mount}
       boardId={props.entry.id}
