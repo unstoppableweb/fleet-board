@@ -69,7 +69,7 @@ const BUDGET_RETRY_MS: readonly number[] = [1000];
 export const RETRY_BUSY_METHODS: ReadonlySet<MethodName> = new Set<MethodName>(["get_agent", "list_agents", "list_members"]);
 
 /** The methods that only read (the protocol's methods that mutate nothing). */
-const READS = /^(get|list|find|query|facet)_|_after$|^(activity|item_history|mentions_of|resolve_items|inbox_counts|parse_filter)$/;
+const READS = /^(get|list|find|query|activity|parse|resolve_items)|_(after|counts|of|history)$/;
 
 /**
  * The wait in ms before automatic retry number `attempt` (0 for the first)
@@ -317,26 +317,22 @@ export class ApiClient {
   readonly rpc: Rpc = async <M extends MethodName>(method: M, params: ParamsOf<M>, signal?: AbortSignal, meta?: RequestMeta): Promise<ResultOf<M>> => {
     const body = JSON.stringify(meta === undefined ? { method, params } : { method, params, meta });
     const readUnread = method !== "inbox_after" && method !== "events_after";
-    const once = (): Promise<ResultOf<M>> =>
-      this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
-    const answer = async (): Promise<ResultOf<M>> => {
-      if (!RETRY_BUSY_METHODS.has(method)) return once();
-      for (let attempt = 0; ; attempt += 1) {
-        try {
-          return await once();
-        } catch (error) {
-          const delay = queryStopRetryDelay(error, attempt);
-          if (delay === undefined) throw error;
-          await wait(delay, signal);
-        }
-      }
+    const once = async (again?: boolean): Promise<ResultOf<M>> => {
+      const { generation } = this.access;
+      const result = await this.request<ResultOf<M>>("/api/v1/rpc", { method: "POST", headers: this.headers({ "Content-Type": "application/json" }), body, signal }, true, readUnread);
+      if (generation === this.access.generation || !READS.test(method)) return result;
+      if (again) throw new ApiError({ code: "unavailable", message: "access changed", retryable: true }, 0);
+      return once(true);
     };
-    if (!READS.test(method)) return answer();
-    for (let again = false; ; again = true) {
-      const generation = this.access.generation;
-      const result = await answer();
-      if (generation === this.access.generation) return result;
-      if (again) throw new ApiError({ code: "unavailable", message: "access changed during the read; try again", retryable: true }, 0);
+    if (!RETRY_BUSY_METHODS.has(method)) return once();
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await once();
+      } catch (error) {
+        const delay = queryStopRetryDelay(error, attempt);
+        if (delay === undefined) throw error;
+        await wait(delay, signal);
+      }
     }
   };
 

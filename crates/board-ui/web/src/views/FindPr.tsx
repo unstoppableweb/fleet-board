@@ -4,7 +4,6 @@ import { navigationMenu } from "../ui/dismiss";
 import { SearchIcon } from "../ui/icons";
 import { lazyPanel } from "./lazy";
 import type { FindState } from "./FindPrMenu";
-import type { Access } from "../store/access";
 
 export interface FindMemory {
   query?: string;
@@ -13,7 +12,7 @@ export interface FindMemory {
 
 const FindPrMenu = lazyPanel(() => import("./FindPrMenu").then((m) => m.FindPrMenu), "Find PR");
 
-export function FindPr(props: { rpc: Rpc; access: Access; remember: boolean; onUnauthorized: () => void }): JSX.Element {
+export function FindPr(props: { rpc: Rpc; remember: boolean; onUnauthorized: () => void }): JSX.Element {
   const memory: FindMemory | undefined = props.remember ? {} : undefined;
   const menu = navigationMenu();
   return (
@@ -37,7 +36,7 @@ export function FindPr(props: { rpc: Rpc; access: Access; remember: boolean; onU
           aria-label="Find tasks by pull request"
           data-testid="find-pr"
         >
-          <FindPrMenu rpc={props.rpc} access={props.access} onUnauthorized={props.onUnauthorized} close={menu.close} memory={memory} />
+          <FindPrMenu rpc={props.rpc} onUnauthorized={props.onUnauthorized} close={menu.close} memory={memory} />
         </div>
       </Show>
     </div>

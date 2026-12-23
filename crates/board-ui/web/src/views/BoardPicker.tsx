@@ -4,6 +4,7 @@ import type { BoardSummary } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash } from "../route";
+import { onEnd } from "../store/access";
 import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { Identity } from "../session";
@@ -51,7 +52,7 @@ function noteInventory(client: ApiClient, boards: readonly BoardSummary[]): void
     const ids = (known = new Set<string>());
     listed.set(client, ids);
     // A board whose end is known already is not ended again here.
-    client.access.onEnd((board) => { if (board) ids.delete(board); });
+    onEnd((board) => { if (board) ids.delete(board); });
   }
   const now = new Set(boards.map((board) => board.id));
   const gone = [...known].filter((id) => !now.has(id));

@@ -219,10 +219,9 @@ export class BoardController {
     this.bufferedEvents = [];
     this.rewound = "unavailable";
     if (this.store.boardUnavailable) return this.store.setReloading(false);
-    // Read before the store is cleared; unknown until a first snapshot, so the end has no name then.
-    const id = this.store.board()?.id;
+    // Before the store is cleared. The id is unknown until a first snapshot: the end has no name then.
+    this.access?.end(this.store.board()?.id);
     this.store.markBoardUnavailable();
-    this.access?.end(id);
     this.onUnavailable?.();
   }
 

@@ -18,7 +18,7 @@
 import { createEffect, createRoot, createSignal, type Accessor, type Setter } from "solid-js";
 import { isApiError } from "../../api/client";
 import type { ItemCard } from "../../api/types";
-import { BoardMap } from "../../store/access";
+import { onBoardEnd } from "../../store/onBoardEnd";
 import type { PropertyKind } from "./model";
 import type { PropertyTarget } from "./target";
 
@@ -43,14 +43,17 @@ interface Pick {
   version?: number;
 }
 interface ItemQueue {
+  /** The board of the latest pick. */
+  board?: string;
   tail: Promise<unknown>;
   /** The newest version of the item that a write's answer or a read showed. */
   version: number;
   picks: Accessor<ReadonlyMap<Prop, Pick>>;
   setPicks: Setter<ReadonlyMap<Prop, Pick>>;
 }
+const queues = new Map<string, ItemQueue>();
 // A known loss of an item's board drops its queue: nothing of it is shown or sent again.
-const queues = new BoardMap<ItemQueue>((queue) => queue.setPicks(new Map()));
+onBoardEnd(queues, (queue) => queue.board, (queue) => queue.setPicks(new Map()));
 const keyOf = (target: PropertyTarget): string => `${target.self ?? ""}\n${target.id}`;
 function queueOf(key: string): ItemQueue {
   let queue = queues.get(key);
@@ -111,7 +114,7 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
   const read = READ[prop];
   const base = value === undefined ? undefined : shown(target, prop);
   const board = target.card()?.board_id ?? target.boardId;
-  queues.note(key, board);
+  queue.board = board;
   const unavailable = (): boolean => queues.get(key) !== queue || target.unavailable?.() === true;
   let mine: Pick | undefined;
   if (value !== undefined) {

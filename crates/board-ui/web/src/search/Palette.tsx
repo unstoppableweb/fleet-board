@@ -8,7 +8,7 @@ import { Portal } from "solid-js/web";
 import type { ApiClient } from "../api/client";
 import type { ItemCard } from "../api/types";
 import { setHash } from "../egress";
-import type { Access } from "../store/access";
+import { onEnd } from "../store/access";
 import { itemHash } from "../route";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
@@ -31,8 +31,6 @@ export interface PaletteProps {
   /** The field's placeholder (Find a task). */
   placeholder: string;
   onClose: () => void;
-  /** What the providers read and keep lasts as long as the palette: any access end closes it. */
-  access: Access;
 }
 
 /** One row per id across groups, in the providers' order; each group best first. */
@@ -92,7 +90,7 @@ export function BoardPalette(props: {
     const places = kit.boards("boards", props.client);
     return server === null ? [local, places] : [local, server, places];
   };
-  return <Palette providers={providers} placeholder={kind === "project" ? "Find a project or board" : "Find a task or board"} onClose={props.onClose} access={props.client.access} />;
+  return <Palette providers={providers} placeholder={kind === "project" ? "Find a project or board" : "Find a task or board"} onClose={props.onClose} />;
 }
 
 export function Palette(props: PaletteProps): JSX.Element {
@@ -105,7 +103,8 @@ export function Palette(props: PaletteProps): JSX.Element {
   const [api, setApi] = createSignal<MenuListApi | undefined>(undefined);
   const life = new AbortController();
   onCleanup(() => life.abort());
-  onCleanup(props.access.onEnd(() => props.onClose()));
+  // What the providers read and keep lasts as long as the palette: any access end closes it.
+  onCleanup(onEnd(() => props.onClose()));
   const providers = props.providers({
     loadedCards,
     titleSearch: (id, client, options) => titleSearch(id, client, options, life.signal),

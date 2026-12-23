@@ -13,7 +13,8 @@ import { errorCode } from "../api/client";
 import { MAX_WAITING_QUESTION, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
-import type { Access } from "../store/access";
+import { onEnd } from "../store/access";
+import { onBoardEnd } from "../store/onBoardEnd";
 import { blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
@@ -41,6 +42,13 @@ const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionG
 // its section unmounted, as for thread replies and structured answers (`registerDraft(…, "unload")`).
 registerDraft("a reply", () => replyDrafts.size > 0, "unload");
 
+// Only this section fills `panelForms` and `replyDrafts`: by key, the board of the item each was made on.
+const formBoards = new Map<string, string>();
+onBoardEnd(formBoards, (board) => board, (_board, key) => {
+  panelForms.delete(key);
+  replyDrafts.delete(key);
+});
+
 const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
@@ -64,7 +72,6 @@ function askRefusal(error: unknown): string | undefined {
  * reply.
  */
 export function WaitingSection(p: {
-  access: Access;
   controller: ItemController;
   track: () => void;
   write: Write;
@@ -154,15 +161,14 @@ export function WaitingSection(p: {
   let board: string | undefined;
   createEffect(() => {
     board = card()?.board_id ?? board;
-    panelForms.note(formsKey(), board);
-    replyDrafts.note(formsKey(), board);
+    if (board) formBoards.set(formsKey(), board);
   });
-  const [lost, setLost] = createSignal<string>();
-  const gone = (): boolean => lost() !== undefined && card()?.board_id === lost();
-  onCleanup(p.access.onEnd((ended) => {
+  const [endedBoard, setEndedBoard] = createSignal<string>();
+  const gone = (): boolean => endedBoard() !== undefined && card()?.board_id === endedBoard();
+  onCleanup(onEnd((ended) => {
     if (ended === undefined || ended !== board) return;
     batch(() => {
-      setLost(ended);
+      setEndedBoard(ended);
       setHeld(null);
       setReplaced([]);
       setAnswered(null);

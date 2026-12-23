@@ -28,9 +28,22 @@ import { addCommentFiles, CommentFiles, reportUpload } from "./Attachments";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { Markdown } from "./Markdown";
 import { LazyRichInput } from "./richInputLazy";
-import { Meta, openComposer, REPLY_KEY, resolveThread, type OwedFile, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { onBoardEnd } from "../store/onBoardEnd";
+import { keptUis, Meta, openComposer, REPLY_KEY, resolveThread, type OwedFile, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import "../ui/field.css";
 import "../styles/threads.css";
+
+// A thread whose board ended is cleared in place, since an open panel holds the same state.
+onBoardEnd(keptUis, (ui) => ui.board, (ui) => {
+  ui.ended = true;
+  ui.setDraft("");
+  ui.setFiles([]);
+  ui.setComposing(false);
+  ui.setSending(false);
+  for (const owed of ui.owed) owed.files = [];
+  ui.owed.length = 0;
+  ui.keys.settle();
+});
 
 const LINE = '[data-testid="thread-resolved-line"]';
 const ROOT = '[data-testid="thread-root"]';

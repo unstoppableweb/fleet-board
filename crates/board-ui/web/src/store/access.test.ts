@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../api/client";
-import { Access, BoardMap } from "./access";
+import { Access, onEnd } from "./access";
+import { onBoardEnd } from "./onBoardEnd";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -10,7 +11,7 @@ describe("Access", () => {
   it("raises its generation at each end and tells each listener which board ended", () => {
     const access = new Access();
     const heard: (string | undefined)[] = [];
-    const off = access.onEnd((board) => heard.push(board));
+    const off = onEnd((board) => heard.push(board));
     access.end("brd_a");
     access.end();
     off();
@@ -22,20 +23,17 @@ describe("Access", () => {
   it("drops the agent's kept entries of a board on a known loss of that board only", () => {
     const access = new Access(() => "agt_a");
     const dropped: string[] = [];
-    const drafts = new BoardMap<string>((draft) => dropped.push(draft));
-    for (const [key, board, draft] of [
-      ["agt_a\ntsk_1", "brd_a", "dropped"],
-      ["agt_a\ntsk_2", "brd_b", "other board"],
-      ["agt_b\ntsk_1", "brd_a", "other agent"],
-    ] as const) {
-      drafts.note(key, board);
-      drafts.set(key, draft);
-    }
+    const drafts = new Map([
+      ["agt_a\ntsk_1", { board: "brd_a", text: "dropped" }],
+      ["agt_a\ntsk_2", { board: "brd_b", text: "other board" }],
+      ["agt_b\ntsk_1", { board: "brd_a", text: "other agent" }],
+    ]);
+    onBoardEnd(drafts, (draft) => draft.board, (draft) => dropped.push(draft.text));
     access.end();
     expect(drafts.size).toBe(3);
     access.end("brd_a");
     expect(dropped).toEqual(["dropped"]);
-    expect([...drafts.values()]).toEqual(["other board", "other agent"]);
+    expect([...drafts.values()].map((draft) => draft.text)).toEqual(["other board", "other agent"]);
   });
 });
 

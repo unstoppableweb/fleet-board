@@ -4,7 +4,6 @@
 import type { ResolvedWaitAnswer, WaitAnswer, WaitQuestion } from "./api/types";
 import { accessLink, redactText, shownTarget } from "./safeLinks";
 import { registerDraft } from "./navGuard";
-import { BoardMap } from "./store/access";
 
 /** A freeform answer's limit in bytes (UTF-8), as the daemon enforces it. */
 export const MAX_WAIT_FREEFORM = 2048;
@@ -26,7 +25,7 @@ const EMPTY: QuestionDraft = { selected: [], freeform: "" };
  * Waiting on you dropdown closing, the panel closing, a move from the list to the panel)
  * gets its draft back when it opens again, until the answers are sent.
  */
-const savedDrafts = new BoardMap<GroupDraft>();
+const savedDrafts = new Map<string, GroupDraft>();
 /** Registered once, with the first kept draft: a reload or closing the tab warns while any answer is kept unsent (PR #93 gate). */
 let registered = false;
 export const draftStore = {
@@ -44,7 +43,6 @@ export const draftStore = {
     }
   },
   drop: (key: string): void => void savedDrafts.delete(key),
-  note: (key: string, board: string | undefined): void => savedDrafts.note(key, board),
 };
 
 /**

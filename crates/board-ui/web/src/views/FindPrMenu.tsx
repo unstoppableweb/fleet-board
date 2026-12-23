@@ -7,7 +7,7 @@ import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import "../styles/find-pr-menu.css";
-import type { Access } from "../store/access";
+import { onEnd } from "../store/access";
 
 const FIND_PAGE = 50;
 
@@ -41,7 +41,7 @@ export type FindState =
  * `owner/repo`, listing the status, reference, and title. Each result opens that
  * item's detail panel on its board. Only the latest search's answers apply.
  */
-export function FindPrMenu(props: { rpc: Rpc; access: Access; onUnauthorized: () => void; close: () => void; memory?: FindMemory }): JSX.Element {
+export function FindPrMenu(props: { rpc: Rpc; onUnauthorized: () => void; close: () => void; memory?: FindMemory }): JSX.Element {
   const memory = props.memory;
   const [query, setQuery] = createSignal(memory?.query ?? "");
   const [state, setState] = createSignal<FindState>(memory?.state ?? { phase: "idle" });
@@ -49,7 +49,7 @@ export function FindPrMenu(props: { rpc: Rpc; access: Access; onUnauthorized: ()
   const boards = new Map<string, Promise<BoardRead>>();
   let abort = new AbortController();
   // The results join several reads: an access end closes the menu, which drops them and aborts the reads.
-  onCleanup(props.access.onEnd(() => props.close()));
+  onCleanup(onEnd(() => props.close()));
   let field: HTMLInputElement | undefined;
   onCleanup(() => {
     abort.abort();

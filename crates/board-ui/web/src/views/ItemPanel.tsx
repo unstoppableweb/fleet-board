@@ -63,7 +63,6 @@ import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, sendOwedFiles, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
 import type { BoardController } from "../store/controller";
-import type { Access } from "../store/access";
 
 export interface TaskRefScope {
   props: Pick<ItemPanelProps, "boardId" | "addressBoard" | "rpc" | "self" | "features" | "member" | "membershipFailed" | "tap" | "onReload" | "onUnauthorized">;
@@ -90,7 +89,6 @@ export interface ItemPanelProps {
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
   rpc: Rpc;
-  access: Access;
   /** The signed-in human. */
   self: string | null;
   /** The board's membership of the signed-in agent: null while unknown. */
@@ -863,7 +861,6 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
-                    access={props.access}
                     controller={controller}
                     track={track}
                     write={write}

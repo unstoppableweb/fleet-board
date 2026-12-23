@@ -81,7 +81,6 @@ export function WaitingShell(p: Props): JSX.Element {
     >
       {/* Props one by one: a spread would pull Solid's mergeProps into the entry. */}
       <LazyWaitingSection
-        access={p.access}
         controller={p.controller}
         track={p.track}
         write={p.write}

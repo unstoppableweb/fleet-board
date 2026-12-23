@@ -1673,7 +1673,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         )}
       </Show>
       <Show when={paletteOpen()}>
-        <Palette providers={paletteProviders} placeholder={`Find a ${kind} or board`} onClose={() => setPaletteOpen(false)} access={props.client.access} />
+        <Palette providers={paletteProviders} placeholder={`Find a ${kind} or board`} onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}
       {toast()}

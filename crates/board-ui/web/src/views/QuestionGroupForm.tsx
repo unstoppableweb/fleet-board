@@ -19,7 +19,7 @@ import type { WaitAnswer, WaitQuestion } from "../api/types";
 import { countEdits, registerDraft } from "../navGuard";
 import { clearChoice, contextHref, contextText, draftStore, draftText, initialDraft, isAttachmentRef, pick, previewLines, problems, questionCount, setFreeform, toAnswers, type GroupDraft } from "../questions";
 import { redactText } from "../safeLinks";
-import { BoardMap } from "../store/access";
+import { onBoardEnd } from "../store/onBoardEnd";
 import { Button } from "../ui/Button";
 import { uid } from "../ui/ids";
 import { Markdown } from "./Markdown";
@@ -75,6 +75,8 @@ const AnswerBox = lazyPanel<RichInputProps>(() => import("./RichInput").then((m)
  * opened again resends the same key.
  */
 class AnswerKey {
+  /** The item's board, for `onBoardEnd`. */
+  board: string | undefined;
   private current: { draft: string; key: string } | null = null;
   for(draft: string): string {
     if (this.current?.draft !== draft) this.current = { draft, key: newIdempotencyKey() };
@@ -84,7 +86,8 @@ class AnswerKey {
     this.current = null;
   }
 }
-const draftKeys = new BoardMap<AnswerKey>();
+const draftKeys = new Map<string, AnswerKey>();
+onBoardEnd(draftKeys, (keys) => keys.board, (_keys, key) => draftStore.drop(key));
 
 export function dropDraft(key: string): void {
   draftStore.drop(key);
@@ -106,8 +109,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
   const keys = p.storeKey !== undefined ? (draftKeys.get(p.storeKey) ?? new AnswerKey()) : new AnswerKey();
   if (p.storeKey !== undefined) {
     draftKeys.set(p.storeKey, keys);
-    draftKeys.note(p.storeKey, p.board);
-    draftStore.note(p.storeKey, p.board);
+    keys.board = p.board;
   }
   let form: HTMLFormElement | undefined;
 

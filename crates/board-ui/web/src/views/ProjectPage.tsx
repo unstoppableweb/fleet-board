@@ -18,6 +18,7 @@ import { withoutSubscriberPairs } from "../history";
 import { relocate } from "../navGuard";
 import { hashQuery, panelItemHash, parseListedRoute, parseRoute, parseUnifiedRoute, withAttachment, withQuery } from "../route";
 import { redactText } from "../safeLinks";
+import { onEnd } from "../store/access";
 import { ActivityFeed, eventItemId, itemLink, PROJECT_ACTIVITY_PAGE } from "../store/activity";
 import { ActivityActors } from "../store/activityActors";
 import { dateDay, daySeries, ownerCounts, PROGRESS_CAP, progressCounts, type DayPoint, type ProgressTask } from "../store/progress";
@@ -203,7 +204,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     }
   });
 
-  onCleanup(props.access.onEnd(() => {
+  onCleanup(onEnd(() => {
     // What was read is dropped and read again; a read in flight publishes nothing.
     abort.abort();
     abort = new AbortController();

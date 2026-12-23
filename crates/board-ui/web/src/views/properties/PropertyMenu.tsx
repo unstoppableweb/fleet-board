@@ -12,7 +12,7 @@
 import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX, type Setter } from "solid-js";
 import type { Agent, AgentRef, ItemCard, Label } from "../../api/types";
 import { redactText } from "../../safeLinks";
-import { BoardMap } from "../../store/access";
+import { onBoardEnd } from "../../store/onBoardEnd";
 import { listAgents, agentLabel } from "../../store/agents";
 import { PriorityIcon, priorityName } from "../../ui/Glyph";
 import { StatusGlyph } from "../../ui/StatusGlyph";
@@ -52,8 +52,10 @@ let agentsRead: Agent[] | undefined;
 
 type Intent = { want: boolean; answered: boolean };
 /** Per item, shared by every opening of its labels menu: the label picks not yet seen on the item. */
-const labelState = new BoardMap<{ pending: Accessor<ReadonlyMap<string, Intent>>; setPending: Setter<ReadonlyMap<string, Intent>> }>((state) => state.setPending(new Map()));
-function labelStateOf(target: PropertyTarget): { pending: Accessor<ReadonlyMap<string, Intent>>; setPending: Setter<ReadonlyMap<string, Intent>> } {
+type LabelState = { board?: string; pending: Accessor<ReadonlyMap<string, Intent>>; setPending: Setter<ReadonlyMap<string, Intent>> };
+const labelState = new Map<string, LabelState>();
+onBoardEnd(labelState, (state) => state.board, (state) => state.setPending(new Map()));
+function labelStateOf(target: PropertyTarget): LabelState {
   const key = `${target.self ?? ""}\n${target.id}`;
   let state = labelState.get(key);
   if (state === undefined) {
@@ -61,7 +63,7 @@ function labelStateOf(target: PropertyTarget): { pending: Accessor<ReadonlyMap<s
     state = { pending, setPending };
     labelState.set(key, state);
   }
-  labelState.note(key, target.boardId);
+  state.board = target.boardId;
   return state;
 }
 

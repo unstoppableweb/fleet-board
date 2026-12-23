@@ -14,7 +14,6 @@ import type { Agent, AgentRef, Comment } from "../api/types";
 import { DraftKey } from "../draftKey";
 import { registerDraft } from "../navGuard";
 import { redactText } from "../safeLinks";
-import { BoardMap } from "../store/access";
 import type { ItemController } from "../store/itemController";
 import { ago } from "../time";
 import { Button } from "../ui/Button";
@@ -73,7 +72,9 @@ export interface ThreadUi {
   owed: { reply: string; files: OwedFile[]; busy?: boolean }[];
   /** Focus moves into the composer once it renders. */
   focusComposer: boolean;
-  /** The board's access ended: the draft was cleared, and nothing brings it back or keeps it. */
+  /** The item's board, for the clearing that loads with the card (`Threads.tsx`). */
+  board?: string;
+  /** Access to the board ended: the draft was cleared, and nothing brings it back. */
   ended?: boolean;
   /** The thread has shown its card: it stays a card, so a closing composer or a sent reply never swaps it back. */
   carded: boolean;
@@ -89,17 +90,7 @@ function threadUi(): ThreadUi {
   return { draft, setDraft, files, setFiles, composing, setComposing, expanded, setExpanded, opened, setOpened, keys: new DraftKey(), sending, setSending, owed: [], focusComposer: false, carded: false };
 }
 
-/** Access to a thread's board ended: cleared in place, since an open panel holds the same state. */
-function endThreadUi(ui: ThreadUi): void {
-  ui.ended = true;
-  ui.setDraft("");
-  ui.setFiles([]);
-  ui.setComposing(false);
-  for (const owed of ui.owed) owed.files = [];
-  ui.owed.length = 0;
-  ui.keys.settle();
-}
-const keptUis = new BoardMap<ThreadUi>(endThreadUi);
+export const keptUis = new Map<string, ThreadUi>();
 /** A thread holds a draft: text, files, a reply in flight or a posted reply's files still owed. */
 const holds = (ui: ThreadUi): boolean => ui.sending() || ui.draft().trim() !== "" || ui.files().length > 0 || ui.owed.length > 0;
 // Nothing is lost on a move or a session switch, so nothing asks there, as for the structured answers
@@ -115,19 +106,19 @@ registerDraft("a reply", () => [...keptUis.values()].some(holds), "unload");
  * identity never sees it.
  */
 export function keptThreadUi(key: string, board?: string): ThreadUi {
-  keptUis.note(key, board);
   let ui = keptUis.get(key);
   if (ui === undefined) keptUis.set(key, (ui = threadUi()));
   // The new panel's own: the card is decided again, and no focus moves (a kept draft keeps its open
   // composer and expansion).
   ui.carded = ui.focusComposer = false;
+  ui.board = board;
   return ui;
 }
 
 /** A panel closed: its threads that hold a draft stay kept, the others are forgotten. */
 export function releaseThreadUis(uis: Map<string, ThreadUi>): void {
   for (const [key, ui] of uis) {
-    if (!ui.ended && holds(ui)) keptUis.set(key, ui);
+    if (holds(ui)) keptUis.set(key, ui);
     else if (keptUis.get(key) === ui) keptUis.delete(key);
   }
 }
@@ -194,7 +185,7 @@ let pendingCard: Promise<CardComponent> | undefined;
 let drain: typeof import("./Threads").payOwed | undefined;
 
 export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi): Promise<void> {
-  if (env.frozen()) return;
+  // The card loads first, also while writes are frozen: what a thread keeps is cleared from there.
   if (drain === undefined) {
     try {
       await loadCard();
@@ -203,7 +194,7 @@ export async function sendOwedFiles(env: ThreadEnv, ui: ThreadUi): Promise<void>
       return;
     }
   }
-  await drain?.(env, ui);
+  if (!env.frozen()) await drain?.(env, ui);
 }
 
 export function resumeReplies(env: ThreadEnv, threads: Iterable<ThreadUi>): void {
