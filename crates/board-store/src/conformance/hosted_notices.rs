@@ -1318,12 +1318,11 @@ async fn hosted_inbox_removal_text(
 }
 
 /// A removal notice stored with its claim lines: a hosted delivery summary
-/// gives the number of the claims with no task key or title, also while the
-/// reader holds a grant on the board again. Leaves the store hosted.
+/// gives the number of the claims with no task key or title, without a grant
+/// on the board and after the grant returns. Leaves the store hosted.
 async fn hosted_removal_summary(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     s.set_admin_grants_only(false);
-    let reader = context_as(s, "summary-removed-reader", 1).await?;
-    let reader_id = id_of(&reader)?;
+    let reader_id = id_of(&context_as(s, "summary-removed-reader", 1).await?)?;
     set_channel(s, reader_id, DeliveryContent::Summary).await?;
     let left = board(s, owner, "hs-left").await?;
     grant(s, left, reader_id).await?;
@@ -1332,10 +1331,24 @@ async fn hosted_removal_summary(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     s.create_item(owner, new, None).await?;
     s.remove_member(&admin(), left, AgentLookup::Id(reader_id), false)
         .await?;
-    // A join by the reader adds no notice: the removal stays the newest one.
-    s.join_board(&reader, left).await?;
     s.set_admin_grants_only(true);
-    let batch = claim(s, 10).await?;
+    let first = claim(s, 10).await?;
+    assert_count_summary(&first);
+    let retry = DeliveryOutcome::Retry {
+        next_at: Timestamp(20),
+    };
+    s.finish_delivery(&first, retry, Timestamp(11)).await?;
+    grant(s, left, reader_id).await?;
+    // The retried batch keeps its members: the removal is still the newest.
+    let again = claim(s, 20).await?;
+    assert_eq!(again.key, first.key);
+    assert_count_summary(&again);
+    Ok(())
+}
+
+/// The newest notice of `batch` is the removal notice, and the summary gives
+/// the board and the number of the claims with no task key or title.
+fn assert_count_summary(batch: &DeliveryBatch) {
     let newest = batch.payload.messages.last();
     assert_eq!(
         newest.and_then(|message| message.topic),
@@ -1344,14 +1357,14 @@ async fn hosted_removal_summary(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     let text = batch
         .payload
         .summary
-        .map(|summary| summary.body_excerpt)
-        .unwrap_or_default();
+        .as_ref()
+        .map_or("", |summary| summary.body_excerpt.as_str());
+    assert!(text.contains("board hs-left"), "{text}");
     assert!(text.ends_with("on this board: 1."), "{text}");
     assert!(
         !text.contains("hs-left#") && !text.contains("Summary claim"),
         "{text}"
     );
-    Ok(())
 }
 
 /// A reader with a grant on one board gets a message about a task on a board

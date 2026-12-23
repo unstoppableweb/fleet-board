@@ -468,8 +468,9 @@ fn read_message_record(
 /// also requires a grant on the source board. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
-/// the message names, and is left out otherwise. A notice whose text names
-/// a second board (`NAMES_TWO_BOARDS`) has no summary.
+/// the message names, and is left out otherwise; a removal notice needs no
+/// grant, and its summary gives the number of the claims. A notice whose
+/// text names a second board (`NAMES_TWO_BOARDS`) has no summary.
 /// The notice topics whose text can name a task or board other than the
 /// one in the message reference: a duplicate notice names its counterpart,
 /// a move notice its source and target boards, and an overflow digest the
@@ -540,7 +541,9 @@ fn scope_item_names_checked(
         Some(board) => db::is_board_member(conn, board, member)?,
         None => true,
     };
-    if item_granted && board_granted {
+    // A removed member holds no grant on the board, and the hosted summary of
+    // a removal notice gives the board and the number of the claims only.
+    if newest.topic == Some(Topic::MemberRemoved) || (item_granted && board_granted) {
         payload.summary = read_message_record(conn, newest.id)?
             .map(|source| board_core::DeliverySummary::of_hosted(&source));
     }

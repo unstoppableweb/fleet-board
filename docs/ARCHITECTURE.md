@@ -416,7 +416,9 @@ messages and enforces ownership.
   Each hosted delivery claim and each attempt sets the payload's item names
   from the items' current boards and titles, or leaves them out without a
   grant, and reads a summary from the newest message's inbox row only with
-  a grant on its item's current board and on the board it names. A
+  a grant on its item's current board and on the board it names. A removal
+  notice needs no grant: its summary gives the board and the number of the
+  claims, with no task key or title. A
   duplicate notice, a move notice and an overflow digest, whose text can
   name a second board, have no hosted summary. A watch on the recipient's grants and
   on the boards of those items, registered before these reads and the
