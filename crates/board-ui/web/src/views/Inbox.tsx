@@ -77,7 +77,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
           presence?.handlers.connected();
           client.onStreamConnected?.();
         },
-        reset,
+        reset: () => hostedRpc === client.rpc ? reloadOnAccessEnd(client.rpc) : reset(),
         state: setStream,
         unauthorized: onUnauthorized,
       },

@@ -51,7 +51,7 @@ export const QUERY_MAX = 256;
  */
 export function hashQuery(hash: string): string {
   const at = hash.indexOf("?");
-  if (at < 0) return "";
+  if (hostedRpc || at < 0) return "";
   try {
     // Capped like the search field: a crafted link's query never gets longer
     // than one a human can type, so the filter's cost stays bounded.

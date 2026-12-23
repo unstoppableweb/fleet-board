@@ -2,7 +2,6 @@
 // (`MultiBoardStream`) and the hosted item panel (`MultiBoardItemPanel`).
 import { createMemo, createSignal, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, type ApiClient } from "../api/client";
-import { reloadOnAccessEnd } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import {
   cursorSeq,
@@ -24,7 +23,7 @@ import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLe
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
-import { allBoards, boardAccessEnded } from "./BoardPicker";
+import { allBoards } from "./BoardPicker";
 import type { View } from "./bridge";
 import type { PageWalk } from "./itemOpener";
 import type { PresenceUi } from "./Presence";
@@ -286,8 +285,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private scheduleGrantCheck(): void {
     this.grantCheck ??= setTimeout(async () => {
       const check = this.grantCheck;
-      let complete = false;
-      const boards = await allBoards(this.opts.client, undefined, () => { complete = true; }).catch(() => undefined);
+      const boards = await allBoards(this.opts.client).catch(() => undefined);
       if (this.grantCheck !== check) return;
       this.grantCheck = undefined;
       this.scheduleGrantCheck();
@@ -298,9 +296,6 @@ export class MultiBoardStream<E extends BoardEntry> {
       const lost = [...previous].some((id) => !inventory.has(id));
       const changed = lost || inventory.size !== previous.size;
       if (changed || this.inventory === undefined) this.inventory = inventory;
-      if (complete && lost) void boardAccessEnded(this.opts.client, previous, inventory).then((ended) => {
-        if (ended && !this.disposed && this.inventory === inventory) reloadOnAccessEnd(this.opts.client.rpc);
-      });
       if (changed) {
         this.opts.client.onBoardsChanged?.();
         this.opts.onBoards?.(boards);
@@ -379,7 +374,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     };
     void this.opts.client.rpc("get_board", { board: entry.id }).then(
       () => confirmed(true),
-      (error: unknown) => confirmed(errorCode(error) === "not_found" && (!isApiError(error) || error.status === 404) ? false : undefined),
+      (error: unknown) => confirmed(errorCode(error) === "not_found" ? false : undefined),
     );
   }
 }

@@ -453,7 +453,7 @@ test("a rename between inventory pages keeps the page open", async ({ page }) =>
   await expect(row).toHaveCount(0);
   await expect(nav).toBeVisible();
   expect(reloads).toBe(0);
-  expect(checked).toBe(true);
+  expect(checked).toBe(false);
 });
 
 async function expectAccessReload(page: Page, endAccess: () => Promise<unknown>, oldText: string[]) {
@@ -575,23 +575,15 @@ test("access loss reloads an open task and removes old Find PR results and navig
   let release!: () => void;
   const firstInbox = new Promise<void>((resolve) => { release = resolve; });
   const excluded = new Set<string>();
-  const excludedIds = new Set<string>();
   let inventoryReads = 0;
   await page.route("**/api/v1/rpc", async (route) => {
-    const { method, params } = route.request().postDataJSON();
+    const { method } = route.request().postDataJSON();
     if (method === "list_inbox") await firstInbox;
-    if (method === "get_board" && excludedIds.has(params.board)) {
-      return route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board unavailable" } } });
-    }
     if (method !== "list_boards" || !excluded.size) return route.fallback();
     inventoryReads++;
     const response = await route.fetch();
     const json = await response.json();
-    json.result.items = json.result.items.filter((entry: { id: string; slug: string }) => {
-      if (!excluded.has(entry.slug)) return true;
-      excludedIds.add(entry.id);
-      return false;
-    });
+    json.result.items = json.result.items.filter((entry: { slug: string }) => !excluded.has(entry.slug));
     await route.fulfill({ response, json });
   });
   let now = Date.now();
@@ -616,28 +608,29 @@ test("access loss reloads an open task and removes old Find PR results and navig
     await field.press("Enter");
     await expect(result).toContainText("Private result");
     await expect(result).toBeVisible();
-    await expectAccessReload(page, async () => {
-      excluded.add(slug);
-      await rpc(state, "remove_member", { board: slug, agent: viewer.agent.id });
-      if (slug === early) release();
-    }, ["Private result", `owner/${slug}#1`]);
-    await expect(removed).toHaveCount(0);
-    await expect(result).toHaveCount(0);
-    await continueToBoards();
-    await page.goto(boardUrl(state, board));
+    excluded.add(slug);
+    const remove = () => rpc(state, "remove_member", { board: slug, agent: viewer.agent.id });
+    if (slug === early) {
+      await remove();
+      release();
+    } else {
+      await expectAccessReload(page, remove, ["Private result", `owner/${slug}#1`]);
+      await expect(removed).toHaveCount(0);
+      await expect(result).toHaveCount(0);
+      await continueToBoards();
+      await page.goto(boardUrl(state, board));
+    }
     await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
     await expect(removed).toHaveCount(0);
+    await expect(result).toHaveCount(0);
     await expect(find).toHaveAttribute("aria-expanded", "false");
     await find.click();
     await expect(field).toHaveValue("");
     await page.keyboard.press("Escape");
   }
   await expect(cached).toBeVisible();
-  await expectAccessReload(page, async () => {
-    excluded.add(other);
-    await page.getByRole("link", { name: "Board list" }).click();
-  }, [other]);
-  await continueToBoards();
+  excluded.add(other);
+  await page.getByRole("link", { name: "Board list" }).click();
   const picker = page.locator(".picker");
   const link = picker.locator(`[data-slug="${board}"]`);
   await expect(link).toBeVisible();

@@ -1,6 +1,5 @@
 import { createComputed, createMemo, createResource, createSignal, For, onCleanup, Show, type JSX, type Resource } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import { reloadOnAccessEnd } from "../accessEnd";
 import type { BoardSummary } from "../api/types";
 import "../styles/picker.css";
 import { allowsBoardSelfJoin } from "../features";
@@ -17,44 +16,23 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal, complete?: (boards: BoardSummary[]) => void | Promise<void>): Promise<BoardSummary[]> {
+export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardSummary[]> {
   const boards: BoardSummary[] = [];
   let after: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
     signal?.throwIfAborted();
     const result = await client.rpc("list_boards", { limit: 500, after }, signal);
     boards.push(...result.items);
-    if (!result.next) {
-      if (!signal?.aborted && complete) await complete(boards);
-      break;
-    }
+    if (!result.next) break;
     after = result.next;
   }
   return boards;
-}
-
-/** A board can move between pages while the viewer still has access. */
-export async function boardAccessEnded(client: ApiClient, previous: Iterable<string>, ids: Set<string>, signal?: AbortSignal): Promise<boolean> {
-  for (const board of previous) {
-    if (signal?.aborted) return false;
-    if (ids.has(board)) continue;
-    try {
-      await client.rpc("get_board", { board }, signal);
-    } catch (error) {
-      if (!signal?.aborted && isApiError(error) && error.status === 404 && error.code === "not_found") {
-        return true;
-      }
-    }
-  }
-  return false;
 }
 
 function inventory(client: ApiClient, inbox: InboxUi | null) {
   const [request, publish] = createSignal<Promise<BoardSummary[]>>();
   const [searchScope, setScope] = createSignal(1);
   const resetSearch = (): void => { setScope((scope) => scope + 1); };
-  const hosted = !allowsBoardSelfJoin(client.manifest?.features);
-  const previous = new Set<string>();
   let active: AbortController | undefined;
   let readers = 0;
   const scan = async (): Promise<BoardSummary[]> => {
@@ -62,11 +40,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       const controller = new AbortController();
       active = controller;
       try {
-        const list = await allBoards(client, controller.signal, hosted ? async (boards) => {
-          const ids = new Set(boards.map((board) => board.id));
-          for (const id of ids) previous.add(id);
-          if (await boardAccessEnded(client, previous, ids, controller.signal) && !controller.signal.aborted) reloadOnAccessEnd(client.rpc);
-        } : undefined);
+        const list = await allBoards(client, controller.signal);
         if (!controller.signal.aborted) return list;
       } catch (error) {
         if (!controller.signal.aborted) throw error;
@@ -84,7 +58,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     resetSearch();
     refresh();
   };
-  const hostedInbox = hosted ? inbox : null;
+  const hostedInbox = allowsBoardSelfJoin(client.manifest?.features) ? null : inbox;
   const offReset = hostedInbox?.onReset(invalidate);
   let hasCursor = !!hostedInbox?.controller.store.cursor;
   let interrupted = false;

@@ -987,6 +987,29 @@ test("a board that requires an administrator grant does not offer self-join", as
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
 });
 
+test("hosted search ignores queries from the address and from Back", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "legacy-search");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}?q=Old+task+title`);
+  const search = page.getByTestId("board-search");
+  await expect.soft(search).toHaveValue("");
+  await page.evaluate(() => {
+    const path = location.hash.split("?")[0];
+    history.replaceState(history.state, "", `${path}?q=Earlier+task+title`);
+    history.pushState({ i: history.state.i + 1 }, "", path);
+  });
+  await page.goBack();
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await expect(search).toHaveValue("");
+});
+
 test("a confirmed loss of access reloads the page and Back shows no private search", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "access-end");

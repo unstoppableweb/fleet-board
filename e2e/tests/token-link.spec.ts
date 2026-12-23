@@ -33,6 +33,18 @@ async function settled(page: Page): Promise<void> {
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 }
 
+test("startup without a token clears the earlier access notice before sign-in", async ({ page }) => {
+  const state = readState();
+  await page.addInitScript(() => {
+    if (!localStorage.getItem("board.token")) history.replaceState({ boardAccessEnd: true }, "");
+  });
+  await page.goto(state.httpUrl);
+  await expect(page.getByTestId("unauthorized")).toBeVisible();
+  await page.evaluate((token) => localStorage.setItem("board.token", token), state.token);
+  await page.reload();
+  await expect(page.getByTestId("signed-in")).toBeVisible();
+});
+
 test("a link pasted into an unauthorized tab adopts the new token without a reload", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "paste");

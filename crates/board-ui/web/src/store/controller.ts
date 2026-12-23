@@ -215,7 +215,6 @@ export class BoardController {
     this.bufferedEvents = [];
     this.rewound = "unavailable";
     if (this.store.boardUnavailable) return this.store.setReloading(false);
-    if (this.store.board()) reloadOnAccessEnd(this.rpc);
     this.store.markBoardUnavailable();
     this.onUnavailable?.();
   }
@@ -611,14 +610,18 @@ export class BoardController {
         await this.fetchSnapshot(epoch, retries + 1, failures);
         return;
       }
-      if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
-        this.suspendGrant();
-        return;
-      }
-      if (hasCode(error, "not_found") && this.store.board() !== null) {
-        this.store.markBoardDeleted();
-        this.dispose();
-        return;
+      if (hasCode(error, "not_found")) {
+        const loaded = this.store.board() !== null;
+        if (this.onUnavailable) {
+          if (loaded) reloadOnAccessEnd(this.rpc);
+          this.suspendGrant();
+          return;
+        }
+        if (loaded) {
+          this.store.markBoardDeleted();
+          this.dispose();
+          return;
+        }
       }
       if (isPermanent(error)) {
         this.snapshotLoading = false;

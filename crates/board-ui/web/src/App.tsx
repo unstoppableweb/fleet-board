@@ -61,6 +61,7 @@ function route(hash: string, boardId?: string): {
 }
 
 export function Unauthorized(): JSX.Element {
+  showAccessEndAfterHello(false);
   return (
     <div class="app">
       <main class="gate" data-testid="unauthorized">
