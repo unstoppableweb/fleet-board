@@ -337,9 +337,8 @@ pub(in crate::store) fn visible(
             }
             publish((kept.clone(), examined))?;
         }
-        let limit = format!("SET LOCAL statement_timeout = {left}");
-        let limited = examined.map_or(Ok(0), |_| c.exec(&limit, &[]));
-        let batch = limited.and_then(|_| read(c, examined)).and_then(|batch| {
+        let limited = examined.map_or(Ok(()), |_| c.set_statement_timeout(left));
+        let batch = limited.and_then(|()| read(c, examined)).and_then(|batch| {
             let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
             grants.load(c, &boards).map(|()| batch)
         });
@@ -887,12 +886,10 @@ fn pg_hosted_scan(
                 }
                 scan.done.lock().map_err(invalid)?.found = Some((kept.clone(), examined));
             }
-            let timeout_ms = left.max(1);
-            let limit_sql = format!("SET LOCAL statement_timeout = {timeout_ms}");
-            let _ = match c.exec(&limit_sql, &[]) {
+            match c.set_statement_timeout(left.max(1)) {
                 Err(e) if examined.is_some() && ended(&e) => return Ok(examined),
                 r => r?,
-            };
+            }
             // Phase 1: candidate seqs.
             let cand_q = pg_candidate_query(scope, member, filters.since_seq, position)?;
             let cand_rows = match cand_q.rows(c) {
@@ -1538,7 +1535,7 @@ pub(in crate::store) fn activity_hosted(
         .saturating_duration_since(Instant::now())
         .as_millis()
         .max(1);
-    c.exec(&format!("SET LOCAL statement_timeout = {head_ms}"), &[])?;
+    c.set_statement_timeout(head_ms)?;
     // Compute the readable head before the scan so the cursor stays
     // monotonic across pages and on empty polls.
     let head = if scope == ActivityScope::AllBoards {

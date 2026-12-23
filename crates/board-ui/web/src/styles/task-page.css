@@ -9,7 +9,6 @@
 }
 
 .item-panel.item-page {
-  /* The page folds by its own width (below): the viewport's on a board, the pane's in a view. */
   container-type: inline-size;
   left: 0;
   width: auto;
@@ -84,6 +83,10 @@
 /* The body scrolls as one; the gutter sticks to its top and scrolls on its own. */
 .item-page .item-body {
   padding: 0;
+}
+
+.item-panel[data-layout="page"] .item-missing {
+  padding-inline: var(--space-group);
 }
 
 .item-page .page-grid {

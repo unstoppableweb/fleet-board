@@ -14,7 +14,6 @@ import { createEffect, createSignal, getOwner, onCleanup, runWithOwner, Show, ty
 import type { ItemId } from "../api/types";
 import { registerShortcut } from "../ui/shortcuts";
 import type { BoardCtx } from "./context";
-import { withStyles } from "../lazyStyles";
 import type { PropertyKind } from "./properties/model";
 import type { PickerController } from "./properties/picker";
 
@@ -22,7 +21,7 @@ type MenuModule = typeof import("./properties/lazy");
 let menuModule: Promise<MenuModule> | undefined;
 /** The pickers' chunk (the item panel loads it too). */
 export const loadPropertyMenu = (): Promise<MenuModule> => {
-  menuModule ??= withStyles(() => import("./properties/lazy")).catch((error: unknown) => {
+  menuModule ??= import("./properties/lazy").catch((error: unknown) => {
     // Forget the failure: the next pick imports again.
     menuModule = undefined;
     throw error;

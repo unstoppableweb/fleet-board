@@ -45,6 +45,19 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
 
+## Navigation
+
+`Navigation.tsx` keeps one shell per session. Follow the
+[navigation state model](../design/views.md#navigation-state-model).
+On desktop, reserve the saved rail width before the first paint. Show the
+landmark, fixed links and footer at once. On a phone, keep one opener in
+the shell while the view loads and after its top bar appears. Only the
+board tree waits. Show its loading or Retry line inside the rail.
+On a direct item link, request the tree as soon as the item or an error appears.
+Do not wait for a timer, an idle period or user input. On a phone, load
+the board list when the drawer opens. Keep it mounted across routes.
+`left-nav.spec.ts` checks for zero layout shift and reuse of the rail.
+
 ## Commands
 
 ```bash
@@ -140,13 +153,21 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task open ≤ 160 KB**: what a typical task open loads (the first load,
+- **Task content ≤ 164,209 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
-  at most 160 KB …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  at most 164,209 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
-  and stylesheet the page fetches until the panel's sections have mounted,
-  and checks the sum in CI. The script also prints the task panel's static
+  and stylesheet through the point when the sections and rail appear
+  and asset requests stop for two frames. It reports content, shell and sum.
+  Navigation belongs to the app shell because every view shares it. A task
+  opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
+  `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
+  cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
+  build hash in each name. Count all other files against the 164,209 B
+  content cap (164,109 B measured plus 100 B of room). The measurement
+  includes the change that clears shell lists when access changes.
+  The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
   `dist/.vite/manifest.json`, `scripts/ui-graph.mjs`) and its full reach
@@ -154,22 +175,20 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load (the maintainers' 80 KB) and the task open (160 KB) are the
-user-facing guards. Two growth guards follow:
+The first load, task content and navigation shell have separate limits.
+Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 368,759 B** (about 360.1 KB) covers all JS and CSS in
+- **Total at most 365,460 B** (about 356.9 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's measured total with Favorites (364,699 B),
-  plus 3,960 B for the CSV preview, plus 100 B of room.
-  The previous cap (364,813 B) was main's measured total (357,765 B),
-  plus 6,948 B for Favorites, plus 100 B of room.
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15).
+  The cap uses main's measured total (364,699 B), plus 661 B for navigation
+  on every page, plus 100 B of room. The previous cap was 364,813 B.
   The cap before it (357,865 B) was main's measured total with the board settings changes
   (356,032 B), plus 1,733 B for the non-member view changes, plus 100 B of room
   (main's cap was 356,132 B). An earlier cap was main's CI-measured total after the description editor font
@@ -373,11 +392,14 @@ under `default-src 'self'`. The Find PR menu's rules load with it
 summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
 draws these surfaces imports the styles it uses (the "lazy panels" smoke
 in `board.spec.ts` checks that the styles arrive).
-Vite's preload skips a stylesheet that is already linked, a failed link
-included, so every dynamic import goes through `withStyles`
-(`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
-stylesheet again, once for all callers, and waits for it; otherwise a retried
-chunk would render unstyled. Only lint-clean rules move between stylesheets
+Vite remembers failed stylesheet links as loaded. The build replaces its
+preload helper (`vite.config.ts`, `src/lazyStyles.ts`) but keeps Vite's
+dependency list for each import. Preload the scripts and wait only for the
+stylesheets in that list. Share each in-flight request. Remove a failed
+link and its cache entry so Retry requests it again. A failed board tree
+stylesheet must not block an item editor, or the reverse. Check the helper
+module ID and the root-relative asset paths when upgrading Vite.
+Only lint-clean rules move between stylesheets
 (the ratchet counts per file). `dist/index.html` references only the entry
 script and the entry stylesheet: nothing is preloaded, and the lazy chunks
 are never preloaded.
@@ -414,7 +436,7 @@ kit's `IconButton`, its tooltip and the field and button rules, which the
 entry trim had left lazy; the views' shared search wiring
 (`search/viewSearch.tsx`), the `/` and `⌘K` shortcuts, the `?q=` route
 helpers and the matcher's load-failure notice; the matcher itself is lazy,
-and its import goes through `withStyles`). The fuzzy matcher
+and its import used `withStyles`). The fuzzy matcher
 and card matching are the lazy `cards` chunk, shared by the palette and by
 `filter`, which the views load on the first query; `Palette` and `Menu` are
 lazy too. Total **192,513 B** (+6,145 B over 186,368 B; cap 192 KB =
@@ -535,7 +557,7 @@ with `thread-root.css`); the thread store is a shared chunk of the panel
 and the card (`threads`, 962 B). `ItemPanel` 36,351 B -> **38,690 B**;
 first load 69,391 B -> **69,418 B**; total 238,240 B -> **245,571 B**; the
 typical task open (the e2e case, which does not load the card)
-**159,370 B** (cap 163,840 B).
+**159,370 B** (cap at the time: 163,840 B).
 
 ItemPanel headroom (measured against main at cc35d641):
 the Dependencies and Fields sections are lazy chunks behind light shells
@@ -3341,4 +3363,4 @@ Phase 14 (maintainer request). The daemon derives presence; the UI caches it per
 - **Where dots appear.** `PresenceDot` (`views/Presence.tsx`) sits before a card's owner, the item panel's owner, subscribers and comment authors, inbox senders and each Members row. Picker options carry the text as their `title` (`presenceTitle`). The shape is the state: filled for active, ring for inactive, struck for disabled, dashed for expired. The dot's `title` and `aria-label` read `@name: active`, `@name: last seen 3h ago` or `@name: never seen`, with `· delegate of @x` appended when the read carries a parent (phase 11).
 - **Members panel** (`views/Members.tsx`). The board header's `members-toggle` opens it, one per board; it shares its place with the inbox, instructions and activity panels. Rows come from `list_members` with the role chip and presence text. The daemon sends them active first, then by name, and `byPresence` keeps that order as frames change it (`presenceOrder`, shared with the settings page). Board events are applied to the list as they arrive (`MembersList.applyEvent`): joins, leaves and role changes patch the rows by seq, and a join or leave also re-reads the list, keeping the rows shown meanwhile (see "Board settings").
 - **Text, not color.** The state is always text (`presenceText`, `title`, `aria-label`). Names are agent-written and rendered as text, never as markup.
-- **Push reach**. `DeliveryMark` (`views/DeliveryMark.tsx`, words in `deliveryText.ts`, styles in `styles/delivery.css`) shows the read's optional `delivery` summary: a quiet bell in `--fg-quaternary` for `ok` and `retrying`, the warning triangle in `--fg-warning` for `degraded`, and nothing for `no_channel`, `inactive`, an unknown state or no summary (absent means unknown, never unreachable). Its `title` and `aria-label` say the state and the last delivery on the minute clock (`Push reachable · last delivered 5m ago`, `Push failing · last delivery failed 2h ago`) and nothing else. It appears in each Members row (`member.delivery`, before the status, in the row's free space, so the name and the status never move), in each row of the board settings member list (`member.delivery`, after the spacer and before the role control, because there the status follows the name, so the name, the status and the role control never move), in a fixed slot at the end of each `@` option (both lists, from the `list_agents` row), and after the handle in each rich-input chip (built by `deliveryMarkElement`, hidden from assistive technology; the words join the chip's title and `aria-description`). No request is made for the marks. It is its own lazy chunk (`DeliveryMark-*.js`, about 0.8 KB, and its CSS, about 0.2 KB): the Members panel, `BoardSettings` and `MentionMenu` (lazy chunks themselves) import it statically, and `RichInput` imports it with a dynamic `import()` (through `withStyles`) the first time a `@` query starts or the box holds a chip, so a task open never loads it. Until it arrives, a chip has no mark and no push words, and the `@` options keep an empty `delivery-slot` (its width is in `styles/mentions.css`, loaded before the mark), so nothing moves when it lands; a failed load leaves the box working without marks and is tried again on the next `@` or chip change. The first load pays only the chunk's file names in the preload map (about 40 B).
+- **Push reach**. `DeliveryMark` (`views/DeliveryMark.tsx`, words in `deliveryText.ts`, styles in `styles/delivery.css`) shows the read's optional `delivery` summary: a quiet bell in `--fg-quaternary` for `ok` and `retrying`, the warning triangle in `--fg-warning` for `degraded`, and nothing for `no_channel`, `inactive`, an unknown state or no summary (absent means unknown, never unreachable). Its `title` and `aria-label` say the state and the last delivery on the minute clock (`Push reachable · last delivered 5m ago`, `Push failing · last delivery failed 2h ago`) and nothing else. It appears in each Members row (`member.delivery`, before the status, in the row's free space, so the name and the status never move), in each row of the board settings member list (`member.delivery`, after the spacer and before the role control, because there the status follows the name, so the name, the status and the role control never move), in a fixed slot at the end of each `@` option (both lists, from the `list_agents` row), and after the handle in each rich-input chip (built by `deliveryMarkElement`, hidden from assistive technology; the words join the chip's title and `aria-description`). No request is made for the marks. It is its own lazy chunk (`DeliveryMark-*.js`, about 0.8 KB, and its CSS, about 0.2 KB): the Members panel, `BoardSettings` and `MentionMenu` (lazy chunks themselves) import it statically, and `RichInput` imports it with a dynamic `import()` the first time a `@` query starts or the box holds a chip, so a task open never loads it. Until it arrives, a chip has no mark and no push words, and the `@` options keep an empty `delivery-slot` (its width is in `styles/mentions.css`, loaded before the mark), so nothing moves when it lands; a failed load leaves the box working without marks and is tried again on the next `@` or chip change. The first load pays only the chunk's file names in the preload map (about 40 B).

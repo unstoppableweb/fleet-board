@@ -4,6 +4,12 @@
 `boardd --store postgres` serves it. The crate needs PostgreSQL 17 and a
 UTF8 database.
 
+Keep one PostgreSQL server session for each `boardd` connection. The
+workspace advisory lock and cached prepared statements belong to that
+session. Do not use a transaction-mode connection pooler between `boardd`
+and PostgreSQL. A TCP pass-through proxy such as the Cloud SQL Auth Proxy
+keeps one server session per client connection and is suitable.
+
 **PostgreSQL mode is an internal milestone.** A quiet boardd detects the
 loss of its workspace lock in about 5 seconds when one check finds no
 lock row, and in about 14 seconds at most when two checks fail (an
@@ -401,6 +407,12 @@ value does not stop a start. `boardd migrate` has no `--store` and no
 pin. It takes `--database-schema`, `--database-sslmode` and
 `--database-ca-file` after `migrate`, and ignores the same options
 before it.
+
+Before the CLI starts a daemon, it checks the format of
+`BOARD_DATABASE_STORE_ID` if set. This check applies to both stores and
+to automatic and foreground starts. The CLI stops with a fixed error
+message if the value is not a store ID. It passes neither database URL
+nor the corresponding URL file variables to the daemon.
 
 `--database-store-id ID` (`BOARD_DATABASE_STORE_ID`) is the `store_id`
 that the schema must have (the `store_id:` line of `boardd migrate`).

@@ -1539,8 +1539,6 @@ async fn spawn_daemon(
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr_log))
         .kill_on_drop(false);
-    // Removes FLEET_*, CLAUDE_* and the four database secret names. The
-    // other BOARD_DATABASE_* names are kept.
     for name in start::scrubbed_env_names() {
         command.env_remove(name);
     }

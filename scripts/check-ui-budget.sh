@@ -10,9 +10,10 @@
 #   owner's (2026-11-13), and only the owner changes it;
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
-#   160 KB. It is measured, not listed: the Playwright case "a typical task
-#   open loads at most 160 KB …" (e2e/tests/item-detail.spec.ts) gzips every
-#   script and stylesheet the page fetches and checks the sum in CI. Here the
+#   164,209 B plus 7,831 B for the shared navigation shell. The Playwright
+#   case "a typical task open loads at most 164,209 B …" in
+#   e2e/tests/item-detail.spec.ts gzips
+#   every script and stylesheet and checks both limits in CI. Here the
 #   task panel's static closure (the first load plus UI_TASK_PANEL, default
 #   src/views/ItemPanel.tsx, and every chunk and stylesheet it imports
 #   statically, from Vite's module graph: dist/.vite/manifest.json,
@@ -23,7 +24,7 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 368,759 B, about 360.1 KB). This is only a growth alarm: it
+#   unset: 365,460 B, about 356.9 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
@@ -179,9 +180,9 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# The cap (368,759 B) is main's measured total (364,699 B), plus 3,960 B for
-# the CSV preview, plus 100 B of room.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 368759))
+# The cap (365,460 B) is main's measured total (364,699 B),
+# plus 661 B for navigation on every page, plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 365460))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"

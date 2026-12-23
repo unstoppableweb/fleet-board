@@ -18,7 +18,6 @@ import { parseTask, pickedTaskRef, relatedRef, relationMembershipRefusal, repoin
 import { errorCode, errorReason, isNotMember, type ItemController } from "../store/itemController";
 import type { ItemPickerProps } from "./ItemPicker";
 import type { MarkError } from "./relationPicker";
-import { withStyles } from "../lazyStyles";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
@@ -69,7 +68,7 @@ let pickerModule: PickerModule | undefined;
 let pickerPending: Promise<PickerModule> | undefined;
 
 function loadPicker(): Promise<PickerModule> {
-  pickerPending ??= withStyles(() => import("./relationPicker")).then(
+  pickerPending ??= import("./relationPicker").then(
     (module) => (pickerModule = module),
     (error: unknown) => {
       pickerPending = undefined;

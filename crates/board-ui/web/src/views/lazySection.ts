@@ -12,7 +12,6 @@
 // is `lazyPanel`'s error with Retry. Once shown, the full section stays for
 // the item, so a draft in it is never dropped.
 import { createMemo, createSignal, type Accessor, type Component, type JSX } from "solid-js";
-import { withStyles } from "../lazyStyles";
 import { lazyPanel } from "./lazy";
 
 export interface LazySection<P extends object> {
@@ -28,7 +27,7 @@ export function lazySection<P extends object>(load: () => Promise<Component<P>>,
   const [settled, setSettled] = createSignal(false);
   let pending: Promise<void> | undefined;
   const preload = (): void => {
-    pending ??= withStyles(load).then(
+    pending ??= load().then(
       () => void setSettled(true),
       () => {
         pending = undefined;

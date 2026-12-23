@@ -28,6 +28,7 @@ import { parsePrFilter } from "../pullRequests";
 import { BoardActivityPanel, createToast, Topbar, TopbarMore, type Drawer } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
+import { loadBoardsOnFailure } from "./Navigation";
 import type { TaskRefScope } from "./ItemPanel";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
@@ -49,7 +50,7 @@ const CreateItemForm = lazyPanel(() => import("./CreateItemForm").then((m) => m.
  * The item panel, loaded the first time a card (or an item link) opens:
  * the board, its cards and counts render without it.
  */
-export const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
+export const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item", loadBoardsOnFailure);
 /** The Markdown renderer (parser and DOM builder), loaded when instructions first show: it isn't needed for the first paint. */
 const Markdown = lazyPanel(() => import("./Markdown").then((m) => m.Markdown), "the instructions");
 const NoMatches = lazyPanel(() => import("./NoMatches").then((m) => m.NoMatches), "the filter summary");

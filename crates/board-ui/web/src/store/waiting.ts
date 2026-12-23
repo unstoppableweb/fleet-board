@@ -69,7 +69,8 @@ export class WaitingFeed {
   private readonly slugs = new Map<string, string>();
   private readonly slugReads = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
-  private readonly abort = new AbortController();
+  private abort = new AbortController();
+  forgetBoard?: (board: string) => void;
 
   constructor(
     /** Also the lazily loaded list's (its answer form's `answer_wait` and `@` autocomplete). */
@@ -88,6 +89,19 @@ export class WaitingFeed {
     this.abort.abort();
   }
 
+  reset(board?: string): void {
+    this.abort.abort();
+    this.abort = new AbortController();
+    this.refresh = "idle";
+    this.items = [];
+    this.more = this.loaded = false;
+    this.error = null;
+    this.slugs.clear();
+    this.slugReads.clear();
+    if (board) this.forgetBoard?.(board);
+    this.notify();
+  }
+
   /** A board's slug, once read (the link to the item's panel needs it). */
   slug(board: string): string | undefined {
     return this.slugs.get(board);
@@ -102,9 +116,10 @@ export class WaitingFeed {
     }
     this.refresh = "running";
     const mine = ++this.started;
+    const { signal } = this.abort;
     try {
-      const page = await this.rpc("find_items", { waiting_on: this.self, limit: WAITING_PAGE }, this.abort.signal);
-      if (this.disposed) return;
+      const page = await this.rpc("find_items", { waiting_on: this.self, limit: WAITING_PAGE }, signal);
+      if (signal.aborted) return;
       // Newest question first.
       this.items = [...page.items].sort((a, b) => (b.waiting_since ?? 0) - (a.waiting_since ?? 0));
       this.more = page.next !== undefined;
@@ -113,13 +128,15 @@ export class WaitingFeed {
       this.error = null;
       for (const item of this.items) this.readSlug(item.board_id);
     } catch (error) {
-      if (!this.disposed) this.error = error;
+      if (!signal.aborted) this.error = error;
     } finally {
-      // Set by calls made while this read was in flight (TypeScript cannot see across the await).
-      const again = (this.refresh as WaitingFeed["refresh"]) === "again";
-      this.refresh = "idle";
-      this.notify();
-      if (again) void this.load();
+      if (!signal.aborted) {
+        // Set by calls made while this read was in flight (TypeScript cannot see across the await).
+        const again = (this.refresh as WaitingFeed["refresh"]) === "again";
+        this.refresh = "idle";
+        this.notify();
+        if (again) void this.load();
+      }
     }
   }
 
@@ -160,8 +177,10 @@ export class WaitingFeed {
   /** Reads a board's slug once (also the view's, for the items past this page). */
   readSlug(board: string): void {
     if (this.slugs.has(board) || this.slugReads.has(board)) return;
-    const read = this.rpc("get_board", { board }, this.abort.signal).then(
+    const { signal } = this.abort;
+    const read = this.rpc("get_board", { board }, signal).then(
       (info) => {
+        if (signal.aborted) return;
         this.slugs.set(board, info.board.slug);
         this.notify();
       },
