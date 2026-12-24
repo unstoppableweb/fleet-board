@@ -1322,17 +1322,26 @@ describe("ItemController", () => {
     await controller.load();
     const multi = { self: asked.waiting_by.id };
     await askQuestion(controller, "third", "New?", undefined, multi);
-    expect(await askQuestion(controller, "agt_me", "Again?", undefined, multi)).toBe("w2");
-    await askQuestion(controller, "agt_me", "Again?", "w2", multi);
-    const redirect = () => askQuestion(controller, "third", "Move?", undefined, { ...multi, redirect: "w2" });
+    const rewrite = (expected?: string) => askQuestion(controller, "agt_me", "Again?", expected, multi);
+    const confirmation = waitIdentity(second);
+    expect(await rewrite()).toBe(confirmation);
+    const restored = { ...second, since: 200 };
+    controller.store.applyWritten(card(9, { ...two, waits: [first] }));
+    controller.store.applyWritten(card(10, { ...two, waits: [first, restored] }));
+    const fresh = waitIdentity(restored);
+    expect(fresh).not.toBe(confirmation);
+    expect(await rewrite(confirmation)).toBe(fresh);
+    await rewrite(fresh);
+    const redirect = (key = fresh) => askQuestion(controller, "third", "Move?", undefined, { ...multi, redirect: key });
+    await expect(redirect(confirmation)).rejects.toThrow();
     await redirect();
-    controller.store.applyWritten(card(9, { ...two, waits: [first, { ...second, wait_id: "w3" }] }));
+    controller.store.applyWritten(card(11, { ...two, waits: [first, { ...second, wait_id: "w3" }] }));
     await expect(redirect()).rejects.toThrow();
-    controller.store.applyWritten(card(10));
-    await expect(askQuestion(controller, "agt_me", "Again?", "w2", multi)).rejects.toThrow("changed");
+    controller.store.applyWritten(card(12));
+    await expect(rewrite(fresh)).rejects.toThrow("changed");
     const writes = fake.calls.filter((call) => call.method === "set_waiting");
     expect(writes.map((call) => call.params.replace)).toEqual([undefined, undefined, true]);
-    expect(writes[1]?.params.if_version).toBe(8);
+    expect(writes[1]?.params.if_version).toBe(10);
   });
 
   it("guards Clear with the loaded version", async () => {

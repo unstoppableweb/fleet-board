@@ -132,7 +132,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       try {
         const expected = replaceWait();
         const before = rows();
-        const previous = (id: string) => before.find((row) => row.wait_id === id);
+        const previous = (id: string) => before.find((row) => row.wait_id === id || waitIdentity(row) === id);
         if (multi) setReplaceWait(undefined);
         const changed = await askQuestion(p.controller, agent(), text, expected, multi && p.self ? { self: p.self, redirect: redirect() } : undefined);
         if (typeof changed === "string") {
@@ -313,7 +313,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
                 </span>
                 <span class="spacer" />
                 <Show when={multi && p.features?.includes("wait.guard") && !asking() && own().length === 1 && own()[0] === row()}>
-                  <Button size="sm" testid="waiting-redirect" disabled={busy() || frozen()} onClick={() => begin(row()?.wait_id)}>Redirect…</Button>
+                  <Button size="sm" testid="waiting-redirect" disabled={busy() || frozen()} onClick={() => begin(key)}>Redirect…</Button>
                 </Show>
                 <Show when={(mine() || row()?.waiting_by?.id === p.self) && (!multi || row()?.wait_id)}>
                   <Button variant="secondary" size="sm" testid="waiting-clear" aria-label={redactText(`Clear the question to @${on()?.name}`)} disabled={busy() || frozen()} onClick={() => clear(row()?.wait_id)}>Clear</Button>
@@ -395,7 +395,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       </Show>
       <Show when={asking() && !readOnly()}>
         <form ref={countEdits} class="waiting-form" data-testid="waiting-form" onSubmit={ask}>
-          <Show when={redirect()}>{(id) => <p class="waiting-text">{redactText(`Redirect: ${own().find((row) => row.wait_id === id())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
+          <Show when={redirect()}>{(key) => <p class="waiting-text">{redactText(`Redirect: ${own().find((row) => waitIdentity(row) === key())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
           <select class="picker-select" data-testid="waiting-agent" aria-label="Ask whom" value={agent()} onChange={(event) => {
             if (multi) setReplaceWait(undefined);
             setRefused(null);

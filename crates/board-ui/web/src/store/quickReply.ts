@@ -1,5 +1,5 @@
 import { errorCode, errorReason } from "../api/client";
-import type { CommentWritten, ItemCard } from "../api/types";
+import type { CommentWritten, ItemCard, WaitEntry } from "../api/types";
 import { DraftKey } from "../draftKey";
 import { ReloadPendingError, type ItemController } from "./itemController";
 import { forRecipient } from "./selectedWait";
@@ -8,16 +8,18 @@ const questionChanged = "The question changed. Read the new question first.";
 const itemChanged = "The item changed. Check it, then send again.";
 const needsVersionCheck = "This reply needs a daemon that checks the item version. Use the comment box.";
 
-export const waitIdentity = (card: ItemCard | null | undefined): string =>
-  card?.wait_id ? `${card.wait_id}:${card.waiting_since}` : [card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].join("\n");
+export function waitIdentity(card: ItemCard | WaitEntry | null | undefined): string {
+  if (card && "since" in card) return `${card.wait_id}:${card.since}`;
+  return card?.wait_id ? `${card.wait_id}:${card.waiting_since}` : [card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].join("\n");
+}
 
 export async function askQuestion(controller: ItemController, agent: string, question: string, expected?: string, multi?: { self: string; redirect?: string }) {
   const card = controller.store.card;
   const target = card?.waits?.find((wait) => wait.agent.id === agent);
-  const wait = multi ? target?.wait_id : card?.wait_id;
+  const wait = multi ? target && waitIdentity(target) : card?.wait_id;
   if (multi?.redirect) {
     const own = card?.waits?.filter((entry) => entry.asker?.id === multi.self);
-    if (target || own?.length !== 1 || own[0]?.wait_id !== multi.redirect) throw new Error("Cannot redirect. Check the questions and choose a free recipient.");
+    if (target || own?.length !== 1 || waitIdentity(own[0]) !== multi.redirect) throw new Error("Cannot redirect. Check the question and recipient.");
   } else if (multi && target && target.asker?.id !== multi.self) throw new Error("Someone else already asked this person.");
   else if (wait && wait !== expected) return wait;
   else if (multi && expected && !wait) throw new Error(questionChanged);
