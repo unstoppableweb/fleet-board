@@ -1371,6 +1371,78 @@ pub fn recovery_reads_no_events_after_rollback(new: NewFixture<'_>) -> TestResul
     recovery_waits_for_writer(new, false)
 }
 
+pub fn fatal_commit_conflict_has_no_retry_hint(new: NewFixture<'_>) -> TestResult {
+    for reply in [
+        b"SFATAL\0VFATAL\0C40001\0Mcommit reply\0\0".as_slice(),
+        b"SFATAL\0VFATAL\0C40P01\0Mcommit reply\0\0",
+    ] {
+        commit_conflict_has_no_retry_hint(new, reply)?;
+    }
+    Ok(())
+}
+
+pub fn localized_fatal_commit_conflict_has_no_retry_hint(new: NewFixture<'_>) -> TestResult {
+    for reply in [
+        b"SFEHLER\0VFATAL\0C40001\0Mcommit reply\0\0".as_slice(),
+        b"SFEHLER\0VFATAL\0C40P01\0Mcommit reply\0\0",
+    ] {
+        commit_conflict_has_no_retry_hint(new, reply)?;
+    }
+    Ok(())
+}
+
+fn commit_conflict_has_no_retry_hint(new: NewFixture<'_>, reply: &'static [u8]) -> TestResult {
+    let workspace = new()?;
+    let armed = Arc::new(AtomicBool::new(false));
+    let proxy = Proxy::listen(
+        &workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::CommitReply(Arc::clone(&armed), reply),
+    )?;
+    let limit = Duration::from_secs(5);
+    let mut config = proxy.config(&workspace, "127.0.0.1", limit);
+    config.ssl_mode(postgres::config::SslMode::Disable);
+    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    run(async {
+        let owner = agent(&store, "owner").await?;
+        let board = store
+            .create_board(&owner, board("items")?)
+            .await?
+            .value
+            .board
+            .id;
+        let item = serde_json::from_value(serde_json::json!({
+            "board": board, "kind": "task", "title": "Task", "creator_level": "none"
+        }))?;
+        let start = store.head().await?;
+        let mut feed = store.feed();
+        armed.store(true, Ordering::SeqCst);
+        let result = store.create_item(&owner, item, None).await;
+        assert!(
+            matches!(
+                tokio::time::timeout(limit, feed.recv()).await,
+                Ok(Err(board_store::FeedError::Lagged(0)))
+            ),
+            "a FATAL commit reply must request a feed replay"
+        );
+        assert!(
+            matches!(result, Err(StoreError::Unavailable(text)) if text == "PostgreSQL commit outcome is uncertain"),
+            "a FATAL commit reply must return the uncertain outcome"
+        );
+        let events = store
+            .events_after(&start, &EventFilter::default(), 10)
+            .await?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event.body, EventBody::ItemCreated { .. }))
+                .count(),
+            1
+        );
+        Ok(())
+    })
+}
+
 fn recovery_waits_for_writer(new: NewFixture<'_>, commit: bool) -> TestResult {
     let workspace = new()?;
     let writer = Arc::new(OnceLock::new());
@@ -1806,6 +1878,7 @@ pub fn host_lists_follow_the_driver_rules(new: NewFixture<'_>) -> TestResult {
 enum Startup {
     Normal,
     Count(Arc<AtomicUsize>),
+    CommitReply(Arc<AtomicBool>, &'static [u8]),
     CaptureWriter(Arc<OnceLock<TcpStream>>),
     Notice,
     StallSetup,
@@ -1818,6 +1891,7 @@ enum Startup {
 enum Ready<'a> {
     Forward,
     Count(&'a AtomicUsize),
+    CommitReply(&'a AtomicBool, &'static [u8]),
     Notice,
     Cancel,
     Delay(Duration),
@@ -1842,6 +1916,17 @@ fn through_ready(
         }
         let mut body = vec![0; (size - 4) as usize];
         server.read_exact(&mut body)?;
+        if let Ready::CommitReply(armed, reply) = ready
+            && header[0] == b'C'
+            && body == b"COMMIT\0"
+            && armed.swap(false, Ordering::SeqCst)
+        {
+            let size = u32::try_from(reply.len()).unwrap_or_default() + 4;
+            client.write_all(b"E")?;
+            client.write_all(&size.to_be_bytes())?;
+            client.write_all(reply)?;
+            continue;
+        }
         if header[0] != b'Z' && matches!(ready, Ready::Cancel | Ready::Reject(_)) {
             continue;
         }
@@ -1855,7 +1940,7 @@ fn through_ready(
                     thread::sleep(duration);
                     None
                 }
-                Ready::Forward => None,
+                Ready::Forward | Ready::CommitReply(..) => None,
                 Ready::Count(count) => {
                     count.fetch_add(1, Ordering::Relaxed);
                     None
@@ -1916,6 +2001,16 @@ fn forward(
                     let mut from_server = io::BufReader::new(from_server);
                     loop {
                         through_ready(&mut from_server, &mut to_client, Ready::Count(&count))?;
+                    }
+                }
+                Startup::CommitReply(armed, reply) => {
+                    let mut from_server = io::BufReader::new(from_server);
+                    loop {
+                        through_ready(
+                            &mut from_server,
+                            &mut to_client,
+                            Ready::CommitReply(&armed, reply),
+                        )?;
                     }
                 }
                 Startup::CaptureWriter(writer) => {

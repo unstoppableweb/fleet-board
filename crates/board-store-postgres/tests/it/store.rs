@@ -45,6 +45,7 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
+    fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
@@ -5869,6 +5870,49 @@ mod query_groups_sub_pair_cap {
                 && item_watch.is_open()
                 && att_watch.is_open()
         );
+
+        // An item delete takes the reader savepoint before it marks watches or redaction.
+        let move_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![],
+            ItemVisibility::AllItemMoves,
+        )))?;
+        let bob_ctx = WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: bob.clone(),
+                token_digest: board_core::TokenDigest::new([22; 32]),
+            },
+            ..admin_ctx
+        };
+        rt.block_on(store.favorite(&bob_ctx, board_core::ItemRef::Id(item)))?;
+        let head = rt.block_on(store.head())?;
+        let inbox_head = rt.block_on(store.inbox_head(bob.id))?;
+        let mut events = store.feed();
+        let mut inbox = store.inbox_feed();
+        let generation = store.redaction_generation();
+        store.fail_next_watch_reader_rollback();
+        let deletion = rt.block_on(store.delete_item(
+            &alice_ctx,
+            item,
+            false,
+            false,
+            board_core::input::Precondition::default(),
+        ));
+        assert!(
+            matches!(deletion, Err(board_store::StoreError::Internal(text))
+                if text == "PostgreSQL error (SQLSTATE 3B001)"),
+            "the write must return the savepoint rollback error"
+        );
+        assert!(rt.block_on(store.get_item(item)).is_ok());
+        assert_eq!(rt.block_on(store.head())?, head);
+        assert_eq!(rt.block_on(store.inbox_head(bob.id))?, inbox_head);
+        assert_eq!(events.drain_ready(1), board_store::DrainStatus::Idle);
+        assert_eq!(inbox.drain_ready(1), board_store::DrainStatus::Idle);
+        assert!(item_watch.is_open() && att_watch.is_open() && move_watch.is_open());
+        assert!(item_dep.is_open() && outsider_item_dep.is_open());
+        let after = store.redaction_generation();
+        assert!(after.settled());
+        assert_eq!(after, generation);
 
         // Deleting c1 deletes its attachment and ends the attachment watch,
         // without ending the item-move watches.
