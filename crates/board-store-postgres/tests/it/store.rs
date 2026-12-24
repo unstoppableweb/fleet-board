@@ -5912,9 +5912,11 @@ mod query_groups_sub_pair_cap {
 /// superseded overflow-digest cancellation, malformed channel JSON during
 /// maintenance, and NULLS FIRST probe ordering.
 mod delivery_r2 {
+    use std::sync::Arc;
+
     use board_core::{
-        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent,
-        MessageBody, Timestamp, TokenDigest,
+        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent, EventBody,
+        MessageBody, Timestamp, TokenDigest, input::Precondition,
     };
     use board_store::{
         ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
@@ -5922,8 +5924,15 @@ mod delivery_r2 {
     use board_store_postgres::{PgStore, migrate};
     use postgres::NoTls;
 
-    use super::items::runtime;
-    use crate::{fixture::Workspace, harness::TestResult};
+    use super::{
+        fixtures::{agent, input},
+        graph::{board, task},
+        items::{runtime, workspace},
+    };
+    use crate::{
+        fixture::Workspace,
+        harness::{TestResult, safe},
+    };
 
     fn exec_channel(tag: &str) -> DeliveryChannelRegistration {
         DeliveryChannelRegistration::Exec {
@@ -5944,6 +5953,84 @@ mod delivery_r2 {
             surface: None,
             client_session: None,
         }
+    }
+
+    #[test]
+    fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_event() -> TestResult {
+        let workspace = workspace()?;
+        let store: Arc<dyn Store> = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        let (seq, healthy, now) = rt.block_on(async {
+            let sender = agent(&store, "wait-sender", 71).await?;
+            let target = agent(&store, "wait-recipient", 72).await?;
+            let target_id = target.actor.id().ok_or("wait recipient ID required")?;
+            let healthy = agent(&store, "next-recipient", 73)
+                .await?
+                .actor
+                .id()
+                .ok_or("next recipient ID required")?;
+            let board = board(&store, &sender, "wait-board").await?;
+            store.join_board(&target, board).await?;
+            let item = task(&store, &sender, board, "Task").await?;
+            for (recipient, channel) in [(target_id, "wait"), (healthy, "next")] {
+                store
+                    .update_agent(
+                        &admin_ctx(sender.now.0),
+                        recipient,
+                        AgentPatch {
+                            delivery_channels: Some(vec![exec_channel(channel)]),
+                            ..AgentPatch::default()
+                        },
+                    )
+                    .await?;
+            }
+            let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
+            let change = store
+                .set_waiting(&sender, item, wait, Precondition::default())
+                .await?;
+            let seq = change
+                .events
+                .iter()
+                .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+                .ok_or("wait event required")?
+                .seq;
+            store
+                .send_message(
+                    &sender,
+                    SendMessage {
+                        recipients: vec![healthy],
+                        subject: None,
+                        body: MessageBody::parse("Ready for review")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>((i64::try_from(seq.0)?, healthy, sender.now))
+        })?;
+        let count = workspace
+            .admin()?
+            .execute(
+                &format!(
+                    "UPDATE {}.events SET data=$2 WHERE seq=$1",
+                    workspace.schema
+                ),
+                &[&seq, &"{"],
+            )
+            .map_err(safe("set event data"))?;
+        assert_eq!(count, 1);
+
+        let batch = rt
+            .block_on(store.claim_delivery(now, &ChannelExclusion::default()))?
+            .ok_or("a due batch is required")?;
+        assert_eq!(batch.agent.id, healthy);
+        assert_eq!(batch.attempt, 1);
+        Ok(())
     }
 
     #[test]
