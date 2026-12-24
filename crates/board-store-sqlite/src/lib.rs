@@ -27,7 +27,7 @@ mod wiki;
 use board_core::{
     AgentId, AttachmentId, BoardId, Cursor, Event, EventBody, ItemId, StoreId, Timestamp,
 };
-use board_store::{StoreError, WriteCtx, Written};
+use board_store::{FeedMessage, StoreError, WriteCtx, Written};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -641,8 +641,8 @@ pub struct SqliteStore {
     admin_grants_only: Arc<AtomicBool>,
     sender: Option<mpsc::Sender<Job>>,
     writer: Option<thread::JoinHandle<()>>,
-    feed: broadcast::Sender<Arc<Event>>,
-    inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
+    feed: broadcast::Sender<FeedMessage<Event>>,
+    inbox_feed: broadcast::Sender<FeedMessage<board_core::InboxEvent>>,
     readers: Arc<Mutex<Vec<Connection>>>,
     scan_continuations: Arc<continuations::Continuations>,
     permits: Arc<Semaphore>,
@@ -1215,8 +1215,8 @@ impl Drop for SqliteStore {
 fn writer_loop(
     conn: &mut Connection,
     mut receiver: mpsc::Receiver<Job>,
-    feed: &broadcast::Sender<Arc<Event>>,
-    inbox_feed: &broadcast::Sender<Arc<board_core::InboxEvent>>,
+    feed: &broadcast::Sender<FeedMessage<Event>>,
+    inbox_feed: &broadcast::Sender<FeedMessage<board_core::InboxEvent>>,
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
     read_watches: &ReadWatches,
@@ -1537,7 +1537,7 @@ fn writer_loop(
                     last_pruned = Some(now);
                 }
                 for event in pruned {
-                    let _ = inbox_feed.send(event);
+                    let _ = inbox_feed.send(FeedMessage::Event(event));
                 }
                 compaction.hooks.batches.fetch_add(1, Ordering::Relaxed);
                 commit_probe.observe(
@@ -1557,10 +1557,10 @@ fn writer_loop(
                     if let Ok(outcome) = &mut result {
                         outcome.generation = generation;
                         for event in &outcome.inbox_events {
-                            let _ = inbox_feed.send(Arc::clone(event));
+                            let _ = inbox_feed.send(FeedMessage::Event(Arc::clone(event)));
                         }
                         for event in outcome.events.iter().filter(|_| !drop_feed) {
-                            let _ = feed.send(Arc::clone(event));
+                            let _ = feed.send(FeedMessage::Event(Arc::clone(event)));
                         }
                     }
                     let _ = reply.send(result);
@@ -1573,6 +1573,8 @@ fn writer_loop(
             }
             Err(error) => {
                 let error = if unknown {
+                    let _ = feed.send(FeedMessage::Resync);
+                    let _ = inbox_feed.send(FeedMessage::Resync);
                     StoreError::WriteOutcomeUnknown
                 } else {
                     StoreError::Unavailable(error.to_string())
@@ -1581,6 +1583,10 @@ fn writer_loop(
                     let _ = reply.send(Err(error.clone()));
                 }
                 if transaction_open {
+                    tracing::error!(
+                        action = "Restart the daemon to resume writes",
+                        "sqlite.writer.stopped"
+                    );
                     // Exit the writer and drop its connection before any more work.
                     break;
                 }

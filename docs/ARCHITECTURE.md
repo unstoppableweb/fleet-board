@@ -4368,9 +4368,9 @@ One database file `$BOARD_HOME/board.db`.
   `SQLITE_IOERR` or `SQLITE_FULL`. If the transaction stays open, the writer
   exits and closes the connection. No more jobs run on that connection.
   Other commit failures with a confirmed rollback are retryable
-  `unavailable`. In both cases the writer sends no live events or inbox
-  notices for the batch. With an unknown outcome, durable reads and replay
-  can show any events and inbox notices the database stored.
+  `unavailable`. For an unknown outcome, the writer requests replay on both
+  feeds before it replies. Subscribers read from their last cursors to get
+  any events and inbox notices that the database stored.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
