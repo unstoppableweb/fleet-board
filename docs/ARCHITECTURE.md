@@ -7359,6 +7359,12 @@ pending | retrying → cancelled
   `daemon_status` fields `delivery_held` (channels now held) and
   `delivery_unresolved` (failed or cancelled reaps since daemon startup).
   These process-local counts start at zero and do not produce store events.
+  PostgreSQL reports `delivery_skipped` for distinct outbox rows with unreadable
+  data. The claim keeps the row and records a bookkeeping marker in workspace settings.
+  The channel waits for repair of the stored data. An administrator can repair a source event with its original data.
+  Channel replacement and agent disable cancel queued deliveries on the affected channels.
+  Each new marker permits one warning with the delivery sequence and channel ID.
+  **Log limit.** A daemon stop between marker commit and logging can omit the warning. The count stays correct.
 - **Degraded channels.** Three consecutive dead batches (or one batch
   refused as `unauthorized_caller`, see Failure reasons) mark the channel
   `degraded` (shown with its next probe by `board agent show`) and pause

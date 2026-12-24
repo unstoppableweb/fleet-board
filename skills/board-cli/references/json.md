@@ -460,6 +460,7 @@ A frame is global (every agent's transitions reach every opted-in stream), is ne
 ## Delivery status
 
 With `delivery.status`, `board daemon status --json` includes `delivery_held` (channels now held) and `delivery_unresolved` (failed or cancelled reaps since startup). Both start at zero; daemons without the feature omit the fields.
+PostgreSQL also reports `delivery_skipped`, the number of distinct delivery rows that the store skipped for unreadable data. The count persists across restarts and only grows. A repaired row stays counted.
 
 All-channel `agent test-delivery --json` includes authentication, permission and transport failures in `errors`; the other channels' results still appear in `results`. A timeout or lost response carries `details.outcome: "unknown"`.
 

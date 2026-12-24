@@ -18,13 +18,13 @@ doctest = false
 [features]
 # Builds the public `PgStore` (the first part of the `Store`).
 store = [
-    "dep:async-trait", "dep:board-store", "dep:log", "dep:rand",
-    "dep:tokio", "dep:tokio-postgres",
+    "dep:async-trait", "dep:board-store", "dep:rand",
+    "dep:tokio", "dep:tokio-postgres", "dep:tracing",
     "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier", "dep:tokio-rustls",
     "dep:nix", "dep:sha2",
 ]
 # Also builds the store's cases, which the integration binary runs.
-pg-tests = ["store", "board-store/conformance"]
+pg-tests = ["store", "board-store/conformance", "dep:log"]
 
 [dependencies]
 board-core.workspace = true
@@ -44,6 +44,7 @@ sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
 tokio-rustls = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
 
 # Opens the CA file without blocking (`store` feature, Unix only).
 [target.'cfg(unix)'.dependencies]
@@ -55,6 +56,7 @@ nix = { workspace = true, optional = true }
 board-store-sqlite.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
+tracing-subscriber.workspace = true
 
 [[test]]
 name = "it"

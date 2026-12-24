@@ -5791,6 +5791,7 @@ impl Board {
 
     async fn daemon_status(&self) -> Result<Value, ApiError> {
         let (held, unresolved) = self.delivery_counts.snapshot();
+        let skipped = self.store.delivery_skipped().await;
         value(&DaemonStatus {
             version: self.meta.version.clone(),
             build: self.meta.build.clone(),
@@ -5802,6 +5803,7 @@ impl Board {
             subscribers: self.hub.subscribers(),
             delivery_held: Some(held),
             delivery_unresolved: Some(unresolved),
+            delivery_skipped: skipped.map_err(map_store_error)?,
             fleet_bin: self.meta.fleet_bin.clone(),
         })
     }

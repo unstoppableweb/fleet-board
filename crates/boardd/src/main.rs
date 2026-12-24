@@ -395,8 +395,7 @@ async fn run(cli: Cli) -> Result<()> {
     // `log_allowed` runs next to the `--log` filter, so no directive can
     // turn on rmcp's request and result payloads (message text).
     // The driver and TLS targets log nothing: their lines can name the
-    // database host. boardd installs no `log` bridge: a library that
-    // logs through the `log` crate reaches no line.
+    // database host or bind values. Keep the `log` facade disconnected.
     let filter = EnvFilter::try_new(&cli.log)
         .context("invalid --log filter")?
         .and(filter_fn(board_http::log_allowed))

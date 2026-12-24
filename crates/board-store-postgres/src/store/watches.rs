@@ -430,9 +430,7 @@ fn warn_member_read(board: BoardId, class: &'static str) {
             .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
     {
-        log::warn!(
-            "watch.read_readers fallback to conservative match board={board} reason={class}"
-        );
+        tracing::warn!(%board, reason = class, "watch.read_readers fallback to conservative match");
     }
 }
 
