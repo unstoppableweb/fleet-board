@@ -58,6 +58,7 @@ export function Shell(props: {
   const desktop = matchMedia("(min-width: 900px)");
   const [wide, setWide] = createSignal(desktop.matches);
   const [drawer, setDrawer] = createSignal(false);
+  const navVisible = () => wide() || drawer();
   const [account, setAccount] = createSignal<Account>();
   const [searchScope, setSearchScope] = createSignal(1);
   const { client, inbox, identity, waiting, onUnauthorized } = props;
@@ -92,7 +93,7 @@ export function Shell(props: {
       setDrawer(true);
     }
     queueMicrotask(() => {
-      if (!wide() && !drawer()) return;
+      if (!navVisible()) return;
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current][aria-expanded="false"]');
       (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
@@ -155,7 +156,7 @@ export function Shell(props: {
       loadBoards,
     }}>
       <div class="shell">
-        <div class="nav-slot" hidden={!drawer() && !wide()} role={drawer() ? "dialog" : undefined}
+        <div class="nav-slot" hidden={!navVisible()} role={drawer() ? "dialog" : undefined}
           ref={(slot) => slot.style.setProperty("--nav-width", `${navWidth(readPreference(WIDTH_KEY).widthPx, Infinity)}px`)}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined}
           onClick={({ target, currentTarget }) => {
@@ -179,7 +180,7 @@ export function Shell(props: {
             {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites", () => StarIcon(false))}
             <Show when={loaded()}>
               <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
-                visible={wide() || drawer()} connection={account()?.connection} setSearchScope={setSearchScope}
+                visible={navVisible()} connection={account()?.connection} setSearchScope={setSearchScope}
                 onUnauthorized={onUnauthorized} />
             </Show>
             <SettingsMenu />

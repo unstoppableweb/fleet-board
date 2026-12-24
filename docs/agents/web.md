@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,631 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,658 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,631 B
-  content cap (166,531 B measured with board identity, plus 100 B of room).
+  Count all other files against the 166,658 B
+  content cap (166,558 B measured with board identity, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,15 +195,15 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 376,702 B** (about 367.9 KB) covers all JS and CSS in
+- **Total at most 376,798 B** (about 368.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with board identity (376,602 B), plus
-  100 B of room. Main measured 371,865 B before board identity.
+  The cap uses the measured total with board identity (376,698 B), plus
+  100 B of room. Main measured 371,832 B before board identity.
   The prior cap (370,495 B) used 370,395 B with deferred drag and the
   move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
@@ -838,6 +838,8 @@ Every board UI response except the fixed report shell carries
   `//` (`http://<listener>//other.example/`) would otherwise write an
   address of another origin, which history refuses (a SecurityError, the
   token left in the address; PR #93 gate).
+  While the hosted access-end notice is active, `main.tsx` calls `stripToken`
+  on `popstate` and `hashchange`. It discards the result.
 - **The questions are a lazy chunk** (`views/prompts.ts`: `TokenSwitch` and
   `UnsavedPrompt`). App starts fetching it as soon as a link is being
   checked or a draft blocks a move, so the question usually shows with the
