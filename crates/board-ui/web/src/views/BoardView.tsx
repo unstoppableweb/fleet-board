@@ -1,3 +1,4 @@
+import { CARD_CONTROL } from "../dnd/targets";
 import { createEffect, createMemo, createResource, createSignal, For, mapArray, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
@@ -748,7 +749,7 @@ export function BoardView(props: {
     });
     // A click (not a drag) on a card, or Enter on a focused one, opens its detail panel.
     const cardAt = (target: EventTarget | null): number | undefined => {
-      if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
+      if (!(target instanceof Element) || target.closest(CARD_CONTROL)) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
       return id === undefined ? undefined : store.card(id)?.number;
     };

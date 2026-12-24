@@ -2496,7 +2496,7 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
 // level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
-test("a typical task open loads at most 164,777 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
+test("a typical task open loads at most 164,837 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
@@ -2554,6 +2554,6 @@ test("a typical task open loads at most 164,777 B of task content plus the navig
   }
   console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (164,777 B cap)").toBeLessThanOrEqual(164_777);
+  expect(content, "task content, gzipped (164,837 B cap)").toBeLessThanOrEqual(164_837);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
 });

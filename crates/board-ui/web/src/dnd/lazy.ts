@@ -1,3 +1,4 @@
+import { CARD_CONTROL } from "./targets";
 import type { DndOptions } from "./dnd";
 
 /** Start loading on mount, while click and Enter keep working. */
@@ -15,7 +16,7 @@ export function attachLazyDnd(options: DndOptions): () => void {
     if (!event.isPrimary) return;
     crossed = false;
     press = !detach && event.button === 0 && event.target instanceof Element &&
-      event.target.closest("article.card[data-task]") ? event : undefined;
+      !event.target.closest(CARD_CONTROL) && event.target.closest("article.card[data-task]") ? event : undefined;
   };
   const onMove = (event: PointerEvent): void => {
     if (press?.pointerId === event.pointerId &&

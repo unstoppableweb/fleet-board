@@ -1,3 +1,4 @@
+import { CARD_CONTROL } from "../dnd/targets";
 // The unified view (`#/unified`, owner request): every board's tasks that the
 // viewer can read (every board `list_boards` returns) in six status-category
 // columns, for viewing across boards. A lazy chunk (`lazyPanel` in `App.tsx`):
@@ -1156,7 +1157,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       },
     });
     const cardAt = (target: EventTarget | null): Openable | undefined => {
-      if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
+      if (!(target instanceof Element) || target.closest(CARD_CONTROL)) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
       return id === undefined ? undefined : opener.walk.card(id);
     };

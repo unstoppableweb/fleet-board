@@ -5,19 +5,22 @@ import type { DropMessageProps } from "./DropMessage";
 type PromptProps = DropMessageProps & { notify: (message: string) => void };
 
 function LoadingDropMessage(props: PromptProps): JSX.Element {
-  let dialog!: HTMLDialogElement;
-  createEffect(() => props.hidden ? dialog.close() : dialog.showModal());
-  const cancel = (event: Event): void => {
-    event.preventDefault();
-    props.cancel();
-  };
-  // The shortcut registry checks the explicit dialog role.
+  let cancel!: HTMLButtonElement;
+  createEffect(() => { if (!props.hidden) cancel.focus(); });
   return (
-    <dialog ref={dialog} class="dialog" role="dialog" aria-modal={!props.hidden || undefined}
-      aria-label="Move card" data-testid="drop-message" onCancel={cancel}>
-      <p role="status">Loading move message…</p>
-      <button type="button" class="tool" data-testid="drop-message-cancel" onClick={cancel}>Cancel</button>
-    </dialog>
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
+      <div class="dialog" role="dialog" aria-modal={!props.hidden || undefined}
+        aria-label="Move card" data-testid="drop-message" onKeyDown={(event) => {
+          if (event.key === "Tab") event.preventDefault();
+          if (event.key === "Escape") {
+            event.preventDefault();
+            props.cancel();
+          }
+        }}>
+        <p role="status">Loading move message…</p>
+        <button ref={cancel} type="button" class="tool" data-testid="drop-message-cancel" onClick={() => props.cancel()}>Cancel</button>
+      </div>
+    </div>
   );
 }
 
