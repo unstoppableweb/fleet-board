@@ -1,6 +1,4 @@
-/* The property pickers: the item panel's field buttons and the
-   label dots in the menus. Lazy: linked with the item panel and the
-   pickers' chunk, never in the first load. */
+/* The property rows load with the item panel. */
 
 /* A field's value as a quiet button (Linear's property rows): a wash on
    hover and press, the focus ring on keyboard focus. */
@@ -24,11 +22,6 @@
   text-decoration: none;
 }
 
-.prop-row > span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .prop-btn { cursor: pointer; }
 
 .prop-btn:hover {
@@ -44,9 +37,12 @@
   outline-offset: 1px;
 }
 
+.prop-btn:disabled,
+.prop-row[data-unset] {
+  color: var(--fg-tertiary);
+}
 .prop-btn:disabled {
   cursor: default;
-  color: var(--fg-tertiary);
   background: none;
 }
 
@@ -54,10 +50,6 @@
   flex: none;
   width: 14px;
   height: 14px;
-}
-
-.prop-row[data-unset] {
-  color: var(--fg-tertiary);
 }
 
 .item-properties {
@@ -70,19 +62,10 @@
   color: var(--fg-secondary);
   font-size: var(--text-xs);
   font-weight: var(--font-weight-medium);
-}
-
-.item-section > h3,
-.property-labels {
   padding-inline: var(--space-inline);
 }
-
 .item-properties > h3 {
   margin-bottom: var(--space-tight);
-}
-
-.due-property {
-  max-width: 100%;
 }
 
 .prop-row .owner-active::before {
@@ -94,11 +77,9 @@
   grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
 }
-
 .property-label-section > [data-unset],
 .property-labels {
   grid-column: 1 / -1;
-  grid-row: 2;
   justify-self: start;
 }
 
@@ -106,7 +87,6 @@
   display: flex;
   align-items: center;
 }
-
 .project-open {
   flex: none;
 }
@@ -118,17 +98,7 @@
 }
 
 .property-labels {
+  padding-inline: var(--space-inline);
   flex-wrap: wrap;
   overflow: visible;
-}
-
-/* A label's color in a menu row (a checked hex color, or the quiet default). */
-.prop-dot {
-  --dot: var(--fg-quaternary);
-
-  flex: none;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-  background: var(--dot);
 }

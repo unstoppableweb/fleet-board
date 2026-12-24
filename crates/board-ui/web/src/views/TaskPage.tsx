@@ -108,7 +108,6 @@ export interface PageHeaderProps {
   /** Says what was copied (or that copying failed). */
   notify: (text: string, ok: boolean) => void;
   actions: ActionProps;
-  /** Favorite and status feedback. */
   children?: JSX.Element;
 }
 
@@ -120,7 +119,6 @@ const ItemActions = lazyPanel(() => import("./ItemActionsMenu").then((m) => m.de
   return null;
 });
 
-/** The menu and its icons load on the first open. */
 export function ItemActionsTrigger(p: ActionProps & { copy?: (id: CopyAction) => void }): JSX.Element {
   let trigger!: HTMLButtonElement;
   const [open, setOpen] = createSignal(false);

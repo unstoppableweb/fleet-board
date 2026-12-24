@@ -13,8 +13,6 @@
 // links to its panel there, and a "Blocks" list shows `get_item`'s
 // `dependents` (the tasks waiting on this one, any board).
 //
-// The section loads when the task has a dependency or a dependent, or when
-// the viewer chooses Add dependency.
 import { createResource, createSignal, For, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { onItemAction, type ItemActionRequest } from "./itemActions";

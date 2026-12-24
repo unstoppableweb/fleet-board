@@ -19,6 +19,7 @@ import {
   rpc,
   uniqueSlug,
   upload,
+  waitForDrag,
 } from "../helpers";
 import { SEED } from "../rpc";
 
@@ -548,6 +549,7 @@ test("an open move dialog rejoins the source board in place", async ({ page }) =
   const submit = dialog.getByTestId("move-board-submit");
   const join = dialog.getByRole("button", { name: "Join board", exact: true });
   const openMove = async () => {
+    await waitForDrag(card(page, `${source}#${item.number}`));
     await panel.getByTestId("item-board").click();
     await dialog.getByTestId("move-board-target").click();
     await page.keyboard.type(target);
@@ -958,9 +960,8 @@ test("a pending owner confirmation does not open after the viewer leaves the boa
     await expect(panel.getByTestId("item-join")).toBeVisible();
     await expect(panel.getByTestId("item-board")).not.toHaveAttribute("aria-haspopup", "dialog");
     await panel.getByTestId("item-actions").press("Enter");
-    await expect(page.getByTestId("item-actions-menu").getByRole("menuitem")).toHaveText([
-      /Copy ID/, /Copy branch name/, /Copy link/,
-    ]);
+    const menu = page.getByTestId("item-actions-menu");
+    await expect(menu.getByRole("menuitem")).toHaveText([/Copy ID/, /Copy branch name/, /Copy link/]);
   } finally {
     release();
   }
@@ -1048,6 +1049,7 @@ test("board roles: a member sees no instructions editor, and a drag the owner po
 
   // A keyboard drag of an unowned card: the same rollback, worded for no owner.
   const unownedCard = card(page, unownedRef);
+  await waitForDrag(unownedCard);
   await unownedCard.focus();
   await page.keyboard.press("Shift+Space");
   await expect(unownedCard).toHaveClass(/lifted/);

@@ -7,8 +7,6 @@
 // a value starts from its projection (`tokenProjection.ts`): a token shows as
 // a marker, and a save puts each marker left back as its token.
 //
-// The panel loads this section when the item has a field or the viewer
-// chooses "Add field".
 import { createSignal, For, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { onItemAction, type ItemActionRequest } from "./itemActions";

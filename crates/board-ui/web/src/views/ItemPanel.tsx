@@ -40,8 +40,7 @@ import { LazyRichInput } from "./richInputLazy";
 import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
-import { dismissPending, onItemAction, restoreItemFocus, showSection, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
-import { addForm } from "./addForm";
+import { dismissPending, onItemAction, restoreItemFocus, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
 import { panelItemRefs } from "../relations";
 import { Navigation } from "./Navigation";
 import { ItemActionsTrigger, PageHeader, pageSiblings } from "./TaskPage";
@@ -874,20 +873,22 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 </Show>
               );
               const top = [title, waiting];
-              const show = (ids: readonly ItemAction[], needed: () => boolean): Accessor<boolean> =>
-                showSection(() => {
+              // Once loaded, a section keeps its add form and draft mounted.
+              const show = (id: ItemAction, needed: () => boolean, other?: ItemAction): Accessor<boolean> =>
+                createMemo((shown) => {
+                  if (shown) return true;
                   track();
-                  const request = action();
-                  return (request !== undefined && ids.includes(request.id)) || needed();
-                });
-              const showPrs = show(["prs"], () => !!c().pull_requests?.length);
-              const showDeps = show(["deps"], () => !!(store.dependencies.length || store.dependents.length));
-              const showRelations = show(["relate", "duplicate"], () => {
+                  const requested = action()?.id;
+                  return (requested !== undefined && (requested === id || requested === other)) || needed();
+                }, false);
+              const showPrs = show("prs", () => !!c().pull_requests?.length);
+              const showDeps = show("deps", () => !!(store.dependencies.length || store.dependents.length));
+              const showRelations = show("relate", () => {
                 const lists = store.relations;
                 return !!(lists.duplicateOf ?? c().duplicate_of) || !!(lists.duplicates.length || lists.related.length);
-              });
-              const showFields = show(["fields"], () => Object.keys(c().fields ?? {}).length > 0);
-              const showLinks = show(["links"], () => store.links.length > 0);
+              }, "duplicate");
+              const showFields = show("fields", () => Object.keys(c().fields ?? {}).length > 0);
+              const showLinks = show("links", () => store.links.length > 0);
               const titleSearch = props.titleSearch === true;
               const deps = (
                 <Show when={props.dependencies && c().kind === "task" && showDeps()}>
@@ -901,7 +902,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               );
               const relations = (
                 <Show when={props.relations && c().kind === "task" && showRelations()}>
-                  <RelationsSection adder={addForm()} action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                  <RelationsSection action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -1197,6 +1198,7 @@ const EstimateIcon = (): JSX.Element => navIcon("M8 2 14 13H2ZM8 6v3m0 2v.25");
 const CalendarIcon = (): JSX.Element => navIcon("M3 4h10v9H3zM3 7h10M5.5 2.5v3m5-3v3");
 const TagIcon = (): JSX.Element => navIcon("M2.5 2.5h5l6 6-5 5-6-6ZM5 5h.1");
 const ProjectIcon = (): JSX.Element => navIcon("m8 2 5.5 3v6L8 14l-5.5-3V5ZM2.5 5 8 8l5.5-3M8 8v6");
+const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Element => <>{p.icon()}<span>{p.text}</span></>;
 
 type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
 
@@ -1507,13 +1509,13 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         </PropButton>
         <Show when={card().kind === "task"} fallback={
           <a class="prop-row prop-btn" data-testid="item-board" href={boardHash(props.addressBoard ?? props.slug(), "project")}>
-            <BoardsIcon /><span>{boardName()}</span>
+            <PropertyValue icon={BoardsIcon} text={boardName()} />
           </a>
         }>
-          <Show when={p.canMove()} fallback={<span class="prop-row" data-testid="item-board"><BoardsIcon /><span>{boardName()}</span></span>}>
+          <Show when={p.canMove()} fallback={<span class="prop-row" data-testid="item-board"><PropertyValue icon={BoardsIcon} text={boardName()} /></span>}>
             <button type="button" class="prop-row prop-btn" data-testid="item-board" aria-haspopup="dialog"
               aria-label={`${boardName()}. Move to board`} disabled={frozen()} onClick={(e) => p.move(e.currentTarget)}>
-              <BoardsIcon /><span>{boardName()}</span>
+              <PropertyValue icon={BoardsIcon} text={boardName()} />
             </button>
           </Show>
         </Show>
@@ -1537,19 +1539,19 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         </PropButton>
         <Show when={estimatesOn(scale())}>
           <PropButton kind="estimate" label={`Estimate: ${estimateText()}`} testid="item-estimate" unset={card().estimate === undefined}>
-            <EstimateIcon /><span>{estimateText()}</span>
+            <PropertyValue icon={EstimateIcon} text={estimateText()} />
           </PropButton>
         </Show>
         <Show when={props.due}>
           <div class="due-property">
-            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={`${dueNoun()}: ${dueText()}`}><CalendarIcon />{dueText()}</span>}>
+            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={`${dueNoun()}: ${dueText()}`}><PropertyValue icon={CalendarIcon} text={dueText()} /></span>}>
               <button ref={dueButton} type="button" class="prop-row prop-btn due-button"
                 onPointerEnter={LazyDuePopover.preload} onFocus={LazyDuePopover.preload}
                 data-testid="item-due" data-unset={card().due === undefined || undefined}
                 data-mark={dueState()}
                 aria-haspopup="dialog" aria-expanded={dueOpen()} aria-label={`${dueNoun()}: ${dueText()}`} aria-keyshortcuts={DUE_KEY}
                 disabled={busy() || frozen()} onClick={() => setDueOpen(!dueOpen())}>
-                <CalendarIcon /><span>{dueText()}</span>
+                <PropertyValue icon={CalendarIcon} text={dueText()} />
               </button>
               <Show when={dueOpen()}>
                 <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
@@ -1561,7 +1563,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <section class="item-section property-label-section">
         <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
         <PropButton kind="labels" label={labels().length ? "Change labels" : "Add a label"} testid="labels-edit" unset={!labels().length}>
-          <Show when={labels().length} fallback={<><TagIcon /><span>Add label</span></>}><PlusIcon /></Show>
+          <Show when={labels().length} fallback={<PropertyValue icon={TagIcon} text="Add label" />}><PlusIcon /></Show>
         </PropButton>
         <Show when={labels().length > 0}>
           <div class="labels property-labels" data-testid="item-labels">
@@ -1574,14 +1576,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <h3>Project</h3>
           <div class="project-property">
             <PropButton kind="project" label={card().project_id ? "Change project" : "Set project"} testid="project-edit" unset={!card().project_id}>
-              <ProjectIcon /><span>{redactText(card().project_id ? project()?.title ?? "…" : "Set project")}</span>
+              <PropertyValue icon={ProjectIcon} text={redactText(card().project_id ? project()?.title ?? "…" : "Set project")} />
             </PropButton>
             <Show when={card().project_id ? project() : null} fallback={
               <Show when={writeBlocked()}><span class="prop-row"><ProjectIcon />No project</span></Show>
             }>
               {(item) => <a class="prop-row prop-btn project-open" href={itemHash(props.addressBoard ?? props.slug(), "project", item().number)}
                 data-testid="item-project" aria-label={redactText(`Open project: ${item().title}`)} title={redactText(item().title)}>
-                <Show when={!writeBlocked()} fallback={<><ProjectIcon /><span>{redactText(item().title)}</span></>}>
+                <Show when={!writeBlocked()} fallback={<PropertyValue icon={ProjectIcon} text={redactText(item().title)} />}>
                   <ChevronRightIcon />
                 </Show>
               </a>}

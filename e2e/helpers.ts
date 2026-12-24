@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
-import type { Page } from "@playwright/test";
+import type { Locator, Page } from "@playwright/test";
 import { expect } from "@playwright/test";
 import { adminRpc, agentRpc, agentUpload, registerAgent, type AgentRef, type Credential } from "./rpc";
 
@@ -179,8 +179,13 @@ export async function holdBoardStream(page: Page): Promise<{ end: () => void }> 
   };
 }
 
+export async function waitForDrag(source: Locator): Promise<void> {
+  await expect(source.locator('xpath=ancestor::*[@data-dnd-ready="true"][1]')).toBeVisible();
+}
+
 export async function dragCard(page: Page, reference: string, targetName: string): Promise<void> {
   const card = page.locator(`article.card[data-ref="${reference}"]`);
+  await waitForDrag(card);
   const targetScroll = column(page, targetName).locator("[data-scroll]");
   await card.scrollIntoViewIfNeeded();
   await targetScroll.scrollIntoViewIfNeeded();
@@ -267,7 +272,6 @@ export async function frames(page: Page): Promise<void> {
   await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
 }
 
-/** Open an action from the item header. Menu rows are portaled outside the panel. */
 export async function pickItemAction(page: Page, action: string): Promise<void> {
   await page.getByTestId("item-actions").click();
   await page.getByTestId("item-actions-menu").getByTestId(action).click();

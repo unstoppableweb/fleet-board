@@ -18,7 +18,6 @@ import { PriorityIcon, priorityName } from "../../ui/Glyph";
 import { StatusGlyph } from "../../ui/StatusGlyph";
 import { Menu, type MenuItem, type MenuSource } from "../../ui/Menu";
 import { searchItems } from "../itemSearch";
-import "../../styles/properties.css";
 import { labelColor, labelTree, ME, NONE, parseNewLabel, PRIORITY_ORDER, toggleLabel, type PropertyKind } from "./model";
 import { pick, shown, type Value } from "./queue";
 import { createLabel, type PropertyTarget } from "./target";

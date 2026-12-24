@@ -21,7 +21,7 @@ import type { MarkError } from "./relationPicker";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { capped } from "./capped";
-import { addForm, SectionAdd, type AddForm } from "./addForm";
+import { addForm, SectionAdd } from "./addForm";
 import { dismissPending, onItemAction, type ItemActionRequest } from "./itemActions";
 import { CloseIcon } from "../ui/icons";
 
@@ -32,7 +32,6 @@ export interface RelationsProps {
   track: () => void;
   write: Write;
   frozen: () => boolean;
-  adder: AddForm;
   action: ItemActionRequest;
   /** This board's slug and id. */
   slug: () => string;
@@ -82,7 +81,7 @@ function loadPicker(): Promise<PickerModule> {
 export default function RelationsSection(p: RelationsProps): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [relateInput, setRelateInput] = createSignal("");
-  const adder = p.adder;
+  const adder = addForm();
   const [relateError, setRelateError] = createSignal<string | null>(null);
   const duplicate = addForm();
   const marking = duplicate.open;

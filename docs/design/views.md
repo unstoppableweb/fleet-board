@@ -207,9 +207,8 @@ Back closes it and puts focus back on the card. Order, top to bottom:
    last.
 2. **What needs a decision**: a wait on you with its quick reply, an owner
    conflict, a refused write. Never below the fold.
-3. **Properties** as value rows. Labels wrap below.
-   A task's Board row opens Move to board for members. A project's Board
-   row links to the Projects view.
+3. **Properties** as value rows with wrapped labels below. Board opens Move to
+   board for task editors and links to the Projects view on projects.
 4. **Description**, rendered markdown, with Edit.
 5. **Sub-tasks** (tasks only; Linear's sub-issue block): a
    collapsible header with a progress ring and done/total, the child tasks
@@ -219,8 +218,7 @@ Back closes it and puts focus back on the card. Order, top to bottom:
    parent's project and priority, never its labels; pasting several lines
    asks before it creates several. A card shows `done/total`.
 6. **Related work**: dependencies, relations, pull requests, attachments,
-   fields and links. More actions opens add forms and offers copy actions.
-   Populated sections have add buttons. Favorite and navigation stay in the header.
+   links. A section with nothing in it is one quiet line or is left out.
 7. **Activity**: history and comments interleaved by time, the comment box
    last. With comment threads (`comment.threads`), each root
    comment is a card, as in Linear: its replies under it in creation

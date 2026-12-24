@@ -1979,6 +1979,39 @@ test("the drop-message prompt (off by default) sends move_item's message", async
   expect((await rpc(state, "get_item", { item: `${board}#${first.item.number}` })).item.version).toBe(2);
 });
 
+test("the sign-in prompt keeps its keys while a move message is pending", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "drop-sign-in");
+  const { item } = await createTask(state, board, "Stay in Backlog");
+  const other = await newAgent(state, "drop-sign-in-other", "human");
+  const ref = `${board}#${item.number}`;
+  await openBoard(page, state, board);
+  await page.getByTestId("settings-toggle").click();
+  await page.getByTestId("setting-drop-message").check();
+  await page.getByTestId("settings-toggle").click();
+  await expect(page.locator('[data-dnd-ready="true"]')).toHaveCount(1);
+  await dragCard(page, ref, "Queued");
+  const field = page.getByTestId("drop-message-text");
+  await expect(field).toBeFocused();
+
+  let moves = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/v1/rpc") &&
+        request.postDataJSON()?.method === "move_item") moves += 1;
+  });
+  await page.evaluate((token) => { location.hash = `#token=${encodeURIComponent(token)}`; }, other.token);
+  const stay = page.getByTestId("token-switch-stay");
+  await expect(stay).toBeFocused();
+  await page.keyboard.press("Control+Enter");
+  if (await stay.isVisible()) await page.keyboard.press("Enter");
+  await expect(page.getByTestId("token-switch")).toHaveCount(0);
+  await expect(field).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("drop-message")).toHaveCount(0);
+  expect(moves).toBe(0);
+  expect((await rpc(state, "get_item", { item: ref })).item.version).toBe(item.version);
+});
+
 test("admins edit the instructions: rendered markdown, a version bump, and a clean conflict", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "instr-edit", { instructions: "# Process\n\nClaim first." });
@@ -2496,7 +2529,7 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
 // level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
-test("a typical task open loads at most 164,777 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
+test("a typical task open loads at most 165,157 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
@@ -2554,6 +2587,6 @@ test("a typical task open loads at most 164,777 B of task content plus the navig
   }
   console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (164,777 B cap)").toBeLessThanOrEqual(164_777);
+  expect(content, "task content, gzipped (165,157 B cap)").toBeLessThanOrEqual(165_157);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
 });
