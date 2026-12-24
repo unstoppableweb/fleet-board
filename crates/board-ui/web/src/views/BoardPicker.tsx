@@ -160,9 +160,9 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                     return (
                       <li>
                         <a class="board-item" href={boardHash(slug(), "task")} data-slug={slug()}>
-                          <span class="board-item-name entity-label" title={name()}>
+                          <span class="entity-label">
                             <EntityIcon icon={board()?.icon} color={board()?.color} fallback={id} />
-                            <span>{name()}</span>
+                            <span class="board-item-name" title={name()}>{name()}</span>
                           </span>
                           <span class="board-item-slug" title={slug()}>{slug()}</span>
                           <Show when={board()?.description}>
