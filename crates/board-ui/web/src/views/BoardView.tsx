@@ -213,7 +213,7 @@ export function BoardView(props: {
   const [prFilterText, setPrFilterText] = createSignal("");
   /** "" for every status category, else one category (the card's `status_category`, else its status's). */
   const [categoryFilter, setCategoryFilter] = createSignal<StatusCategory | "">("");
-  /** The omni-search's text: filters the cards in place, kept in the address as `?q=`. */
+  /** The omni-search filters the cards in place. Local mode keeps `?q=` in the address. */
   const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch(() => settingsOpen() || deleted() || unavailable());
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;

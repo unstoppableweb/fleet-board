@@ -106,7 +106,7 @@ export function boardResource(props: { client: ApiClient; inbox: InboxUi | null;
     }
   });
   if (props.inbox && !allowsBoardSelfJoin(client.manifest?.features)) {
-    onCleanup(props.inbox.onReset((board) => mutate((list) => board ? list?.filter((entry) => entry.id !== board) : undefined)));
+    onCleanup(props.inbox.onReset(() => mutate(undefined)));
   }
   return { boards, searchScope: shared.searchScope, resetSearch: shared.resetSearch, reload: () => { if (enabled()) shared.refresh(); } };
 }

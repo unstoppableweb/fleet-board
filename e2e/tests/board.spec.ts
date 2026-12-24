@@ -11,6 +11,7 @@ import {
   dragCard,
   frames,
   getItem,
+  holdBoardStream,
   joinBoard,
   moveItem,
   newAgent,
@@ -985,6 +986,100 @@ test("a board that requires an administrator grant does not offer self-join", as
   const prompt = page.locator('[data-testid="join-prompt"]');
   await expect(prompt).toContainText("Ask a board administrator for access.");
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
+});
+
+test("hosted search reads and writes its field in memory", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "legacy-search");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}?q=Old+task+title`);
+  const search = page.getByTestId("board-search");
+  await expect(search).toHaveValue("");
+  await page.waitForURL(boardUrl(state, board));
+  await search.fill("Typed task title");
+  await expect(search).toHaveValue("Typed task title");
+  await expect(page).toHaveURL(boardUrl(state, board));
+});
+
+test("an access-end reload keeps the history positions and shows the notice", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "access-end");
+  const title = "Text from the open task";
+  const { item } = await createTask(state, board, title);
+  const visitor = await newAgent(state, "access-end-visitor", "human");
+  await joinBoard(state, board, visitor);
+  let access = "open";
+  let releaseHello!: () => void;
+  const hello = new Promise<void>((resolve) => { releaseHello = resolve; });
+  await page.route("**/api/v1/hello", async (route) => {
+    if (access === "ended") await hello;
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { features: string[] } };
+    welcome.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json: welcome });
+  });
+  const stream = await holdBoardStream(page);
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (access === "open" || route.request().postDataJSON()?.method !== "get_board_view") return route.fallback();
+    if (access === "offline") return route.abort();
+    await route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Board not found" } } });
+  });
+  await authorize(page, state, visitor);
+  await page.goto(boardUrl(state, board));
+  const search = page.getByTestId("board-search");
+  await search.fill(title);
+  await expect(search).toHaveValue(title);
+  await card(page, `${board}#${item.number}`).locator(".card-title").click();
+  const panel = page.getByTestId("item-panel");
+  const draft = panel.getByTestId("comment-text");
+  await expect(panel.getByTestId("item-title")).toHaveText(title);
+  await draft.click();
+  await draft.pressSequentially("A draft that quotes the open task");
+  const taskUrl = `${boardUrl(state, board)}/i/${item.number}`;
+  const taskEntry: number = await page.evaluate(() => history.state.i);
+  const atEntry = (i: number) => expect.poll(() => page.evaluate(() => history.state.i)).toBe(i);
+  let reloads = 0;
+  page.on("request", (request) => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) reloads++;
+  });
+
+  access = "offline";
+  stream.end();
+  await expect(page.getByTestId("out-of-sync")).toBeAttached();
+  await expect(draft).toHaveText("A draft that quotes the open task");
+  expect(reloads).toBe(0);
+
+  await rpc(state, "leave_board", { board }, visitor);
+  access = "ended";
+  await expect.poll(() => reloads, { timeout: 10_000 }).toBe(1);
+  await expect(page.getByTestId("connecting")).toBeVisible();
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
+  await page.goBack();
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await atEntry(taskEntry - 1);
+  await expect(page.getByTestId("connecting")).toBeVisible();
+  releaseHello();
+  const notice = page.getByRole("alert");
+  await expect(notice).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  await expect(notice).toBeVisible();
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await atEntry(taskEntry - 1);
+  await expect(page.locator("main.board")).toHaveCount(0);
+  await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await expect(draft).toHaveCount(0);
+  await page.goForward();
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
+  await expect(notice).toBeVisible();
+  expect(reloads).toBe(1);
 });
 
 test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {

@@ -19,6 +19,7 @@ import {
   type StatusId,
 } from "../api/types";
 import { BoardStore, type MoveTicket } from "./board";
+import { reloadOnAccessEnd } from "../accessEnd";
 
 export interface ControllerOptions {
   perStatus?: number;
@@ -609,14 +610,15 @@ export class BoardController {
         await this.fetchSnapshot(epoch, retries + 1, failures);
         return;
       }
-      if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
-        this.suspendGrant();
-        return;
-      }
-      if (hasCode(error, "not_found") && this.store.board() !== null) {
-        this.store.markBoardDeleted();
-        this.dispose();
-        return;
+      if (hasCode(error, "not_found")) {
+        if (this.onUnavailable) {
+          if (this.store.board()) reloadOnAccessEnd(this.rpc);
+          return this.suspendGrant();
+        }
+        if (this.store.board()) {
+          this.store.markBoardDeleted();
+          return this.dispose();
+        }
       }
       if (isPermanent(error)) {
         this.snapshotLoading = false;
