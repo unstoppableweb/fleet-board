@@ -3000,11 +3000,16 @@ test("unified board names and list row links redact token-shaped text", async ({
 
     await page.getByTestId("board-filter-toggle").click();
     const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    // Type the slug so the menu filters the inventory before it caps the rows.
+    await menu.focus();
+    await page.keyboard.type(slug);
     const board = menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`);
     const redacted = `Unified ${prefix}…`;
     await expect.poll(async () => (await board.locator(".ui-menu-label").textContent()) === redacted).toBe(true);
     await expect.poll(async () => (await board.getAttribute("title")) === `${redacted} (${slug})`).toBe(true);
     await board.click();
+    // The first Escape clears the menu filter. The second closes the menu.
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
 
     const piece = body.slice(0, 20);
@@ -3102,11 +3107,16 @@ test("unified list server-mode filter notices redact token-shaped error messages
     const page = await context.newPage();
     await authorize(page, state);
 
-    // Intercept query_items to reply with a 400 error that includes the token-shaped string.
     await page.route("**/api/v1/rpc", async (route) => {
-      const req = route.request();
-      const pd = req.postData() ?? "";
-      if (req.method() === "POST" && pd.includes("query_items")) {
+      const method = route.request().postDataJSON()?.method;
+      // Render only this board so other tests' fixtures cannot reach the backstop.
+      if (method === "list_boards") {
+        const response = await route.fetch();
+        const json = await response.json();
+        json.result.items = json.result.items.filter((board: { slug: string }) => board.slug === slug);
+        return route.fulfill({ response, json });
+      }
+      if (method === "query_items") {
         await route.fulfill({
           status: 400,
           contentType: "application/json",
