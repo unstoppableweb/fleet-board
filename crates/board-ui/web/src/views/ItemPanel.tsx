@@ -9,7 +9,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
-import { BoardsIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
+import { BoardsIcon, ChevronDownIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
@@ -132,7 +132,7 @@ export interface ItemPanelProps {
   /** Whether the daemon has task relations (manifest `item.relations`): the lazy Relations section. */
   relations?: boolean;
   /** Another board's slug, when known (links to related tasks there). */
-  boardSlug?: (board: string) => string | undefined;
+  boardSlug?: (board: string, field?: "slug" | "name") => string | undefined;
   /**
    * The daemon's manifest features, read here rather than in the view so
    * the first load stays as small as it is: `item.move_board` shows "Move to
@@ -366,7 +366,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         presenceOf: (agent) => (props.presence ? (props.presence.get(agent.id) ?? agent.presence) : undefined),
       }
     : undefined;
-  const boardSlug = (board: string): string | undefined => props.boardSlug?.(board);
+  const boardSlug: NonNullable<ItemPanelProps["boardSlug"]> = (board, field) => props.boardSlug?.(board, field);
   let reportedDeleted = false;
   let reportedReplaced = false;
   onCleanup(() => {
@@ -1285,11 +1285,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   };
   const [joinLevel, setJoinLevel] = createSignal<SubscriptionLevel>("status");
   let subscribeButton: HTMLButtonElement | undefined;
-  let addSubscriberButton: HTMLButtonElement | undefined;
   const removeSubscriber = (id: string): void => {
     void p.write(id === props.self ? "unsubscribe from this item" : "remove a subscriber", setBusy, () => controller.removeSubscribers([id])).then((ok) => {
       if (ok && id === props.self) setJoinLevel("status");
-      restoreItemFocus(id === props.self ? subscribeButton : addSubscriberButton);
+      restoreItemFocus(id === props.self ? subscribeButton : buttons.subscriber);
     });
   };
   const subscribe = (): void => {
@@ -1303,8 +1302,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   type MenuModule = Awaited<ReturnType<typeof loadPropertyMenu>>;
   const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule; subscriber?: string } | null>(null);
   let fields: HTMLElement | undefined;
-  type PropertyRow = PropertyKind | "estimate";
-  type RowKind = PropertyRow | "subscriber" | "subscription-level";
+  type PropertyRow = PropertyKind | "estimate" | "subscriber";
+  type RowKind = PropertyRow | "subscription-level";
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
   const openMenu = (kind: RowKind, from?: HTMLElement, subscriber?: string): void => {
@@ -1439,7 +1438,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     return scale() === "tshirt" ? estimateLabel(scale(), points) : `${points} ${points === 1 ? "point" : "points"}`;
   };
   const boardName = (): string => redactText(props.boardName() ?? props.slug());
-  const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; children: JSX.Element }): JSX.Element => (
+  const subscriberUnavailable = () => busy() || props.agents() === undefined;
+  const PropButton = (b: { kind: PropertyRow; label: string; testid: string; unset?: boolean; disabled?: boolean; children: JSX.Element }): JSX.Element => (
     <Show when={!writeBlocked()} fallback={
       <Show when={b.kind !== "labels" && b.kind !== "project"}>
         <span class="prop-row" data-unset={b.unset || undefined} data-testid={b.testid} aria-label={b.label}>{b.children}</span>
@@ -1448,7 +1448,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
         ref={(el) => (buttons[b.kind] = el)} data-testid={b.testid} aria-haspopup="menu"
         aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
-        disabled={frozen() || ((b.kind === "estimate" || b.kind === "owner" || b.kind === "priority") && busy())}
+        disabled={frozen() || b.disabled || ((b.kind === "estimate" || b.kind === "owner" || b.kind === "priority") && busy())}
         onClick={() => openMenu(b.kind)}>
         {b.children}
       </button>
@@ -1456,7 +1456,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   );
 
   const LevelButton = (b: { id?: string; label: string }): JSX.Element => (
-    <IconButton class={b.id ? "row-action" : undefined} size="sm" icon={BellIcon} label={b.label} aria-haspopup="menu"
+    <IconButton class="row-action" size="sm" icon={b.id ? BellIcon : ChevronDownIcon} label={b.label} aria-haspopup="menu"
       aria-expanded={menu()?.kind === "subscription-level" && menu()?.subscriber === b.id}
       testid={b.id && b.id !== props.self ? "subscriber-level" : "subscribe-level"}
       disabled={busy() || frozen()} onClick={(e) => openMenu("subscription-level", e.currentTarget as HTMLElement, b.id)} />
@@ -1577,9 +1577,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <section class="item-section">
         <SectionHeading action={
           <Show when={!writeBlocked() && subscribers().length}>
-            <IconButton ref={(el) => (addSubscriberButton = el)} size="sm" label="Add subscriber" icon={PlusIcon}
+            <IconButton ref={(el) => (buttons.subscriber = el)} size="sm" label="Add subscriber" icon={PlusIcon}
               testid="subscriber-picker" aria-haspopup="menu" aria-expanded={menu()?.kind === "subscriber"}
-              disabled={busy() || frozen() || props.agents() === undefined} onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)} />
+              disabled={frozen() || subscriberUnavailable()} onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)} />
           </Show>
         }>Subscribers</SectionHeading>
         <ul class="column-list subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
@@ -1601,7 +1601,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                       <SectionRemove label={"Remove subscriber " + name()}
                         disabled={busy() || frozen()} onClick={() => removeSubscriber(id)} />
                     }>
-                      <Button ref={(el) => (subscribeButton = el)} class="row-action" size="sm" testid="subscribe-toggle"
+                      <Button ref={(el) => (subscribeButton = el)} variant="ghost" class="row-action" size="sm" testid="subscribe-toggle"
                         disabled={busy() || frozen()} onClick={() => removeSubscriber(id)}>Unsubscribe</Button>
                     </Show>
                   </Show>
@@ -1613,16 +1613,17 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         {subscriberRows.more()}
         <Show when={!writeBlocked()} fallback={<Show when={!subscribers().length}><span class="prop-row" data-unset="">No subscribers</span></Show>}>
           <div class="subscriber-controls">
-            <Show when={!subscribers().length}>
-              <Button ref={(el) => (addSubscriberButton = el)} variant="ghost" size="sm" testid="subscriber-picker"
-                aria-haspopup="menu" aria-expanded={menu()?.kind === "subscriber"} disabled={busy() || frozen() || props.agents() === undefined}
-                onClick={(e) => openMenu("subscriber", e.currentTarget as HTMLElement)}>Add subscriber</Button>
-            </Show>
             <Show when={props.self !== null && !subscribed() && !owning()}>
-              <Button ref={(el) => (subscribeButton = el)} variant="ghost" size="sm" testid="subscribe-toggle" disabled={busy() || frozen()} onClick={subscribe}>Subscribe</Button>
-              <Show when={levels()}>
-                <LevelButton label="Subscribe at" />
-              </Show>
+              <div class="column-row">
+                <button type="button" ref={(el) => (subscribeButton = el)} class="prop-row prop-btn" data-unset="" data-testid="subscribe-toggle"
+                  disabled={busy() || frozen()} onClick={subscribe}><BellIcon /><span>Subscribe</span></button>
+                <Show when={levels()}><LevelButton label="Subscribe at" /></Show>
+              </div>
+            </Show>
+            <Show when={!subscribers().length}>
+              <PropButton kind="subscriber" label="Add subscriber" testid="subscriber-picker" disabled={subscriberUnavailable()} unset>
+                <PlusIcon /><span>Add subscriber</span>
+              </PropButton>
             </Show>
             <Show when={owning()}><span class="muted">You own this.</span></Show>
           </div>
@@ -1643,7 +1644,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 closed={() => setMenu(null)}
                 presence={(agent) => <PresenceDot ui={props.presence ?? null} agent={agent} />}
                 add={(agent) => void p.write("add a subscriber", setBusy, () => controller.addSubscribers([agent], levels() ? "status" : undefined))
-                  .then(() => restoreItemFocus(addSubscriberButton))}
+                  .then(() => restoreItemFocus(buttons.subscriber))}
                 pick={(level) => id === undefined ? setJoinLevel(level) : void p.write("change the subscription level", setBusy, () => controller.setSubscriptionLevel(id, level))
                   .then(() => restoreItemFocus(was.anchor))}
               />

@@ -38,7 +38,7 @@ export interface RelationsProps {
   addressBoard?: string;
   boardId: string;
   /** Another board's slug, when known. */
-  boardSlug: (board: string) => string | undefined;
+  boardSlug: (board: string, field?: "slug" | "name") => string | undefined;
   /** This task's number. */
   number: number;
   /** The daemon has `task.cross_board_dependencies`: dependents may move to another board's canonical. */
@@ -276,7 +276,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
   const Row = (q: { item: Omit<RelatedItem, "title"> & { title?: string }; kind: string; remove?: () => void }): JSX.Element => (
     <li class="column-row" data-testid="rel-entry" data-kind={q.kind} data-ref={name(q.item)} data-done={q.item.status_category === "done" ? "true" : "false"}>
       <TaskReference href={href(q.item)} reference={q.item.board_id === p.boardId ? p.slug() + name(q.item) : name(q.item)}
-        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : p.boardSlug(q.item.board_id) ?? "Another board"}
+        title={q.item.title} board={q.item.board_id === p.boardId ? undefined : p.boardSlug(q.item.board_id, "name") ?? "Another board"}
         category={q.item.status_category} status={q.item.status_category === "unknown" ? undefined : q.item.status_category} testid="rel-link" />
       <Show when={q.remove}>
         {(remove) => <SectionRemove label={redactText(`Unrelate ${name(q.item)}`)} testid="rel-remove"

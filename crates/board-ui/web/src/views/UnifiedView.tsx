@@ -304,7 +304,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   };
 
   const byId = new Entries<Entry>(getOwner());
-  const boardSlug = (id: string): string | undefined => byId.get(id)?.slug;
+  const boardSlug = (id: string, field: "slug" | "name" = "slug"): string | undefined => byId.get(id)?.[field];
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
     const controller = new BoardController(props.client.rpc, summary.id, {

@@ -827,6 +827,7 @@ fn item_snapshot_from_card(
         Some(ItemBoard {
             id: board.id,
             slug: board.slug,
+            name: None,
         })
     };
     Ok(ItemSnapshot {

@@ -190,15 +190,15 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 375,447 B** (about 366.6 KB) covers all JS and CSS in
+- **Total at most 375,678 B** (about 366.9 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (375,347 B) with the finished right
-  column, plus 100 B of room.
+  The cap uses the measured total (375,578 B) with the right-column
+  refinements, plus 100 B of room.
   The previous cap was 371,151 B. The 369,202 B cap used
   368,528 B plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
@@ -1794,8 +1794,9 @@ UI ships with its daemon).
 - **Panel** (`DependenciesSection`, in the right column, loaded when the task
   has a dependency or a dependent, or on Add dependency): `detail.dependencies`
   from `get_item` appear under Blocked by and Blocks. Each row links to the
-  task by title with a status glyph. The first five blockers show open
-  tasks first. The list is detail-only
+  task by title with a status glyph. Cross-board rows use the board display
+  name from the same detail read. The first five blockers show open tasks
+  first. The list is detail-only
   (`store/item.ts`): an `item_updated` naming `dependencies`, `open_deps` or
   `dep_count` marks it stale and the controller re-pulls `get_item` (a
   dependency reaching done changes only the counters). A dependency renamed

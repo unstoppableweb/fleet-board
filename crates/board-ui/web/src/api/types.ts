@@ -495,6 +495,7 @@ export interface DependencyRef {
 export interface BoardRef {
   id: BoardId;
   slug: string;
+  name?: string;
 }
 
 /** The manifest feature behind dependencies on tasks of other boards and `get_item`'s `dependents`. */

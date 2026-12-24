@@ -399,7 +399,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   addressBoard?: string;
   waitingSlug?: string;
   slug: () => string;
-  boardSlug: (id: string) => string | undefined;
+  boardSlug: (id: string, field?: "slug" | "name") => string | undefined;
   rpc?: Rpc;
   agents: Accessor<Agent[] | undefined>;
   presence: PresenceUi | null;

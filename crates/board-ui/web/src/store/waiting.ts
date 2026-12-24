@@ -66,7 +66,7 @@ export class WaitingFeed {
   error: unknown = null;
   private refresh: "idle" | "running" | "again" = "idle";
   private disposed = false;
-  private readonly slugs = new Map<string, string>();
+  private readonly slugs = new Map<string, { slug: string; name: string }>();
   private readonly slugReads = new Map<string, Promise<void>>();
   private readonly listeners = new Set<() => void>();
   private abort = new AbortController();
@@ -103,8 +103,8 @@ export class WaitingFeed {
   }
 
   /** A board's slug, once read (the link to the item's panel needs it). */
-  slug(board: string): string | undefined {
-    return this.slugs.get(board);
+  slug(board: string, field: "slug" | "name" = "slug"): string | undefined {
+    return this.slugs.get(board)?.[field];
   }
 
   /** Reads the list (again). One read at a time: calls meanwhile are one read after it. */
@@ -181,7 +181,7 @@ export class WaitingFeed {
     const read = this.rpc("get_board", { board }, signal).then(
       (info) => {
         if (signal.aborted) return;
-        this.slugs.set(board, info.board.slug);
+        this.slugs.set(board, info.board);
         this.notify();
       },
       // Unreadable: the row links by board id (the route accepts it).

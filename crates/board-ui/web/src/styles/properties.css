@@ -75,7 +75,8 @@
 }
 
 .item-section > h3,
-.property-labels {
+.property-labels,
+.subscriber-controls > .muted {
   padding-inline: var(--space-inline);
 }
 
@@ -122,11 +123,20 @@
   font-size: var(--text-xs);
 }
 
+.property-labels > [data-unset],
+.subscriber-controls > .column-row {
+  padding-inline: 0;
+}
+
 .subscriber-controls {
-  display: flex;
-  align-items: center;
-  padding-inline: var(--space-inline);
-  font-size: var(--text-xs);
+  display: grid;
+  justify-items: start;
+}
+
+.page-gutter .presence-dot {
+  --space-dot: 6px;
+
+  margin-inline-end: var(--space-dot);
 }
 
 /* A label's color in a menu row (a checked hex color, or the quiet default). */

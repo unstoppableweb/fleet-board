@@ -149,7 +149,7 @@ export function DependenciesSection(p: {
   };
   const row = (dep: DependencyRef, testid: string): JSX.Element => (
     <TaskReference href={href(dep)} reference={dep.board ? refName(dep) : p.slug() + refName(dep)}
-      title={dep.title} board={dep.board?.slug} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
+      title={dep.title} board={dep.board && (dep.board.name ?? "Another board")} category={status(dep)?.category ?? (dep.done ? "done" : "unknown")}
       status={status(dep)?.name ?? (dep.done ? "Done" : "Open")} testid={testid} />
   );
   return (

@@ -7,9 +7,11 @@ import { PrChip } from "./PullRequests";
 import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import { Button } from "../ui/Button";
 import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
-import { BranchIcon } from "../ui/icons";
+import { navIcon } from "../ui/icons";
 
 import { capped, GUTTER_LIST_CAP } from "./capped";
+
+const PullRequestIcon = () => navIcon("M4 6v4m8 0V6L8 2m0 4V2h4M3 4a1 1 0 1 0 2 0 1 1 0 1 0-2 0m0 8a1 1 0 1 0 2 0 1 1 0 1 0-2 0m8 0a1 1 0 1 0 2 0 1 1 0 1 0-2 0");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -74,7 +76,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
           <For each={rows.shown()}>
             {(ref) => (
               <li class="column-row pr-entry" data-testid="pr-entry" data-pr={redactText(ref)}>
-                <BranchIcon />
+                <PullRequestIcon />
                 <PrChip value={ref} />
                 <SectionRemove label={redactText(`Remove pull request ${ref}`)} testid="pr-remove" readOnly={p.readOnly()}
                   disabled={busy() || frozen()} onClick={() => remove(ref)} />

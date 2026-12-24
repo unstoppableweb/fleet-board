@@ -870,7 +870,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   addressBoard={opened.boardId}
                   waitingSlug={waitingSlug}
                   slug={() => slugOf(opened.boardId) ?? opened.boardId}
-                  boardSlug={(bid) => feed.slug(bid)}
+                  boardSlug={(bid, field) => feed.slug(bid, field)}
                   rpc={paneRpc}
                   agents={agents}
                   presence={props.presence}

@@ -202,7 +202,7 @@ export function BoardView(props: {
   const boardSlug = createBoardSlugs(props.client.rpc, () => {
     view.board();
     const b = store.board();
-    return b === null ? null : { id: b.id, slug: b.slug };
+    return b;
   });
   let stream: EventStream | null = null;
 

@@ -1007,8 +1007,8 @@ boards, never projects, in `task_deps(task, depends_on)`, indexed both ways:
   index excludes them); `claim_item` on a blocked task is allowed, as an
   explicit choice. `list_items { blocked }` filters either way, and
   `get_item` lists dependencies and dependents with their current status and
-  done state. Cross-board refs carry the other board's id and slug;
-  dependents sort by board slug and task number.
+  done state. Cross-board detail refs carry the other board's id, slug and
+  optional display name. Dependents sort by board slug and task number.
 - When a task goes from blocked to unblocked, its owner is sent
   `deps_cleared` (§3 "Inbox"), once per transition.
 
@@ -6810,14 +6810,14 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   (164,737 B measured, plus 100 B of room). The task open includes the
   drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 375,447 B (about 366.6 KB)
+  and the total JS and CSS stays at or below 375,678 B (about 366.9 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses the measured total (375,347 B) with the finished right
-  column, plus 100 B of room.
+  The cap uses the measured total (375,578 B) with the right-column
+  refinements, plus 100 B of room.
   The previous cap was 371,151 B. The 369,202 B cap used
   368,528 B plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used

@@ -156,8 +156,9 @@
   min-width: 0;
 }
 
-.show-more {
+.prop-row.show-more {
   align-self: flex-start;
+  color: var(--fg-secondary);
 }
 
 /* Narrow: the gutter folds under the title as a properties strip. */

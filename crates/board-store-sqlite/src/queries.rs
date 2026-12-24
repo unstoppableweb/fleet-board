@@ -887,7 +887,7 @@ pub(crate) fn item_detail(
         let member_id = member.map(|agent| agent.to_string());
         let mut statement = conn
             .prepare(
-                "SELECT i.data,s.category,b.id,b.slug FROM task_deps d
+                "SELECT i.data,s.category,b.id,b.slug,b.name FROM task_deps d
                  JOIN items i ON i.id=d.depends_on
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
@@ -903,11 +903,12 @@ pub(crate) fn item_detail(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(db::error)?;
         for row in rows {
-            let (data, category, board_id, board_slug) = row.map_err(db::error)?;
+            let (data, category, board_id, board_slug, board_name) = row.map_err(db::error)?;
             let dependency: ItemDetail = db::decode(&data)?;
             let category: StatusCategory =
                 serde_json::from_value(serde_json::Value::String(category))
@@ -917,6 +918,7 @@ pub(crate) fn item_detail(
                     Ok(ItemBoard {
                         id: board_id.parse().map_err(db::invalid)?,
                         slug: board_slug.parse::<BoardSlug>().map_err(db::invalid)?,
+                        name: Some(board_name),
                     })
                 })
                 .transpose()?;
@@ -939,7 +941,7 @@ pub(crate) fn item_detail(
 
         let mut statement = conn
             .prepare(
-                "SELECT i.data,s.category,b.id,b.slug FROM task_deps d INDEXED BY task_deps_reverse
+                "SELECT i.data,s.category,b.id,b.slug,b.name FROM task_deps d INDEXED BY task_deps_reverse
                  JOIN items i ON i.id=d.task
                  JOIN statuses s ON s.id=i.status_id
                  JOIN boards b ON b.id=i.board_id
@@ -955,11 +957,12 @@ pub(crate) fn item_detail(
                     row.get::<_, String>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
                 ))
             })
             .map_err(db::error)?;
         for row in rows {
-            let (data, category, board_id, board_slug) = row.map_err(db::error)?;
+            let (data, category, board_id, board_slug, board_name) = row.map_err(db::error)?;
             let dependent: ItemDetail = db::decode(&data)?;
             let category: StatusCategory =
                 serde_json::from_value(serde_json::Value::String(category))
@@ -969,6 +972,7 @@ pub(crate) fn item_detail(
                     Ok(ItemBoard {
                         id: board_id.parse().map_err(db::invalid)?,
                         slug: board_slug.parse::<BoardSlug>().map_err(db::invalid)?,
+                        name: Some(board_name),
                     })
                 })
                 .transpose()?;

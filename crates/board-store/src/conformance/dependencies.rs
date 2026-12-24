@@ -539,8 +539,11 @@ async fn cross_board_recounts(
         dependent_detail.dependencies[0]
             .board
             .as_ref()
-            .map(|board| board.slug.as_str()),
-        Some("cross-deps-blocker")
+            .map(|board| (board.slug.as_str(), board.name.as_deref())),
+        Some((
+            "cross-deps-blocker",
+            Some(blocker_board.board.name.as_str())
+        ))
     );
     let blocker_detail = store.get_item(blocker.id).await?.value;
     assert_eq!(blocker_detail.dependents.len(), 1);
@@ -548,8 +551,11 @@ async fn cross_board_recounts(
         blocker_detail.dependents[0]
             .board
             .as_ref()
-            .map(|board| board.slug.as_str()),
-        Some("cross-deps-dependent")
+            .map(|board| (board.slug.as_str(), board.name.as_deref())),
+        Some((
+            "cross-deps-dependent",
+            Some(dependent_board.board.name.as_str())
+        ))
     );
     let dependent_activity = store
         .activity(

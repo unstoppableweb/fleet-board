@@ -508,6 +508,7 @@ fn snapshot(c: &mut Conn<'_, '_>, id: ItemId, board: BoardId) -> Result<ItemSnap
         Some(ItemBoard {
             id: board.id,
             slug: board.slug,
+            name: None,
         })
     };
     let (number, title) = (item.card.number, item.card.title);
