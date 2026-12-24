@@ -172,6 +172,25 @@ impl ApiError {
         )
     }
 
+    /// Reports a write that may have committed.
+    pub fn write_outcome_unknown(has_key: bool) -> Self {
+        Self::with_details(
+            ErrorCode::Unavailable,
+            "This may have been stored. Read first, then decide.",
+            Some(serde_json::json!({"outcome": "unknown"})),
+            has_key,
+        )
+    }
+
+    /// Reports whether the outcome is unknown.
+    pub fn outcome_is_unknown(&self) -> bool {
+        self.details
+            .as_ref()
+            .and_then(|details| details.get("outcome"))
+            .and_then(Value::as_str)
+            == Some("unknown")
+    }
+
     /// Builds an unavailable error.
     pub fn unavailable(message: impl Into<String>, retryable: bool) -> Self {
         let mut error = Self::new(ErrorCode::Unavailable, message);

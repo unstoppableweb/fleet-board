@@ -140,6 +140,9 @@ impl Board {
             StoreError::Conflict(ConflictReason::NotAMember { .. }) if member.is_some() => {
                 ApiError::not_found("board not found")
             }
+            StoreError::WriteOutcomeUnknown => {
+                ApiError::write_outcome_unknown(context.idempotency.is_some())
+            }
             error => map_store_error(error),
         })?;
         if !written.replayed {

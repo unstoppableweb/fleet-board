@@ -1896,6 +1896,9 @@ unauthenticated local-administrator Unix socket.
   `details: {"reason":"query_budget"}`. A page that waited for a free read
   connection until its deadline, and did not start, receives `unavailable`
   (retryable) with `details: {"reason":"query_busy"}` (see "Query items").
+- An unknown commit returns `unavailable` (503) with `details.outcome: "unknown"`.
+  The reply has `retryable: true` only if the request had an idempotency key.
+  Read the current state first. For a keyed retry, use the original key and arguments.
 - A keyed replay whose stored result a delete removed or replaced while
   the reply was prepared receives `unavailable` (not retryable) with
   `details: {"read_first":true}` (feature `error.read_first`): the client
@@ -4272,7 +4275,7 @@ fn feed(&self) -> EventFeed;
 - **No backend types cross the trait.** Arguments and results are
   `board-core` / `board-store` types; `StoreError` is `NotFound`,
   `Conflict(ConflictReason)`, typed `Forbidden(ForbiddenReason)`, `Invalid`,
-  `Unavailable`, `SchemaMismatch(String)`,
+  `Unavailable`, `WriteOutcomeUnknown`, `SchemaMismatch(String)`,
   `Internal(String)` -- never a `rusqlite::Error`.
 - **Backend-neutral semantics** (the contract the conformance suite pins):
   1. every successful mutation writes its events in the same transaction,
@@ -6089,8 +6092,10 @@ and advisory lock key). At commit:
   apply on the server. The stale transaction keeps the row lock of
   `settings.postgres_write_lock` to its end, so that write is ordered
   before the first write of a successor.
-- A COMMIT with a disrupted reply leaves the caller without a
-  result.
+- A COMMIT without proof of success or rollback returns
+  `StoreError::WriteOutcomeUnknown`. This includes a COMMIT reply with
+  SQLSTATE `57014` (query cancel). The writer closes the session
+  and signals both feeds to resync.
 
 `WriteFence::trip` changes the state and notifies the attached arm on
 its first call only. `boardd migrate` checks the fence flag before its
@@ -6502,9 +6507,9 @@ board admin backup <dir>                                # local administrator: a
   `details.outcome: "unknown"`, exit 9. That is the safe side too: a keyed
   retry replays, and an unkeyed caller learns that it may have applied.
 
-  An agent keys `next`, `claim` and `create` with a key derived from the work
-  item, so a retry after exit 9 replays the recorded result instead of acting
-  twice.
+  An agent keys `next`, `claim` and `create` before the first request.
+  After exit 9, read the current state first. If you retry a keyed write,
+  use the original key and arguments.
 
   A command that needs an identity and finds none fails with exit 7 and a
   hint to run `board agent register`.
@@ -6536,11 +6541,11 @@ on the owner event; message options accept `-` to read stdin.
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an
-    alias before renaming), `9` unknown outcome (the client timed out,
-    error code `timeout`, or the connection broke after the request was
-    sent, `unavailable`; both with `details.outcome: "unknown"` and
-    `retryable: true`),
-    `64` usage or invalid request (EX_USAGE, clap's parse errors included);
+    alias before renaming), `9` unknown outcome (`timeout` or
+    `unavailable` with `details.outcome: "unknown"`). The daemon's
+    unknown commit reply has `retryable: true` only for a request with
+    an idempotency key.
+  - `64` usage or invalid request (EX_USAGE, clap's parse errors included).
   - usage errors used to exit `2`. They exit `64` now, so `2` only means a
     wait's condition was met, and `asyncRewake` hooks that wake on `2` need no
     change.
@@ -6939,7 +6944,10 @@ its 250 ms budget is left out of that reply).
   decide, not the status code), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
-  `retryable: false`. `board mcp` retries a keyed change once with the same
+  `retryable: false`. For any unknown write outcome, read the current state
+  first. If you retry a keyed write, use the original key and arguments.
+  A store reply with `details.outcome: "unknown"` has `retryable: true` only
+  if the request had an idempotency key. `board mcp` retries a keyed change once with the same
   key after a lost or a stalled reply. After a first attempt that may have
   applied, only a success or a replay of the same key resolves the outcome;
   every other end keeps `details.outcome: "unknown"` (and

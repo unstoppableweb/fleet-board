@@ -265,7 +265,7 @@ lists these methods:
 
 | Daemon `ErrorCode` | MCP surface |
 |---|---|
-| `invalid_request`, `forbidden`, `not_found`, `conflict` (with `details.reason`), `snapshot_required`, `rate_limited`, `timeout`, `unavailable` | **Tool execution error:** `isError: true`, `structuredContent: {error: {code, message, details?, retryable}}`, text `"<code>: <message>"`. The body is the RPC error envelope, so a model can re-read, retry with its key, or pick another task. |
+| `invalid_request`, `forbidden`, `not_found`, `conflict` (with `details.reason`), `snapshot_required`, `rate_limited`, `timeout`, `unavailable` | **Tool execution error:** `isError: true`, `structuredContent: {error: {code, message, details?, retryable}}`, text `"<code>: <message>"`. The body is the RPC error envelope, so the model can check the recovery details. |
 | `unauthorized` | HTTP: a token that fails at the transport (missing, malformed, invalid, rotated or disabled when the request arrives) gets **401**, before JSON-RPC, with `WWW-Authenticate: Bearer realm="fleet-board"`. A token that is revoked **during** a read, a keyed replay, a wait or a poll gets **401** with the challenge at the reply's last check in the request guard (a credential change still pending or unknown at that check is HTTP 503, retryable, unless a higher answer below applies). An expired or confirmed-revoked token gets the 401 first, also when a change is pending or unknown at the same time; a keyed replay whose stored result a delete removed gets the read-first `unavailable` before a pending change's 503. A first-run write gets no last check: its transaction refuses a revoked token, and the reply is an `unauthorized` tool execution error at HTTP 200. The next request gets 401. stdio: a tool execution error, after one re-read of the credential file. |
 | `unsupported` (the method is absent from the manifest) | The tool is not listed. Called anyway: JSON-RPC **`-32602`** "Unknown tool". |
 | `internal` | JSON-RPC **`-32603`**. |
@@ -284,6 +284,10 @@ out, or the request timed out), the change may have applied. The result is
 then `unavailable` with `details: {outcome: "unknown", method}` and
 `retryable: false`, so a model checks state before it acts again. A
 connection that was refused never carried the request and stays retryable.
+For a store reply with `details.outcome: "unknown"`, read the current state
+first. The reply has `retryable: true` only if the request had an
+idempotency key. If you retry a keyed write, use the original key and
+arguments.
 
 **Redaction:** before an error reaches the client, as a tool error or as a
 JSON-RPC error, the server replaces every agent token (`bat_` and its

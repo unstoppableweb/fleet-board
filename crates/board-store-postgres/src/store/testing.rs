@@ -1376,7 +1376,7 @@ pub fn fatal_commit_conflict_has_no_retry_hint(new: NewFixture<'_>) -> TestResul
         b"SFATAL\0VFATAL\0C40001\0Mcommit reply\0\0".as_slice(),
         b"SFATAL\0VFATAL\0C40P01\0Mcommit reply\0\0",
     ] {
-        commit_conflict_has_no_retry_hint(new, reply)?;
+        commit_reply_reports_unknown_outcome(new, reply)?;
     }
     Ok(())
 }
@@ -1386,12 +1386,16 @@ pub fn localized_fatal_commit_conflict_has_no_retry_hint(new: NewFixture<'_>) ->
         b"SFEHLER\0VFATAL\0C40001\0Mcommit reply\0\0".as_slice(),
         b"SFEHLER\0VFATAL\0C40P01\0Mcommit reply\0\0",
     ] {
-        commit_conflict_has_no_retry_hint(new, reply)?;
+        commit_reply_reports_unknown_outcome(new, reply)?;
     }
     Ok(())
 }
 
-fn commit_conflict_has_no_retry_hint(new: NewFixture<'_>, reply: &'static [u8]) -> TestResult {
+pub fn commit_cancel_reports_unknown_outcome(new: NewFixture<'_>) -> TestResult {
+    commit_reply_reports_unknown_outcome(new, b"SERROR\0VERROR\0C57014\0Mcommit reply\0\0")
+}
+
+fn commit_reply_reports_unknown_outcome(new: NewFixture<'_>, reply: &'static [u8]) -> TestResult {
     let workspace = new()?;
     let armed = Arc::new(AtomicBool::new(false));
     let proxy = Proxy::listen(
@@ -1423,11 +1427,11 @@ fn commit_conflict_has_no_retry_hint(new: NewFixture<'_>, reply: &'static [u8]) 
                 tokio::time::timeout(limit, feed.recv()).await,
                 Ok(Err(board_store::FeedError::Lagged(0)))
             ),
-            "a FATAL commit reply must request a feed replay"
+            "an unknown commit reply requests a feed replay"
         );
         assert!(
-            matches!(result, Err(StoreError::Unavailable(text)) if text == "PostgreSQL commit outcome is uncertain"),
-            "a FATAL commit reply must return the uncertain outcome"
+            matches!(result, Err(StoreError::WriteOutcomeUnknown)),
+            "an unknown commit reply returns the unknown write outcome"
         );
         let events = store
             .events_after(&start, &EventFilter::default(), 10)

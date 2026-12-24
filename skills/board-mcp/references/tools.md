@@ -30,8 +30,8 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_item_update` | `update_item` | Change an item's title, description, priority, estimate, due date, labels, links, fields, parent or dependencies. An `estimate` must be on the board's scale; `due` is a date, YYYY-MM-DD; null clears either. Guard with `if_version`, `if_status` or `if_owner`. |
 | `board_item_move` | `move_item` | Move an item to a status or position. Guard with `if_version`, `if_status` or `if_owner`; `message` posts a progress note. |
 | `board_item_claim` | `claim_item` | Claim an item atomically: you become its owner unless someone else already is (`already_owned`). `steal` takes it over. |
-| `board_task_claim_next` | `claim_next_task` | Atomically claim the next unblocked, unowned task in a board's ready statuses. Use an `idempotency_key` when retrying. |
-| `board_task_claim_next_owned` | `claim_next_owned_task` | Atomically move the next unblocked task you own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying. |
+| `board_task_claim_next` | `claim_next_task` | Atomically claim the next unblocked, unowned task in a board's ready statuses. Give the original call an `idempotency_key` if you may retry it. |
+| `board_task_claim_next_owned` | `claim_next_owned_task` | Atomically move the next unblocked task you own, excluding the destination. Preserves owner and claim age. Give the original call an `idempotency_key` if you may retry it. |
 | `board_item_release` | `release_item` | Release an item you own, optionally moving it. |
 | `board_item_set_owner` | `set_owner` | Assign or clear an item's owner. `steal` replaces another owner. |
 | `board_item_heartbeat` | `heartbeat_item` | Record that you are still working on an item you own. |

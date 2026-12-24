@@ -73,8 +73,8 @@ use args::{
     OwnerGuard, Status, Task,
 };
 
-const UNKNOWN_OUTCOME_MESSAGE: &str = "request timed out; outcome is unknown. Retry with the same --idempotency-key, or check state first.";
-const LOST_RESPONSE_MESSAGE: &str = "the connection was lost after the request was sent; outcome is unknown. Retry with the same --idempotency-key, or check state first.";
+const UNKNOWN_OUTCOME_MESSAGE: &str = "The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
+const LOST_RESPONSE_MESSAGE: &str = "The connection closed after the request was sent. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.";
 
 #[derive(Debug, Clone, Copy)]
 #[repr(u8)]
@@ -434,6 +434,7 @@ fn error_exit_code(
             ErrorCode::Conflict => ErrorExitCode::Conflict,
             ErrorCode::NotFound => ErrorExitCode::NotFound,
             ErrorCode::Timeout => ErrorExitCode::UnknownOutcome,
+            ErrorCode::Unavailable if api.outcome_is_unknown() => ErrorExitCode::UnknownOutcome,
             _ if error
                 .downcast_ref::<ClientError>()
                 .is_some_and(|client| matches!(client, ClientError::ResponseLost { .. })) =>

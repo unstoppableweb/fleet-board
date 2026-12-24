@@ -45,7 +45,7 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
-    fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
+    commit_cancel_reports_unknown_outcome, fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,

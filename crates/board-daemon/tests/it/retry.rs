@@ -39,6 +39,7 @@ pub(super) struct GateStore {
     credential_gate: AtomicBool,
     before_credential_gate: AtomicBool,
     delete_before_create: Option<ItemId>,
+    report_unknown_create: bool,
     key_miss_gate: AtomicBool,
     ledger: LedgerGate,
 }
@@ -69,6 +70,7 @@ impl GateStore {
             credential_gate: AtomicBool::new(false),
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
+            report_unknown_create: false,
             key_miss_gate: AtomicBool::new(false),
             ledger: LedgerGate::default(),
         }
@@ -907,7 +909,12 @@ impl Store for GateStore {
                 .delete_item(&deletion, id, false, false, Precondition::default())
                 .await?;
         }
-        self.inner.create_item(ctx, item, key_fingerprint).await
+        let written = self.inner.create_item(ctx, item, key_fingerprint).await?;
+        if self.report_unknown_create {
+            Err(StoreError::WriteOutcomeUnknown)
+        } else {
+            Ok(written)
+        }
     }
     async fn replay_item_key(
         &self,
@@ -1229,6 +1236,57 @@ fn request(value: Value) -> TestResult<Request> {
     Ok(serde_json::from_value(value)?)
 }
 
+#[tokio::test]
+async fn unknown_create_reply_permits_retry_only_with_an_idempotency_key() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let actor = test_actor(store.as_ref()).await?;
+    let mut gate = GateStore::around(store);
+    gate.report_unknown_create = true;
+    gate.committed.notify_one();
+    let board = Board::new(Arc::new(gate), meta());
+    board
+        .dispatch(
+            request(json!({"method":"create_board","params":{"slug":"work"}}))?,
+            &actor,
+        )
+        .await?;
+
+    for keyed in [false, true] {
+        let mut write =
+            json!({"method":"create_item","params":{"board":"work","kind":"task","title":"Task"}});
+        if keyed {
+            write["meta"] = json!({"idempotency_key":"create"});
+        }
+        let write = request(write)?;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            board.dispatch(write.clone(), &actor),
+        )
+        .await?;
+        let Err(error) = reply else {
+            return Err("expected an error reply".into());
+        };
+        let reply = serde_json::to_value(board_protocol::Response::Err(error))?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        let outcome_is_unknown = reply["error"]["details"]["outcome"] == "unknown";
+        assert!(outcome_is_unknown, "expected unknown outcome");
+        assert_eq!(reply["error"]["retryable"], keyed);
+        let message_matches =
+            reply["error"]["message"] == "This may have been stored. Read first, then decide.";
+        assert!(message_matches, "expected the read-first message");
+
+        if keyed {
+            let replay =
+                tokio::time::timeout(Duration::from_secs(5), board.dispatch(write, &actor))
+                    .await??;
+            assert_eq!(replay["replayed"], true);
+        }
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -> TestResult {
     let temp = tempfile::tempdir()?;
@@ -1253,6 +1311,7 @@ async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -1885,6 +1944,7 @@ async fn key_deleted_between_lookup_and_create_cannot_insert_with_unresolved_def
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: Some(id),
+        report_unknown_create: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -1963,6 +2023,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -2089,6 +2150,7 @@ async fn cancelled_credential_requests_still_revoke_after_commit() -> TestResult
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -2187,6 +2249,7 @@ async fn held_self_rotation_cannot_replace_an_admin_rotation_or_disable() -> Tes
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
@@ -2283,6 +2346,7 @@ async fn key_created_after_preflight_miss_replays_across_reference_changes() -> 
             credential_gate: AtomicBool::new(false),
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
+            report_unknown_create: false,
             key_miss_gate: AtomicBool::new(true),
             ledger: LedgerGate::default(),
         });
@@ -2353,6 +2417,7 @@ async fn keyed_retry_replays_when_its_key_now_names_the_other_kind() -> TestResu
         credential_gate: AtomicBool::new(false),
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
+        report_unknown_create: false,
         key_miss_gate: AtomicBool::new(false),
         ledger: LedgerGate::default(),
     });
