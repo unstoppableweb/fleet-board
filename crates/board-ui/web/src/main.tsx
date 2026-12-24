@@ -10,6 +10,7 @@ if (root) {
   const dispose = render(() => <App />, root);
   setAccessEndView(() => {
     dispose();
+    root.setAttribute("role", "alert");
     root.textContent = ACCESS_END_NOTICE;
   });
 }
