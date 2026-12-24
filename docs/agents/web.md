@@ -163,20 +163,24 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 165,469 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,658 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
-  is measured, never listed: the Playwright case "a typical task open loads
-  at most 165,469 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
-  and asset requests stop for two frames. It reports content, shell and sum.
+  and asset requests stop for two frames. It runs with a default and a
+  configured board icon and reports content, shell, drawings and sum
+  (`e2e/tests/item-detail.spec.ts`).
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 165,469 B
-  content cap (165,369 B measured, plus 100 B of room). This includes
-  the drag code that the board requests on mount.
+  build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
+  cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
+  configured icon to load that chunk and the default icon to skip it.
+  Count all other files against the 166,658 B
+  content cap (166,558 B measured with board identity, plus 100 B of room).
+  This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
@@ -185,21 +189,23 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load, task content and navigation shell have separate limits.
+The first load, task content, navigation shell and drawings have separate limits.
 Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 371,932 B** (about 363.2 KB) covers all JS and CSS in
+  The drawing chunk also keeps its 3,393 B cap and counts in the total.
+- **Total at most 376,798 B** (about 368.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (371,832 B) plus
-  100 B of room. The prior cap (370,495 B) used 370,395 B with deferred drag
-  and the move-message dialog in the entry bundle, plus 100 B of room.
+  The cap uses the measured total with board identity (376,698 B), plus
+  100 B of room. Main measured 371,832 B before board identity.
+  The prior cap (370,495 B) used 370,395 B with deferred drag and the
+  move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,

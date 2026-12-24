@@ -10,10 +10,9 @@
 #   owner's (2026-11-13), and only the owner changes it;
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
-#   165,469 B plus 7,831 B for the shared navigation shell. The Playwright
-#   case "a typical task open loads at most 165,469 B …" in
-#   e2e/tests/item-detail.spec.ts gzips
-#   every script and stylesheet and checks both limits in CI. Here the
+#   166,658 B plus 7,831 B for the shared navigation shell and 3,393 B for
+#   entityDrawings.js. Playwright opens a task with and without a configured
+#   icon and checks these limits in CI (e2e/tests/item-detail.spec.ts). Here the
 #   task panel's static closure (the first load plus UI_TASK_PANEL, default
 #   src/views/ItemPanel.tsx, and every chunk and stylesheet it imports
 #   statically, from Vite's module graph: dist/.vite/manifest.json,
@@ -24,7 +23,7 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 371,932 B, about 363.2 KB). This is only a growth alarm: it
+#   unset: 376,798 B, about 368.0 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
@@ -156,6 +155,10 @@ largest=0
 largest_file=""
 over_chunks=()
 chunk_limit=$((chunk_budget_kb * 1024))
+drawing_limit=3393
+drawing_size=0
+drawing_files=0
+drawing_first=0
 while IFS= read -r -d '' file; do
   rel="${file#"$dist"/}"
   size=$(gz_size "$file")
@@ -164,6 +167,11 @@ while IFS= read -r -d '' file; do
   for ref in "${first_load[@]}"; do
     [[ "$ref" == "$rel" ]] && is_first=1 && break
   done
+  if [[ "$rel" == assets/entityDrawings-???????.js ]]; then
+    drawing_files=$((drawing_files + 1))
+    drawing_size=$((drawing_size + size))
+    drawing_first=$((drawing_first + is_first))
+  fi
   if ((is_first == 0)); then
     lazy_total=$((lazy_total + size))
     lazy_lines+=("$(printf '  %8d B gz  %s' "$size" "$rel")")
@@ -184,12 +192,14 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# The total cap adds 100 B to the measured bundle size of 371,832 B.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 371932))
+# The cap (376,798 B) uses the measured total with board identity
+# (376,698 B), plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 376798))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"
 echo "UI largest lazy chunk: $largest B gzipped, $largest_file (cap $chunk_limit B = $chunk_budget_kb KB each)"
+echo "UI drawing chunk: $drawing_size B gzipped (cap $drawing_limit B)"
 
 # Where the build left the module graph: in dist (right after `vite build`),
 # or beside it (scripts/build-ui.sh moves it out once checked), so a rerun
@@ -213,6 +223,10 @@ if ((first_total > limit)); then
 fi
 if ((all_total > total_limit)); then
   echo "check-ui-budget: total over the cap by $((all_total - total_limit)) bytes" >&2
+  status=1
+fi
+if ((drawing_files != 1 || drawing_first > 0 || drawing_size > drawing_limit)); then
+  echo "check-ui-budget: expected one lazy entityDrawings.js chunk at most $drawing_limit B" >&2
   status=1
 fi
 # `${a[@]+...}`: an empty array under `set -u` in the bash a Mac ships (3.2).

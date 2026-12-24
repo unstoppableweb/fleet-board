@@ -134,7 +134,7 @@
 }
 
 .brand svg,
-.nav-row svg {
+.nav-row .ui-icon {
   flex: none;
   color: var(--fg-secondary);
 }

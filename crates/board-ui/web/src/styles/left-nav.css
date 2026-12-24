@@ -21,11 +21,12 @@
   padding-inline-start: var(--space-item);
 }
 
-#nav-boards span {
+#nav-boards .nav-row > span {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  color: var(--fg-primary);
 }
 
 .nav-row[aria-controls^="nav-"] > .ui-icon:last-child {

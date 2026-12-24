@@ -9,6 +9,7 @@ import { attachLazyDnd } from "../dnd/lazy";
 import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
+import { EntityIcon } from "../ui/EntityIcon";
 import { Notice } from "../ui/Notice";
 import { keepFocusOnChange, wrapTab } from "../ui/layers";
 import { itemOpener, type Openable } from "./itemOpener";
@@ -515,6 +516,7 @@ export function BoardView(props: {
     view.board();
     return unavailable() ? null : store.board();
   });
+  const boardName = () => redactText(board()?.name ?? props.slug);
   const deleted = createMemo(() => {
     view.board();
     return store.boardDeleted;
@@ -904,6 +906,15 @@ export function BoardView(props: {
   const moreSelect = (item: MenuItem): void | "keep" => {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
   };
+  const heading = () => {
+    const current = board();
+    return (
+      <span class="entity-label">
+        {current && <EntityIcon icon={current.icon} color={current.color} size={20} fallback={current.id} />}
+        <span>{boardName()}</span>
+      </span>
+    );
+  };
 
   return (
     <div class="app">
@@ -913,8 +924,8 @@ export function BoardView(props: {
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
-        title={redactText(board()?.name ?? props.slug)}
-        titleTooltip={redactText(board()?.name ?? props.slug)}
+        title={heading()}
+        titleTooltip={boardName()}
         afterTitle={
           <Show when={board()}>
             {(b) => (
