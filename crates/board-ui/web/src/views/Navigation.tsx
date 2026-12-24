@@ -179,7 +179,7 @@ export function Shell(props: {
             {agent && inbox && hasFavoritesView(manifest) && viewLink("favorites", "Favorites", () => StarIcon(false))}
             <Show when={loaded()}>
               <LeftNav client={client} inbox={inbox} view={props.alias ?? props.route.view} route={props.route} wide={wide()} pageOpen={pageOpen()}
-                connection={account()?.connection} setSearchScope={setSearchScope}
+                visible={wide() || drawer()} connection={account()?.connection} setSearchScope={setSearchScope}
                 onUnauthorized={onUnauthorized} />
             </Show>
             <SettingsMenu />
