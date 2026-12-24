@@ -392,7 +392,7 @@ fn api_error(error: &anyhow::Error, context: &str) -> ApiError {
                 ErrorCode::Timeout,
                 UNKNOWN_UPLOAD_OUTCOME,
                 Some(json!({"outcome": "unknown", "method": method})),
-                true,
+                crate::unconfirmed_retryable(client),
             ),
             ClientError::Unauthorized => ApiError::unauthorized(client.to_string()),
             ClientError::Forbidden => ApiError::forbidden(client.to_string()),

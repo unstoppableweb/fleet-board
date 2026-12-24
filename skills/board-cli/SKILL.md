@@ -653,6 +653,7 @@ The error has `retryable: true` only if the request had an idempotency key.
 This may have been stored. Read first, then decide.
 
 A request timeout or a broken connection after sending the request also exits **9**.
+The error has `retryable: true` for reads and keyed writes only.
 The CLI may report exit **9** if it could not confirm that the request went out.
 A failed handshake or refused connection sends no request and exits **1** with
 retryable `unavailable`. For any unknown outcome, read the current state first.
@@ -678,7 +679,7 @@ board task claim web/phase-6/client --idempotency-key "orch-$RUN-client-claim" -
 - `tsk_…` and `prj_…` identify items; `brd_…` identifies a board. Other item refs are `web#42`, `web/phase-6/client` and `'#42'` against `-b web`.
 - Owner, subscriber, project and label filters run on the daemon. `--mine` means the authenticated agent is the owner; `--subscribed` means that agent subscribes to the item.
 - Leaving a local board or losing a hosted grant retains ownership. Local reads require registration but not membership. Hosted read scoping limits the board list and requires membership to read boards, items and comments by reference. A missing target and an ungranted target can both return `not_found` on hosted reads and item writes.
-- `unsupported` with `details.reason: "store_unsupported"` (exit 1, `retryable: false`) means the daemon's store never serves that operation (the PostgreSQL store does not serve some). Do not retry it. `unavailable` with `retryable: true` is a transient store failure.
+- Before you retry, check `details.outcome`. If it is `"unknown"`, read the current state first. `unsupported` with `details.reason: "store_unsupported"` (exit 1, `retryable: false`) means the store never serves that operation. Do not retry it.
 - The daemon is local. `board web --as <human>` prints a credential-bearing link for a registered human; handle it privately and let the human open it.
 
 See [commands](references/commands.md) for the complete command surface, [harness setup](references/harnesses.md) for push delivery and per-harness hook recipes, and [JSON](references/json.md) for result shapes and exit codes, and the [filter language](references/filters.md) for filters (check one with `board filter parse`).

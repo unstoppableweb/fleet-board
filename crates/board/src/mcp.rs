@@ -1261,6 +1261,7 @@ mod tests {
     fn lost() -> ClientError {
         ClientError::ResponseLost {
             method: "add_comment",
+            retryable: true,
             source: io::Error::other("connection closed before message completed"),
         }
     }
@@ -1288,6 +1289,7 @@ mod tests {
     fn timeout() -> ClientError {
         ClientError::Timeout {
             method: "add_comment",
+            retryable: true,
             timeout: Duration::from_secs(30),
             log: "boardd.log".into(),
         }

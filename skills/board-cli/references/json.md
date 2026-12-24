@@ -545,10 +545,11 @@ The error is `unavailable` with `details.outcome: "unknown"`. It has
 
 Read the current state first. If you retry a keyed write, use the original key and arguments.
 
+If the client gets no reply, it reports `retryable: true` for reads and keyed writes only.
 A client-side timeout has its own code. The CLI reports `timeout` when a request gets no answer within `BOARD_REQUEST_TIMEOUT`. The default is `30s` for most commands and `5m` for `admin backup`. The daemon never sends this code. The outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments. For a backup, check the destination and its `.partial` sibling before you retry.
 
 ```json
-{"error":{"code":"timeout","message":"The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.","details":{"outcome":"unknown","method":"claim_item"},"retryable":true}}
+{"error":{"code":"timeout","message":"The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.","details":{"outcome":"unknown","method":"claim_item"},"retryable":false}}
 ```
 
 The connection handshake (the daemon's welcome) comes before any request. If it gets no answer in time, nothing was sent: retryable `unavailable` ("the request was not sent"), exit 1, without `details.outcome`. The same is true when the socket refuses the connection that would carry a request (for example, permission denied). An `inbox send --urgent` or a `settings set delivery.urgent-senders` reads the welcome again on the connection that sends it: a failure there is also not sent. If the connection of any request breaks after the request was sent, the outcome is unknown: `unavailable` with `details.outcome: "unknown"` and the method, exit 9. This includes a request whose first write failed, so no byte went out: the client cannot tell that from a lost reply, so it takes the safe side. The CLI never retries by itself.

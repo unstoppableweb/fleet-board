@@ -608,6 +608,50 @@ fn upload_request(item: ItemId, size: u64) -> UploadRequest {
     }
 }
 
+#[tokio::test]
+async fn unconfirmed_upload_keeps_the_committed_record_and_file() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = local.clone();
+    let (_home, normal, actor, item) = setup(Arc::clone(&blobs)).await?;
+    let gate = super::retry::GateStore::around(Arc::clone(normal.store())).report_unknown_upload();
+    let board = Board::new(Arc::new(gate), meta()).with_attachments(
+        blobs,
+        BlobLock::default(),
+        AttachmentLimits::new(1024 * 1024, 4 * 1024 * 1024)?,
+    );
+    let service = board.attachments().ok_or("expected attachment storage")?;
+    for (key, bytes, count) in [
+        (None, b"sample A".as_slice(), 1),
+        (Some("upload"), b"sample B".as_slice(), 2),
+    ] {
+        let mut request = upload_request(item, u64::try_from(bytes.len())?);
+        request.name = format!("upload-{count}.bin");
+        request.idempotency_key = key.map(IdempotencyKey::parse).transpose()?;
+        let mut body = Cursor::new(bytes);
+        let result = timeout(
+            Duration::from_secs(10),
+            service.upload(request, &actor, None, &mut body),
+        )
+        .await?;
+        let error = result.err().ok_or("expected an unconfirmed upload")?;
+        let reply = serde_json::to_value(board_protocol::Response::Err(error))?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        assert_eq!(reply["error"]["details"]["outcome"], "unknown");
+        assert_eq!(reply["error"]["retryable"], key.is_some());
+        let records = normal
+            .store()
+            .list_attachments(item, None, PageRequest::first())
+            .await?;
+        assert_eq!(records.items.len(), count);
+        assert!(
+            holds_file(&local, bytes).await?,
+            "expected the attachment file"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collector_waits_for_deduplicating_upload_to_commit_its_row() -> TestResult {
     let temp = tempfile::tempdir()?;
