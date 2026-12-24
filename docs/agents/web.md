@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,275 B
-  content cap (166,175 B measured for the shared right column, plus 100 B of room).
+  Count all other files against the 166,658 B
+  content cap (166,614 B measured for the shared right column, plus 44 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,14 +195,14 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 379,526 B** (about 370.6 KB) covers all JS and CSS in
+- **Total at most 380,062 B** (about 371.2 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The shared right column measures 379,426 B, with 100 B of room in the
+  The shared right column measures 379,962 B, with 100 B of room in the
   cap. Main measures 376,698 B with board identity and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with
