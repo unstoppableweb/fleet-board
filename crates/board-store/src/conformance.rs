@@ -41,7 +41,8 @@ pub use hosted_notices::{
     hosted_delivery_notice_text_contract, hosted_delivery_retry_scope_contract,
     hosted_delivery_scope_contract, hosted_delivery_watch_contract,
     hosted_duplicate_summary_contract, hosted_inbox_board_filter_contract,
-    hosted_inbox_scope_contract, hosted_notice_scope_contract, hosted_wait_delivery_retry_contract,
+    hosted_inbox_scope_contract, hosted_new_comment_notice_grant_contract,
+    hosted_notice_scope_contract, hosted_wait_delivery_retry_contract,
     wait_delivery_source_deletion_contract,
 };
 mod delivery;
@@ -86,7 +87,7 @@ pub use item_redaction::{
     item_delete_quote_contract, item_delete_quote_subject_contract, item_delete_redaction_contract,
 };
 mod favorites;
-pub use favorites::favorites_contract;
+pub use favorites::{board_delete_favorites_contract, favorites_contract};
 mod inbox;
 pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
@@ -3641,6 +3642,7 @@ where
     Fut: Future<Output = Arc<dyn Store>>,
 {
     favorites_contract(factory().await).await?;
+    board_delete_favorites_contract(factory().await).await?;
     attachment_crud_contract(factory().await).await?;
     attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
@@ -3809,6 +3811,7 @@ where
     hosted_inbox_board_filter_contract(factory().await).await?;
     hosted_delivery_scope_contract(factory().await).await?;
     hosted_delivery_notice_text_contract(factory().await).await?;
+    hosted_new_comment_notice_grant_contract(factory().await).await?;
     hosted_delivery_watch_contract(factory().await).await?;
     hosted_duplicate_summary_contract(factory().await).await?;
     hosted_inbox_scope_contract(factory().await).await?;
@@ -3853,6 +3856,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::favorites_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_delete_favorites_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_delete_favorites_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_crud_contract() -> Result<(), $crate::StoreError> {
@@ -4860,6 +4869,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_delivery_notice_text_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_new_comment_notice_grant_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_new_comment_notice_grant_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
