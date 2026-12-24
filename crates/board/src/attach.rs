@@ -27,7 +27,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use crate::args::{Admin, Attach, Command, Comment};
 use crate::{App, OwnerGuard};
 
-const UNKNOWN_UPLOAD_OUTCOME: &str = "upload timed out and its outcome is unknown; rerun the same command with the same --idempotency-key to replay completed calls and finish the remaining files";
+const UNKNOWN_UPLOAD_OUTCOME: &str = "The upload timed out. Its outcome is unknown. Read the current state first. If you retry a keyed upload, use the original key and arguments.";
 const BACKUP_REQUEST_TIMEOUT: Duration = Duration::from_mins(5);
 
 pub(crate) fn validate_command(command: &Command) -> Result<()> {

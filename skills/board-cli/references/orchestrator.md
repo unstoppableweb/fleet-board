@@ -12,7 +12,7 @@ Four rules hold throughout:
 - **Never poll.** Block on `board task wait` or `board inbox wait`, or let
   your fleet channel wake you.
 - **Key every mutation** that you might retry: `next`, `claim` and `create`
-  at least. A timeout (exit 9) means the outcome is unknown.
+  at least. Exit 9 means the outcome is unknown. Read the current state first.
 - **Owner activity decides staleness, presence never does.** There are no
   leases. A claim lasts until it is handed off, released, or its owner is
   disabled or expires.
@@ -589,13 +589,12 @@ board activity -b web --kind mentions --since "$CURSOR"
 
 ## Failures and what to do
 
-Errors are JSON on stderr. Decide by `code` and `details.reason`, never by
-message text. Set `BOARD_NOTICE=0` when you parse stderr.
+Errors are JSON on stderr. Check `code`, `details.outcome` and `details.reason` before you retry. Set `BOARD_NOTICE=0` when you parse stderr.
 
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Success, or a wait timed out | After a wait, re-check the state, then wait again or act |
-| 1 | Other error | Retry only when the error has `retryable: true` (`rate_limited`, and most `unavailable` errors): back off and retry with the same key. Do not retry an error with `retryable: false`. `unavailable` with `details.read_first: true`: the stored result of your retry is unavailable or the daemon withheld a committed change. The message gives the reason. Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
+| 1 | Other error | Check the recovery details first. For `retryable: true`, wait briefly before you retry. For a keyed write, use the original key and arguments. `unavailable` with `details.read_first: true`: the stored result of your retry is unavailable or the daemon withheld a committed change. The message gives the reason. Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
 | 2 | A wait's condition was met | Act on it |
 | 3 | Daemon not running (`board daemon status`) | `board daemon start` |
 | 4 | Conflict | See the reasons below |
@@ -603,7 +602,7 @@ message text. Set `BOARD_NOTICE=0` when you parse stderr.
 | 6 | `task next` found nothing eligible | Everything is claimed or blocked; wait for `deps_cleared` or a status change |
 | 7 | Identity or permission | No credential, or an expired or disabled one: register or ask the local administrator. `admin_required` with `details.board`: ask an admin listed by `board board members`. Without `details.board`: add `--admin`. `attachment_removal`: ask the uploader, the owner or an admin. `move_board_source`: ask the source-board admin, creator or owner to move it. `author_required`: only the author edits a comment. `structured_answer`: a structured wait answer cannot be edited. `comment_delete_required`: ask the author, a board admin or the local administrator. `wait_clear_requires_force`: check the wait. To force a clear, use `--clear --wait WAIT_ID --force`. `urgent_sender_required`: send without `--urgent`, or ask a local administrator to add the sender to `delivery.urgent_senders` |
 | 8 | Not a member, or too many aliases | Read `details.reason`. `conflict/not_a_member`: join the target board, read its instructions, retry. `conflict/too_many_aliases`: release a former slug (`board board alias release`), then rename again |
-| 9 | The outcome is unknown: `timeout`, or `unavailable` with `details.outcome: "unknown"` (the connection broke after the request was sent) | Retry with the same key, or read first (`board task show`, `board task history --since`). Never blindly repeat an unkeyed mutation. A failure before the request went out sent nothing: a welcome (handshake) that times out, or a socket that refuses the connection. That is exit 1, retryable `unavailable` |
+| 9 | Unknown outcome. The write may have committed. | Read the current state first. If you retry a keyed write, use the original key and arguments. A store error with `details.outcome: "unknown"` has `retryable: true` only if the request had an idempotency key. |
 | 64 | Usage or invalid request | Fix the command. Project or self relations, and `--repoint-deps` across boards, are invalid requests. It never means a wait was met |
 
 `BOARD_REQUEST_TIMEOUT` sets the per-request timeout. The default is `30s` for most commands and `5m` for `admin backup`. The maximum is `24h`, so a keyed retry stays within the seven-day retention period. A longer value exits 64.

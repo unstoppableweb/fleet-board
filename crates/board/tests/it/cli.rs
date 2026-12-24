@@ -8876,6 +8876,7 @@ enum ProxyMode {
     /// event-stream request there; the other requests are copied.
     ResetFirstEvents,
     WaitReplayReset(Arc<[String; 3]>, Arc<AtomicUsize>),
+    UnknownCreate,
     ProbeError(String, &'static str),
     /// Answers the hello and then stops listening: every later connect to
     /// the socket is refused, so a request after the hello is not sent.
@@ -8991,6 +8992,7 @@ impl TestProxy {
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
             ProxyMode::WaitReplayReset(..) => "run/wait-reset.sock",
+            ProxyMode::UnknownCreate => "run/unknown-create.sock",
             ProxyMode::ProbeError(_, "unauthorized") => "run/probe-auth.sock",
             ProxyMode::ProbeError(_, "forbidden") => "run/probe-perm.sock",
             ProxyMode::ProbeError(..) => "run/probe-lost.sock",
@@ -9187,6 +9189,29 @@ fn side_rpc(upstream: &std::path::Path, head: &[u8], body: &str) -> std::io::Res
     }
 }
 
+#[test]
+fn unknown_write_reply_exits_nine_with_or_without_a_key() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::UnknownCreate)?;
+    for keyed in [false, true] {
+        let mut args = vec!["--json", "-b", "web", "task", "create", "Task"];
+        if keyed {
+            args.extend(["--idempotency-key", "create"]);
+        }
+        let output = board.cli().run(&args)?;
+        assert_eq!(output.status.code(), Some(9));
+        let reply: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(reply["error"]["code"], "unavailable");
+        assert_eq!(reply["error"]["details"]["outcome"], "unknown");
+        assert_eq!(reply["error"]["retryable"], keyed);
+        let message_matches =
+            reply["error"]["message"] == "This may have been stored. Read first, then decide.";
+        assert!(message_matches, "expected the read-first message");
+    }
+    Ok(())
+}
+
 /// One proxied connection: the hello goes upstream with `connection: close`
 /// and comes back changed by `mode`; other requests are copied, or, with
 /// `FutureField`, changed by `future_field`.
@@ -9269,6 +9294,34 @@ fn proxy(
                     (4, Some("get_item")) => state.store(5, Ordering::SeqCst),
                     _ => {}
                 }
+            }
+        }
+        if matches!(mode, ProxyMode::UnknownCreate) && head.starts_with(b"POST ") {
+            let length = request_line
+                .lines()
+                .find_map(|line| {
+                    line.to_ascii_lowercase()
+                        .strip_prefix("content-length:")?
+                        .trim()
+                        .parse::<usize>()
+                        .ok()
+                })
+                .unwrap_or_default();
+            body.resize(length, 0);
+            client.read_exact(&mut body)?;
+            let request: Value = serde_json::from_slice(&body)?;
+            if request["method"] == "create_item" {
+                let response = json!({"ok":false,"error":{
+                    "code":"unavailable",
+                    "message":"This may have been stored. Read first, then decide.",
+                    "details":{"outcome":"unknown"},
+                    "retryable":request["meta"]["idempotency_key"].is_string()
+                }});
+                return reply_with(
+                    &mut client,
+                    b"HTTP/1.1 503 Service Unavailable\r\nconnection: close\r\ncontent-type: application/json\r\n\r\n",
+                    &serde_json::to_vec(&response)?,
+                );
             }
         }
         if let ProxyMode::ProbeError(channel, failure) = mode
@@ -9389,6 +9442,7 @@ fn proxy(
         | ProxyMode::ResetFirstEvents
         | ProxyMode::WaitReplayReset(..)
         | ProxyMode::ProbeError(..)
+        | ProxyMode::UnknownCreate
         | ProxyMode::EndAfterHello
         | ProxyMode::RefuseAttachments
         | ProxyMode::ChangeCatalog(..)

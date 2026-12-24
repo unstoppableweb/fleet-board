@@ -3820,6 +3820,9 @@ pub enum StoreError {
     /// The backend cannot currently serve operations; retry may succeed.
     #[error("store unavailable: {0}")]
     Unavailable(String),
+    /// The write may have committed.
+    #[error("write outcome unknown")]
+    WriteOutcomeUnknown,
     /// The workspace schema version differs from this binary.
     /// Non-retryable.
     #[error("schema mismatch: {0}")]

@@ -4154,6 +4154,15 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         "unsupported_store_unsupported".to_owned(),
         round_trip(&ApiError::store_unsupported("wiki pages")),
     );
+    for (name, has_key) in [
+        ("unavailable_write_outcome_unknown_keyed", true),
+        ("unavailable_write_outcome_unknown_unkeyed", false),
+    ] {
+        error_values.insert(
+            name.to_owned(),
+            round_trip(&ApiError::write_outcome_unknown(has_key)),
+        );
+    }
     error_values.insert(
         "unavailable_query_budget".to_owned(),
         round_trip(&ApiError::query_budget(

@@ -778,9 +778,9 @@ pub(super) fn commit(
     #[cfg(feature = "pg-tests")]
     fence.pause_post_probe();
     unfenced(fence)?;
-    let uncertain = |error| {
+    let uncertain = || {
         recovery.issued.fetch_add(1, Ordering::SeqCst);
-        JobError::Uncertain(error)
+        JobError::Uncertain
     };
     #[cfg(feature = "pg-tests")]
     if redaction.take_probe(super::watches::PROBE_ROLLBACK) {
@@ -792,16 +792,7 @@ pub(super) fn commit(
     #[cfg(feature = "pg-tests")]
     if redaction.take_probe(super::watches::PROBE_UNCERTAIN_ROLLBACK) {
         tx.rollback().map_err(error)?;
-        return Err(uncertain(StoreError::Unavailable(
-            "PostgreSQL connection closed".into(),
-        )));
-    }
-    #[cfg(feature = "pg-tests")]
-    if redaction.take_probe(super::watches::PROBE_UNCERTAIN) {
-        tx.commit().map_err(error)?;
-        return Err(uncertain(StoreError::Unavailable(
-            "PostgreSQL connection closed".into(),
-        )));
+        return Err(uncertain());
     }
     tx.commit().map_err(|pg_err| {
         if is_confirmed_rollback_sqlstate(
@@ -810,21 +801,21 @@ pub(super) fn commit(
         ) {
             JobError::Known(error(pg_err))
         } else {
-            let returned = match pg_err.code() {
-                Some(&(SqlState::T_R_SERIALIZATION_FAILURE | SqlState::T_R_DEADLOCK_DETECTED)) => {
-                    StoreError::Unavailable("PostgreSQL commit outcome is uncertain".into())
-                }
-                _ => error(pg_err),
-            };
-            uncertain(returned)
+            uncertain()
         }
-    })
+    })?;
+    #[cfg(feature = "pg-tests")]
+    if redaction.take_probe(super::watches::PROBE_UNCERTAIN) {
+        return Err(uncertain());
+    }
+    Ok(())
 }
 
 /// Returns `true` only when a PostgreSQL `COMMIT` error has parsed severity
 /// `ERROR` and a SQLSTATE that confirms rollback (serialization
 /// failure, deadlock, integrity constraint violation, aborted-tx state,
-/// lock timeout, or query cancel). Connection-class (`08xxx`), shutdown
+/// or lock timeout). A COMMIT cancel leaves the outcome unknown.
+/// Connection-class (`08xxx`), shutdown
 /// (`57P0x`), `FATAL`/`PANIC`, internal, unknown, and codeless I/O errors
 /// return `false` so callers treat the outcome as uncertain (fail-closed).
 pub(super) fn is_confirmed_rollback_sqlstate(
@@ -838,7 +829,7 @@ pub(super) fn is_confirmed_rollback_sqlstate(
         return false;
     }
     let s = code.code();
-    matches!(s, "40001" | "40P01" | "25P02" | "25P03" | "55P03" | "57014") || s.starts_with("23")
+    matches!(s, "40001" | "40P01" | "25P02" | "25P03" | "55P03") || s.starts_with("23")
 }
 
 /// Checks the write fence. A fenced store returns the fixed text and
@@ -1263,11 +1254,9 @@ mod tests {
         let (fence, mut runs) = (WriteFence::new(), 0);
         let result = super::super::retried::<()>(&fence, || {
             runs += 1;
-            Err(super::JobError::Uncertain(StoreError::Unavailable(
-                super::super::RETRY.into(),
-            )))
+            Err(super::JobError::Uncertain)
         });
-        assert!(matches!(result, Err(super::JobError::Uncertain(_))) && runs == 1);
+        assert!(matches!(result, Err(super::JobError::Uncertain)) && runs == 1);
     }
 
     /// Every label passed to `deferred` is a public name: words and spaces,
@@ -1325,7 +1314,6 @@ mod tests {
             SqlState::CHECK_VIOLATION,
             SqlState::IN_FAILED_SQL_TRANSACTION,
             SqlState::LOCK_NOT_AVAILABLE,
-            SqlState::QUERY_CANCELED,
         ] {
             assert!(
                 is_confirmed_rollback_sqlstate(Some(&code), Some(Severity::Error)),
@@ -1336,6 +1324,7 @@ mod tests {
         // Uncertain / connection / shutdown / FATAL / codeless failures.
         assert!(!is_confirmed_rollback_sqlstate(None, None));
         for code in [
+            SqlState::QUERY_CANCELED,
             SqlState::CONNECTION_FAILURE,
             SqlState::CONNECTION_DOES_NOT_EXIST,
             SqlState::ADMIN_SHUTDOWN,
