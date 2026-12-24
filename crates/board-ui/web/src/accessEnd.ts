@@ -43,7 +43,7 @@ export function reloadOnAccessEnd(rpc: Rpc, selfRemoval = false): void {
   }
 }
 
-/** Show the notice once, after the new page checks the session with the server. */
+/** Show the notice one time, after the new page checks the session with the server. */
 export function showAccessEndAfterHello(signedIn: boolean): boolean {
   if (!history.state?.boardAccessEnd) return false;
   if (signedIn) showNotice();
