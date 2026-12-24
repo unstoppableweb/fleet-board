@@ -88,6 +88,7 @@ type ActionProps = {
   available: (action: ItemAction) => boolean;
   act: (action: ItemAction, trigger: HTMLElement) => void;
   failed: () => void;
+  beforeOpen: () => void;
 };
 
 export interface PageHeaderProps {
@@ -125,7 +126,10 @@ export function ItemActionsTrigger(p: ActionProps & { copy?: (id: CopyAction) =>
   return (
     <>
       <IconButton ref={(el) => (trigger = el)} size="sm" label="More actions" icon={MoreIcon} testid="item-actions"
-        aria-haspopup="menu" aria-expanded={open()} onClick={() => setOpen(!open())} />
+        aria-haspopup="menu" aria-expanded={open()} onClick={() => {
+          if (!open()) p.beforeOpen();
+          setOpen(!open());
+        }} />
       <Show when={open()}>
         <ItemActions anchor={() => trigger} close={() => setOpen(false)} available={p.available}
           act={(id) => p.act(id, trigger)} copy={p.copy} failed={p.failed} />
@@ -213,7 +217,8 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
       </nav>
       {props.children}
       <Show when={!props.blocked}>
-        <ItemActionsTrigger available={props.actions.available} act={props.actions.act} failed={props.actions.failed} copy={(id) => copies[id]()} />
+        <ItemActionsTrigger available={props.actions.available} act={props.actions.act} failed={props.actions.failed}
+          beforeOpen={props.actions.beforeOpen} copy={(id) => copies[id]()} />
       </Show>
       <span class="spacer" />
       <Show when={props.siblings}>

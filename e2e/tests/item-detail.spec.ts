@@ -1964,6 +1964,24 @@ test("estimates: the settings scale, the panel row, the card text and history; a
   await rpc(state, "update_board", { board, estimate_scale: "tshirt" });
   await expect(picker).toHaveText("M");
   await expect(menu).toHaveCount(0);
+
+  // An accepted clear can also be waiting behind another write when the scale changes.
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "create_label" && params.name === "Size");
+  try {
+    await panel.getByTestId("labels-edit").click();
+    await page.keyboard.type("Size/Test");
+    await page.getByRole("menuitem", { name: "Create “Size/Test” (group/label)" }).click();
+    await expect.poll(() => requested("create_label")).toBe(1);
+    await picker.click();
+    await menu.getByRole("menuitemradio", { name: "No estimate" }).click();
+    await rpc(state, "update_board", { board, estimate_scale: "off" });
+    await expect(picker).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(panel.getByTestId("item-notice")).toContainText("estimate scale changed");
+  expect((await rpc(state, "get_item", { item: ref })).item.estimate).toBe(3);
 });
 
 test("a deleted item closes its panel with a notice", async ({ page }) => {
@@ -2222,6 +2240,58 @@ async function holdReload(page: Page, itemId: string, restored: { description?: 
   });
   return { arm: () => (armed = true), release: () => release(), hit };
 }
+
+test("an accepted label pick waits for the item refresh and is saved", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "picker-refresh");
+  const { label } = await rpc(state, "create_label", { board, name: "Queued label" });
+  const { item } = await createTask(state, board, "Refresh during picks");
+  const ref = `${board}#${item.number}`;
+  const stream = await holdBoardStream(page);
+  let releasePriority!: () => void;
+  let releaseRefresh!: () => void;
+  const priority = new Promise<void>((resolve) => { releasePriority = resolve; });
+  const refresh = new Promise<void>((resolve) => { releaseRefresh = resolve; });
+  let refreshing = false;
+  let labelsSent = 0;
+  await routeRpc(page, async (method, params, route) => {
+    if (method === "update_item" && params.add_labels) labelsSent += 1;
+    if (method === "update_item" && params.priority === "high") {
+      const response = await route.fetch();
+      await priority;
+      await route.fulfill({ response });
+      return true;
+    }
+    if (refreshing && method === "get_item" && params.item === item.id) await refresh;
+    return false;
+  });
+  await openItemQuiet(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const held = async () => (await rpc(state, "get_item", { item: ref })).item;
+  try {
+    await panel.getByTestId("item-priority").click();
+    await page.getByTestId("priority-high").click();
+    await expect.poll(async () => (await held()).priority).toBe("high");
+    await panel.getByTestId("labels-edit").click();
+    const choice = page.getByTestId("labels-menu").getByTestId("label-option").filter({ hasText: "Queued label" });
+    await choice.click();
+    await expect(choice).toHaveAttribute("aria-checked", "true");
+
+    refreshing = true;
+    stream.end();
+    await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
+    releasePriority();
+    await expect(panel.getByTestId("item-priority")).toHaveAccessibleName("Priority: High");
+    await frames(page);
+    expect(labelsSent).toBe(0);
+  } finally {
+    releasePriority();
+    releaseRefresh();
+  }
+  await expect(panel).toHaveAttribute("data-reloading", "false");
+  await expect.poll(async () => (await held()).labels).toEqual([label.id]);
+  expect(labelsSent).toBe(1);
+});
 
 test("while a reload's read is in flight, paging, Retry and writes are disabled; the first page shows after", async ({ page }) => {
   test.setTimeout(120_000);

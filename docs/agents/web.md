@@ -3143,6 +3143,9 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     the queue waits (at most 2 s) until the item shows the previous write,
     reads the item again when what it shows is older than the queue knows,
     checks the board, and sends the item's version as `if_version`.
+  - An accepted pick waits for a panel refresh to settle. The queue checks
+    access and membership before sending and reports a cancelled change.
+    Estimate writes also check the board's current scale.
   - A version conflict reads the item again. On another board, the write is
     dropped ("demo#4 moved to another board, so the change was not sent").
     The panel shows it even when the panel that showed it was replaced by

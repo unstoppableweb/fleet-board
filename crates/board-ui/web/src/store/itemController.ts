@@ -449,6 +449,7 @@ export class ItemController {
   get timeline(): number { return this.timelineCount; }
   /** Whether a reload's read is in flight (pages, re-pulls and writes wait or are refused). */
   get reloading(): boolean { return this.reloadPending; }
+  get pendingRefresh(): Promise<void> | undefined { return this.reloadPending ? this.reloadSettled : undefined; }
 
   dispose(): void {
     if (this.disposed) return;
@@ -470,6 +471,7 @@ export class ItemController {
     this.epoch += 1;
     this.loaded = false;
     this.revalidation = true;
+    this.endReloadPending();
     this.pending = [];
     this.pendingOverflowed = false;
     this.recoveryOwed = false;
@@ -1294,10 +1296,13 @@ export class ItemController {
   private async stealOwner(owner: string | null, confirm: ConfirmSteal, refused: unknown): Promise<OwnerOutcome> {
     let last = refused;
     for (let asked = 0; asked < MAX_STEAL_ASKS; asked += 1) {
+      while (this.reloadPending) await this.reloadSettled;
+      if (this.writeUnavailable) throw new Error("The item is unavailable.");
       // The refusal names the owner; the item as read now is at least as
       // new. Without a fresh read the card may predate the refusal.
       const fresh = await this.repull();
-      if (this.disposed) throw last;
+      if (this.writeUnavailable) throw new Error("The item is unavailable.");
+      if (this.reloadPending) continue;
       const timeline = this.timelineCount;
       const card = this.store.card;
       // Without a fresh read, only the server's refusal is evidence of the
@@ -1313,7 +1318,9 @@ export class ItemController {
       if (from !== undefined && from.id === owner) return "done";
       if (from !== undefined) {
         const yes = await confirm({ from, release: owner === null, version, again: asked > 0 });
-        if (!yes || this.disposed) return "cancelled";
+        if (this.writeUnavailable) throw new Error("The item is unavailable.");
+        if (!yes) return "cancelled";
+        while (this.reloadPending) await this.reloadSettled;
         // The answer was for the timeline it was asked in: versions of another are not comparable.
         if (timeline !== this.timelineCount) continue;
       }

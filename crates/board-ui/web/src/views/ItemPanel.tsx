@@ -48,6 +48,7 @@ import { createToast } from "./Topbar";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
 import type { PropertyKind } from "./properties/model";
+import type { Prop } from "./properties/queue";
 import type { PropertyTarget } from "./properties/target";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
@@ -494,6 +495,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
   const parentItem = related(() => card()?.parent_id);
   const projectItem = related(() => card()?.project_id);
+  const projectFallback = (): string => !card()?.project_id ? "No project" : projectItem() === undefined ? "Loading project…" : "Project unavailable";
   const crumb = (): { text: string; href?: string } | undefined => {
     const c = card();
     if (!c) return;
@@ -721,7 +723,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   createEffect(() => { if (writeFrozen()) action.clear(); });
   let moveOpener: HTMLElement | undefined;
   const moveEnabled = () => props.features?.includes(MOVE_BOARD_FEATURE) === true;
+  const [pickerReset, resetPicker] = createSignal(0, { equals: false });
   const actions = {
+    beforeOpen: () => { resetPicker(0); },
     available(id: ItemAction): boolean {
       if (writeFrozen() || moving() || !card()) return false;
       if (id === "links") return true;
@@ -774,7 +778,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
           {favoriteButton()}
-          <Show when={!writeFrozen() && card()}><ItemActionsTrigger available={actions.available} act={actions.act} failed={actions.failed} /></Show>
+          <Show when={!writeFrozen() && card()}><ItemActionsTrigger available={actions.available} act={actions.act} failed={actions.failed} beforeOpen={actions.beforeOpen} /></Show>
           <Show when={props.expand}>
             {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
           </Show>
@@ -789,7 +793,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           boardHref={boardHash(addressBoard(), props.kind)}
           blocked={blocked()}
           middle={blocked() || !card() ? undefined : props.kind === "project"
-            ? { text: "Projects", href: boardHash(addressBoard(), "project") } : crumb() ?? { text: "No project" }}
+            ? { text: "Projects", href: boardHash(addressBoard(), "project") } : crumb() ?? { text: projectFallback() }}
           title={blocked() ? "" : card()?.title ?? ""}
           kind={props.kind}
           number={props.number}
@@ -852,7 +856,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const title = <Title card={c()} controller={controller} track={track} write={write} frozen={writeFrozen} directory={directory} namer={namer} />;
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
-              const fields = <Fields action={action} project={projectItem} parent={parentItem} canMove={() => !readOnly() && moveEnabled()}
+              const fields = <Fields action={action} pickerReset={pickerReset} project={projectItem} projectFallback={projectFallback} parent={parentItem} canMove={() => !readOnly() && moveEnabled()}
                 move={(trigger) => actions.act("move", trigger)} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
@@ -948,6 +952,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       onReload={props.onReload}
                       href={(number) => itemHash(addressBoard(), "task", number)}
                       frozen={writeFrozen}
+                      readOnly={readOnly}
                       blocked={blocked}
                       notify={setNotice}
                     />
@@ -1071,16 +1076,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
 const FavoriteButton = lazyPanel(() => import("./FavoriteButton").then((module) => module.default), "favorite");
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
-type ConfirmDialogComponent = typeof import("../ui/ConfirmDialog")["ConfirmDialog"];
-let confirmDialogLoad: Promise<ConfirmDialogComponent> | undefined;
-const loadConfirmDialog = (): Promise<ConfirmDialogComponent> => {
-  confirmDialogLoad ??= import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog).catch((error: unknown) => {
-    confirmDialogLoad = undefined;
-    throw error;
-  });
-  return confirmDialogLoad;
-};
-const ConfirmDialog = lazyPanel(loadConfirmDialog, "the confirmation dialog");
+const loadStealConfirm = () => import("./StealConfirm").then((module) => module.StealConfirm);
+const StealConfirm = lazyPanel(loadStealConfirm, "the owner confirmation");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -1190,13 +1187,15 @@ function Title(p: { card: ItemCard; controller: ItemController; track: () => voi
 }
 
 /** How the panel's notices name a refused picker write of each property. */
-const PANEL_WHAT: Record<PropertyKind, string> = {
+const PANEL_WHAT: Record<Prop, string> = {
   status: "change the status",
   priority: "set the priority",
   owner: "set the owner",
   labels: "change the labels",
   project: "set the project",
   parent: "set the parent",
+  estimate: "set the estimate",
+  due: "set the due date",
 };
 
 const OwnerIcon = (): JSX.Element => navIcon("M10.5 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM3 13v-1a5 5 0 0 1 10 0v1");
@@ -1208,7 +1207,7 @@ const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Elemen
 
 type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
 
-function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; project: Accessor<Related | undefined>; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; pickerReset: Accessor<number>; project: Accessor<Related | undefined>; projectFallback: () => string; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
   const writeBlocked = (): boolean => p.blocked() || props.member() === false;
@@ -1249,7 +1248,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const answerSteal = (yes: boolean): void => {
     const open = steal();
     setSteal(null);
-    open?.resolve(yes && !frozen());
+    open?.resolve(yes && !writeBlocked());
   };
   let disposed = false;
   let releaseWait!: () => void;
@@ -1266,23 +1265,24 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const confirmSteal =
     (to: string | null) =>
     async (ask: StealAsk): Promise<boolean> => {
-      if (disposed || frozen()) return false;
+      if (disposed || writeBlocked()) return false;
       try {
-        await Promise.race([loadConfirmDialog(), gone]);
+        await Promise.race([loadStealConfirm(), gone]);
       } catch (error) {
         if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
         return false;
       }
-      if (disposed || frozen()) return false;
+      if (disposed || writeBlocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   const scale = (): EstimateScale | undefined => props.estimateScale?.();
   const setEstimate = (points: number | null): void => {
-    const choices = scalePoints(scale());
-    if (choices.length === 0 || (points !== null && !choices.includes(points))) return;
-    if (points === (card().estimate ?? null) || busy() || frozen()) return;
-    void p.write("set the estimate", setBusy, () => controller.setEstimate(points, newIdempotencyKey(), card().version))
-      .then(() => restoreItemFocus(buttons.estimate));
+    if (busy() || menuBlocked("estimate")) return;
+    queueValue("estimate", points, (version) => {
+      const choices = scalePoints(scale());
+      if (!choices.length || (points !== null && !choices.includes(points))) throw new Error("The board's estimate scale changed.");
+      return controller.setEstimate(points, newIdempotencyKey(), version);
+    }, buttons.estimate);
   };
   // The due date: a button that opens the picker (Linear's `Shift D` too).
   let dueButton: HTMLButtonElement | undefined;
@@ -1291,8 +1291,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const dueNoun = (): string => (props.kind === "project" ? "Target date" : "Due date");
   const pickDue = (due: string | null): void => {
     setDueOpen(false);
-    if (due === (card().due ?? null)) return;
-    void p.write("set the due date", setBusy, () => controller.setDue(due, newIdempotencyKey(), card().version)).then(() => restoreItemFocus(dueButton));
+    if (!frozen()) queueValue("due", due, (version) => controller.setDue(due, newIdempotencyKey(), version), dueButton);
   };
   onCleanup(
     registerShortcut({
@@ -1360,6 +1359,12 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const menuBlocked = (kind?: RowKind): boolean => frozen() || (kind === "estimate" && !estimatesOn(scale()));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
+  const closePickers = (): void => {
+    opening += 1;
+    setMenu(null);
+    setDueOpen(false);
+  };
+  createEffect(on(p.pickerReset, closePickers, { defer: true }));
   const openMenu = (kind: RowKind, from?: HTMLElement): void => {
     const anchor = from ?? buttons[kind];
     if (!anchor || menuBlocked(kind)) return;
@@ -1400,9 +1405,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   // the panel must not abort a write in flight. The item shows the change from its event.
   const update = (params: Omit<UpdateItemParams, "item">, version: number): Promise<ItemCard> =>
     busyWhile(() => props.rpc("update_item", { item: card().id, ...params, if_version: version }, undefined, { idempotency_key: newIdempotencyKey() })).then((result) => result.item);
+  const queueValue = (prop: "estimate" | "due", value: number | string | null, send: (version: number) => Promise<ItemCard>, button?: HTMLElement): void => {
+    void loadPropertyMenu().then((mod) => {
+      if (value !== mod.shown(target, prop)) return mod.pick(target, prop, (version) => busyWhile(() => send(version)), value);
+    }, (error: unknown) => p.report(PANEL_WHAT[prop], error)).then(() => restoreItemFocus(button));
+  };
   const assignMe = (self: string): void => {
     void loadPropertyMenu().then((mod) => {
-      if (!frozen() && self !== mod.shown(target, "owner")) {
+      if (self !== mod.shown(target, "owner")) {
         void mod.pick(target, "owner", (version) => target.write.owner(self, version), self);
       }
     }, () => p.notify("Could not load the menu. Try again."));
@@ -1428,7 +1438,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
-    unavailable: frozen,
+    unavailable: () => writeBlocked() || controller.replaced,
+    pendingRefresh: () => controller.pendingRefresh,
+    timeline: () => controller.timeline,
     // Through the item's notice (`itemNotice`): a "moved to another board" one shows in the panel that follows the task.
     notify: (text) => itemNotice(card().id, redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
@@ -1456,14 +1468,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       || (dueOpen() && element.closest('[data-testid="due-popover"]') !== null);
   }, () => p.blocked() ? undefined : fields?.closest("aside") ?? undefined);
   createEffect(on(overlayBlocked, (blocked) => {
-    if (blocked) {
-      opening += 1;
-      setMenu(null);
-    }
-    if (frozen()) {
-      setDueOpen(false);
-      answerSteal(false);
-    }
+    if (blocked) closePickers();
+    if (writeBlocked()) answerSteal(false);
   }));
   // A focused read-only panel still owns its shortcuts.
   onCleanup(setPanelSurface({
@@ -1588,10 +1594,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <h3>Project</h3>
           <div class="project-property">
             <PropButton kind="project" label={card().project_id ? "Change project" : "Set project"} testid="project-edit" unset={!card().project_id}>
-              <PropertyValue icon={ProjectIcon} text={redactText(card().project_id ? project()?.title ?? "…" : "Set project")} />
+              <PropertyValue icon={ProjectIcon} text={redactText(project()?.title ?? (card().project_id ? p.projectFallback() : "Set project"))} />
             </PropButton>
             <Show when={card().project_id ? project() : null} fallback={
-              <Show when={writeBlocked()}><span class="prop-row"><ProjectIcon />No project</span></Show>
+              <Show when={writeBlocked()}><span class="prop-row"><ProjectIcon />{p.projectFallback()}</span></Show>
             }>
               {(item) => <a class="prop-row prop-btn project-open" href={itemHash(props.addressBoard ?? props.slug(), "project", item().number)}
                 data-testid="item-project" aria-label={redactText(`Open project: ${item().title}`)} title={redactText(item().title)}>
@@ -1698,35 +1704,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         )}
       </Show>
     </>
-  );
-}
-
-/**
- * "Reassign from @x?": taking an item from its owner (or releasing it) needs a
- * yes. The kit's ConfirmDialog: focus is trapped, Esc answers no without
- * closing the panel, and focus returns to the Owner field.
- */
-function StealConfirm(p: { ask: StealAsk & { to: string | null }; answer: (yes: boolean) => void }): JSX.Element {
-  return (
-    <ConfirmDialog
-      open
-      // Agent-written names: shown with no sign-in token (#106).
-      title={redactText(p.ask.release || p.ask.to === null ? `Remove @${p.ask.from.name} as the owner?` : `Reassign from @${p.ask.from.name} to ${p.ask.to}?`)}
-      action={p.ask.release ? "Remove owner" : "Reassign"}
-      onConfirm={() => p.answer(true)}
-      onCancel={() => p.answer(false)}
-      testid="steal-confirm"
-      actionTestid="steal-confirm-yes"
-      cancelTestid="steal-confirm-cancel"
-      data={{ from: redactText(p.ask.from.name), release: p.ask.release ? "true" : "false", again: p.ask.again ? "true" : "false", ...(p.ask.version === undefined ? {} : { version: String(p.ask.version) }) }}
-    >
-      <Show when={p.ask.again}>
-        <span data-testid="steal-confirm-again">The item changed while you were deciding. </span>
-      </Show>
-      {p.ask.release
-        ? redactText(`@${p.ask.from.name} owns this item. Choosing No owner takes it from them and leaves it unowned.`)
-        : redactText(`@${p.ask.from.name} owns this item. Reassigning takes it from them.`)}
-    </ConfirmDialog>
   );
 }
 

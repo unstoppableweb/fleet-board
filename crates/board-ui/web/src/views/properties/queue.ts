@@ -19,10 +19,10 @@ import { createEffect, createRoot, createSignal, type Accessor, type Setter } fr
 import { isApiError } from "../../api/client";
 import type { ItemCard } from "../../api/types";
 import type { PropertyKind } from "./model";
-import type { PropertyTarget } from "./target";
+import { whenWritable, type PropertyTarget } from "./target";
 
-export type Prop = PropertyKind;
-export type Value = string | null;
+export type Prop = PropertyKind | "estimate" | "due";
+export type Value = string | number | null;
 
 /** A property's value on an item, for the props a pick sets to one value. */
 export const READ: Partial<Record<Prop, (card: ItemCard | undefined) => Value>> = {
@@ -31,6 +31,8 @@ export const READ: Partial<Record<Prop, (card: ItemCard | undefined) => Value>> 
   owner: (card) => card?.owner?.id ?? null,
   project: (card) => card?.project_id ?? null,
   parent: (card) => card?.parent_id ?? null,
+  estimate: (card) => card?.estimate ?? null,
+  due: (card) => card?.due ?? null,
 };
 
 /** How long a write waits for the item to show the previous one before it is sent anyway. */
@@ -102,17 +104,20 @@ function versionConflict(error: unknown): boolean {
  * refusal. `value` is a one-value pick (shown at once); undefined for labels.
  */
 export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: number, fresh: ItemCard | undefined) => Promise<ItemCard | void>, value?: Value): Promise<boolean> {
-  if (target.unavailable?.()) return Promise.resolve(false);
   const queue = queueOf(target.id);
   const read = READ[prop];
   const base = value === undefined ? undefined : shown(target, prop);
   const board = target.card()?.board_id ?? target.boardId;
+  const timeline = target.timeline?.();
   let mine: Pick | undefined;
   if (value !== undefined) {
     mine = { value };
     queue.setPicks(new Map(queue.picks()).set(prop, mine));
   }
-  const run = queue.tail.then(() => dispatch()).catch((): { ok: boolean; version?: number } => ({ ok: false }));
+  const run = queue.tail.then(dispatch).catch((error: unknown): { ok: boolean; version?: number } => {
+    target.report(error, prop);
+    return { ok: false };
+  });
   queue.tail = run;
   return run.then(({ ok, version }) => {
     if (mine !== undefined && queue.picks().get(prop) === mine) {
@@ -129,38 +134,31 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
     await caughtUp(() => target.card(), queue.version);
     let fresh: ItemCard | undefined;
     for (let attempt = 0; ; attempt += 1) {
-      if (target.unavailable?.()) return { ok: false };
-      let card = fresh ?? target.card();
-      try {
+      const card = await whenWritable(target, async () => {
+        const held = fresh ?? target.card();
         // Not shown, or older than what the queue knows (its board may be out of date): read it.
-        if (card === undefined || card.version < queue.version) card = (await target.rpc("get_item", { item: target.id })).item;
-      } catch (error) {
-        target.report(error, prop);
-        return { ok: false };
-      }
-      if (card.board_id !== board) {
-        target.notify(`${target.ref()} moved to another board, so the change was not sent.`);
-        return { ok: false };
-      }
-      const ifVersion = Math.max(card.version, queue.version);
-      if (target.unavailable?.()) return { ok: false };
+        return held && held.version >= queue.version ? held : (await target.rpc("get_item", { item: target.id })).item;
+      });
       try {
-        const written = await send(ifVersion, fresh);
-        if (written) queue.version = Math.max(queue.version, written.version);
-        return { ok: true, version: written ? written.version : undefined };
+        return await whenWritable(target, async () => {
+          const held = target.card();
+          const reloaded = timeline !== target.timeline?.();
+          const current = reloaded && held && held.version >= card.version ? held : card;
+          if (current.board_id !== board) {
+            target.notify(`${target.ref()} moved to another board, so the change was not sent.`);
+            return { ok: false };
+          }
+          if (reloaded && read && read(current) !== base) throw new Error("The value changed during refresh.");
+          const written = await send(current.version, current);
+          if (written) queue.version = Math.max(queue.version, written.version);
+          return { ok: true, version: written ? written.version : undefined };
+        });
       } catch (error) {
-        if (target.unavailable?.()) return { ok: false };
         if (!versionConflict(error) || attempt > 0) {
-          target.report(error, prop);
           if (versionConflict(error)) target.refresh?.();
-          return { ok: false };
+          throw error;
         }
-        try {
-          fresh = (await target.rpc("get_item", { item: target.id })).item;
-        } catch {
-          target.report(error, prop);
-          return { ok: false };
-        }
+        fresh = await whenWritable(target, async () => (await target.rpc("get_item", { item: target.id })).item);
         queue.version = Math.max(queue.version, fresh.version);
         if (fresh.board_id !== board) {
           target.notify(`${target.ref()} moved to another board, so the change was not sent.`);
@@ -168,9 +166,8 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
         }
         // Someone else changed this property meanwhile (or any status change): their change stays.
         if (prop === "status" || (read !== undefined && read(fresh) !== base)) {
-          target.report(error, prop);
           target.refresh?.();
-          return { ok: false };
+          throw error;
         }
       }
     }

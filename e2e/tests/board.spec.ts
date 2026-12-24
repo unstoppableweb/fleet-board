@@ -932,8 +932,7 @@ test("a queued label creation is dropped when the open item loses membership", a
   } finally {
     release();
   }
-  // The queue may wait up to two seconds for the preceding write's version.
-  await page.waitForTimeout(2500);
+  await expect(page.getByText(/Could not change the labels.*unavailable/i)).toBeVisible();
   expect(writes, "The queued label creation sends no write after leaving").toHaveLength(0);
 });
 
