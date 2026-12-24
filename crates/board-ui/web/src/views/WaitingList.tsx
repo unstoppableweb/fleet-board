@@ -20,6 +20,7 @@ import { lazyPanel } from "./lazy";
 import type { QuestionGroupFormProps } from "./QuestionGroupForm";
 import type { WaitingUi } from "./Waiting";
 import { redactText } from "../safeLinks";
+import "../styles/waiting-list.css";
 
 /**
  * The question form, loaded (with its stylesheet: per-chunk CSS, `lazyPanel`)
