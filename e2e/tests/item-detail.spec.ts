@@ -1346,8 +1346,9 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   const board = await createBoard(state, "pick-scalar");
   const created = await createTask(state, board, "Scalar picks", { status: "Queued" });
   const ref = `${board}#${created.item.number}`;
-  await openItem(page, state, board, created.item.number);
   const { holdNext, answered, requested } = await pickerRoutes(page);
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, created.item.number);
   const item = async (): Promise<{ priority: string; status_id: string }> => (await rpc(state, "get_item", { item: ref })).item;
   const statusId = async (name: string): Promise<string> => ((await rpc(state, "get_board", { board })).task_statuses as Array<{ id: string; name: string }>).find((status) => status.name === name)?.id ?? "";
   const panel = itemPanel(page);
@@ -1369,13 +1370,30 @@ test("status, priority and owner picks keep pick order; a panel status change ma
 
   // A panel status pick, held while another session moves the task: refused (the newer move stays), and said so.
   release = holdNext((method) => method === "move_item");
+  const staleMove = requested("move_item");
+  const reads = requested("get_item");
   await panel.getByTestId("status-edit").click();
   await page.getByTestId("status-option").filter({ hasText: "In Progress" }).click();
+  await heldAlone(page, requested, "move_item", staleMove);
   await moveItem(state, ref, "Done");
+  const refresh = holdNext((method, params) => method === "get_item" && params.item === created.item.id);
   release();
-  await expect(panel.getByTestId("property-error")).toContainText("changed meanwhile");
+  try {
+    await expect.poll(() => requested("get_item")).toBeGreaterThan(reads);
+    await expect(page.getByTestId("status-menu")).toContainText("Saving");
+    await expect(panel.getByTestId("item-priority")).toBeDisabled();
+    await expect(panel.getByTestId("property-error")).toContainText("Change not saved");
+  } finally {
+    refresh();
+  }
+  await expect(panel.getByTestId("property-error")).toContainText("Change not saved");
   expect((await item()).status_id).toBe(await statusId("Done"));
   await expect(panel.getByTestId("status-edit")).toContainText("Done");
+  await page.keyboard.press("Escape");
+  await panel.getByTestId("item-priority").click();
+  await page.getByTestId("priority-high").click();
+  await expect.poll(async () => (await item()).priority).toBe("high");
+  stream.end();
 
   // Card status picks (`S`), the first held: the second waits its turn, and the last pick (Queued) is kept.
   await panel.getByTestId("item-close").click();

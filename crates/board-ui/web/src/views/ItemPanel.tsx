@@ -531,6 +531,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       .then(
         () => true,
         (error: unknown) => {
+          if (tell && errorCode(error) === "conflict" && errorReason(error) === "version_mismatch") {
+            tell("Change not saved. The item changed meanwhile.");
+            return controller.repull().then(() => false);
+          }
           fail(what, mark, tell)(error);
           return false;
         },
