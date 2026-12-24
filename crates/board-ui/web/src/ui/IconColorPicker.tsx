@@ -151,7 +151,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
               aria-description="Use arrow keys to adjust."
               style={{
                 "--picker-hue": `hsl(${hsv()[0]} 100% 50%)`,
-                  "--picker-white": "#fff",
+                "--picker-white": "#fff",
                 "--picker-black": "#000",
               }}
               onPointerDown={pickPoint}

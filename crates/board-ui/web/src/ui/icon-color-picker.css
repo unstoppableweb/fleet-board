@@ -38,7 +38,7 @@
 }
 
 .appearance-picker .appearance-choices > button.ui-button[style] {
-  background-image: radial-gradient(circle, var(--swatch-color) 11.5px, transparent 12px);
+  background-image: radial-gradient(circle, var(--swatch-color) 10px, var(--fg-primary) 0 11.5px, transparent 12px);
 }
 
 .appearance-choices > button[aria-pressed="true"]::after {
@@ -92,4 +92,8 @@
   .appearance-picker input[type="range"] {
     min-height: 44px;
   }
+}
+
+.appearance-picker .entity-icon {
+  --entity-floor: .24;
 }
