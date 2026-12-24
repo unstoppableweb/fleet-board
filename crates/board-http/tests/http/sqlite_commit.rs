@@ -1,8 +1,28 @@
 use super::{Harness, StatusCode, TestResult, Value, create_item, json, within};
-use board_core::{ItemId, Seq};
-use board_store::{DrainStatus, ItemVisibility, Store, VisibilityScope};
+use board_core::{EventBody, ItemId, Seq};
+use board_store::{
+    DrainStatus, EventFeed, EventFilter, FeedError, InboxFeed, ItemVisibility, Store,
+    VisibilityScope,
+};
 use board_store_sqlite::test_support::{self, CommitFault, Connection};
 use std::{sync::Arc, time::Duration};
+
+async fn assert_replay_requests(feed: &mut EventFeed, inbox: &mut InboxFeed) {
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::ZERO, feed.recv()).await,
+            Ok(Err(FeedError::Lagged(0)))
+        ),
+        "The event feed must request replay"
+    );
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::ZERO, inbox.recv()).await,
+            Ok(Err(FeedError::Lagged(0)))
+        ),
+        "The inbox feed must request replay"
+    );
+}
 
 fn error_fields(
     reply: &(StatusCode, Value),
@@ -72,6 +92,7 @@ async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult 
         db.busy_timeout(Duration::from_millis(200))?;
         let lock = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
         drop(db);
+        assert_replay_requests(&mut feed, &mut inbox).await;
         assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
         assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
         let (_temp, db) = reopen(h).await?;
@@ -120,11 +141,8 @@ async fn check_delete(fault: Option<CommitFault>, stored: bool) -> TestResult {
     let h = Harness::start().await?;
     let id = create_item(&h, "commit-check").await?;
     let agent = h.sqlite.get_agent(&"test-agent".parse()?).await?.id;
-    let scope = VisibilityScope::hosted(
-        agent,
-        vec![],
-        ItemVisibility::Items(vec![id.parse::<ItemId>()?]),
-    );
+    let item_id = id.parse::<ItemId>()?;
+    let scope = VisibilityScope::hosted(agent, vec![], ItemVisibility::Items(vec![item_id]));
     let watch = h.sqlite.watch_visibility(scope).await?;
     assert!(watch.is_open());
     let noted = h.sqlite.redaction_generation().finished;
@@ -139,8 +157,26 @@ async fn check_delete(fault: Option<CommitFault>, stored: bool) -> TestResult {
     let reply = h
         .rpc(json!({"method": "delete_item", "params": {"item": id}}))
         .await?;
+    let unknown = fault.is_some();
+    if unknown {
+        assert_replay_requests(&mut feed, &mut inbox).await;
+    }
     assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
     assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
+    if stored {
+        let replay = h
+            .sqlite
+            .events_after(&before, &EventFilter::default(), 2)
+            .await?;
+        let [event] = replay.as_slice() else {
+            panic!("The replay must contain one event");
+        };
+        assert_eq!(event.seq, Seq(before.seq.0 + 1));
+        assert!(
+            matches!(&event.body, EventBody::ItemDeleted { item_id: deleted, .. } if *deleted == item_id),
+            "The replay must contain the item deletion"
+        );
+    }
     let watch_open = watch.is_open();
     let open_for_event = watch.is_open_for(Some(Seq(before.seq.0 + 1)));
     let redacted = h.sqlite.redaction_generation().committed_since(noted);
@@ -150,7 +186,6 @@ async fn check_delete(fault: Option<CommitFault>, stored: bool) -> TestResult {
         [i64::try_from(before.seq.0)?],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    let unknown = fault.is_some();
     assert_eq!(
         (
             error_fields(&reply),
