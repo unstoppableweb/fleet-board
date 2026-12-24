@@ -1162,30 +1162,25 @@ test("labels: added, swapped within a group and removed in the panel, live in an
   const area = catalog.find((label) => label.name === "Area");
   expect(catalog.find((label) => label.name === "Backend")?.group).toBe(area?.id);
 
-  // Order (a race guard): with the first write held, a pick, Esc, a reopen and the undo reach the daemon in pick order.
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => (release = resolve));
-  let writes = 0;
-  let answered = 0;
-  page.on("response", (response) => {
-    if (response.url().endsWith("/api/v1/rpc") && response.request().postDataJSON()?.method === "update_item") answered += 1;
-  });
-  await page.route("**/api/v1/rpc", async (route) => {
-    if (route.request().postDataJSON()?.method === "update_item" && (writes += 1) === 1) await held;
-    await route.continue();
-  });
-  await edit.click();
-  await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
-  await page.keyboard.press("Escape");
-  await expect(menu).toHaveCount(0);
-  await edit.click();
+  // A second choice can reach the daemon only after the first write answers.
+  const { holdNext, answered, requested } = await pickerRoutes(page);
+  const release = holdNext((method) => method === "update_item");
   const bug = menu.getByRole("menuitemcheckbox", { name: "bug" });
+  try {
+    await edit.click();
+    await bug.click();
+    await expect(bug).toBeDisabled();
+    await bug.dispatchEvent("click");
+    await page.keyboard.press("Escape");
+    await expect(menu).toContainText("Saving");
+    await heldAlone(page, requested, "update_item", 0);
+  } finally {
+    release();
+  }
   await expect(bug).toHaveAttribute("aria-checked", "true");
   await bug.click();
-  release();
-  await expect.poll(() => answered).toBe(2);
+  await expect.poll(() => answered("update_item")).toBe(2);
   await expect.poll(applied).toEqual(["Backend", "M"]);
-  await page.unroute("**/api/v1/rpc");
   await second.close();
   expect(errors).toEqual([]);
 });
