@@ -548,13 +548,29 @@ fn webhook_refuses_any_unchecked_address_and_remote_http() {
 /// A fake `fleet` that records argv and stdin. `$FLEET_HOME/old` makes guarded
 /// sends fail with an old-fleet exit code; `refusal` injects one exit-5 error.
 const FAKE_FLEET: &str = r#"#!/bin/sh
-printf '%s\n' "$*" >> "$FLEET_HOME/calls"
 if [ "$*" = 'daemon status' ]; then
+  printf '%s\n' "$*" >> "$FLEET_HOME/calls"
   if [ -f "$FLEET_HOME/down" ]; then exit 3; fi
   exit 0
 fi
-if [ -f "$FLEET_HOME/down" ]; then : > "$FLEET_HOME/started"; fi
+if [ "$1" = --no-start ]; then
+  shift
+  if [ -f "$FLEET_HOME/stdout" ]; then /bin/cat "$FLEET_HOME/stdout"; fi
+  if [ -f "$FLEET_HOME/legacy" ]; then
+    printf '%s\n' "$*" >> "$FLEET_HOME/rejected"
+    /bin/cat "$FLEET_HOME/legacy" >&2
+    exit 2
+  fi
+elif [ ! -f "$FLEET_HOME/legacy" ]; then
+  : > "$FLEET_HOME/started"
+  exit 1
+fi
+printf '%s\n' "$*" >> "$FLEET_HOME/calls"
 printf '%s\n' "$*" >> "$FLEET_HOME/argv"
+if [ -f "$FLEET_HOME/offline" ]; then
+  /bin/cat "$FLEET_HOME/offline" >&2
+  exit 3
+fi
 state=$(/bin/cat "$FLEET_HOME/state")
 if [ "$3" = show ]; then
  if [ -f "$FLEET_HOME/scopes/$4.err" ]; then /bin/cat "$FLEET_HOME/scopes/$4.err" >&2; exit 1; fi
@@ -614,7 +630,7 @@ async fn warm_up_fake_fleet(fleet: &Path, dir: &Path) -> TestResult {
     let status = tokio::time::timeout(
         Duration::from_secs(180),
         tokio::process::Command::new(fleet)
-            .args(["--json", "session", "show", "ses_warm_up"])
+            .args(["--no-start", "--json", "session", "show", "ses_warm_up"])
             .env("FLEET_HOME", &home)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -732,6 +748,7 @@ impl super::channels::FleetRunner for FleetStatus {
         Ok(process::ProcessOutput {
             code: Some(self.0?),
             stdout: Vec::new(),
+            stdout_complete: true,
             stderr: Vec::new(),
             cut: false,
         })
@@ -773,7 +790,7 @@ async fn fleet_status_must_succeed_before_a_session_command() {
 
 #[tokio::test]
 async fn fleet_down_waits_before_the_job_then_delivers_once() -> TestResult {
-    fleet_availability(false).await
+    Box::pin(fleet_availability(false)).await
 }
 
 #[tokio::test]
@@ -889,7 +906,7 @@ async fn hosted_recovery_records_a_lookup_timeout_and_keeps_the_repoint() -> Tes
 
 #[tokio::test]
 async fn hosted_fleet_preserves_the_repoint_and_claim_across_a_status_wait() -> TestResult {
-    fleet_availability(true).await
+    Box::pin(fleet_availability(true)).await
 }
 
 async fn fleet_availability(hosted: bool) -> TestResult {
@@ -948,6 +965,18 @@ async fn fleet_availability(hosted: bool) -> TestResult {
     assert!(!home.join("started").exists());
     assert!(!home.join("stdin").exists());
     tokio::fs::remove_file(home.join("down")).await?;
+    tokio::fs::write(home.join("offline"), DAEMON_DOWN).await?;
+    assert!(deliver(retry, fleet.clone()).await.is_none());
+    let retry = reclaim().await?.ok_or("lost notice after status")?;
+    assert!(!home.join("started").exists());
+    assert_eq!(retry.key, key);
+    assert_eq!(retry.failing_ms, 0);
+    assert_eq!(
+        retry.channel.pending_session.as_deref(),
+        Some("ses_pending")
+    );
+    assert!(retry.channel.last_error.is_none());
+    tokio::fs::remove_file(home.join("offline")).await?;
     let (entered, due) = oneshot::channel();
     let (resume, released) = oneshot::channel();
     let paused = FleetChannel::with_runner(Arc::new(ScriptedFleet {
@@ -976,6 +1005,8 @@ async fn fleet_availability(hosted: bool) -> TestResult {
             .collect::<Vec<_>>(),
         [
             "daemon status",
+            "daemon status",
+            "--json session show ses_current",
             "daemon status",
             "--json session show ses_current",
             "--json session show ses_pending",
@@ -1662,6 +1693,70 @@ async fn fleet_attempt_for_channel(
     Ok((result, args, sent))
 }
 
+const DAEMON_DOWN: &str = r#"{"code":"daemon_not_running","message":"fleetd is not running"}"#;
+
+#[tokio::test]
+async fn fleet_no_start_waits_only_on_a_complete_daemon_reply() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let fleet = fake_fleet(home).await?;
+    let oversized = format!("{DAEMON_DOWN}{}", " ".repeat(8192));
+    for reply in ["", "{", r#"{"code":"other"}"#, &oversized, DAEMON_DOWN] {
+        tokio::fs::write(home.join("offline"), reply).await?;
+        let (result, args, sent) = fleet_attempt(&fleet, home, "running", None).await?;
+        assert!(!home.join("started").exists());
+        assert!(!sent);
+        assert_eq!(args.len(), 1);
+        if reply == DAEMON_DOWN {
+            assert_eq!(result, Attempt::Wait);
+        } else {
+            assert!(matches!(result, Attempt::Retry { .. }));
+        }
+    }
+    tokio::fs::write(home.join("stdout"), vec![0; 65537]).await?;
+    let (result, _, sent) = fleet_attempt(&fleet, home, "running", None).await?;
+    assert!(matches!(result, Attempt::Retry { .. }) && !sent);
+    Ok(())
+}
+
+#[tokio::test]
+async fn fleet_replays_only_the_exact_no_start_usage_error() -> TestResult {
+    let diagnostic = "error: unexpected argument '--no-start' found\n";
+    let oversized = format!("{diagnostic}{}\n", "x".repeat(8192));
+    let unrelated = format!("{diagnostic}\nother error\n\nFor more information, try '--help'.\n");
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    for reply in [
+        "",
+        diagnostic.trim_end(),
+        "error: unexpected argument '--no-start' found elsewhere\n",
+        &oversized,
+        &unrelated,
+        diagnostic,
+    ] {
+        let fleet = fake_fleet(home).await?;
+        tokio::fs::write(home.join("legacy"), reply).await?;
+        tokio::fs::write(home.join("rejected"), "").await?;
+        let (result, args, sent) = fleet_attempt(&fleet, home, "running", None).await?;
+        let rejected = tokio::fs::read_to_string(home.join("rejected")).await?;
+        if reply == diagnostic {
+            assert_eq!(result, Attempt::Delivered);
+            assert!(sent);
+            assert_eq!(args.len(), 1);
+            assert!(args[0].contains("--steer"));
+            assert_eq!(rejected.lines().collect::<Vec<_>>(), args);
+        } else {
+            assert!(matches!(result, Attempt::Retry { .. }));
+            assert!(!sent && args.is_empty());
+        }
+    }
+    let fleet = fake_fleet(home).await?;
+    tokio::fs::write(home.join("stdout"), vec![0; 65537]).await?;
+    let (result, args, sent) = fleet_attempt(&fleet, home, "running", None).await?;
+    assert!(matches!(result, Attempt::Retry { .. }) && !sent && args.is_empty());
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fleet_guarded_send_starts_resumes_or_steers_in_one_call() -> TestResult {
     use FleetSessionState::{Idle, Parked, Stopped};
@@ -1731,13 +1826,28 @@ async fn fleet_state_mismatch_and_fallback_show_are_waits() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_older_fleet_falls_back_to_show_then_send_and_is_remembered() -> TestResult {
     use FleetSessionState::{Idle, Parked, Stopped};
-    for old in ["5", "2"] {
+    for (old, name) in [("5", "fleet"), ("2", "fleet"), ("2", "fleet-old")] {
         let dir = tempfile::tempdir()?;
-        let fleet = fake_fleet(dir.path()).await?;
+        let mut fleet = fake_fleet(dir.path()).await?;
         tokio::fs::write(dir.path().join("old"), old).await?;
+        if old == "2" {
+            let bin = dir.path().join("fleet-old");
+            if name == "fleet" {
+                script(&bin, "#!/bin/sh\nexec \"$FLEET_HOME/fleet\" \"$@\"\n").await?;
+            } else {
+                tokio::fs::symlink(dir.path().join("fleet"), &bin).await?;
+            }
+            fleet = FleetChannel::new(Some(bin));
+            let usage = "error: unexpected argument '--no-start' found\n\nUsage: fleet [OPTIONS] <COMMAND>\n\nFor more information, try '--help'.\n";
+            tokio::fs::write(dir.path().join("legacy"), usage.replace("fleet", name)).await?;
+        }
         // First attempt: the guarded send is refused, then show and send.
         let (result, args, sent) = fleet_attempt(&fleet, dir.path(), "idle", None).await?;
         assert_eq!(result, Attempt::Delivered, "exit {old}");
+        if old == "2" {
+            let rejected = tokio::fs::read_to_string(dir.path().join("rejected")).await?;
+            assert_eq!(rejected.lines().collect::<Vec<_>>(), args);
+        }
         assert_eq!(
             args,
             [
@@ -2201,6 +2311,7 @@ async fn worker_waits_then_recovers_degraded_fleet_and_rearms_unread_messages() 
         &fleet_bin,
         r#"#!/bin/sh
 if [ "$*" = 'daemon status' ]; then exit 0; fi
+[ "$1" = --no-start ] && shift
 printf '%s\n' "$*" >> "$FLEET_HOME/argv"
 if [ "$3" = show ]; then
   /bin/cat "$FLEET_HOME/scopes/$4"
@@ -3475,6 +3586,7 @@ impl super::channels::ExecRunner for RecordedExec {
             Ok(super::process::ProcessOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stdout_complete: true,
                 stderr: Vec::new(),
                 cut: false,
             }),
@@ -3586,7 +3698,7 @@ impl super::channels::FleetRunner for ScriptedFleet {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
-        let action = match args.get(2).map(String::as_str) {
+        let action = match args.get(3).map(String::as_str) {
             None if args == ["daemon", "status"] => "status",
             Some("show") => "show",
             Some("send") => "send",
@@ -3596,6 +3708,7 @@ impl super::channels::FleetRunner for ScriptedFleet {
         let output = |code: i32, stdout: &[u8]| ProcessOutput {
             code: Some(code),
             stdout: stdout.to_vec(),
+            stdout_complete: true,
             stderr: Vec::new(),
             cut: false,
         };
@@ -3656,6 +3769,7 @@ impl super::channels::FleetRunner for ScriptedFleet {
                 Some(Ok(status)) => Ok(ProcessOutput {
                     code: status.code(),
                     stdout: Vec::new(),
+                    stdout_complete: true,
                     stderr: Vec::new(),
                     cut: false,
                 }),
@@ -4999,6 +5113,7 @@ impl super::channels::FleetRunner for MaybeStartedFleet {
             return Ok(process::ProcessOutput {
                 code: Some(0),
                 stdout: Vec::new(),
+                stdout_complete: true,
                 stderr: Vec::new(),
                 cut: false,
             });

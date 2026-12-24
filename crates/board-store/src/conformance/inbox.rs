@@ -7885,7 +7885,7 @@ pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResu
     Ok(())
 }
 
-/// Overflow admission is race-free; folds replace rather than mutate a digest.
+/// Overflow replaces the digest and keeps each removal notice in its own row.
 pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     let a = context(store.as_ref(), 10).await?;
     let b = context_as(store.as_ref(), "full-recipient", 11).await?;
@@ -8114,6 +8114,76 @@ pub async fn inbox_overflow_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!((folded.len(), refolded.len()), (1, 1));
     assert_ne!(refolded[0].id, folded[0].id, "the human's notice folded");
     assert_eq!(refolded[0].urgency, Some(board_core::Urgency::Digest));
+
+    let before_removal = store.inbox_head(recipient).await?;
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(100),
+        ..a.clone()
+    };
+    store
+        .remove_member(&admin, board.board.id, AgentLookup::Id(recipient), false)
+        .await?;
+    let page = store
+        .list_inbox(
+            recipient,
+            InboxFilter {
+                unread_only: true,
+                ..InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let notice = page
+        .items
+        .iter()
+        .find(|message| message.topic == Some(Topic::MemberRemoved))
+        .ok_or_else(|| {
+            StoreError::Internal("the unread list includes a removal notice above the limit".into())
+        })?;
+    assert!(
+        overflow().await?.items == refolded,
+        "the digest is unchanged"
+    );
+    assert_eq!(store.unread_count(recipient).await?, 10_002);
+    let direct_row = page
+        .items
+        .iter()
+        .find(|message| message.kind == board_core::MessageKind::Direct)
+        .ok_or_else(|| StoreError::Internal("the unread list has no direct message".into()))?;
+    store.read_messages(&b, vec![direct_row.id]).await?;
+    assert!(matches!(
+        store.send_message(&a, direct(recipient)?).await,
+        Err(StoreError::Conflict(ConflictReason::InboxFull { .. }))
+    ));
+
+    // Mark all can run before a client reads the stream from its old cursor.
+    let reader = WriteCtx {
+        now: Timestamp(101),
+        ..b.clone()
+    };
+    let marked = store.mark_read(&reader, None).await?;
+    assert!(marked.value.contains(&notice.id));
+    assert_eq!(marked.value.len(), 10_001);
+    assert_eq!(store.unread_count(recipient).await?, 0);
+    let all = store
+        .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+        .await?;
+    assert!(
+        all.items
+            .iter()
+            .any(|message| message.id == notice.id && message.read_at == Some(reader.now))
+    );
+    let replay = store.inbox_after(recipient, &before_removal, 100).await?;
+    let received = replay
+        .first()
+        .ok_or_else(|| StoreError::Internal("the private stream has no events to replay".into()))?;
+    assert!(
+        matches!(&received.body, InboxEventBody::MessageReceived { message }
+        if message.id == notice.id && message.topic == Some(Topic::MemberRemoved))
+    );
+    assert!(replay[1..].iter().any(|event| matches!(&event.body,
+        InboxEventBody::MessagesRead { ids } if ids.contains(&notice.id))));
     Ok(())
 }
 

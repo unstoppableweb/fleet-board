@@ -581,7 +581,9 @@ pub(crate) fn admit_notification(
     {
         return Ok(());
     }
-    if regular_unread(m.conn, agent)? < UNREAD_LIMIT {
+    // A removal notice keeps its own row and counts toward the unread limit.
+    if message.topic == Some(Topic::MemberRemoved) || regular_unread(m.conn, agent)? < UNREAD_LIMIT
+    {
         return insert(m, &mut message);
     }
     let topic = message

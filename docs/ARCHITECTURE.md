@@ -1462,9 +1462,12 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   a current grant on each board that a new notification references or quotes.
   The store admits the explicit `member_removed` notice after the grant ends.
 - **Read state.** `read_messages { ids }` returns the full messages and marks
-  them read; `mark_read` marks without returning, and can mark all unread
-  at once. Reading an already read message keeps its first `read_at`.
+  them read. `mark_read` returns the IDs of the messages it marks read.
+  Reading an already read message keeps its first `read_at`.
   Unread messages are kept until read.
+  Mark-all-read uses the unread rows in its write transaction. It can mark a
+  notice that arrived after the page's cursor. The private stream can still
+  replay that notice's `message_received` event before its `messages_read` event.
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as
@@ -1479,17 +1482,17 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   once an hour, in batches of 1,000 rows, writing a `messages_removed`
   (reason `expired`)
   inbox event for each affected agent.
-- **Admission, not eviction.** No unread message is ever dropped. Each agent
-  holds at most 10,000 unread messages:
-  - **Direct messages** beyond that bound are refused to the sender
-    (`conflict/inbox_full`).
-  - **Notifications** beyond it are folded into one per-agent **overflow
-    digest** message (topic `overflow`). The digest counts what was folded
-    in, by topic and item, and points to the item histories, which hold
-    every change.
-  - Direct messages and notifications both count toward the bound. The
-    digest is exempt (one per agent), so an inbox full of direct messages
-    still records every notification it could not take.
+- **Admission, not eviction.** No unread message is ever dropped. The limit for ordinary admission is 10,000 unread
+  rows per agent. Only the overflow digest is exempt from this count.
+  - At or above the limit, the store refuses **direct messages** with
+    `conflict/inbox_full`.
+  - The store always inserts a **removal notice** (`member_removed`) as its
+    own row and leaves the digest unchanged. Each unread removal notice
+    counts toward the limit. These notices can raise the count above it.
+  - At or above the limit, the store folds other **notifications** into one
+    per-agent **overflow digest** (topic `overflow`). The digest counts
+    folded notices by topic and item. It points to the item histories,
+    which hold every change.
   - Folding **replaces** the digest with a new message carrying the
     cumulative counts. In the same transaction, the old digest row is
     deleted and announced with `messages_removed { reason: superseded }`.
@@ -1499,8 +1502,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - The digest counts at most the 50 items with the most folded
     notifications, then "and N more items", which keeps it well under the
     16 KiB message limit.
-  - A transactionally maintained `unread_count` per agent feeds
-    `inbox_counts` and the `X-Board-Unread` notice without counting rows.
+  - The store updates `unread_count` in the same transaction as the rows.
+    This count includes every unread row, including the digest and each
+    removal notice. It feeds `inbox_counts` and `X-Board-Unread`.
     The daemon caches each agent's count in memory (5 s TTL, at most
     10,000 agents). A cache hit skips the store read entirely.
     A generation counter guards against stale writes: the reader
@@ -7128,7 +7132,7 @@ approve.
 |---|---|---|---|
 | `exec` | an argv template (placeholders `{agent}`, `{count}`, `{session}` fill only whole elements, from a strict character set), working dir, timeout (≤ 60 s), an env allowlist | spawns it directly, never through `sh -c`, in its own process group, with the payload as JSON on stdin; exit 0 = delivered, 75 = retry, anything else = failure | anything with a CLI: custom relays, the `fleet` CLI, `opencode` clients |
 | `webhook` | URL (no userinfo), `format` (`board_v1`, or `opencode_v1` for OpenCode 1.x's `POST /session/{id}/prompt_async`), an optional secret name, timeout | POSTs the payload with `X-Board-Signature: t=<unix>,v1=<hmac-sha256>` and `Idempotency-Key`; see the security rules below | agents' own servers, OpenCode 1.x, Cursor cloud relays |
-| `fleet` | fleet session id, optional `FLEET_HOME`, `wake` (default `idle`, `parked`, `running`; `stopped` only when listed) | one guarded call, `fleet --json session send <ses> - [--steer] --if-state <wake states>` (fleet-rs #39): fleet checks the state atomically in its daemon, then starts a turn (idle), resumes (parked) or, with `--steer` (added when `running` is listed), adds the notice to the active turn (Claude and Codex sessions; an ACP session refuses). Exit 4 (`state_mismatch`) means nothing happened and is a **wait**, not a failure (see Retries below); exit 1 or 3 is retried, except fleet's caller refusal (exit 1, and stderr exactly the refusal line for this channel's session; see Failure reasons), which is `unauthorized_caller`: dead at once, and the channel degrades at once (see Failure reasons below). Exit 5 is classified from fleet's error (under `--json`, fleet-rs #58 writes one stderr object `{"code":"unsupported_feature","details":{"feature":…}}`; older fleets print a line of text, matched instead). stderr is capped at 8 KiB, never logged and never stored; for the caller refusal, boardd stores only a template detail built from parsed values, as the channel's `last_error` (Failure reasons below). A **steering refusal** (`steer_mid_turn`, or any other exit-5 text, such as "harness cannot steer a running turn") retries the same attempt at once without `--steer` and with `running` dropped from `--if-state`, and that channel alone sends without steering for ten minutes (a wake list of only `running` then cannot be delivered: it is retried as a failure, not a wait, so the channel degrades and its escalation agent is told). A `fleet` without send options (`send_turn.options`, or a usage error for the flags, exit 2) is driven the old way for ten minutes before the guarded call is tried again: `fleet --json session show <ses>`, then `fleet --json session send <ses> -` when the state is idle, parked or (if listed) stopped; any other state is a wait (a running session waits for its turn to end, since an older fleet cannot steer), except that a wake list of only `running` fails as above. **Known limitation, older `fleet` only:** a session that stops between that show and send is restarted even without `wake: stopped`; the window is one CLI round trip. | every harness fleet runs |
+| `fleet` | fleet session id, optional `FLEET_HOME`, `wake` (default `idle`, `parked`, `running`; `stopped` only when listed) | one guarded call, `fleet --no-start --json session send <ses> - [--steer] --if-state <wake states>` (fleet-rs #39): fleet checks the state atomically in its daemon, then starts a turn (idle), resumes (parked) or, with `--steer` (added when `running` is listed), adds the notice to the active turn (Claude and Codex sessions; an ACP session refuses). Exit 4 (`state_mismatch`) means nothing happened and is a **wait**, not a failure (see Retries below); exit 3 with `daemon_not_running` also waits. Other exit 3 and exit 1 errors are retried, except fleet's caller refusal (exit 1, and stderr exactly the refusal line for this channel's session; see Failure reasons), which is `unauthorized_caller`: dead at once, and the channel degrades at once (see Failure reasons below). Exit 5 is classified from fleet's error (under `--json`, fleet-rs #58 writes one stderr object `{"code":"unsupported_feature","details":{"feature":…}}`; older fleets print a line of text, matched instead). stderr is capped at 8 KiB, never logged and never stored; for the caller refusal, boardd stores only a template detail built from parsed values, as the channel's `last_error` (Failure reasons below). A **steering refusal** (`steer_mid_turn`, or any other exit-5 text, such as "harness cannot steer a running turn") retries the same attempt at once without `--steer` and with `running` dropped from `--if-state`, and that channel alone sends without steering for ten minutes (a wake list of only `running` then cannot be delivered: it is retried as a failure, not a wait, so the channel degrades and its escalation agent is told). A `fleet` without send options (`send_turn.options`, or a usage error for the flags, exit 2) is driven the old way for ten minutes before the guarded call is tried again: `fleet --no-start --json session show <ses>`, then `fleet --no-start --json session send <ses> -` when the state is idle, parked or (if listed) stopped; any other state is a wait (a running session waits for its turn to end, since an older fleet cannot steer), except that a wake list of only `running` fails as above. **Known limitation, older `fleet` only:** a session that stops between that show and send is restarted even without `wake: stopped`; the window is one CLI round trip. | every harness fleet runs |
 | `mcp` (reserved; deferred) | that the agent is connected through `board mcp` | piggybacks on tool results (that part ships with Phase 13 for every MCP caller, §8.3); would push a `claude/channel` notification where Claude Code channels are enabled. The push waits for a target-client test showing it starts a turn (ADR 0002). | MCP-connected agents |
 
 Later kinds stay behind feature flags until their interfaces are documented
@@ -7364,7 +7368,7 @@ pending | retrying → cancelled
   `pending_session`, cancels that channel's frozen batch and re-arms its
   unread messages once; the channel id and its other options are kept.
   Before that channel's next send, the delivery worker runs
-  `fleet --json session show` for the current and the pending session and
+  `fleet --no-start --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
   and `project_id`. A complete `NotFound` reply means `session_unknown`.
   Other lookup errors, incomplete or invalid replies and failed status checks
@@ -7392,8 +7396,12 @@ pending | retrying → cancelled
   The status check, lookups and fallback sends share one 60-second deadline.
   Sends need at least 15 seconds left. The worker retries if the fallback
   lookup lacks a state or exit 5 has empty or truncated stderr.
-  If fleetd stops after the check, any session command during the rest of
-  that job can still restart it.
+  Each session command also uses `--no-start`, including fallback calls.
+  If fleetd stops after the check, exit 3 with a complete `daemon_not_running`
+  JSON error waits without charging the batch or refusing a pending repoint.
+  Only an older CLI's exit 2 with `unexpected argument '--no-start' found`
+  repeats that command without the flag. Only then can a session command
+  restart fleetd between the status check and the job deadline.
   Use a `fleet` channel. An `exec` channel that runs `fleet` skips the check and can start fleetd without `--no-start`.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
