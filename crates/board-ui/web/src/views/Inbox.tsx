@@ -62,9 +62,9 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
       presence: presence !== null,
       handlers: {
         event: (envelope) => {
-          const topic = envelope.kind === "message_received" && inboxEventMessage(envelope.data)?.topic;
-          if (hostedRpc === client.rpc && (topic === "member_removed" || topic === "overflow")) {
-            if (topic === "member_removed") return reloadOnAccessEnd(client.rpc);
+          const topic = hostedRpc === client.rpc && envelope.kind === "message_received" && inboxEventMessage(envelope.data)?.topic;
+          if (topic === "member_removed") return reloadOnAccessEnd(client.rpc);
+          if (topic === "overflow") {
             controller.store.reset(envelope.cursor);
             reset();
           } else controller.applyEvent(envelope);

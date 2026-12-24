@@ -7,15 +7,10 @@ import { createEffect, createMemo, createSignal, on, onCleanup, Show, untrack, t
 import { hashQuery, withQuery } from "../route";
 import { Button } from "../ui/Button";
 import type { CardFilter } from "./filter";
-import { replaceAddress } from "../egress";
+import { replaceHash } from "../egress";
 
 /** A modal dialog (an attachment preview, a confirmation) is open: quick open waits, so Esc stays the dialog's. */
 export const modalOpen = (): boolean => document.querySelector('[aria-modal="true"]') !== null;
-
-/** Replaces the address's hash in place (no history entry), keeping App's history state. */
-const replaceHash = (hash: string): void => {
-  if (location.hash !== hash) replaceAddress(history.state, location.search + hash);
-};
 
 export interface ViewSearch {
   query: Accessor<string>;

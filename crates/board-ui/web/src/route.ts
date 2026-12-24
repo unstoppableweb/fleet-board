@@ -73,10 +73,10 @@ export function withQuery(hash: string, query: string): string {
 }
 
 /** The hash without its search, for the route patterns. */
-const pathOf = (hash: string): string => {
+export function pathOf(hash: string): string {
   const at = hash.indexOf("?");
   return at < 0 ? hash : hash.slice(0, at);
-};
+}
 
 /** The board view a hash names (with an open item), or null for the board picker. */
 export function parseRoute(rawHash: string): BoardRoute | null {

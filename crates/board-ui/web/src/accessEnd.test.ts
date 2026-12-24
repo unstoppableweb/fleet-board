@@ -7,16 +7,23 @@ const clientRpc = (): Rpc => async () => { throw new Error("Unexpected RPC"); };
 describe("reload after access ends", () => {
   const reload = vi.fn();
   const closePage = vi.fn();
+  const writeMark = vi.fn();
   const rpc = clientRpc();
+  let browser: EventTarget;
   beforeEach(() => {
     reload.mockClear();
     closePage.mockClear();
-    setAccessEndView(() => closePage(ACCESS_END_NOTICE));
-    setHostedRpc(rpc);
+    writeMark.mockReset();
+    browser = new EventTarget();
     vi.stubGlobal("location", { reload, origin: "https://example.test", pathname: "/" });
     const history = { state: null as unknown, replaceState(state: unknown) { this.state = state; } };
     vi.stubGlobal("history", history);
     vi.stubGlobal("sessionStorage", {});
+    vi.stubGlobal("localStorage", { setItem: writeMark });
+    vi.stubGlobal("addEventListener", browser.addEventListener.bind(browser));
+    vi.stubGlobal("removeEventListener", browser.removeEventListener.bind(browser));
+    setAccessEndView(() => closePage(ACCESS_END_NOTICE));
+    setHostedRpc(rpc);
     vi.useFakeTimers();
     vi.setSystemTime(100_000);
   });
@@ -43,6 +50,26 @@ describe("reload after access ends", () => {
     expect(() => reloadOnAccessEnd(rpc)).not.toThrow();
     expect(closePage).toHaveBeenCalledOnce();
     expect(reload).not.toHaveBeenCalled();
+  });
+
+  it("writes a time for hosted self-removal and reloads if storage rejects the write", () => {
+    writeMark.mockImplementation(() => { throw new Error("Storage unavailable"); });
+    reloadOnAccessEnd(rpc, true);
+    expect(writeMark).toHaveBeenCalledExactlyOnceWith("boardAccessEnd", "100000");
+    expect(reload).toHaveBeenCalledOnce();
+  });
+
+  it("receives the mark once in hosted mode and sends no mark in reply", () => {
+    const mark = Object.assign(new Event("storage"), { key: "boardAccessEnd", newValue: "100000", storageArea: localStorage });
+    setHostedRpc(false);
+    browser.dispatchEvent(mark);
+    reloadOnAccessEnd(rpc, true);
+    expect(reload).not.toHaveBeenCalled();
+    setHostedRpc(rpc);
+    browser.dispatchEvent(mark);
+    browser.dispatchEvent(mark);
+    expect(reload).toHaveBeenCalledOnce();
+    expect(writeMark).not.toHaveBeenCalled();
   });
 
   it("shows the notice and prevents a second reload for one minute", () => {

@@ -501,12 +501,9 @@ function Members(props: {
       if (result === undefined) return;
       if (props.ctx.accept(result)) {
         props.list.applyLeft(id, result.cursor);
-        // A successful self-removal ends a hosted grant.
-        if (id === props.self) {
-          props.ctx.store.applyMembership(false, cursorSeq(result.cursor));
-          reloadOnAccessEnd(props.rpc);
-        }
+        if (id === props.self) props.ctx.store.applyMembership(false, cursorSeq(result.cursor));
       }
+      if (id === props.self) reloadOnAccessEnd(props.rpc, true);
       if (removing()?.agent.id === id) setRemoving(null);
     });
   };

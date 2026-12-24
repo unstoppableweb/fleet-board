@@ -611,16 +611,13 @@ export class BoardController {
         return;
       }
       if (hasCode(error, "not_found")) {
-        const loaded = this.store.board() !== null;
         if (this.onUnavailable) {
-          if (loaded) reloadOnAccessEnd(this.rpc);
-          this.suspendGrant();
-          return;
+          if (this.store.board()) reloadOnAccessEnd(this.rpc);
+          return this.suspendGrant();
         }
-        if (loaded) {
+        if (this.store.board()) {
           this.store.markBoardDeleted();
-          this.dispose();
-          return;
+          return this.dispose();
         }
       }
       if (isPermanent(error)) {

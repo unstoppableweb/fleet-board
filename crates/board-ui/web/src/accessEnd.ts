@@ -1,19 +1,37 @@
-import { replaceAddress } from "./egress";
+import { replaceAddress, replaceHash } from "./egress";
+import { pathOf } from "./route";
 import type { Rpc } from "./api/types";
 
 export const ACCESS_END_NOTICE = "A board is no longer available to you. Reload the page to continue.";
 
-let showNotice = (): void => {};
+let showNotice: () => void;
 /** Each client owns its RPC function. Only the active hosted client can end access. */
 export let hostedRpc: Rpc | false | null | undefined;
-export const setHostedRpc = (rpc?: typeof hostedRpc) => hostedRpc = rpc;
-export function setAccessEndView(show: () => void): void {
-  showNotice = show;
+export function setHostedRpc(rpc?: typeof hostedRpc): void {
+  hostedRpc = rpc;
+  if (rpc || history.state?.boardAccessEnd) addEventListener("popstate", stripSearch);
+  if (rpc) addEventListener("storage", onAccessEndMark);
+  else removeEventListener("storage", onAccessEndMark);
 }
 
-export function reloadOnAccessEnd(rpc: Rpc): void {
+function onAccessEndMark(event: StorageEvent): void {
+  try {
+    if (hostedRpc && event.key === "boardAccessEnd" && event.newValue && event.storageArea === localStorage) reloadOnAccessEnd(hostedRpc);
+  } catch { /* Storage can be unavailable. */ }
+}
+
+function stripSearch(): void {
+  replaceHash(pathOf(location.hash));
+}
+
+export const setAccessEndView = (show: () => void) => { showNotice = show; };
+
+export function reloadOnAccessEnd(rpc: Rpc, selfRemoval = false): void {
   if (rpc !== hostedRpc) return;
   showNotice();
+  if (selfRemoval) {
+    try { localStorage.setItem("boardAccessEnd", String(Date.now())); } catch { /* Storage is optional. */ }
+  }
   try {
     const now = Date.now();
     if (now - +sessionStorage.boardAccessEnd < 60_000) return;

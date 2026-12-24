@@ -1011,7 +1011,7 @@ test("hosted search ignores queries from the address and from Back", async ({ pa
   await expect(search).toHaveValue("");
 });
 
-test("a confirmed loss of access reloads the page and Back shows no private search", async ({ page }) => {
+test("an access-end reload clears search from Back and Forward entries", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "access-end");
   const title = "Text from the open task";
@@ -1045,6 +1045,18 @@ test("a confirmed loss of access reloads the page and Back shows no private sear
   await expect(panel.getByTestId("item-title")).toHaveText(title);
   await draft.click();
   await draft.pressSequentially("A draft that quotes the open task");
+  const firstEntry = await page.evaluate(() => {
+    const hash = location.hash;
+    const board = hash.split("/i/")[0];
+    const i = history.state.i as number;
+    history.replaceState({ i }, "", `${board}?q=Task+one`);
+    for (let offset = 1; offset < 4; offset++) {
+      history.pushState({ i: i + offset }, "", `${board}?q=Task+${offset + 1}`);
+    }
+    history.pushState({ i: i + 4 }, "", hash);
+    return i;
+  });
+  const atEntry = (i: number) => expect.poll(() => page.evaluate(() => history.state?.i)).toBe(i);
   let reloads = 0;
   page.on("request", (request) => {
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) reloads++;
@@ -1061,13 +1073,26 @@ test("a confirmed loss of access reloads the page and Back shows no private sear
   await expect.poll(() => reloads, { timeout: 10_000 }).toBe(1);
   await expect(page.getByTestId("connecting")).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
+  await page.evaluate(() => history.go(-2));
+  await atEntry(firstEntry + 2);
+  await expect.soft(page).toHaveURL(boardUrl(state, board), { timeout: 2000 });
+  await page.goForward();
+  await atEntry(firstEntry + 3);
+  await expect.soft(page).toHaveURL(boardUrl(state, board), { timeout: 2000 });
+  await expect(page.getByTestId("connecting")).toBeVisible();
+  await page.goForward();
   releaseHello();
   await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
   await expect(draft).toHaveCount(0);
-  expect(reloads).toBe(1);
-  await page.goBack();
+  await page.evaluate(() => history.go(-4));
+  await atEntry(firstEntry);
   await expect(page).toHaveURL(boardUrl(state, board));
+  await page.goForward();
+  await atEntry(firstEntry + 1);
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
+  expect(reloads).toBe(1);
 });
 
 test("a not_a_member refusal puts the card back and shows the join prompt", async ({ page }) => {
