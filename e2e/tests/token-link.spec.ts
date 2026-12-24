@@ -50,6 +50,42 @@ test("startup without a token clears the old access notice before sign-in", asyn
   await expect(page.getByTestId("signed-in")).toBeVisible();
 });
 
+test("the access-end notice strips sign-in tokens from the address and history", async ({ page }) => {
+  const state = readState();
+  const other = await newAgent(state, "notice-paste", "human");
+  await authorize(page, state);
+  await page.addInitScript(() => sessionStorage.setItem("boardAccessEndPending", "1"));
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = (await response.json()) as { manifest: { features: string[] } };
+    welcome.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json: welcome });
+  });
+  await page.goto(state.httpUrl);
+  const notice = page.getByRole("alert");
+  await expect(notice).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  await markDocument(page);
+
+  const history = await page.context().newCDPSession(page);
+  const before = await history.send("Page.getNavigationHistory");
+  let pastedRequests = 0;
+  page.on("request", (request) => {
+    if (request.headers().authorization === `Bearer ${other.token}`) pastedRequests += 1;
+  });
+  await pasteLink(page, other.token);
+  await settled(page);
+  const after = await history.send("Page.getNavigationHistory");
+  await history.detach();
+
+  expect(page.url().includes("token=") || page.url().includes(other.token), "token in address").toBe(false);
+  expect(after.entries.length).toBe(before.entries.length + 1);
+  expect(after.entries.some(({ url }) => url.includes("token=") || url.includes(other.token)), "token in history").toBe(false);
+  expect(await storedIs(page, state.token)).toBe(true);
+  expect(pastedRequests).toBe(0);
+  expect(await sameDocument(page)).toBe(true);
+  await expect(notice).toBeVisible();
+});
+
 test("a link pasted into an unauthorized tab adopts the new token without a reload", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "paste");
