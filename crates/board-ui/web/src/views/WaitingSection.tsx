@@ -279,7 +279,9 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
               when={questions()}
               fallback={
                 <p class="waiting-text" data-testid="waiting-text">
-                  {redactText(row()?.waiting_question ?? "")}
+                  {count() ? p.controller.detailReadFailed && <>
+                    The question could not be loaded. <Button size="sm" onClick={() => void p.controller.repull()}>Try again</Button>
+                  </> : redactText(row()?.waiting_question ?? "")}
                 </p>
               }
             >
