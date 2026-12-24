@@ -907,13 +907,20 @@ export function BoardView(props: {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
   };
   const appearance = props.client.manifest?.features.includes("board.appearance_guard");
+  const [openAppearance, setOpenAppearance] = createSignal<(opener: HTMLElement) => void>();
   const heading = () => {
     const current = board();
     return (
       <span class="entity-label">
         {current && <a class="entity-label"
-          href={appearance && admin() ? settingsHash(current.slug, "appearance") : undefined}
-          aria-label={appearance && admin() ? "Change board icon and color" : undefined}>
+          href={appearance && admin() ? openAppearance() && section() !== null ? location.hash : settingsHash(current.slug, "appearance") : undefined}
+          aria-label={appearance && admin() ? "Change board icon and color" : undefined}
+          onClick={(event) => {
+            const open = openAppearance();
+            if (!open || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            event.preventDefault();
+            open(event.currentTarget);
+          }}>
           <EntityIcon icon={current.icon} color={current.color} size={20} fallback={current.id} />
         </a>}
         <span>{boardName()}</span>
@@ -1190,6 +1197,7 @@ export function BoardView(props: {
         <BoardSettings
           refs={refs}
           section={section}
+          setOpenAppearance={setOpenAppearance}
           hidden={unavailable()}
           client={props.client}
           controller={controller}

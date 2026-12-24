@@ -549,7 +549,8 @@ impl BoardPatch {
     /// Compares appearance inside the transaction that applies the patch.
     pub fn check_appearance(&self, board: &Board) -> Result<(), ConflictReason> {
         if let Some(expected) = &self.if_appearance
-            && (expected.icon != board.icon || expected.color != board.color)
+            && (expected.icon != board.icon
+                || expected.color.clone().map(Color::into_rgb) != board.color)
         {
             return Err(ConflictReason::BoardAppearanceMismatch {
                 current_version: board.version,

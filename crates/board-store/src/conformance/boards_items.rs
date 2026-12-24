@@ -1565,6 +1565,25 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(unchanged.events, []);
     assert_eq!(unchanged.value.board.icon.as_deref(), Some("folder"));
     assert_eq!(unchanged.value.board.color, Some(normalized));
+    let guarded_noop = store
+        .update_board(
+            &admin,
+            board_id,
+            BoardPatch {
+                icon: Some(Some("folder".into())),
+                if_appearance: Some(board_core::appearance::BoardAppearance {
+                    icon: Some("folder".into()),
+                    color: Some(board_core::Color::parse("#ABC")?),
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(guarded_noop.events.is_empty());
+    assert_eq!(
+        guarded_noop.value.board.version,
+        unchanged.value.board.version
+    );
     assert_eq!(
         unchanged.value.board.version,
         updated.value.board.version + 2

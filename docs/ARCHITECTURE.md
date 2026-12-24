@@ -455,7 +455,8 @@ messages and enforces ownership.
   expected pair means that the corresponding field has no stored value.
   A mismatch returns `conflict/board_appearance_mismatch` with `current` and
   `current_version`. The patch, including any other settings, writes nothing.
-  Colors accept `#rgb` and `#rrggbb`. The store expands the short form.
+  Colors accept `#rgb` and `#rrggbb`. Appearance writes and their guards
+  use the expanded form.
   An effective update writes one `board_updated` event with the changed fields
   and their previous and new values, and increments only the board version.
   An unchanged patch writes no event. Admins also manage statuses, membership roles, board deletion and

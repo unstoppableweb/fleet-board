@@ -13,7 +13,7 @@ export interface Appearance {
 
 interface Props {
   value: Appearance;
-  anchor: HTMLButtonElement;
+  anchor: HTMLElement;
   fallback: string;
   onApply(initial: Appearance, value: Appearance): void;
   onCancel(): void;
@@ -130,7 +130,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
   onCleanup(registerDraft("Board icon and color", () => icon() !== initial.icon || color() !== initial.color || badHex()));
 
   return <Popover
-    open anchor={() => props.anchor} role="dialog" label="Board icon and color"
+    open anchor={() => props.anchor} opener={props.anchor} role="dialog" label="Board icon and color"
     class="appearance-picker"
     onClose={(reason) => {
       if (reason === "escape" && custom()) {

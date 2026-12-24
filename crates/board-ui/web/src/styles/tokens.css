@@ -128,6 +128,7 @@
   --line-quaternary: rgba(0, 0, 0, 0.065);
   --line-disabled: rgba(0, 0, 0, 0.065);
   --line-selected: #5B5B5A;
+  --line-swatch: color-mix(in srgb, currentColor 50%, transparent);
   --line-focus: #209424;
   --line-accent: color-mix(in srgb, #058813 85.1%, transparent);
   --line-destructive: color-mix(in srgb, #D80318 73.1%, transparent);

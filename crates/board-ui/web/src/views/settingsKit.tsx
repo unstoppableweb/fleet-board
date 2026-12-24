@@ -57,7 +57,7 @@ export interface SettingsCtx {
    * lifetime: while any is dirty (and access is not lost), leaving the page
    * or the section asks first, and closing the tab warns.
    */
-  trackDirty(section: string, dirty: Accessor<boolean>): void;
+  trackDirty(section: string, dirty: Accessor<boolean>, onDiscard?: () => void): void;
 }
 
 /** A section's busy flag and error line, and `run`, which sets busy around a write (clearing the error first). */

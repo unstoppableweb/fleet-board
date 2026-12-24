@@ -2547,10 +2547,12 @@ left and one section at a time, each with its own address.
   form there.
 - **Icon and color.** General offers the picker to confirmed admins when
   the daemon announces `board.appearance` and `board.appearance_guard`.
-  The board icon in the header links to General and opens the picker for an
-  admin. The picker and its CSS load when it opens. Apply adds the choice to
-  the General draft. Save checks the current connection's manifest and sends
-  the changed fields with `if_appearance` through `update_board`. A failed
+  The board icon in the header opens the picker in place from General, or
+  links to General from another view. The picker and its CSS load when it
+  opens. Apply adds the choice to the General draft. Save checks the daemon's
+  manifest before sending the changed fields with `if_appearance` through
+  `update_board`. If an older daemon takes over between the check and write,
+  it ignores the guard and the last authorized write wins, as on main. A failed
   save keeps the draft. A conflict offers Use current and Save mine. Save mine
   uses the current appearance as its next precondition. The hosted access-end
   reload clears the draft. The picker follows Linear's grouped choices and

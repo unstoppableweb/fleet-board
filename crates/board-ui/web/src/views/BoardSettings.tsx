@@ -7,7 +7,7 @@
 // sees it read-only. Every write carries an idempotency key. Laid out like
 // Linear's team settings: a section nav on the left, one section at a time,
 // the danger zone at the end of General.
-import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX, type Setter } from "solid-js";
 import { reloadOnAccessEnd } from "../accessEnd";
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
@@ -43,6 +43,8 @@ export interface BoardSettingsProps {
   refs: TaskRefScope;
   /** The route's settings section, or null outside settings. An unknown section shows General. */
   section: Accessor<string | null>;
+  /** Registers the header shortcut while General is mounted. */
+  setOpenAppearance: Setter<((opener: HTMLElement) => void) | undefined>;
   hidden?: boolean;
   client: ApiClient;
   controller: BoardController;
@@ -171,7 +173,7 @@ const sameAppearance = (a: Appearance, b: Appearance) => a.icon === b.icon && a.
 const canSetAppearance = (features?: readonly string[]) =>
   features?.includes("board.appearance") && features.includes("board.appearance_guard");
 
-function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiClient; estimates: boolean; openAppearance: boolean }): JSX.Element {
+function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiClient; estimates: boolean; openAppearance: boolean; setOpenAppearance: BoardSettingsProps["setOpenAppearance"] }): JSX.Element {
   const ctx = props.ctx;
   // A field left untouched follows the board (a rename by someone else shows at once).
   const [name, setName] = createSignal<string | null>(null);
@@ -185,7 +187,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [saved, setSaved] = createSignal(false);
   const [draft, setDraft] = createSignal<{ base: Appearance; value: Appearance }>();
   const [refused, setRefused] = createSignal<CurrentAppearance & { timeline: number }>();
-  const [anchor, setAnchor] = createSignal<HTMLButtonElement>();
+  const [anchor, setAnchor] = createSignal<HTMLElement>();
   let appearanceTrigger: HTMLButtonElement;
   const offered = canSetAppearance(props.client.manifest?.features);
   const { store } = ctx;
@@ -194,6 +196,11 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     return ctx.editable() && store.admin === true && !store.outOfSync && !store.reloading;
   };
   onReadOnly(ctx, () => setConfirming(false));
+  onCleanup(() => setDraft(undefined));
+  props.setOpenAppearance(() => (opener: HTMLElement) => {
+    if (offered && mayEdit()) setAnchor(opener);
+  });
+  onCleanup(() => props.setOpenAppearance(undefined));
   createEffect(() => {
     if (props.openAppearance && offered && mayEdit()) {
       appearanceTrigger.focus();
@@ -244,11 +251,13 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     };
   };
   const newSlug = (): string => slug().trim().toLowerCase();
-  ctx.trackDirty("General", () => !!draft() || Object.keys(changes()).length > 0 || (newSlug() !== "" && newSlug() !== props.board().slug));
+  ctx.trackDirty("General", () => !!draft() || Object.keys(changes()).length > 0 || (newSlug() !== "" && newSlug() !== props.board().slug),
+    () => setDraft(undefined));
   const send = (action: string, params: Omit<ParamsOf<"update_board">, "board">, appearance?: ReturnType<typeof draft>): Promise<boolean> =>
     run(async () => {
       setSaved(false);
       const sentTimeline = store.timeline;
+      const canSend = appearance && (() => draft() === appearance && mayEdit());
       const result = await ctx.write(action, "update_board", { board: ctx.board(), ...params }, (message, error) => {
         if (!appearance) setError(message);
         else if (draft() === appearance) {
@@ -257,8 +266,8 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             setRefused({ ...details.current as Appearance, version: details.current_version ?? 0, timeline: sentTimeline });
           } else setError("Could not save the board icon and color. Retry.");
         }
-      }, appearance && (() => draft() === appearance && mayEdit()));
-      if (result === undefined || (appearance && !mayEdit())) return false;
+      }, canSend);
+      if (result === undefined || (canSend && !canSend())) return false;
       if (ctx.accept(result)) {
         ctx.store.applyBoard(result.board);
         ctx.statuses.applySet("task", result.task_statuses, result.cursor);
@@ -366,7 +375,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
         <Show when={offered && mayEdit()}>
           <div class="settings-form">
             <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={busy() || !mayEdit()}
-              onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget as HTMLButtonElement)}>
+              onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget)}>
               Icon and color
             </Button>
           </div>
@@ -1042,8 +1051,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
   // tab warns (App's too). Drafts keep counting while the role is only
   // unknown (being read again, a failed read): they wait for Retry. Once
   // access is lost they are dropped by design, so nothing counts.
-  const trackDirty = (section: string, source: Accessor<boolean>): void => {
-    onCleanup(registerDraft(section, () => !lost() && source()));
+  const trackDirty = (section: string, source: Accessor<boolean>, onDiscard?: () => void): void => {
+    onCleanup(registerDraft(section, () => !lost() && source(), "leave", onDiscard));
   };
   const keys = new Map<string, { fingerprint: string; key: string }>();
   /** Each write's answer, with the timeline its request was sent in (`accept`). */
@@ -1276,7 +1285,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
               <Switch>
                 <Match when={section() === "general"}>
                   <General ctx={ctx} board={b} client={props.client} estimates={features.includes(ITEM_ESTIMATE_FEATURE)}
-                    openAppearance={props.section() === "appearance"} />
+                    openAppearance={props.section() === "appearance"} setOpenAppearance={props.setOpenAppearance} />
                   <Show when={formerSlugs}>
                     {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
                   </Show>

@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, waitForDrag, type E2EState } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, frames, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, waitForDrag, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -869,6 +869,51 @@ appearanceTest("appearance: a role change during the feature check prevents the 
   await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
   await expect(page.getByTestId("general-save")).toBeEnabled();
   expect(writes).toBe(0);
+});
+
+appearanceTest("appearance: discarding General during the feature check never sends the draft", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  await appearanceTrigger(page).click();
+  await appearancePicker(page).getByRole("button", { name: "Folder", exact: true }).click();
+  await appearancePicker(page).getByRole("button", { name: "Apply" }).click();
+  await page.getByTestId("general-name").fill("Discard this name");
+
+  let writes = 0;
+  await page.route("**/api/v1/rpc", (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") writes += 1;
+    return route.fallback();
+  });
+  let releaseCheck!: () => void;
+  const waiting = new Promise<void>((resolve) => { releaseCheck = resolve; });
+  await page.route("**/api/v1/hello", async (route) => {
+    await waiting;
+    await route.fallback();
+  }, { times: 1 });
+  const check = page.waitForRequest("**/api/v1/hello");
+  try {
+    await page.getByTestId("general-save").click();
+    await check;
+    await page.locator('[data-testid="settings-nav"][data-section="instructions"]').click();
+    // Let Discard change the address but hold routing so General stays
+    // mounted when the feature check answers.
+    await page.evaluate(() => {
+      window.addEventListener("hashchange", (event) => event.stopImmediatePropagation(), { capture: true, once: true });
+    });
+    await page.getByRole("button", { name: "Discard changes" }).click();
+    await expect(page).toHaveURL(/\/settings\/instructions$/);
+    await expect(page.getByTestId("settings-general")).toBeVisible();
+    const checked = page.waitForResponse("**/api/v1/hello");
+    releaseCheck();
+    await (await checked).finished();
+    await frames(page);
+    expect(writes).toBe(0);
+    const saved = (await rpc(state, "get_board", { board })).board;
+    expect(saved.icon).toBeUndefined();
+    expect(saved.name).not.toBe("Discard this name");
+  } finally {
+    releaseCheck();
+  }
 });
 
 appearanceTest("appearance: checks the manifest again before writing", async ({ page, appearanceBoard: board }) => {
