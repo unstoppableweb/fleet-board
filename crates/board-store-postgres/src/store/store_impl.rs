@@ -58,6 +58,11 @@ impl Store for PgStore {
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::from_messages(self.feed.subscribe()) }
     #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::from_messages(self.inbox_feed.subscribe()) }
+
+    fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+        Some(tokio::time::Instant::now() + Duration::from_secs(5))
+    }
+
     #[rustfmt::skip]    async fn head(&self) -> Result<Cursor> { self.read(db::head).await }
     async fn check_cursor(&self, cursor: &Cursor) -> Result<()> {
         let cursor = *cursor;

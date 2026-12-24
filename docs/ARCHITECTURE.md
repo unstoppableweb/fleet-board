@@ -6192,7 +6192,8 @@ The barrier uses the query deadline or a five-second limit. Readers reuse
 a failure for 250 ms. A reader session returns to the pool after a
 successful rollback and health check.
 A successful barrier permits replay in a fresh `REPEATABLE READ` snapshot.
-PostgreSQL streams have five seconds for recovery, including permits and log reads.
+The store sets the stream recovery limit, if any, for permit waits and log
+reads (five seconds for PostgreSQL).
 
 Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and

@@ -69,7 +69,7 @@ impl Subscription {
                     }
                 };
             } else {
-                self.recovery_deadline = self.feed.recovery_deadline();
+                self.recovery_deadline = self.store.recovery_deadline();
             }
         }
         loop {
@@ -136,7 +136,7 @@ impl Subscription {
                     Ok(_) => {}
                     Err(FeedError::Lagged(_)) => {
                         self.feed = self.store.inbox_feed();
-                        self.recovery_deadline = self.feed.recovery_deadline();
+                        self.recovery_deadline = self.store.recovery_deadline();
                         break;
                     }
                     Err(FeedError::Closed) => {

@@ -1112,12 +1112,6 @@ impl<T: Clone> Feed<T> {
         Self(FeedReceiver::Messages(receiver))
     }
 
-    /// The deadline for recovery on a feed that accepts replay requests.
-    pub fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
-        matches!(self.0, FeedReceiver::Messages(_))
-            .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(5))
-    }
-
     /// Receives the next committed event.
     pub async fn recv(&mut self) -> Result<Arc<T>, FeedError> {
         let message = match &mut self.0 {
@@ -1586,6 +1580,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Subscribes to committed events from this store.
     fn feed(&self) -> EventFeed;
+
+    /// Returns a deadline for a new stream recovery if the store sets a limit.
+    fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+        None
+    }
 
     /// The store's redaction generation, read without a write. A
     /// buffer that copies stored payloads (an SSE replay page, a claimed

@@ -284,7 +284,7 @@ impl Subscription {
                     // This synchronous handoff must precede all reads so writes
                     // during recovery are either replayed or buffered here.
                     self.feed = self.store.feed();
-                    self.recovery_deadline = self.feed.recovery_deadline();
+                    self.recovery_deadline = self.store.recovery_deadline();
                     self.replay.clear();
                     self.replay_until = None;
                     self.replay_page_start = None;
@@ -344,7 +344,7 @@ impl Subscription {
 
     async fn initialize(&mut self) -> Option<HubItem> {
         if let Some(resume) = self.resume {
-            self.recovery_deadline = self.feed.recovery_deadline();
+            self.recovery_deadline = self.store.recovery_deadline();
             match replay_read(self.recovery_deadline, self.store.check_cursor(&resume)).await {
                 Ok(()) => self.cursor = resume,
                 Err(StoreError::SnapshotRequired) => {
@@ -525,6 +525,7 @@ mod tests {
         replay_gates: Mutex<VecDeque<Arc<ReplayGate>>>,
         head_gates: Mutex<VecDeque<Arc<HeadGate>>>,
         replay_errors: Mutex<VecDeque<StoreError>>,
+        recovery_limit: Option<std::time::Duration>,
         gaps: board_store::StoreGaps,
         grants_only: bool,
     }
@@ -548,6 +549,7 @@ mod tests {
                 replay_gates: Mutex::new(VecDeque::new()),
                 head_gates: Mutex::new(VecDeque::new()),
                 replay_errors: Mutex::new(VecDeque::new()),
+                recovery_limit: None,
                 gaps: board_store::StoreGaps::default(),
                 grants_only: false,
             }
@@ -898,6 +900,11 @@ mod tests {
 
         fn feed(&self) -> EventFeed {
             EventFeed::from_messages(self.feed.subscribe())
+        }
+
+        fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+            self.recovery_limit
+                .map(|limit| tokio::time::Instant::now() + limit)
         }
 
         async fn head(&self) -> StoreResult<Cursor> {
@@ -1800,9 +1807,36 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn recovery_without_a_deadline_keeps_the_stream_open() {
+        let store = Arc::new(TestStore::new());
+        let hub = EventHub::new(store.clone());
+        let mut live = Box::pin(hub.subscribe(EventFilter::default(), None));
+        assert!(futures::poll!(live.next()).is_pending());
+
+        let gate = Arc::new(ReplayGate::new());
+        store.arm_replay(Arc::clone(&gate));
+        store.record(None, None);
+        store.feed.send(FeedMessage::Resync).unwrap();
+
+        let mut next = Box::pin(live.next());
+        assert!(futures::poll!(&mut next).is_pending());
+        gate.entered.notified().await;
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        assert!(futures::poll!(&mut next).is_pending());
+        gate.release.notify_one();
+        assert_eq!(event_seq(next.await), 1);
+
+        store.append(None, None);
+        assert_eq!(event_seq(live.next().await), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn recovery_deadline_ends_the_stream_at_the_client_cursor() {
         for resync in [true, false] {
-            let store = Arc::new(TestStore::new());
+            let store = Arc::new(TestStore {
+                recovery_limit: Some(std::time::Duration::from_secs(5)),
+                ..TestStore::new()
+            });
             let hub = EventHub::new(store.clone());
             let mut live = Box::pin(hub.subscribe(EventFilter::default(), None));
             assert!(futures::poll!(live.next()).is_pending());
