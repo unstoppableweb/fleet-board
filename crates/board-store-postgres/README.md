@@ -33,6 +33,7 @@ and existing rows.
 | `0010_event_scope_boards.sql` | Boards of each event (`event_scope_boards`), matching SQLite schema 49. The migrator writes the rows of stored events. |
 | `0011_items_title_trgm.sql` | GIN trigram index on `lower(title)` for fast substring title search. Requires the `pg_trgm` extension (see `docs/postgres.md`). |
 | `0012_items_title_fold.sql` | Adds `title_fold` column (Unicode-lowercase title, written by the Rust runtime; backfilled on upgrade) and moves the GIN trigram index onto it. No new grant is required. |
+| `0013_board_appearance.sql` | Checks existing board JSON for the reserved `icon` and `color` keys. Advances the stored format to 50 without changing board rows. See the [downgrade procedure](../../docs/postgres.md#downgrade-from-version-13-to-version-12). |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each

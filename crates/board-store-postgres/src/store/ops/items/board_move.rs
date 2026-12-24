@@ -349,7 +349,7 @@ pub(in crate::store) fn move_item_board(
     } else {
         None
     };
-    changed(m, &mut detail, true)?;
+    changed(m, &before, &mut detail, true)?;
     if old_open != new_open {
         deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())])?;
     }
@@ -422,8 +422,9 @@ pub(in crate::store) fn move_item_board(
         if t.card.duplicate_of == Some(pointer) {
             continue;
         }
+        let before = t.clone();
         t.card.duplicate_of = Some(pointer);
-        changed(m, &mut t, false)?;
+        changed(m, &before, &mut t, false)?;
         #[rustfmt::skip]
         let body = EventBody::ItemUpdated {
             item: t.card.clone(), fields: vec!["duplicate_of".to_owned()], changes: Some(Vec::new()),

@@ -103,7 +103,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "count": 2,
         "reason": "ambiguous_wait"
       },
-      "message": "2 active waits match; specify wait, agent or asker",
+      "message": "2 active waits match; specify a wait ID",
       "retryable": false
     },
     "comment_deleted": {
@@ -911,6 +911,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "cursor": "dbs_00000000000000000000000000.1.00000001",
       "data": {
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -918,6 +919,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions_version": 2,
           "move_policy": "owner",
@@ -956,6 +958,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "cursor": "dbs_00000000000000000000000000.2.00000002",
       "data": {
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -963,6 +966,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions_version": 2,
           "move_policy": "owner",
@@ -978,6 +982,16 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "to": "owner"
           },
           {
+            "field": "icon",
+            "from": null,
+            "to": "tree-pine"
+          },
+          {
+            "field": "color",
+            "from": "#334455",
+            "to": "#aabbcc"
+          },
+          {
             "field": "estimate_scale",
             "from": "off",
             "to": "tshirt"
@@ -987,7 +1001,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "slug",
           "instructions",
           "move_policy",
-          "estimate_scale"
+          "estimate_scale",
+          "icon",
+          "color"
         ],
         "instructions_version": 3,
         "previous_slug": "previous-board"
@@ -1004,6 +1020,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "cursor": "dbs_00000000000000000000000000.37.00000025",
       "data": {
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -1011,6 +1028,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions_version": 2,
           "move_policy": "owner",
@@ -2984,7 +3002,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       },
       "method": "create_board",
       "params": {
+        "color": "#abc",
         "description": "Board description",
+        "icon": "tree-pine",
         "instructions": "Claim before editing.",
         "name": "Web Board",
         "slug": "web",
@@ -4220,8 +4240,10 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "method": "update_board",
       "params": {
         "board": "web",
+        "color": null,
         "description": "Updated description",
         "estimate_scale": "fibonacci",
+        "icon": "tree-pine",
         "if_instructions_version": 3,
         "instructions": "New process.",
         "move_policy": "owner",
@@ -4346,6 +4368,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "cursor": "dbs_00000000000000000000000000.1.00000001",
             "data": {
               "board": {
+                "color": "#aabbcc",
                 "created_at": 1799999999000,
                 "created_by": {
                   "id": "agt_00000000000000000000000000",
@@ -4353,6 +4376,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
                 },
                 "description": "Board description",
                 "estimate_scale": "tshirt",
+                "icon": "tree-pine",
                 "id": "brd_00000000000000000000000000",
                 "instructions_version": 2,
                 "move_policy": "owner",
@@ -4866,6 +4890,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "web"
         ],
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -4873,6 +4898,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions": "Claim before editing.\nReport status changes.",
           "instructions_version": 2,
@@ -5252,6 +5278,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "cursor": "dbs_00000000000000000000000000.1.00000001",
             "data": {
               "board": {
+                "color": "#aabbcc",
                 "created_at": 1799999999000,
                 "created_by": {
                   "id": "agt_00000000000000000000000000",
@@ -5259,6 +5286,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
                 },
                 "description": "Board description",
                 "estimate_scale": "tshirt",
+                "icon": "tree-pine",
                 "id": "brd_00000000000000000000000000",
                 "instructions_version": 2,
                 "move_policy": "owner",
@@ -5421,6 +5449,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "web"
         ],
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -5428,6 +5457,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions": "Claim before editing.\nReport status changes.",
           "instructions_version": 2,
@@ -5465,6 +5495,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "ok": true,
       "result": {
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -5472,6 +5503,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions": "Claim before editing.\nReport status changes.",
           "instructions_version": 2,
@@ -5744,6 +5776,34 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               "since": 1799999975000,
               "state": "active",
               "wait_id": "wqt_00000000000000000000000000"
+            },
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "question": "### API shape\n\nUse GraphQL?\n1. GraphQL (recommended)\nContext: https://example.invalid/decision",
+              "questions": [
+                {
+                  "context": "https://example.invalid/decision",
+                  "header": "API shape",
+                  "id": "api-shape",
+                  "options": [
+                    {
+                      "label": "GraphQL"
+                    }
+                  ],
+                  "question": "Use GraphQL?",
+                  "recommended": 0
+                }
+              ],
+              "since": 1799999976000,
+              "state": "active",
+              "wait_id": "wqt_00000000000000000000000004"
             }
           ],
           "attachment_count": 2,
@@ -5869,6 +5929,20 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               "question_preview": "Which response API should we use?",
               "since": 1799999975000,
               "wait_id": "wqt_00000000000000000000000000"
+            },
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "question_count": 1,
+              "question_preview": "### API shape\n\nUse GraphQL?\n1. GraphQL (recommended)\nContext: https://example.invalid/decision",
+              "since": 1799999976000,
+              "wait_id": "wqt_00000000000000000000000004"
             }
           ]
         }
@@ -6063,6 +6137,34 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "since": 1799999975000,
             "state": "active",
             "wait_id": "wqt_00000000000000000000000000"
+          },
+          {
+            "agent": {
+              "id": "agt_00000000000000000000000000",
+              "name": "protocol-agent"
+            },
+            "asker": {
+              "id": "agt_00000000000000000000000004",
+              "name": "waiting-agent"
+            },
+            "question": "### API shape\n\nUse GraphQL?\n1. GraphQL (recommended)\nContext: https://example.invalid/decision",
+            "questions": [
+              {
+                "context": "https://example.invalid/decision",
+                "header": "API shape",
+                "id": "api-shape",
+                "options": [
+                  {
+                    "label": "GraphQL"
+                  }
+                ],
+                "question": "Use GraphQL?",
+                "recommended": 0
+              }
+            ],
+            "since": 1799999976000,
+            "state": "active",
+            "wait_id": "wqt_00000000000000000000000004"
           }
         ]
       }
@@ -6224,6 +6326,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "cursor": "dbs_00000000000000000000000000.1.00000001",
             "data": {
               "board": {
+                "color": "#aabbcc",
                 "created_at": 1799999999000,
                 "created_by": {
                   "id": "agt_00000000000000000000000000",
@@ -6231,6 +6334,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
                 },
                 "description": "Board description",
                 "estimate_scale": "tshirt",
+                "icon": "tree-pine",
                 "id": "brd_00000000000000000000000000",
                 "instructions_version": 2,
                 "move_policy": "owner",
@@ -6257,6 +6361,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "web"
         ],
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -6264,6 +6369,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions": "Claim before editing.\nReport status changes.",
           "instructions_version": 2,
@@ -6384,6 +6490,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
         "items": [
           {
+            "color": "#aabbcc",
             "created_at": 1799999999000,
             "created_by": {
               "id": "agt_00000000000000000000000000",
@@ -6391,6 +6498,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             },
             "description": "Board description",
             "estimate_scale": "tshirt",
+            "icon": "tree-pine",
             "id": "brd_00000000000000000000000000",
             "instructions": "Claim before editing.\nReport status changes.",
             "instructions_version": 2,
@@ -7418,6 +7526,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "web"
         ],
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -7425,6 +7534,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions": "Claim before editing.\nReport status changes.",
           "instructions_version": 2,
@@ -8037,6 +8147,10 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           ],
           "waiting_since": 1799999975000
         },
+        "replaced_wait": {
+          "question_preview": "Ready?",
+          "wait_id": "wqt_00000000000000000000000008"
+        },
         "replayed": false
       }
     },
@@ -8151,6 +8265,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "web"
         ],
         "board": {
+          "color": "#aabbcc",
           "created_at": 1799999999000,
           "created_by": {
             "id": "agt_00000000000000000000000000",
@@ -8158,6 +8273,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           },
           "description": "Board description",
           "estimate_scale": "tshirt",
+          "icon": "tree-pine",
           "id": "brd_00000000000000000000000000",
           "instructions": "Claim before editing.\nReport status changes.",
           "instructions_version": 2,
@@ -8527,6 +8643,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "item.creator_subscription",
         "item.move_board",
         "board.instructions_edit",
+        "board.appearance",
         "board.unified_column",
         "item.title_search",
         "wait.questions",
@@ -8551,6 +8668,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "query.waiting_order",
         "wait.identity",
         "wait.guard",
+        "wait.multi",
         "task.wait_missed",
         "stats",
         "wait.reactivate",

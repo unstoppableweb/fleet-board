@@ -690,6 +690,16 @@ impl Store for GateStore {
             .set_subscription_level(ctx, item, agent, level, pre)
             .await
     }
+    async fn ask(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        waiting: board_core::SetWaiting,
+        replace: bool,
+        pre: Precondition,
+    ) -> Result<Written<board_store::WaitSet>, StoreError> {
+        self.inner.ask(ctx, item, waiting, replace, pre).await
+    }
     async fn set_waiting_single(
         &self,
         ctx: &WriteCtx,

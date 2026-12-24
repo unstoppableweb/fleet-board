@@ -1105,11 +1105,8 @@ fn lost_change(method: &str) -> ApiError {
     )
 }
 
-/// Sends `body` on `client`. An urgent send needs `delivery.urgency`, an
-/// agent update with `delivery_prefs` needs `delivery.lanes`, a guarded
-/// comment (`add_comment` with `if_version`) needs `comment.if_version`, and
-/// a `clear_waiting` with `wait` needs `wait.identity`, on the daemon that
-/// runs it: the startup manifest gates the tool arguments, but each request
+/// Sends the request with any required feature checked on its own connection.
+/// The startup manifest gates the tool arguments, but each request
 /// opens a new socket, and an older daemon that replaced the running one would
 /// ignore the field and report success. So such a request reads the welcome on
 /// the connection that then carries it. Every other request keeps its one
@@ -1154,6 +1151,18 @@ fn needed_feature(body: &RequestBody) -> Option<(&'static str, &'static str)> {
             board_protocol::feature::WAIT_IDENTITY,
             "argument `wait` for board_item_clear_waiting",
         )),
+        RequestBody::CreateBoard(params) if params.icon.is_some() || params.color.is_some() => {
+            Some((
+                board_protocol::feature::BOARD_APPEARANCE,
+                "the `icon` or `color` argument for board_create",
+            ))
+        }
+        RequestBody::UpdateBoard(params) if params.icon.is_some() || params.color.is_some() => {
+            Some((
+                board_protocol::feature::BOARD_APPEARANCE,
+                "the `icon` or `color` argument for board_update",
+            ))
+        }
         _ => None,
     }
 }

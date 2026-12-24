@@ -2306,6 +2306,77 @@ fn board_update_instruction_retry_stays_on_original_board() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn board_appearance_json_text_and_exit_codes() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    let empty = board.json(&["board", "show", "web"])?;
+    assert!(empty["board"].get("icon").is_none() && empty["board"].get("color").is_none());
+    let created = board.json(&[
+        "board",
+        "create",
+        "icons",
+        "--icon",
+        "tree-pine",
+        "--color",
+        "#AbC",
+    ])?;
+    assert_eq!(created["board"]["icon"], "tree-pine");
+    assert_eq!(created["board"]["color"], "#aabbcc");
+    let show = String::from_utf8(board.output(&["board", "show", "icons"], 0)?.stdout)?;
+    assert!(show.contains("icon tree-pine") && show.contains("color #aabbcc"));
+    for (flag, value) in [
+        ("--icon", "<svg>"),
+        ("--icon", "https://example.test/icon"),
+        ("--color", "#1234"),
+    ] {
+        let refused = board.output(&["--json", "board", "update", "icons", flag, value], 64)?;
+        let error: Value = serde_json::from_slice(&refused.stderr)?;
+        assert_eq!(error["error"]["code"], "invalid_request");
+    }
+    let partial = board.json(&["board", "update", "icons", "--icon", "none"])?;
+    assert!(partial["board"].get("icon").is_none());
+    assert_eq!(partial["board"]["color"], "#aabbcc");
+    let instructions = board.home.path().join("instructions.md");
+    std::fs::write(&instructions, "Check the board before changing it.")?;
+    let cleared = board.json(&[
+        "board",
+        "update",
+        "icons",
+        "--color",
+        "none",
+        "--name",
+        "Design",
+        "--instructions",
+        instructions.to_str().context("instructions path")?,
+    ])?;
+    assert!(cleared["board"].get("color").is_none());
+    let history = String::from_utf8(board.output(&["activity", "-b", "icons"], 0)?.stdout)?;
+    assert!(history.contains("icon tree-pine → none"));
+    let mixed = history
+        .lines()
+        .find(|line| line.contains("color #aabbcc → none"))
+        .context("activity line for the color clear")?;
+    assert!(
+        mixed.ends_with("color #aabbcc → none, name, instructions"),
+        "{mixed}"
+    );
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::NoBoardAppearance)?;
+    for args in [
+        &["--json", "board", "create", "older", "--icon", "folder"][..],
+        &["--json", "board", "update", "icons", "--color", "none"],
+    ] {
+        let out = board.output(args, 1)?;
+        let error: Value = serde_json::from_slice(&out.stderr)?;
+        assert_eq!(error["error"]["code"], "unsupported");
+    }
+    assert_eq!(
+        board.json(&["board", "show", "icons"])?["board"]["slug"],
+        "icons"
+    );
+    Ok(())
+}
+
 /// `--estimate-scale`, `--estimate`, their `--json`
 /// output and exit codes, and the text labels: `est M` while the scale is
 /// on, the points for a value off the scale, nothing while it is off.
@@ -2784,14 +2855,35 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     assert!(waiting["item"]["waiting_since"].is_number());
     board.json(&["agent", "register", "wait-member"])?;
     board.json_as("wait-member", &["board", "join", "web"])?;
-    let blocked = board.output(&["--json", "task", "ask", tid, "wait-member", "Ready?"], 4)?;
-    let blocked: Value = serde_json::from_slice(&blocked.stderr)?;
-    let message = blocked["error"]["message"]
+    let added = board.json(&["task", "ask", tid, "wait-member", "Ready?"])?;
+    assert!(added.get("replaced_wait").is_none());
+    assert_eq!(added["item"]["wait_id"], waiting["item"]["wait_id"]);
+    let second = added["item"]["waits"][1]["wait_id"]
         .as_str()
-        .context("ask refusal")?;
-    assert!(message.contains("--replace"));
+        .context("second wait")?;
+    let blocked = board.output(&["--json", "task", "ask", tid, "--clear"], 4)?;
+    let blocked: Value = serde_json::from_slice(&blocked.stderr)?;
+    assert_eq!(blocked["error"]["details"]["reason"], "ambiguous_wait");
+    let rewrite = [
+        "--idempotency-key",
+        "wait-rewrite",
+        "task",
+        "ask",
+        tid,
+        "wait-member",
+        "When?",
+    ];
+    let changed = board.json(&rewrite)?;
+    let receipt = json!({"wait_id":second,"question_preview":"Ready?"});
+    assert_eq!(changed["replaced_wait"], receipt);
+    assert_eq!(board.json(&rewrite)?["replaced_wait"], receipt);
+    let text = board.output(&rewrite, 0)?;
+    assert!(String::from_utf8(text.stdout)?.contains(&format!("Replaced wait {second}: Ready?")));
+    let new_id = changed["item"]["waits"][1]["wait_id"]
+        .as_str()
+        .context("replacement")?;
+    board.json(&["task", "ask", tid, "--clear", "--wait", new_id])?;
     let id = waiting["item"]["wait_id"].as_str().context("wait id")?;
-    assert!(message.contains(tid) && message.contains(id));
     let args = ["--json", "task", "ask", tid, "wait-owner", "?", "--replace"];
     let other = board.output_as("wait-member", &args, 4)?;
     let other: Value = serde_json::from_slice(&other.stderr)?;
@@ -2801,9 +2893,7 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         assert!(refusal.contains(part), "{refusal}");
     }
     assert!(!refusal.contains("--replace"));
-    for text in [message, refusal] {
-        assert!(!text.contains("--clear") && !text.contains("--force"));
-    }
+    assert!(!refusal.contains("--clear") && !refusal.contains("--force"));
     let project_wait = board.json(&[
         "-b",
         "web",
@@ -2843,6 +2933,11 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
                 &[noun, "ask", item, "--clear", "--wait", wait, "--force"],
             )?;
             assert!(cleared["item"].get("wait_id").is_none());
+            let restored = board.json_as(
+                "wait-member",
+                &[noun, "ask", item, "--reactivate", "--wait", wait],
+            )?;
+            assert_eq!(restored["item"]["wait_id"], wait);
         }
     }
     board.json(&["-b", "web", "project", "ask", pid, "--clear"])?;
@@ -2950,6 +3045,10 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     board.json(&["task", "ask", tid, "wait-owner", "One more question"])?;
     let changed = board.json(&["task", "ask", tid, "wait-member", "Ready?", "--replace"])?;
     assert_eq!(changed["item"]["waiting_on"]["name"], "wait-member");
+    assert_eq!(
+        changed["replaced_wait"]["question_preview"],
+        "One more question"
+    );
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     board.json(&["-b", "web", "task", "subscribe", tid])?;
@@ -2968,6 +3067,7 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
             "id": "api-shape",
             "header": "API shape",
             "question": "Which API should we use?",
+            "multi_select": true,
             "options": [
                 {"label": "REST", "description": "Keep the existing endpoints"},
                 {"label": "GraphQL"}
@@ -3021,6 +3121,31 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     let missing_questions: Value = serde_json::from_slice(&missing_questions.stderr)?;
     assert_eq!(missing_questions["error"]["code"], "unavailable");
 
+    let older = board.json(&["task", "ask", tid, "wait-member", "Unrelated?"])?;
+    let source = questions_path.as_str();
+    let ask = ["task", "ask", tid, "wait-owner", "--questions", source];
+    let keyed = [&["--idempotency-key", "group"][..], &ask].concat();
+    let shown = board.output(&keyed, 0)?;
+    let shown = String::from_utf8(shown.stdout)?;
+    assert!(!shown.contains("Unrelated?") && shown.contains("choose multiple options"));
+    let detail = String::from_utf8(board.output(&["task", "show", tid], 0)?.stdout)?;
+    assert!(detail.contains("\n    2. GraphQL\n    choose multiple options"));
+    let old = older["item"]["wait_id"].as_str().context("older wait")?;
+    let group = board.json(&keyed)?;
+    let waits = &group["item"]["waits"];
+    let named = waits[1]["wait_id"].as_str().context("ID")?;
+    board.json(&["task", "ask", tid, "--clear", "--wait", named])?;
+    let restore = ["task", "ask", tid, "--reactivate", "--wait", named];
+    let restore = [&["--idempotency-key", "restore"][..], &restore].concat();
+    let restored = String::from_utf8(board.output(&restore, 0)?.stdout)?;
+    assert!(restored.contains("2. GraphQL") && !restored.contains("Unrelated?"));
+    let redirect = board.output(&["task", "ask", tid, "wait-member", "?", "--replace"], 4)?;
+    let message = String::from_utf8(redirect.stderr)?;
+    assert!(message.contains(old) && message.matches("wqt_").count() == 2);
+    board.json(&["task", "ask", tid, "--clear", "--wait", named])?;
+    let replay = String::from_utf8(board.output(&restore, 0)?.stdout)?;
+    assert!(replay.contains("2. GraphQL") && !replay.contains("Unrelated?"));
+    board.json(&["task", "ask", tid, "--clear", "--wait", old])?;
     let structured_wait = board.json(&[
         "-b",
         "web",
@@ -3277,6 +3402,8 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         "wait_cleared"
     );
 
+    let sibling = board.json(&["task", "ask", tid, "wait-member", "Unrelated?"])?;
+    let sibling_id = &sibling["item"]["waits"][1]["wait_id"];
     board.json_with_stdin(
         &[
             "-b",
@@ -3299,7 +3426,8 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         stdin_answered["comment"]["structured"]["answers"][0]["selected"][0]["label"],
         "REST"
     );
-    assert!(stdin_answered["item"].get("waiting_on").is_none());
+    assert_eq!(stdin_answered["item"]["wait_id"], *sibling_id);
+    board.json(&["task", "ask", tid, "--clear"])?;
 
     // Unkeyed `task answer` can answer the latest cleared structured wait, with
     // or without `--wait`, while keeping wait-id, answered, and plain-wait guards.
@@ -3342,6 +3470,7 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         wrong_cleared_wait["error"]["details"]["reason"],
         "wait_cleared"
     );
+    let sibling = board.json(&["task", "ask", tid, "wait-member", "Still open?"])?;
     let answered_cleared = board.json_as(
         "wait-owner",
         &[
@@ -3368,7 +3497,11 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         answered_cleared["comment"]["structured"]["answers"][0]["freeform"],
         "Keep current clients working."
     );
-    assert!(answered_cleared["item"].get("waiting_on").is_none());
+    assert_eq!(
+        answered_cleared["item"]["wait_id"],
+        sibling["item"]["wait_id"]
+    );
+    board.json(&["task", "ask", tid, "--clear"])?;
     let already_answered = board.output_as(
         "wait-owner",
         &[
@@ -3621,6 +3754,8 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         .contains("Planned (0)")
     );
     board.json(&["-b", "web", "task", "delete", tid, "--detach", "--yes"])?;
+    let replay = String::from_utf8(board.output(&keyed, 0)?.stdout)?;
+    assert!(!replay.contains("Which API") && !replay.contains("GraphQL"));
     let deleted_item_replay =
         board
             .cli()
@@ -8719,6 +8854,7 @@ enum ProxyMode {
     /// Removes the `comment.if_version` feature from the hello, as a boardd
     /// older than the feature does.
     NoCommentIfVersion,
+    NoBoardAppearance,
     /// Removes the `list.newest_first` feature from the hello.
     NoNewestFirst,
     /// Removes `activity.filters` from the request connection's hello.
@@ -8847,6 +8983,7 @@ impl TestProxy {
         let socket = home.join(match &mode {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
+            ProxyMode::NoBoardAppearance => "run/no-board-appearance.sock",
             ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::NoActivityFilters(_) => "run/no-activity-filters.sock",
             ProxyMode::HostedActivity(_) => "run/hosted-activity.sock",
@@ -9242,6 +9379,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
+        ProxyMode::NoBoardAppearance => Some(board_protocol::feature::BOARD_APPEARANCE),
         ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::NoActivityFilters(hellos) => (hellos.fetch_add(1, Ordering::SeqCst) > 0)
             .then_some(board_protocol::feature::ACTIVITY_FILTERS),

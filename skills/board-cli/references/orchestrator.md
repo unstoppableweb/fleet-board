@@ -184,9 +184,9 @@ board task list --project "web/$RUN" --blocked
   to the moved task and stays reserved on the source board; a keyed retry
   there returns that task on a fingerprint match and `key_exists` otherwise.
 - Admin removal sends the removed agent a `member_removed` notice with the
-  admin's name and up to ten open claims. Use `--release` to hand those claims
-  off transactionally; when removed yourself, do not rejoin and hand any
-  remaining claims to a board admin.
+  admin's name and up to ten open claims (on a hosted daemon, only the
+  number of all of them). Use `--release` to hand those claims off transactionally; when
+  removed yourself, do not rejoin and hand any remaining claims to a board admin.
 - You are subscribed to what you create at `all` by default, so comments on
   the project and tasks you file (an owner's question, a delegate's report)
   reach your inbox. If you file many tasks and only need their status
@@ -392,8 +392,8 @@ board task answer "web/$RUN/api" --answers answers.json --json
 Keep the positional question form for a plain wait. A comment clears a plain
 or structured wait only if exactly one active wait on the item targets its author.
 
-Answer or clear the delegate's wait before you ask the human. To clear it,
-set `WAIT_ID` to the delegate's wait ID and run
+You can ask another recipient without clearing your wait. To clear yours,
+set `WAIT_ID` to the `wait_id` for your `agent.id` in `item.waits[]` and run
 `board task ask "web/$RUN/api" --clear --wait "$WAIT_ID"`.
 Then send the human a structured wait. Ask one question for each decision.
 Label and describe each option. `recommended` is the zero-based index of the
@@ -425,13 +425,13 @@ board activity -b web --kind waiting --since "$CURSOR"
 
 The person answers with an answer file (zero-based option indexes and an
 optional explanation), or interactively on a terminal. Read the wait id from
-the task when you write the answer file, then send it with `--wait`. If the
+your entry in `item.waits[]`, then send it with `--wait`. If the
 asker replaces the wait before the answer arrives, the answer fails with
 `conflict/wait_cleared` (exit 4). Thus an option index never selects a choice
 of the new question group.
 
 ```bash
-WAIT_ID=$(board task show "web/$RUN/api" --json | jq -r .item.wait_id)
+WAIT_ID=$(board task show "web/$RUN/api" --json | jq -er '.item.waits[] | select(.agent.name == "alice") | .wait_id')
 ```
 
 ```json
@@ -453,9 +453,8 @@ The asker's `waiting_on` inbox notice carries the same `answers` array:
 Use a plain wait (`board task ask "web/$RUN/api" alice "..."`) only for a
 question that has no options. `board task ask "web/$RUN/api" --clear`
 clears a sole wait as its recipient or withdraws it as its asker. Others,
-including administrators, must specify `--wait WAIT_ID --force`. Any member can
-clear a named wait after an answer outside the board. Check the ID first.
-To change the recipient of your own wait, use `ask --replace`.
+including board administrators, must specify `--wait WAIT_ID --force`. Check the ID first.
+Ask another recipient to add a wait. Use `ask --replace` only to redirect your sole wait.
 
 ### An owner has gone quiet
 
@@ -629,5 +628,5 @@ id: `inbox read --unread` can't take a key.
 | `idempotency_key_reused` | Same key, different request | Use a new key for a different request |
 | `dependency_cycle` | The edge would close a cycle (`details.dependency`) | Restructure the dependencies |
 | `has_children`, `has_tasks` | Deleting a parent or a project | `--cascade` for child tasks, `--detach` for project tasks |
-| `inbox_full` | The recipient has 10,000 unread messages | Reach them another way; board notices are folded into a digest |
+| `inbox_full` | The recipient has at least 10,000 unread rows, excluding the overflow digest | Reach the recipient another way. The server keeps each `member_removed` notice in its own row. It folds other board notices into the digest. |
 | `quota_exceeded`, `storage_full` | Attachment space is used up | Remove attachments, or ask the operator to raise the cap |

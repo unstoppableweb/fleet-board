@@ -116,7 +116,7 @@ fn tools_list_golden() {
     let manifest = Manifest::current();
     let listed: Vec<Value> = tools::listed(Toolsets::ALL, &manifest)
         .map(|spec| {
-            let mut tool = serde_json::to_value(spec.tool()).unwrap();
+            let mut tool = serde_json::to_value(spec.tool_for(&manifest)).unwrap();
             tool.as_object_mut()
                 .unwrap()
                 .insert("x-toolset".to_owned(), json!(spec.toolset.name()));
@@ -285,6 +285,7 @@ fn answer_wait_requires_wait() {
 fn wait_guard_arguments_explain_how_to_refresh_the_manifest() {
     let mut older = Manifest::current();
     older.features.retain(|feature| feature != "wait.guard");
+    assert!(!tools::tool_names(Toolsets::ALL, &older).contains(&"board_item_set_waiting"));
     for (name, argument) in [
         ("board_item_clear_waiting", "force"),
         ("board_item_set_waiting", "replace"),
@@ -441,6 +442,30 @@ fn urgent_send_needs_the_delivery_urgency_feature() {
     ] {
         spec.check_features(plain.as_object().unwrap(), &older)
             .unwrap();
+    }
+}
+
+#[test]
+fn board_appearance_parameters_require_the_manifest_feature() {
+    let current = Manifest::current();
+    let mut older = current.clone();
+    older
+        .features
+        .retain(|f| f != board_protocol::feature::BOARD_APPEARANCE);
+    for tool in ["board_create", "board_update"] {
+        let spec = tools::all().iter().find(|spec| spec.name == tool).unwrap();
+        let schema = spec.tool_for(&older);
+        for field in ["icon", "color"] {
+            assert!(schema.input_schema["properties"].get(field).is_none());
+            for value in [json!("folder"), Value::Null] {
+                let args = serde_json::Map::from_iter([(field.to_owned(), value)]);
+                assert_eq!(
+                    spec.check_features(&args, &older).unwrap_err().code,
+                    ErrorCode::Unsupported
+                );
+                spec.check_features(&args, &current).unwrap();
+            }
+        }
     }
 }
 

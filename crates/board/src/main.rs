@@ -990,13 +990,38 @@ async fn task_answer(
     let snapshot = client.call::<GetItemMethod>(GetItemParams { item }).await?;
     let card = snapshot.item.card;
     let card_id = card.id;
-    let (wait_id, questions) = if card.waiting_on.is_some() {
+    let caller = client
+        .welcome()
+        .agent
+        .as_ref()
+        .ok_or_else(|| ApiError::forbidden("answer as the recipient"))?
+        .id;
+    let (wait_id, questions) = if expected_wait.is_some()
+        && client
+            .welcome()
+            .manifest
+            .has_feature(board_protocol::feature::WAIT_MULTI)
+    {
+        let (id, group) = latest_wait(client, card_id, expected_wait, caller).await?;
+        (Some(id), group)
+    } else if !snapshot.item.active_waits.is_empty() && expected_wait.is_none() {
+        let mine = snapshot
+            .item
+            .active_waits
+            .into_iter()
+            .find(|entry| entry.agent.id == caller)
+            .ok_or_else(|| ApiError::forbidden("no active wait addressed to you"))?;
+        (Some(mine.wait_id), mine.questions)
+    } else if let Some(recipient) = card.waiting_on {
         if expected_wait.is_some() && expected_wait != card.wait_id {
             return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
         }
+        if recipient.id != caller {
+            return Err(ApiError::forbidden("wait addressed to another recipient").into());
+        }
         (card.wait_id, card.waiting_questions)
     } else {
-        let (wait_id, questions) = latest_wait(client, card_id, expected_wait).await?;
+        let (wait_id, questions) = latest_wait(client, card_id, expected_wait, caller).await?;
         (Some(wait_id), questions)
     };
     let Some(questions) = questions else {
@@ -1035,13 +1060,11 @@ async fn task_answer(
     .await
 }
 
-/// Reads the latest wait for a task with no active wait so an unkeyed
-/// `task answer` can answer an eligible wait when the
-/// daemon announces `wait.reactivate`.
 async fn latest_wait(
     client: &Client,
     item_id: board_core::ItemId,
     expected_wait: Option<board_core::WaitId>,
+    caller: board_core::AgentId,
 ) -> Result<(board_core::WaitId, Option<Vec<WaitQuestion>>)> {
     if !client
         .welcome()
@@ -1054,7 +1077,12 @@ async fn latest_wait(
         .call::<rpc::GetWaitMethod>(rpc::GetWaitParams {
             item: ItemRef::Id(item_id),
             kind: Some(ItemKind::Task),
-            wait: None,
+            wait: expected_wait.filter(|_| {
+                client
+                    .welcome()
+                    .manifest
+                    .has_feature(board_protocol::feature::WAIT_MULTI)
+            }),
             agent: None,
             asker: None,
         })
@@ -1071,6 +1099,9 @@ async fn latest_wait(
     }
     if expected_wait.is_some_and(|expected| expected != wait.wait_id) {
         return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
+    }
+    if wait.agent.id != caller {
+        return Err(ApiError::forbidden("wait addressed to another recipient").into());
     }
     Ok((wait.wait_id, wait.questions))
 }
@@ -1144,6 +1175,29 @@ fn require_item_estimate(client: &Client) -> Result<()> {
         Ok(())
     } else {
         Err(ClientError::Unsupported("daemon does not support item.estimate".into()).into())
+    }
+}
+
+/// Check appearance on the connection that sends the board write.
+async fn call_board_write<M: Method>(
+    client: &Client,
+    params: M::Params,
+    appearance: bool,
+) -> Result<M::Result, ClientError> {
+    if appearance {
+        client
+            .call_checked::<M>(params, |manifest| {
+                if manifest.has_feature(board_protocol::feature::BOARD_APPEARANCE) {
+                    Ok(())
+                } else {
+                    Err(ClientError::Unsupported(
+                        "daemon does not support board.appearance".into(),
+                    ))
+                }
+            })
+            .await
+    } else {
+        client.call::<M>(params).await
     }
 }
 
@@ -1271,24 +1325,27 @@ async fn dispatch(
                 slug,
                 name,
                 description,
+                icon,
+                color,
                 instructions: source,
                 task_statuses,
                 project_statuses,
-            } => (
-                value::<CreateBoardMethod>(
-                    client,
-                    CreateBoardParams {
-                        slug,
-                        name,
-                        description,
-                        instructions: instructions(source, true).await?,
-                        task_statuses: new_statuses(task_statuses)?,
-                        project_statuses: new_statuses(project_statuses)?,
-                    },
-                )
-                .await?,
-                "created",
-            ),
+            } => {
+                let appearance = icon.is_some() || color.is_some();
+                let params = CreateBoardParams {
+                    slug,
+                    name,
+                    description,
+                    icon,
+                    color: color.as_deref().map(board_core::Color::parse).transpose()?,
+                    instructions: instructions(source, true).await?,
+                    task_statuses: new_statuses(task_statuses)?,
+                    project_statuses: new_statuses(project_statuses)?,
+                };
+                let created =
+                    call_board_write::<CreateBoardMethod>(client, params, appearance).await?;
+                (serde_json::to_value(created)?, "created")
+            }
             Board::List { page } => (
                 value::<ListBoardsMethod>(
                     client,
@@ -1337,8 +1394,22 @@ async fn dispatch(
                 append_instructions,
                 move_policy,
                 estimate_scale,
+                icon,
+                color,
                 ..
             } => {
+                let appearance = icon.is_some() || color.is_some();
+                let icon = icon.map(|name| (name != "none").then_some(name));
+                let color = color
+                    .as_deref()
+                    .map(|hex| {
+                        if hex == "none" {
+                            Ok(None)
+                        } else {
+                            board_core::Color::parse(hex).map(Some)
+                        }
+                    })
+                    .transpose()?;
                 // The daemon appends in its write transaction, so the request
                 // doesn't depend on what this client read, and a keyed retry
                 // replays the same request.
@@ -1373,6 +1444,8 @@ async fn dispatch(
                 });
                 let mut params = UpdateBoardParams {
                     estimate_scale: estimate_scale.map(Into::into),
+                    icon,
+                    color,
                     board,
                     slug,
                     name,
@@ -1384,7 +1457,9 @@ async fn dispatch(
                         .map(|snapshot| snapshot.board.instructions_version),
                 };
                 let (updated, retry_baseline) = if let Some(snapshot) = guarded_snapshot {
-                    match client.call::<UpdateBoardMethod>(params.clone()).await {
+                    match call_board_write::<UpdateBoardMethod>(client, params.clone(), appearance)
+                        .await
+                    {
                         Err(ClientError::Api(error))
                             if error.code == ErrorCode::Conflict
                                 && error.details.as_ref().and_then(|details| {
@@ -1411,14 +1486,18 @@ async fn dispatch(
                             };
                             params.if_instructions_version = Some(baseline);
                             (
-                                client.call::<UpdateBoardMethod>(params).await?,
+                                call_board_write::<UpdateBoardMethod>(client, params, appearance)
+                                    .await?,
                                 Some(baseline),
                             )
                         }
                         result => (result?, None),
                     }
                 } else {
-                    (client.call::<UpdateBoardMethod>(params).await?, None)
+                    (
+                        call_board_write::<UpdateBoardMethod>(client, params, appearance).await?,
+                        None,
+                    )
                 };
                 if let Some(current) = guarded_snapshot
                     && updated.board.id == current.board.id
@@ -2981,7 +3060,7 @@ async fn item_command(
                     )
                     .into());
                 }
-                let reactivated = client
+                let mut reactivated = client
                     .call::<ReactivateWaitMethod>(ReactivateWaitParams {
                         item,
                         kind: Some(kind),
@@ -2990,7 +3069,30 @@ async fn item_command(
                         if_owner: None,
                     })
                     .await?;
-                (serde_json::to_value(reactivated)?, "waiting")
+                let card = &mut reactivated.item;
+                if let Some(id) = wait.filter(|_| !app.json) {
+                    card.waits.retain(|entry| entry.wait_id == id);
+                    if card.wait_id != wait {
+                        card.waiting_questions = None;
+                        let count = card.waits.first().and_then(|row| row.question_count);
+                        if count.is_some() {
+                            let params = rpc::GetWaitParams {
+                                item: ItemRef::Id(card.id),
+                                kind: Some(kind),
+                                wait,
+                                agent: None,
+                                asker: None,
+                            };
+                            let read = client.call::<rpc::GetWaitMethod>(params).await;
+                            if let Some(group) = read.ok().and_then(|result| result.wait)
+                                && group.wait_id == id
+                            {
+                                card.waiting_questions = group.questions;
+                            }
+                        }
+                    }
+                }
+                (serde_json::to_value(reactivated)?, "restored")
             } else if clear {
                 let manifest = &client.welcome().manifest;
                 let params = ClearWaitingParams {
@@ -3027,24 +3129,29 @@ async fn item_command(
                     let question = question.context("ask requires a question")?;
                     (WaitingQuestion::parse(&body(question).await?)?, None)
                 };
-                (
-                    value::<SetWaitingMethod>(
-                        client,
-                        SetWaitingParams {
-                            item,
-                            kind: Some(kind),
-                            agent,
-                            question,
-                            questions,
-                            replace,
-                            replace_wait: None,
-                            if_version: None,
-                            if_owner: None,
-                        },
-                    )
-                    .await?,
-                    "waiting",
-                )
+                let mut written = client
+                    .call::<SetWaitingMethod>(SetWaitingParams {
+                        item,
+                        kind: Some(kind),
+                        agent: agent.clone(),
+                        question,
+                        questions: questions.clone(),
+                        replace,
+                        replace_wait: None,
+                        if_version: None,
+                        if_owner: None,
+                    })
+                    .await?;
+                if !app.json && !written.item.deleted {
+                    written.item.waits.retain(|entry| match &agent {
+                        AgentLookup::Id(id) => entry.agent.id == *id,
+                        AgentLookup::Name(name) => entry.agent.name == *name,
+                    });
+                    if !written.item.waits.is_empty() {
+                        written.item.waiting_questions = questions;
+                    }
+                }
+                (serde_json::to_value(written)?, "asked")
             }
         }
         Item::History {

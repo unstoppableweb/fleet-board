@@ -431,6 +431,7 @@ async fn serve_request(
     // The cancellation's credential, for its last check before its effect.
     let canceller = cancels.is_some().then(|| auth.clone());
     let hosted_stream = events_stream && hosted;
+    let shutdown = events_stream.then(|| board.shutdown_receiver());
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -529,13 +530,13 @@ async fn serve_request(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
-    if streamed && events_stream {
+    if let Some(shutdown) = shutdown.filter(|_| streamed) {
         let gate = if hosted_stream {
             gate.with_calls(calls, agent)
         } else {
             gate
         };
-        response.map(|body| gate.wrap(Body::new(body)))
+        response.map(|body| gate.wrap(Body::new(body), shutdown))
     } else {
         response.map(Body::new)
     }
@@ -716,14 +717,6 @@ pub(crate) static ENDED_BY_REDACTION: std::sync::atomic::AtomicU64 =
 /// wait retryable: the client keeps its token and sends again.
 const CHANGE_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The gate's decision on one frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Verdict {
-    Keep,
-    Drop,
-    End,
-}
-
 /// The last check on a streamed `/mcp` response (#174 review runs 2 and 3,
 /// and the #174 gate, Table E). It decides each frame while it holds the
 /// agent's credential lock ([`board_daemon::CredentialLock`]) alone, and
@@ -735,9 +728,9 @@ enum Verdict {
 /// - The credential state became unknown after the response started (a
 ///   change failed after its commit, or panicked): the response ends, and
 ///   the client reconnects.
-/// - A delete or a purge started after the request began: the response
-///   ends at its next frame, as the SSE egress does (ARCHITECTURE "Buffered
-///   copies"); the client resumes from its last cursor (R2-D01, R3-D01).
+/// - A delete or purge since the request began: the frame continues only
+///   after a confirmed rollback within its budget (ARCHITECTURE "Buffered
+///   copies"). Otherwise the client resumes from its last cursor.
 /// - The token is revoked, or the credential has expired by time (checked
 ///   against the clock at each frame, without waiting for the sweeper):
 ///   only the end of the stream leaves (`notifications/events/terminated`
@@ -796,7 +789,7 @@ impl EgressGate {
         self
     }
 
-    pub(crate) fn wrap(self, body: Body) -> Body {
+    pub(crate) fn wrap(self, body: Body, shutdown: tokio::sync::watch::Receiver<bool>) -> Body {
         let Self {
             revoked,
             expires_at,
@@ -817,23 +810,27 @@ impl EgressGate {
             #[cfg(not(feature = "test-support"))]
             Some(hold) => match hold {},
         };
-        let frames = frames
-            .then(move |frame| {
+        // Each frame starts at the last generation the gate confirmed.
+        let state = (frames, noted, shutdown);
+        let checked_frames = futures::stream::unfold(
+            state,
+            move |(mut frames, mut checked, shutdown)| {
                 let credential = Arc::clone(&credential);
                 let checkpoint = checkpoint.clone();
                 let revoked = revoked.clone();
                 let store = Arc::clone(&store);
                 let calls = calls.clone();
                 async move {
+                    let frame = frames.next().await?;
                     // One decision while this frame holds the lock alone; the
                     // guard drops at the end of this block, before the frame
                     // goes on, so it never waits for the client.
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
-                    // A hosted frame shares one budget across grant watch
-                    // registration, credential decisions and pending grant waits.
-                    let hosted = calls.is_some();
+                    // Grant checks, credential decisions and pending deletes
+                    // share one deadline, also when the frame needs a new decision.
+                    let mut bounded = calls.is_some();
                     let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
@@ -844,13 +841,7 @@ impl EgressGate {
                             selected,
                             frame.as_deref().unwrap_or_default(),
                         );
-                        let Some(watch) = tokio::time::timeout_at(deadline, check)
-                            .await
-                            .ok()
-                            .flatten()
-                        else {
-                            return (frame, Verdict::End);
-                        };
+                        let watch = tokio::time::timeout_at(deadline, check).await.ok()??;
                         Some(watch)
                     } else {
                         None
@@ -860,36 +851,46 @@ impl EgressGate {
                         .and_then(|(calls, _)| calls.stream_watch.get())
                         .and_then(Option::as_ref);
                     let _decision = loop {
-                        let left = if hosted {
+                        let left = if bounded {
                             let left =
                                 deadline.saturating_duration_since(tokio::time::Instant::now());
                             if left.is_zero() {
-                                return (frame, Verdict::End);
+                                return None;
                             }
                             left
                         } else {
                             wait
                         };
-                        let Some(decision) = credential.decide(left).await else {
-                            return (frame, Verdict::End);
-                        };
+                        let decision = credential.decide(left).await?;
                         if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
                         }
-                        if hosted && tokio::time::Instant::now() >= deadline {
-                            return (frame, Verdict::End);
+                        if bounded && tokio::time::Instant::now() >= deadline {
+                            return None;
                         }
                         if credential.unknowns() != unknowns {
-                            return (frame, Verdict::End);
+                            return None;
                         }
                         // The redaction boundary (ARCHITECTURE "Buffered
                         // copies"): no await from here (the redaction and the
                         // credential checks) to the hand-off to hyper, so the
                         // frame leaves in the poll that checked it.
-                        if store.redaction_generation().started != noted {
-                            #[cfg(feature = "test-support")]
-                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return (frame, Verdict::End);
+                        if store.redaction_generation().started != checked {
+                            drop(decision);
+                            let after = tokio::select! {
+                                biased;
+                                () = wait_shutdown(shutdown.clone()) => return None,
+                                after = crate::unredacted_since(store.as_ref(), checked, deadline, false) => after,
+                            };
+                            let Some(after) = after else {
+                                #[cfg(feature = "test-support")]
+                                ENDED_BY_REDACTION
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return None;
+                            };
+                            checked = after;
+                            bounded = true;
+                            continue;
                         }
                         let Some(watch) = [membership.as_ref(), stream_watch]
                             .into_iter()
@@ -909,7 +910,7 @@ impl EgressGate {
                         }
                         let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
                         if !matches!(settled, Ok(false)) {
-                            return (frame, Verdict::End);
+                            return None;
                         }
                     };
                     let keep = match &frame {
@@ -918,20 +919,15 @@ impl EgressGate {
                         }
                         Err(_) => true,
                     };
-                    if keep {
-                        (frame, Verdict::Keep)
-                    } else {
-                        #[cfg(feature = "test-support")]
+                    #[cfg(feature = "test-support")]
+                    if !keep {
                         DROPPED_AFTER_REVOCATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        (frame, Verdict::Drop)
                     }
+                    Some((keep.then_some(frame), (frames, checked, shutdown)))
                 }
-            })
-            .take_while(|(_, verdict)| std::future::ready(*verdict != Verdict::End))
-            .filter_map(|(frame, verdict)| {
-                std::future::ready((verdict == Verdict::Keep).then_some(frame))
-            });
-        Body::from_stream(frames)
+            },
+        );
+        Body::from_stream(checked_frames.filter_map(std::future::ready))
     }
 }
 
