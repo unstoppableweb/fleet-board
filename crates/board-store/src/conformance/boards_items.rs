@@ -1579,7 +1579,7 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
             },
         )
         .await?;
-    assert!(guarded_noop.events.is_empty());
+    assert_eq!(guarded_noop.events, []);
     assert_eq!(
         guarded_noop.value.board.version,
         unchanged.value.board.version
