@@ -1,10 +1,11 @@
+import { CARD_CONTROL } from "../dnd/targets";
 import { createEffect, createMemo, createResource, createSignal, For, mapArray, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
 import { EventStream, type ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, CROSS_BOARD_DEPENDENCIES_FEATURE, ITEM_DUE_FEATURE, ITEM_FIELDS_FEATURE, MENTIONS_FEATURE, OWNER_ACTIVITY_FEATURE, OWNER_GUARD_FEATURE, RELATIONS_FEATURE, type Agent, type Board, type EventEnvelope, type ItemCard, type ItemKind, type Label, type Position, type StatusCategory, type StatusId } from "../api/types";
-import { attachDnd } from "../dnd/dnd";
+import { attachLazyDnd } from "../dnd/lazy";
 import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
@@ -809,13 +810,13 @@ export function BoardView(props: {
   let suppressClick = false;
   createEffect(() => {
     if (unavailable() || !root) return;
-    const detach = attachDnd({
+    const detach = attachLazyDnd({
       root,
       row: rowHeight,
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.
-      canDrag: (task) => !listKey() && !store.isPending(task) && store.member !== false,
+      canDrag: (task) => !pendingDrop() && !listKey() && !store.isPending(task) && store.member !== false,
       drop,
       label: (task) => {
         const card = store.card(task);
@@ -834,7 +835,7 @@ export function BoardView(props: {
     });
     // A click (not a drag) on a card, or Enter on a focused one, opens its detail panel.
     const cardAt = (target: EventTarget | null): number | undefined => {
-      if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
+      if (!(target instanceof Element) || target.closest(CARD_CONTROL)) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
       return id === undefined ? undefined : store.card(id)?.number;
     };

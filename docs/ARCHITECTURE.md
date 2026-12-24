@@ -417,7 +417,9 @@ messages and enforces ownership.
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
   from the items' current boards and titles, or leaves them out without a
-  grant, and reads a summary from the newest message's inbox row only with
+  grant. It gives the status names, the comment author's name and the wait
+  answerer only with a grant on the item's current board and on the board
+  that the notice stored. It reads a summary from the newest message's inbox row only with
   a grant on its item's current board and on the board it names. A removal
   notice needs no grant: its summary gives the board and the number of the
   claims, with no task key or title. A
@@ -6795,26 +6797,31 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   the item panel's title and description editors, the inbox panel, the
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
-  stylesheets it imports (per-chunk CSS: item-panel, activity, markdown, and
+  stylesheets it imports. The board and Unified views request the drag
+  module on mount. The move-message dialog ships in the entry bundle.
+  Per-chunk CSS: item-panel, activity, markdown, and
   mentions rules load through `views/panelStyles.ts`. Inbox and create-form
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
-  `NoMatches.tsx` also loads lazily). The Members list is lazy while the
+  `NoMatches.tsx` also loads lazily. The Members list is lazy while the
   presence dots and cache stay in the entry. The first load stays within
   80 KB. Playwright measures a typical task open in CI. All views share
   the navigation shell, so only its named files have a separate limit
   (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
-  stylesheets, including the first load, stay within 164,608 B together
-  (164,470 B measured with multiple waits, plus 138 B of room).
+  stylesheets, including the first load, stay within 165,157 B together
+  (165,057 B measured, plus 100 B of room). The task open includes the
+  drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 370,985 B (about 362.3 KB)
+  and the total JS and CSS stays at or below 370,495 B (about 361.8 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses main's measured total (369,102 B), plus 1,783 B for multiple
-  waits, plus 100 B of room. An earlier cap (368,615 B) used
+  The cap uses the measured total (370,395 B) with deferred drag
+  and the move-message dialog in the entry bundle, plus 100 B of room.
+  The cap before it (369,202 B) used 368,528 B, plus 574 B for the
+  navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
   plus 100 B of room. The cap before it (365,460 B) was main's
   measured total (364,699 B), plus 661 B for navigation on every page,
@@ -7155,6 +7162,8 @@ comments use the author's `@name` in the Fleet text and in `sender_name`
 for exec and webhook payloads. The Fleet text for an active wait names its
 answerer. The answerer's inbox subject names the answerer after "Waiting on
 you". Hooks and push summaries use that subject.
+A hosted daemon gives these names and the status transitions only with the
+grants of section 3.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
