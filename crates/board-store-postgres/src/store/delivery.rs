@@ -298,16 +298,6 @@ pub(super) fn validate_escalate_to(
     Ok(())
 }
 
-/// Whether a frozen notice shows no item title: source event marks
-/// the wait target as expired. Returns `false` for non-WaitingOn topics.
-pub(super) fn hides_item_title(
-    c: &mut Conn<'_, '_>,
-    topic: Option<Topic>,
-    seq: Option<Seq>,
-) -> Result<bool> {
-    hides_item_title_checked(c, topic, seq).map_err(head_failure_to_store)
-}
-
 /// Claims the oldest due batch. Skips heads with unreadable records.
 pub(super) fn claim(
     m: &mut Mutation<'_, '_>,
@@ -1720,7 +1710,7 @@ fn enrich_payload(
     c: &mut Conn<'_, '_>,
     payload: &mut DeliveryPayload,
     notices: &[Message],
-) -> Result<()> {
+) -> std::result::Result<(), HeadFailure> {
     for (message, notice) in payload.messages.iter_mut().zip(notices) {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
@@ -1747,7 +1737,7 @@ fn enrich_payload(
                 let number: i64 = col(&row, 1)?;
                 let title: String = col(&row, 2)?;
                 message.item_ref = Some(format!("{board}#{number}"));
-                if !hides_item_title(c, message.topic, seq_of(message))? {
+                if !hides_item_title_checked(c, message.topic, seq_of(message))? {
                     message.item_title = Some(title);
                 }
             }
@@ -1901,6 +1891,8 @@ fn seq_of(message: &board_core::DeliveryMessage) -> Option<Seq> {
     message.reference.as_ref().and_then(|r| r.seq)
 }
 
+/// Whether a frozen notice shows no item title: source event marks
+/// the wait target as expired. Returns `false` for non-WaitingOn topics.
 fn hides_item_title_checked(
     c: &mut Conn<'_, '_>,
     topic: Option<Topic>,
@@ -2128,7 +2120,7 @@ fn claim_head(
             unread,
             ch.registration.content(),
         );
-        enrich_payload(&mut m.c, &mut payload, &messages).map_err(HeadFailure::Store)?;
+        enrich_payload(&mut m.c, &mut payload, &messages)?;
         if m.admin_grants_only {
             let summary_mode = ch.registration.content() == board_core::DeliveryContent::Summary;
             scope_item_names_checked(&mut m.c, &mut payload, agent.id, summary_mode)?;
