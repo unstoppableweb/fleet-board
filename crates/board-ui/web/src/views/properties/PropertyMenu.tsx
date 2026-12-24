@@ -19,7 +19,7 @@ import { StatusGlyph } from "../../ui/StatusGlyph";
 import { Menu, type MenuItem, type MenuSource } from "../../ui/Menu";
 import { searchItems } from "../itemSearch";
 import { labelColor, labelTree, ME, NONE, parseNewLabel, PRIORITY_ORDER, toggleLabel, type PropertyKind } from "./model";
-import { pick, shown, type Value } from "./queue";
+import { pick, READ, shown, type Value } from "./queue";
 import { createLabel, type PropertyTarget } from "./target";
 
 export interface PropertyMenuProps {
@@ -38,6 +38,8 @@ export interface PropertyMenuProps {
   searchable?: boolean;
   estimateScale?: () => EstimateScale | undefined;
   setEstimate?: (points: number | null) => void;
+  saving?: boolean;
+  save?: (prop: PropertyKind, send: (version: number) => Promise<unknown>) => Promise<boolean>;
 }
 
 const LABEL: Record<PropertyMenuProps["kind"], string> = {
@@ -99,6 +101,12 @@ function labelDot(label: Label): () => JSX.Element {
 
 export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const card = (): ItemCard | undefined => p.target.card();
+  const selected = (prop: PropertyKind): Value => p.save ? READ[prop]?.(card()) ?? null : shown(p.target, prop);
+  const save = (prop: PropertyKind, send: (version: number) => Promise<unknown>, close: boolean): void => {
+    void p.save?.(prop, send).then((ok) => {
+      if (ok && close) p.closed();
+    });
+  };
   // `0`–`4` pick a priority at once (Linear's keys), on a card and in the panel; the menu's typing filter would only filter.
   if (p.kind === "priority") {
     const onDigit = (e: KeyboardEvent): void => {
@@ -106,9 +114,12 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       if (!(e.target instanceof Element && e.target.closest('[data-testid="priority-menu"]'))) return;
       e.preventDefault();
       e.stopPropagation();
+      if (p.saving) return;
       const level = PRIORITY_ORDER[Number(e.key)] ?? "none";
-      p.returnFocus()?.focus();
-      p.closed();
+      if (!p.save) {
+        p.returnFocus()?.focus();
+        p.closed();
+      }
       choose("priority", level);
     };
     document.addEventListener("keydown", onDigit, true);
@@ -124,6 +135,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const { pending, setPending } = labelStateOf(p.target.id);
   const stored = (): readonly string[] => card()?.labels ?? [];
   const applied = (): readonly string[] => {
+    if (p.save) return stored();
     const on = new Set(stored());
     for (const [id, { want }] of pending()) {
       if (want) on.add(id);
@@ -143,6 +155,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   });
   const pickLabel = (label: Label): void => {
     const change = toggleLabel(applied(), label);
+    if (p.save) return save("labels", (version) => p.target.write.labels(change, version), false);
     const want = change.add.length > 0;
     const next = new Map(pending());
     // A group's label swaps out its siblings (the daemon does it): shown so at once.
@@ -167,14 +180,16 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   /** A one-value pick: sent unless it is the value shown (the latest pick the item does not show yet counts). */
   type One = "status" | "priority" | "owner" | "project" | "parent";
   const choose = (prop: One, value: Value): void => {
-    if (value === shown(p.target, prop)) return;
+    if (value === selected(prop)) return;
     const send = p.target.write[prop] as (value: Value, version: number, fresh?: ItemCard) => Promise<ItemCard | void>;
+    if (p.save) return save(prop, (version) => send(value, version), true);
     void pick(p.target, prop, (version, fresh) => send(value, version, fresh), value);
   };
   /** Inline creation: one write in the item's queue from the pick, its catalog writes included. */
   const create = (query: string): void => {
     const parsed = parseNewLabel(query);
     if (parsed === null) return p.target.notify("A label name is 1 to 64 characters, without commas: Name, or Group/Name.");
+    if (p.save) return save("labels", (version) => createLabel(p.target, parsed, version), true);
     void pick(p.target, "labels", (version, fresh) => createLabel(p.target, parsed, version, fresh));
   };
 
@@ -186,7 +201,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         id: status.id,
         label: redactText(status.name),
         kind: "radio",
-        checked: status.id === shown(p.target, "status"),
+        checked: status.id === selected("status"),
         icon: () => <StatusGlyph category={status.category} color={status.color} />,
         data: { status: status.id },
         testid: "status-option",
@@ -197,7 +212,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       id: level,
       label: priorityName(level),
       kind: "radio",
-      checked: level === shown(p.target, "priority"),
+      checked: level === selected("priority"),
       icon: () => <PriorityIcon priority={level} />,
       shortcut: String(i),
       keywords: String(i),
@@ -217,7 +232,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     );
   }
   const ownerRows = (): MenuItem[] => {
-    const owner = shown(p.target, "owner") ?? undefined;
+    const owner = selected("owner") ?? undefined;
     const rows: MenuItem[] = [];
     if (p.target.self !== null) rows.push({ id: ME, label: "Assign to me", shortcut: "I", group: "quick", testid: "owner-me" });
     rows.push({ id: NONE, label: "No owner", kind: "radio", checked: owner === undefined, group: "quick", testid: "owner-none" });
@@ -288,7 +303,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const itemRows =
     (which: "project" | "parent"): MenuSource =>
     async (query) => {
-      const current = shown(p.target, which);
+      const current = selected(which);
       const text = query.trim();
       if (text === "") return [{ id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", checked: current === null, testid: `${which}-none` }];
       if (!p.titleSearch) return [];
@@ -364,6 +379,8 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   return (
     <Menu
       open
+      waiting={p.saving}
+      stayOpen={p.save !== undefined}
       onOpenChange={(open) => {
         if (!open) p.closed();
       }}

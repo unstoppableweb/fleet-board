@@ -3133,42 +3133,20 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     `project-none`, `parent-none`): #27's title search (`find_items`
     through `searchItems`), this board first; "No project" / "No parent"
     detaches.
-- **Write order** (`properties/queue.ts`, a race guard): every picker write
-  of an item (a card's menus and keys, the panel's menus and selects) goes
-  through one queue per item, one at a time, in pick order, across menus,
-  surfaces and reopenings.
-  - A pick shows at once (the menu's check), until the item shows a version
-    at or after the write's answer. So a pick back to the value the item
-    shows is still sent while an earlier pick is unseen: it undoes it (the
-    answer can come before the event).
-  - A write is bound to the board the pick was made on. Before it is sent,
-    the queue waits (at most 2 s) until the item shows the previous write,
-    reads the item again when what it shows is older than the queue knows,
-    checks the board, and sends the item's version as `if_version`.
-  - An accepted pick waits for a panel refresh to settle. The queue checks
-    access and membership before sending and reports a cancelled change.
-    Estimate writes also check the board's current scale.
-  - A version conflict reads the item again. On another board, the write is
-    dropped ("demo#4 moved to another board, so the change was not sent").
-    The panel shows it even when the panel that showed it was replaced by
-    the one that follows the task to its new board (an item's notices are
-    kept by item id for 10 s; a closed panel's notice goes with it).
-    A status is never sent again. Another property is sent once more only
-    if it still holds the value the pick was made against (labels are
-    deltas: sent again); else the refusal shows and the other change stays.
-  - Labels, project and parent go over the board's RPC: closing the panel
-    does not cancel them. Status, priority and owner from the panel go
-    through its controller (which applies the answer at once): closing the
-    panel aborts one in flight, and one still queued then fails.
-- **Redaction**: names, titles, the group count, the typed filter and the
-  creation row are shown through `redactText`, in `data-*` attributes too:
-  an access link or a board-format token in them never reaches the page.
-  Raw values stay in memory for matching and writes.
-- **Panel**: Status is a button (`status-edit`, the name in `item-status`);
-  Labels show their chips and a `labels-edit` button ("Add label" when
-  none); a task's Project and Parent rows always show, with `project-edit`
-  and `parent-edit`. Priority and Owner keep their selects (disabled while
-  a write is in flight). Refusals show as the panel's notices.
+- **Writes**: card pickers use the existing per-item queue
+  (`properties/queue.ts`). Task and project panels use one in-flight
+  property write. Their rows disable during a write or a refresh. An
+  open picker keeps its place and shows “Saving…” while its choices wait.
+  A pick uses the displayed item version at the time of selection. A
+  refusal shows by the property. The panel applies successful answers
+  before their events arrive.
+- **Input**: menu searches and inline creation share a query check.
+  Search requests use the normalized text. Creation accepts complete
+  valid input. Names, titles and the typed filter are shown through
+  `redactText`, including when used in attributes.
+- **Panel**: the menus edit status, priority, owner, labels, project,
+  parent and estimate. Due and target dates use the date picker.
+  Subscriber actions use the same write state and version precondition.
 - **Shortcuts** (the registry, scope `card`): `S` status, `P` priority, `A`
   owner, `I` assign to me (at once), `L` labels, `Shift P` project. They act
   on the focused card; else on the open item when focus is in its panel;
@@ -3178,8 +3156,7 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
   project does nothing (a project has no project).
 - **Linear**: followed: the keys, the menus' shape, groups as submenus,
   inline creation, "Assign to me". Departures: a card never takes an item
-  over from its owner (the panel asks first); the panel keeps the Priority
-  and Owner selects; parent has no key (Linear's is a command-menu action).
+  over from its owner (the panel asks first); Parent is a More actions item.
 
 ## Unified view
 

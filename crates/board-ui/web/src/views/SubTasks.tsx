@@ -56,7 +56,6 @@ export interface SubTasksProps {
   /** A child's page (the panel's address for a task of this board). */
   href: (number: number) => string;
   frozen: () => boolean;
-  readOnly: () => boolean;
   blocked: () => boolean;
   notify: (text: string) => void;
   /** Loaded by "Add sub-task" (a task without sub-tasks): the add field opens at once. */
@@ -202,8 +201,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       slugOf: (board) => (board === p.boardId ? p.slug() : p.boardSlug?.(board)),
       rpc: p.rpc,
       self: p.self,
-      unavailable: () => !alive || p.blocked() || p.readOnly(),
-      pendingRefresh: () => p.controller.pendingRefresh,
+      unavailable: () => !alive || p.frozen(),
       notify: (text) => p.notify(redactText(text)),
       report: (error) => p.notify(redactText(`Could not change ${ref()}: ${error instanceof Error ? error.message : "error"}`)),
       refresh: () => readSoon(),

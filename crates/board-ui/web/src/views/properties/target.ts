@@ -43,24 +43,12 @@ export interface PropertyTarget {
   /** The signed-in agent's id ("Assign to me"), null when signed out. */
   self: string | null;
   unavailable?(): boolean;
-  pendingRefresh?(): Promise<void> | undefined;
-  timeline?(): number;
   write: PropertyWrites;
   notify(text: string): void;
   /** Shows a refused write of `prop` in the surface's words. */
   report(error: unknown, prop: Prop): void;
   /** Reads the item again (after a refused status change). */
   refresh?(): void;
-}
-
-/** A write accepted before a refresh waits for the new read and rechecks access. */
-export async function whenWritable<T>(target: PropertyTarget, run: () => T | Promise<T>): Promise<T> {
-  for (;;) {
-    if (target.unavailable?.()) throw new Error("The item is unavailable.");
-    const pending = target.pendingRefresh?.();
-    if (!pending) return run();
-    await pending;
-  }
 }
 
 /** A refusal in the board's words; undefined for one the app reports itself (a 403, a lost token). */
@@ -89,26 +77,32 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
     if (label.group !== group) throw new Error(`a label with that name already exists ${label.group === undefined ? "outside the group" : "in another group"}`);
     return label;
   };
-  const ensure = (name: string, group?: LabelId): Promise<Label> => whenWritable(target, async () => {
+  const requireAvailable = (): void => {
+    if (target.unavailable?.()) throw new Error("The item is unavailable.");
+  };
+  const ensure = async (name: string, group?: LabelId): Promise<Label> => {
+    requireAvailable();
     const known = labelByName(target.labels(), name);
     if (known) return fits(known, group);
     try {
       return (await target.rpc("create_label", { board: target.boardId, name, ...(group ? { group } : {}) })).label;
     } catch (error) {
       // Created meanwhile (by another session): read the catalog back.
-      const listed = await whenWritable(target, () => target.rpc("list_labels", { board: target.boardId, limit: 500 }));
+      requireAvailable();
+      const listed = await target.rpc("list_labels", { board: target.boardId, limit: 500 });
       const found = labelByName(listed.items, name);
       if (found) return fits(found, group);
       throw error;
     }
-  });
+  };
   const group = await ensure(parsed.group);
   const label = await ensure(parsed.name, group.id);
-  return whenWritable(target, () => send({ add: [label.id], remove: [] }, ifVersion, fresh));
+  requireAvailable();
+  return send({ add: [label.id], remove: [] }, ifVersion, fresh);
 }
 
 /** How a card's notices name a refused write of each property. */
-const CARD_WHAT: Partial<Record<Prop, string>> = {
+const CARD_WHAT: Record<Prop, string> = {
   status: "move",
   priority: "set the priority of",
   owner: "set the owner of",
@@ -158,7 +152,7 @@ export function cardTarget(ctx: BoardCtx, id: string): PropertyTarget {
     report: (error, prop) => {
       const reason = isApiError(error) ? (error.details as { reason?: string } | undefined)?.reason : undefined;
       if (prop === "owner" && (reason === "already_owned" || reason === "owner_mismatch")) return notify(`Someone else owns ${ref()} now. Open the task to take it over.`);
-      const text = refusalText(error, CARD_WHAT[prop] ?? "change", ref(), ctx.selfJoinAllowed);
+      const text = refusalText(error, CARD_WHAT[prop], ref(), ctx.selfJoinAllowed);
       if (text !== undefined) notify(text);
     },
     write: {

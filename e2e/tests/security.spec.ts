@@ -2072,6 +2072,34 @@ test("property search sends a normalized query", async ({ page }) => {
   await expect.poll(() => queries).toEqual([true]);
 });
 
+test("label creation rejects pasted input that fails the query check", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "label-query-check");
+  const { item } = await createTask(state, board, "Check label input");
+  const input = ["bat", seededBody(0x32c1)].join("_");
+  let writes = 0;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const request = route.request().postDataJSON();
+    if (request?.method === "create_label" || (request?.method === "update_item" && request.params?.create_missing)) {
+      writes += 1;
+      return route.abort();
+    }
+    return route.fallback();
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("labels-edit").click();
+  const menu = page.getByTestId("labels-menu");
+  const search = menu.getByRole("searchbox");
+  await search.fill(input);
+  await expect(menu.getByRole("menuitem", { name: /^Create/ })).toHaveCount(0);
+  await search.press("Enter");
+  await frames(page);
+  expect(writes).toBe(0);
+  const catalog = (await rpc(state, "list_labels", { board, limit: 500 })).items as { name: string }[];
+  expect(catalog.length).toBe(0);
+});
+
 test("item copy feedback follows the panel's access state", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   const state = readState();

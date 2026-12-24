@@ -899,7 +899,7 @@ test("a membership refusal keeps comment files and their upload keys", async ({ 
   expect(uploads[1].key).toBe(uploads[0].key);
 });
 
-test("a queued label creation is dropped when the open item loses membership", async ({ page }) => {
+test("label creation stays disabled when a write is held and membership ends", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "queued-membership");
   const visitor = await newAgent(state, "label-visitor", "human");
@@ -926,14 +926,14 @@ test("a queued label creation is dropped when the open item loses membership", a
     await page.getByTestId("labels-menu").getByTestId("label-option").filter({ hasText: "bug" }).click();
     await expect.poll(async () => (await getItem(state, ref)).item.labels).toEqual([label.id]);
     await page.keyboard.type("Type/Regression");
-    await page.getByRole("menuitem", { name: "Create “Type/Regression” (group/label)" }).click();
+    await expect(page.getByRole("menuitem", { name: "Create “Type/Regression” (group/label)" })).toBeDisabled();
     await rpc(state, "leave_board", { board }, visitor);
     await expect(panel.getByTestId("item-join")).toBeVisible();
   } finally {
     release();
   }
-  await expect(page.getByText(/Could not change the labels.*unavailable/i)).toBeVisible();
-  expect(writes, "The queued label creation sends no write after leaving").toHaveLength(0);
+  await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+  expect(writes, "Label creation sends no write after leaving").toHaveLength(0);
 });
 
 test("a pending owner confirmation does not open after the viewer leaves the board", async ({ page }) => {

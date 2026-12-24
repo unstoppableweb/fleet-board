@@ -19,6 +19,7 @@ export interface DuePickerProps {
   noun: string;
   /** A picked date, or null to clear. */
   onPick: (due: string | null) => void;
+  waiting?: boolean;
 }
 
 const WEEK = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
@@ -71,6 +72,9 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
   /** The day of an event's target, if it is a day of the grid. */
   const dayOf = (target: EventTarget | null): string | undefined =>
     target instanceof HTMLElement ? (target.closest("[data-date]")?.getAttribute("data-date") ?? undefined) : undefined;
+  const pick = (date: string | null): void => {
+    if (!props.waiting) props.onPick(date);
+  };
   const onGridKey = (e: KeyboardEvent): void => {
     // The keys move from the day that has focus (a spill-over day too), else the picker's day.
     const from = dayOf(e.target) ?? focused();
@@ -93,7 +97,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
     } else if (e.key === "Enter" || e.key === " ") {
       e.preventDefault();
       const date = dayOf(e.target);
-      if (date !== undefined && storable(date)) props.onPick(date);
+      if (date !== undefined && storable(date)) pick(date);
     }
   };
   /**
@@ -129,6 +133,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
         class="due-picker-field"
         type="text"
         aria-label={`${props.noun}: type a date`}
+        readOnly={props.waiting}
         placeholder="Type a date: fri, in 2w, dec 3"
         data-testid="due-input"
         value={text()}
@@ -137,7 +142,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
           if (e.key === "Enter") {
             e.preventDefault();
             const date = parsed();
-            if (date !== undefined) props.onPick(date);
+            if (date !== undefined) pick(date);
           } else if (e.key === "ArrowDown") {
             e.preventDefault();
             move(focused());
@@ -198,7 +203,8 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
                         aria-label={long(date)}
                         aria-current={date === props.today ? "date" : undefined}
                         data-date={date}
-                        onClick={() => props.onPick(date)}
+                        aria-disabled={props.waiting || undefined}
+                        onClick={() => pick(date)}
                       >
                         {Number(date.slice(8, 10))}
                       </button>
@@ -210,8 +216,9 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
           )}
         </For>
       </div>
+      <Show when={props.waiting}><p class="muted" role="status">Saving…</p></Show>
       <Show when={props.value !== undefined}>
-        <button type="button" class="due-picker-clear" data-testid="due-clear" onClick={() => props.onPick(null)}>
+        <button type="button" class="due-picker-clear" data-testid="due-clear" aria-disabled={props.waiting || undefined} onClick={() => pick(null)}>
           Clear {props.noun.toLowerCase()}
         </button>
       </Show>
@@ -223,7 +230,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
 export function DuePopover(props: DuePickerProps & { anchor: () => HTMLElement | undefined; onClose: () => void }): JSX.Element {
   return (
     <Popover open anchor={props.anchor} returnFocus={props.anchor} onClose={props.onClose} role="dialog" label={props.noun} testid="due-popover">
-      <DuePicker value={props.value} today={props.today} noun={props.noun} onPick={props.onPick} />
+      <DuePicker value={props.value} today={props.today} noun={props.noun} onPick={props.onPick} waiting={props.waiting} />
     </Popover>
   );
 }
