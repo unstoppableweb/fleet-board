@@ -99,11 +99,16 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
     return current.waits.map((wait) => withWait(current, wait, p.controller.store.activeWaits))
       .sort((left, right) => Number(right.waiting_on?.id === p.self) - Number(left.waiting_on?.id === p.self));
   });
+  const byKey = (key: string) => rows().find((row) => waitIdentity(row) === key);
   const card = () => rows().find((row) => row.waiting_on?.id === p.self);
   const own = createMemo(() => rows().filter((row) => row.waiting_by?.id === p.self));
-  const begin = (id?: string) => {
+  const resetConfirmation = () => {
+    if (multi) setReplaceWait(undefined);
+    setRefused(null);
+  };
+  const begin = (key?: string) => {
     setReplaceWait(multi ? undefined : item()?.wait_id);
-    setRedirect(id);
+    setRedirect(key);
     setReceipt(undefined);
     setRefused(null);
     setAsking(true);
@@ -127,13 +132,12 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       setRefused("The question is too long (at most 2 KiB).");
       return;
     }
-    setRefused(null);
     void p.write("ask the question", setBusy, async () => {
       try {
         const expected = replaceWait();
         const before = rows();
         const previous = (id: string) => before.find((row) => row.wait_id === id || waitIdentity(row) === id);
-        if (multi) setReplaceWait(undefined);
+        resetConfirmation();
         const changed = await askQuestion(p.controller, agent(), text, expected, multi && p.self ? { self: p.self, redirect: redirect() } : undefined);
         if (typeof changed === "string") {
           setReplaceWait(changed);
@@ -156,8 +160,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
   };
   /** Clears the rendered wait: its id (`wait.identity`) and the version at the press; a replacement question is refused. */
   const clear = (wait: string | undefined): void => {
-    if (multi) setReplaceWait(undefined);
-    setRefused(null);
+    resetConfirmation();
     const target = { wait: multi || p.features?.includes("wait.identity") ? wait : undefined, version: item()?.version };
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
@@ -258,7 +261,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       {/* Not waiting: the heading and "Ask…" alone, one quiet line. */}
       <For each={rows().map(waitIdentity)}>
         {(key) => {
-          const row = () => rows().find((entry) => waitIdentity(entry) === key);
+          const row = () => byKey(key);
           const on = () => row()?.waiting_on;
           const questions = () => row()?.waiting_questions;
           const count = () => row()?.question_count ?? questions()?.length ?? 0;
@@ -311,7 +314,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
             >
               <div class="editor-actions">
                 <span class="muted">
-                  {redactText(count() ? `${questionCount(count())}: @${on()?.name} answers them all at once.` : `A comment by @${on()?.name} answers and clears it.`)}
+                  {redactText(count() ? `${questionCount(count())} for @${on()?.name}` : `A comment by @${on()?.name} clears this question.`)}
                 </span>
                 <span class="spacer" />
                 <Show when={multi && p.features?.includes("wait.guard") && !asking() && own().length === 1 && own()[0] === row()}>
@@ -397,10 +400,9 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       </Show>
       <Show when={asking() && !readOnly()}>
         <form ref={countEdits} class="waiting-form" data-testid="waiting-form" onSubmit={ask}>
-          <Show when={redirect()}>{(key) => <p class="waiting-text">{redactText(`Redirect: ${own().find((row) => waitIdentity(row) === key())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
+          <Show when={redirect()}>{(key) => <p class="waiting-text">{redactText(`Redirect: ${byKey(key())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
           <select class="picker-select" data-testid="waiting-agent" aria-label="Ask whom" value={agent()} onChange={(event) => {
-            if (multi) setReplaceWait(undefined);
-            setRefused(null);
+            resetConfirmation();
             setAgent(event.currentTarget.value);
           }} disabled={p.agents() === undefined}>
             <option value="">Ask whom…</option>
@@ -415,9 +417,8 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
             maxLength={MAX_WAITING_QUESTION}
             value={question()}
             onInput={(e) => {
-              if (multi) setReplaceWait(undefined);
+              resetConfirmation();
               setQuestion(e.currentTarget.value);
-              setRefused(null);
             }}
           />
           <div class="editor-actions">
