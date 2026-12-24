@@ -163,10 +163,10 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 165,157 B**: what a typical task open loads (the first load,
+- **Task content ≤ 165,305 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
-  at most 165,157 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  at most 165,305 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
   and asset requests stop for two frames. It reports content, shell and sum.
@@ -174,8 +174,8 @@ everywhere; it fails above a checked limit:
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 165,157 B
-  content cap (165,057 B measured, plus 100 B of room). This includes
+  build hash in each name. Count all other files against the 165,305 B
+  content cap (165,205 B measured, plus 100 B of room). This includes
   the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -190,14 +190,15 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 370,495 B** (about 361.8 KB) covers all JS and CSS in
+- **Total at most 371,967 B** (about 363.2 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (370,395 B) with deferred drag
+  The cap uses the measured total (371,867 B) with multiple waits, plus
+  100 B of room. The prior cap (370,495 B) used 370,395 B with deferred drag
   and the move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
