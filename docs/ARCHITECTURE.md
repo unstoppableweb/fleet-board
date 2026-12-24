@@ -2931,6 +2931,7 @@ many rows and no per-row history is needed.
   as the change they describe. `seq` is assigned in commit order and is
   strictly increasing with no gaps visible to readers.
 - The writer publishes events in `seq` order **after** commit confirmation.
+  Every backend must provide the same publication order (§6).
   Each feed uses a bounded broadcast with capacity 4,096. A replay request
   takes one slot in the same queue as the events. It carries no data.
   `Lagged(0)` requests replay from the last cursor. A positive count reports
@@ -6195,9 +6196,13 @@ It takes `FOR SHARE` on the workspace write lock row in a separate
 `READ COMMITTED` transaction and checks the store ID and schema version.
 The writer holds this row `FOR UPDATE` until its transaction ends. The
 reader commits, marks only the observed generation as settled and checks
-again. The barrier uses the query deadline or a five-second limit.
-Only a successful barrier permits replay in a fresh `REPEATABLE READ`
-snapshot. A stream that cannot read the log ends before any later event.
+again. One reader runs the barrier. Other readers share its result.
+The barrier uses the query deadline or a five-second limit. Readers reuse
+a failure for 250 ms. A reader session returns to the pool after a
+successful rollback and health check.
+A successful barrier permits replay in a fresh `REPEATABLE READ` snapshot.
+The store sets the stream recovery limit, if any, for permit waits and log
+reads (five seconds for PostgreSQL).
 
 Performance runbook for `PgStore`: on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and

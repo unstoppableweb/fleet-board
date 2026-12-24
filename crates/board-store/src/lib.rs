@@ -1151,6 +1151,33 @@ impl<T: Clone> Feed<T> {
     }
 }
 
+tokio::task_local! {
+    static REPLAY_DEADLINE: tokio::time::Instant;
+}
+
+/// The deadline to apply to the permits and session of a replay read.
+pub fn replay_deadline() -> Option<std::time::Instant> {
+    REPLAY_DEADLINE.try_with(|at| at.into_std()).ok()
+}
+
+/// Read within the recovery deadline. An expired read ends the stream.
+pub async fn replay_read<T>(
+    deadline: Option<tokio::time::Instant>,
+    read: impl std::future::Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    let Some(at) = deadline else {
+        return read.await;
+    };
+    let expired = || StoreError::Unavailable("event replay deadline expired".into());
+    if tokio::time::Instant::now() >= at {
+        return Err(expired());
+    }
+    match tokio::time::timeout_at(at, REPLAY_DEADLINE.scope(at, read)).await {
+        Ok(result) if tokio::time::Instant::now() < at => result,
+        _ => Err(expired()),
+    }
+}
+
 /// Result of a bounded non-blocking feed drain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainStatus {
@@ -1557,6 +1584,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Subscribes to committed events from this store.
     fn feed(&self) -> EventFeed;
+
+    /// Returns a deadline for a new stream recovery if the store sets a limit.
+    fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+        None
+    }
 
     /// The store's redaction generation, read without a write. A
     /// buffer that copies stored payloads (an SSE replay page, a claimed

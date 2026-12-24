@@ -124,7 +124,7 @@ impl Client {
         self.call::<SetSettingsMethod>(params).await
     }
 
-    /// Follows the caller's private inbox, reconnecting after transport errors.
+    /// Follows the caller's private inbox and reconnects after retryable errors.
     ///
     /// Without `after`, first lists to obtain a private cursor, then follows new
     /// events. A reset is yielded before re-listing; the following snapshot's
@@ -340,7 +340,7 @@ async fn next_inbox_item(state: &mut InboxState) -> Option<Result<ClientInboxEve
                 state.terminal = true;
                 return Some(Err(error));
             }
-            Err(ClientError::Io(_)) => {
+            Err(error) if !state.once && is_transient(&error) => {
                 state.wait_before_reconnect = true;
             }
             Err(error) => {
@@ -353,7 +353,7 @@ async fn next_inbox_item(state: &mut InboxState) -> Option<Result<ClientInboxEve
 
 /// Errors a later attempt can clear: transport failures, timeouts, a daemon
 /// that is restarting, and API errors the daemon marks retryable.
-fn is_transient(error: &ClientError) -> bool {
+pub(super) fn is_transient(error: &ClientError) -> bool {
     match error {
         ClientError::Io(_)
         | ClientError::NotSent(_)

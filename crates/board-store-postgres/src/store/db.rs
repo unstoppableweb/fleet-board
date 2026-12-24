@@ -794,7 +794,7 @@ pub(super) fn commit(
         tx.rollback().map_err(error)?;
         return Err(uncertain());
     }
-    tx.commit().map_err(|pg_err| {
+    tx.commit_bounded().map_err(|pg_err| {
         if is_confirmed_rollback_sqlstate(
             pg_err.code(),
             pg_err.as_db_error().and_then(DbError::parsed_severity),
