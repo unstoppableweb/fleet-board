@@ -1,7 +1,6 @@
 //! Push delivery outbox for PostgreSQL. No outbound I/O runs here.
 use super::db::{
-    Conn, Mutation, col, decode, encode, enum_text, integer, invalid, json_error, settings,
-    unsigned,
+    Conn, Mutation, col, decode, encode, enum_text, integer, invalid, settings, unsigned,
 };
 use board_core::{
     Agent, AgentId, AgentName, AgentRef, BoardId, DeliveryChannel, DeliveryChannelRegistration,
@@ -106,16 +105,16 @@ pub(super) fn enqueue(m: &mut Mutation<'_, '_>, messages: &[Message], human: boo
             .get(&message.recipient)
             .ok_or(StoreError::NotFound { what: "agent" })?;
         let lane = prefs.lane(message, human && message.topic != Some(Topic::Overflow));
-        log::debug!(
-            "delivery.classified topic={} role={} urgency={} lane={}",
-            message.topic.map_or("direct", Topic::as_str),
-            message
+        tracing::debug!(
+            topic = message.topic.map_or("direct", Topic::as_str),
+            role = message
                 .role
                 .map_or("unknown", board_core::RecipientRole::as_str),
-            message
+            urgency = message
                 .urgency
                 .map_or("unknown", board_core::Urgency::as_str),
-            lane.as_str(),
+            lane = lane.as_str(),
+            "delivery.classified"
         );
         for &(channel, quiet_secs) in active {
             let quiet_until = Timestamp(now.0.saturating_add(quiet_secs.saturating_mul(1_000)));
@@ -298,13 +297,16 @@ pub(super) fn validate_escalate_to(
     Ok(())
 }
 
-/// Claims the oldest due batch. Skips heads with unreadable records.
+type Skips = Vec<(i64, String)>;
+
+/// Claims the oldest due batch. Reports new skip markers after the write.
 pub(super) fn claim(
     m: &mut Mutation<'_, '_>,
     excluded: &ChannelExclusion,
-) -> Result<Option<DeliveryBatch>> {
+) -> Result<(Option<DeliveryBatch>, Skips)> {
     let excluded_base: Vec<String> = excluded.iter().cloned().collect();
     let mut skipped: Vec<String> = Vec::new();
+    let mut marked = Vec::new();
     let claimed = loop {
         let exclusion = exclusion_with(&excluded_base, &skipped);
         let sql = format!(
@@ -318,7 +320,7 @@ pub(super) fn claim(
         };
         let channel: String = col(&row, 0)
             .map_err(|_| StoreError::Internal("unreadable channel_id in due head".into()))?;
-        let seq: i64 =
+        let mut seq: i64 =
             col(&row, 7).map_err(|_| StoreError::Internal("unreadable seq in due head".into()))?;
         let head = (|| -> std::result::Result<Head, HeadFailure> {
             Ok(Head {
@@ -333,19 +335,25 @@ pub(super) fn claim(
             })
         })();
         let outcome = match head {
-            Ok(head) => claim_head(m, &exclusion, &head),
+            Ok(head) => claim_head(m, &exclusion, &head, &mut seq),
             Err(e) => Err(e),
         };
         match outcome {
             Ok(batch) => break batch,
             Err(HeadFailure::Record) => {
-                log_skipped_head(seq, &channel);
+                let inserted = m.c.exec(
+                    "INSERT INTO @.settings(key,value) VALUES($1,'true') ON CONFLICT DO NOTHING",
+                    &[&format!("delivery.skipped:{seq}")],
+                )?;
+                if inserted != 0 {
+                    marked.push((seq, channel.clone()));
+                }
                 skipped.push(channel);
             }
             Err(HeadFailure::Store(error)) => return Err(error),
         }
     };
-    Ok(claimed)
+    Ok((claimed, marked))
 }
 
 /// Records an outcome for an in-flight batch, then updates channel health.
@@ -643,9 +651,7 @@ pub(super) fn maintain(m: &mut Mutation<'_, '_>) -> Result<()> {
         }
     }
     if unreadable + unwritable > 0 {
-        log::warn!(
-            "delivery.maintain.rows_skipped unreadable={unreadable} unwritable={unwritable}"
-        );
+        tracing::warn!(unreadable, unwritable, "delivery.maintain.rows_skipped");
     }
     m.c.exec(
         "DELETE FROM @.deliveries \
@@ -743,7 +749,10 @@ pub(super) fn claim_probes(
         }
     }
     if skipped > 0 {
-        log::warn!("delivery.probe_claim.channels_skipped unreadable={skipped}");
+        tracing::warn!(
+            unreadable = skipped,
+            "delivery.probe_claim.channels_skipped"
+        );
     }
     Ok(probes)
 }
@@ -985,6 +994,14 @@ pub(super) fn delivery_counts(c: &mut Conn<'_, '_>) -> Result<BTreeMap<String, u
             Ok((state, unsigned(count)?))
         })
         .collect()
+}
+
+pub(super) fn skipped_count(c: &mut Conn<'_, '_>) -> Result<u64> {
+    let row = c.row(
+        "SELECT count(*) FROM @.settings WHERE key LIKE 'delivery.skipped:%'",
+        &[],
+    )?;
+    unsigned(col::<i64>(&row, 0)?)
 }
 
 /// The earliest due timestamp across all non-excluded channels.
@@ -1259,8 +1276,7 @@ fn scope_item_names_checked(
             }
             Some(Topic::Status) => {
                 if let Some((kind, data)) = task.event
-                    && let Some((from, to)) =
-                        transition_of(c, &kind, &data).map_err(HeadFailure::Store)?
+                    && let Some((from, to)) = transition_of(c, &kind, &data)?
                 {
                     message.status_from = Some(from);
                     message.status_to = Some(to);
@@ -1710,8 +1726,11 @@ fn enrich_payload(
     c: &mut Conn<'_, '_>,
     payload: &mut DeliveryPayload,
     notices: &[Message],
+    seqs: &[i64],
+    failed_seq: &mut i64,
 ) -> std::result::Result<(), HeadFailure> {
-    for (message, notice) in payload.messages.iter_mut().zip(notices) {
+    for ((message, notice), &seq) in payload.messages.iter_mut().zip(notices).zip(seqs) {
+        *failed_seq = seq;
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
                 Some(sender) => c
@@ -1756,22 +1775,30 @@ fn enrich_payload(
     Ok(())
 }
 
-fn event_transition(c: &mut Conn<'_, '_>, seq: Seq) -> Result<Option<(String, String)>> {
+fn event_transition(
+    c: &mut Conn<'_, '_>,
+    seq: Seq,
+) -> std::result::Result<Option<(String, String)>, HeadFailure> {
     let Ok(seq_i64) = i64::try_from(seq.0) else {
         return Ok(None);
     };
     let Some(row) = c.opt("SELECT kind,data FROM @.events WHERE seq=$1", &[&seq_i64])? else {
         return Ok(None);
     };
-    let kind: String = col(&row, 0)?;
-    let data_str: String = col(&row, 1)?;
-    transition_of(c, &kind, &data_str)
+    let kind: &str = col(&row, 0).map_err(|_| HeadFailure::Record)?;
+    let data_str: &str = col(&row, 1).map_err(|_| HeadFailure::Record)?;
+    transition_of(c, kind, data_str)
 }
 
 /// The status names before and after the event of `kind` with `data`. An
 /// event with no status change entry reads the two names.
-fn transition_of(c: &mut Conn<'_, '_>, kind: &str, data: &str) -> Result<Option<(String, String)>> {
-    let Some(body) = board_core::EventBody::decode(kind, decode(data)?).map_err(json_error)? else {
+fn transition_of(
+    c: &mut Conn<'_, '_>,
+    kind: &str,
+    data: &str,
+) -> std::result::Result<Option<(String, String)>, HeadFailure> {
+    let data = decode(data).map_err(|_| HeadFailure::Record)?;
+    let Some(body) = EventBody::decode(kind, data).map_err(|_| HeadFailure::Record)? else {
         return Ok(None);
     };
     let (changes, status_ids) = match &body {
@@ -1956,29 +1983,15 @@ fn exclusion_with(excluded: &[String], skipped: &[String]) -> Vec<String> {
     channels
 }
 
-fn log_skipped_head(seq: i64, channel: &str) {
-    const MAX_LOGGED_SKIPS: usize = 512;
-    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> =
-        std::sync::LazyLock::new(Default::default);
-    let mut seen = SEEN
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let key = (channel.to_owned(), seq);
-    if !seen.insert(key) {
-        return;
-    }
-    if seen.len() > MAX_LOGGED_SKIPS {
-        seen.clear();
-        seen.insert((channel.to_owned(), seq));
-    }
-    drop(seen);
+pub(super) fn log_skipped_head(seq: i64, channel: &str) {
     let safe_channel = channel
         .strip_prefix("chn_")
         .is_some_and(|rest| rest.parse::<MessageId>().is_ok())
         .then_some(channel);
-    log::warn!(
-        "delivery.claim.head_skipped delivery_seq={seq} channel={safe_channel:?}: \
-         clear by replacing the channel or disabling the agent"
+    tracing::warn!(
+        delivery_seq = seq,
+        channel = safe_channel,
+        "delivery.claim.head_skipped"
     );
 }
 
@@ -1986,6 +1999,7 @@ fn claim_head(
     m: &mut Mutation<'_, '_>,
     excluded: &[String],
     head: &Head,
+    failed_seq: &mut i64,
 ) -> std::result::Result<Option<DeliveryBatch>, HeadFailure> {
     let id = head.channel.as_str();
     let lane = head.lane.as_str();
@@ -2090,9 +2104,11 @@ fn claim_head(
             m.c.rows(LANE_PREFIX, &[&id, &lane, &MAX_BATCH])
                 .map_err(HeadFailure::Store)?;
         let mut messages: Vec<Message> = Vec::new();
-        let mut last: Option<i64> = None;
+        let mut seqs = Vec::new();
+        let head_seq = *failed_seq;
         for row in &lane_rows {
             let seq: i64 = col(row, 0).map_err(|_| HeadFailure::Record)?;
+            *failed_seq = seq;
             let state: String = col(row, 1).map_err(|_| HeadFailure::Record)?;
             let next_at: i64 = col(row, 2).map_err(|_| HeadFailure::Record)?;
             let data: Option<String> = col(row, 3).map_err(|_| HeadFailure::Record)?;
@@ -2106,9 +2122,9 @@ fn claim_head(
                 break;
             }
             messages.push(decode(&data).map_err(|_| HeadFailure::Record)?);
-            last = Some(seq);
+            seqs.push(seq);
         }
-        let Some(last) = last else {
+        let Some(&last) = seqs.last() else {
             let now = m.ctx.now;
             cancel_stale(&mut m.c, now, excluded).map_err(HeadFailure::Store)?;
             return Ok(None);
@@ -2120,7 +2136,8 @@ fn claim_head(
             unread,
             ch.registration.content(),
         );
-        enrich_payload(&mut m.c, &mut payload, &messages)?;
+        enrich_payload(&mut m.c, &mut payload, &messages, &seqs, failed_seq)?;
+        *failed_seq = head_seq;
         if m.admin_grants_only {
             let summary_mode = ch.registration.content() == board_core::DeliveryContent::Summary;
             scope_item_names_checked(&mut m.c, &mut payload, agent.id, summary_mode)?;

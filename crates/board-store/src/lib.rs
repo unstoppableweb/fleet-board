@@ -1325,6 +1325,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     ) -> Result<bool, StoreError>;
     /// Diagnostic counts by lifecycle state (including retained terminal rows).
     async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>, StoreError>;
+    /// Count of distinct delivery heads with a skip marker, if supported.
+    async fn delivery_skipped(&self) -> Result<Option<u64>, StoreError> {
+        Ok(None)
+    }
     /// Earliest retry or pending batch eligible to run, excluding blocked/degraded
     /// channels and the channels in `excluded`, so the worker does not wake for
     /// a due head it cannot admit.
@@ -3820,6 +3824,9 @@ pub enum StoreError {
     /// The backend cannot currently serve operations; retry may succeed.
     #[error("store unavailable: {0}")]
     Unavailable(String),
+    /// The write may have committed.
+    #[error("write outcome unknown")]
+    WriteOutcomeUnknown,
     /// The workspace schema version differs from this binary.
     /// Non-retryable.
     #[error("schema mismatch: {0}")]

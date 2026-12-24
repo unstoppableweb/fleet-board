@@ -187,8 +187,11 @@ pub(in crate::store) fn expire_agents(
     // The counts only: never the text of a wait, an id or an error.
     if skips.iter().any(|n| *n > 0) {
         let [refused, unreadable_card, emit_failed] = skips;
-        log::warn!(
-            "expiry.marker.rows_skipped refused={refused} unreadable_card={unreadable_card} emit_failed={emit_failed}"
+        tracing::warn!(
+            refused,
+            unreadable_card,
+            emit_failed,
+            "expiry.marker.rows_skipped"
         );
     }
     Ok(ids)

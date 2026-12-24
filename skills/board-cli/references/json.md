@@ -460,6 +460,7 @@ A frame is global (every agent's transitions reach every opted-in stream), is ne
 ## Delivery status
 
 With `delivery.status`, `board daemon status --json` includes `delivery_held` (channels now held) and `delivery_unresolved` (failed or cancelled reaps since startup). Both start at zero; daemons without the feature omit the fields.
+PostgreSQL also reports `delivery_skipped`, the number of distinct delivery rows that the store skipped for unreadable data. The count persists across restarts and only grows. A repaired row stays counted.
 
 All-channel `agent test-delivery --json` includes authentication, permission and transport failures in `errors`; the other channels' results still appear in `results`. A timeout or lost response carries `details.outcome: "unknown"`.
 
@@ -535,10 +536,21 @@ For a first run, keyed or not, `details.read_first` means your change committed 
 
 `rate_limited` is an error with `retryable: true`; it exits 1 so callers can inspect JSON and retry. `conflict/inbox_full` is exit 4. A forbidden `settings set` by an agent-kind identity exits 7. `board inbox wait` and `board task wait` have no JSON success result: they exit 2 when their condition is met, and 0 when the timeout expires or Ctrl-C is pressed. One exception: a `task wait` that skipped events (its event stream reset) and then times out prints `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout with `--json`, still with exit 0, because the task may have reached and left the condition meanwhile. Check the task before you rely on it. A task wait follows the task to a new board, evaluating `--status` and `--category` against the destination's task statuses; if the move reaches the condition it exits 2, otherwise it keeps waiting there. `task wait` exits 5 if the task is deleted. A stale `inbox wait --after` cursor is `snapshot_required` and exits 1.
 
-A client-side timeout has its own code. The CLI reports `timeout` when a request gets no answer within `BOARD_REQUEST_TIMEOUT`. The default is `30s` for most commands and `5m` for `admin backup`. The daemon never sends this code. The outcome is unknown. Retry with the same key or read the state first. For a backup, check the destination and its `.partial` sibling before you retry.
+If the store is unsure whether a write committed, the CLI exits 9.
+The error is `unavailable` with `details.outcome: "unknown"`. It has
+`retryable: true` only if the request had an idempotency key.
 
 ```json
-{"error":{"code":"timeout","message":"request timed out; outcome is unknown. Retry with the same --idempotency-key, or check state first.","details":{"outcome":"unknown","method":"claim_item"},"retryable":true}}
+{"error":{"code":"unavailable","message":"This may have been stored. Read first, then decide.","details":{"outcome":"unknown"},"retryable":false}}
+```
+
+Read the current state first. If you retry a keyed write, use the original key and arguments.
+
+If the client gets no reply, it reports `retryable: true` for reads and keyed writes only.
+A client-side timeout has its own code. The CLI reports `timeout` when a request gets no answer within `BOARD_REQUEST_TIMEOUT`. The default is `30s` for most commands and `5m` for `admin backup`. The daemon never sends this code. The outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments. For a backup, check the destination and its `.partial` sibling before you retry.
+
+```json
+{"error":{"code":"timeout","message":"The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.","details":{"outcome":"unknown","method":"claim_item"},"retryable":false}}
 ```
 
 The connection handshake (the daemon's welcome) comes before any request. If it gets no answer in time, nothing was sent: retryable `unavailable` ("the request was not sent"), exit 1, without `details.outcome`. The same is true when the socket refuses the connection that would carry a request (for example, permission denied). An `inbox send --urgent` or a `settings set delivery.urgent-senders` reads the welcome again on the connection that sends it: a failure there is also not sent. If the connection of any request breaks after the request was sent, the outcome is unknown: `unavailable` with `details.outcome: "unknown"` and the method, exit 9. This includes a request whose first write failed, so no byte went out: the client cannot tell that from a lost reply, so it takes the safe side. The CLI never retries by itself.
@@ -554,7 +566,7 @@ The connection handshake (the daemon's welcome) comes before any request. If it 
 | 6 | No eligible task for next |
 | 7 | `forbidden/proposed_owner_not_member` or [other errors](#exit-7) |
 | 8 | `conflict/not_a_member`; join the target board and read its instructions before moving the task. Also `conflict/too_many_aliases`; release one of the board's former slugs before renaming |
-| 9 | Unknown outcome: the request timed out (`timeout`), or its connection broke after it was sent, or the reply to a write was larger than the client reads (`unavailable` with `details.outcome: "unknown"`), so it may have been applied |
+| 9 | Unknown outcome (`timeout` or `unavailable` with `details.outcome: "unknown"`). Read the current state first. |
 | 64 | Usage or invalid request (EX_USAGE): a bad flag or argument (clap's parse errors included), a missing `-b` or `BOARD_SLUG`, a bad `BOARD_REQUEST_TIMEOUT` (also one over `24h`), or any `invalid_request` from the server, including a project or self-relation and `--repoint-deps` across boards |
 
 **Behavior change:** usage errors used to exit 2 and now exit 64. Scripts that treated 2 as a usage error must check 64. Exit 2 now only means a wait's condition was met, so `asyncRewake` recipes that wake on 2 keep working unchanged.

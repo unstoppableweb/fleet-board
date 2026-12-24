@@ -97,7 +97,7 @@ impl Outcome {
 
 enum JobError {
     Known(StoreError),
-    Uncertain(StoreError),
+    Uncertain,
 }
 
 impl From<StoreError> for JobError {
@@ -425,11 +425,11 @@ impl PgStore {
                     let result = match (job.work)(&mut client, &generations) {
                         Ok(outcome) => Ok(outcome),
                         Err(JobError::Known(error)) => Err(error),
-                        Err(JobError::Uncertain(error)) => {
+                        Err(JobError::Uncertain) => {
                             client.abort();
                             let _ = publisher.send(FeedMessage::Resync);
                             let _ = private_publisher.send(FeedMessage::Resync);
-                            let _ = job.reply.send(Err(error));
+                            let _ = job.reply.send(Err(StoreError::WriteOutcomeUnknown));
                             continue;
                         }
                     };
@@ -672,7 +672,7 @@ impl PgStore {
         }
         let outcome = receive
             .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+            .map_err(|_| StoreError::WriteOutcomeUnknown)??;
         let seq = outcome.seq();
         board_store::commit_note::record_at(outcome.generation, outcome.checkpoint, seq);
         Ok(Written {

@@ -45,7 +45,7 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
-    fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
+    commit_cancel_reports_unknown_outcome, fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
@@ -6065,6 +6065,218 @@ mod delivery_r2 {
 
     #[test]
     fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_event() -> TestResult {
+        claim_with_unreadable_source(false, "{")
+    }
+
+    #[test]
+    fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_status_source() -> TestResult {
+        claim_with_unreadable_source(true, "{")?;
+        claim_with_unreadable_source(true, "{}")
+    }
+
+    #[test]
+    fn a_mixed_batch_counts_the_unreadable_delivery_and_sends_after_repair() -> TestResult {
+        let workspace = workspace()?;
+        let store: Arc<dyn Store> = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        let (channel, healthy, event_seq, now) = rt.block_on(async {
+            let sender = agent(&store, "mixed-sender", 71).await?;
+            let target = agent(&store, "mixed-recipient", 72).await?;
+            let target_id = target.actor.id().ok_or("recipient ID required")?;
+            let board = board(&store, &sender, "mixed-board").await?;
+            store.join_board(&target, board).await?;
+            let item = task(&store, &sender, board, "Task").await?;
+            store
+                .add_subscribers(
+                    &sender,
+                    item,
+                    vec![target_id],
+                    Some(board_core::SubscriptionLevel::All),
+                    Precondition::default(),
+                )
+                .await?;
+            let channel = store
+                .update_agent(
+                    &admin_ctx(sender.now.0),
+                    target_id,
+                    AgentPatch {
+                        delivery_channels: Some(vec![exec_channel("mixed")]),
+                        ..AgentPatch::default()
+                    },
+                )
+                .await?
+                .value
+                .delivery_channels
+                .into_iter()
+                .next()
+                .ok_or("channel required")?
+                .id;
+            let healthy = store
+                .send_message(
+                    &sender,
+                    SendMessage {
+                        recipients: vec![target_id],
+                        subject: None,
+                        body: MessageBody::parse("Ready for review")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?
+                .value
+                .ids
+                .first()
+                .copied()
+                .ok_or("message ID required")?;
+            let current = store.get_item(item).await?.value.card.status_id;
+            let status = store
+                .list_statuses(board, board_core::ItemKind::Task)
+                .await?
+                .value
+                .into_iter()
+                .find(|status| status.id != current)
+                .ok_or("destination status required")?;
+            let to = board_core::input::MoveTo {
+                status: status.id,
+                position: board_core::input::Position::Bottom,
+            };
+            let change = store
+                .move_item(&sender, item, to, None, Precondition::default())
+                .await?;
+            let event_seq = change
+                .events
+                .iter()
+                .find(|event| matches!(event.body, EventBody::ItemMoved { .. }))
+                .ok_or("status source required")?
+                .seq;
+            Ok::<_, Box<dyn std::error::Error>>((
+                channel,
+                healthy,
+                i64::try_from(event_seq.0)?,
+                sender.now,
+            ))
+        })?;
+
+        let mut db = workspace.admin()?;
+        let schema = &workspace.schema;
+        let members = db
+            .query(
+                &format!(
+                    "SELECT d.seq,d.message_id,m.event_seq FROM {schema}.deliveries d \
+                     JOIN {schema}.messages m ON m.id=d.message_id \
+                     WHERE d.channel_id=$1 ORDER BY d.seq"
+                ),
+                &[&channel],
+            )
+            .map_err(safe("read batch members"))?;
+        let [first, second] = members.as_slice() else {
+            return Err("two delivery rows required".into());
+        };
+        let first_id: board_core::MessageId = first
+            .try_get::<_, &str>(1)
+            .map_err(safe("read message ID"))?
+            .parse()
+            .map_err(|_| "parse message ID")?;
+        let damaged_seq: i64 = second.try_get(0).map_err(safe("read delivery sequence"))?;
+        let damaged: board_core::MessageId = second
+            .try_get::<_, &str>(1)
+            .map_err(safe("read status notice ID"))?
+            .parse()
+            .map_err(|_| "parse status notice ID")?;
+        let source: i64 = second
+            .try_get(2)
+            .map_err(safe("read status event sequence"))?;
+        assert!(first_id == healthy, "the healthy message leads");
+        assert_eq!(source, event_seq);
+        let original: String = db
+            .query_one(
+                &format!("SELECT data FROM {schema}.events WHERE seq=$1"),
+                &[&event_seq],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("read source data"))?;
+        let update = format!("UPDATE {schema}.events SET data=$2 WHERE seq=$1");
+        assert_eq!(
+            db.execute(&update, &[&event_seq, &"{"])
+                .map_err(safe("set source data"))?,
+            1
+        );
+
+        let output = tempfile::NamedTempFile::new()?;
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(output.reopen()?)
+            .finish();
+        let excluded = ChannelExclusion::default();
+        tracing::subscriber::with_default(subscriber, || {
+            rt.block_on(async {
+                assert!(store.claim_delivery(now, &excluded).await?.is_none());
+                assert_eq!(store.delivery_skipped().await?, Some(1));
+                let first_log = std::fs::read_to_string(output.path())?;
+                assert_eq!(
+                    first_log
+                        .lines()
+                        .filter(|line| line.contains("delivery.claim.head_skipped"))
+                        .count(),
+                    1
+                );
+                assert!(store.claim_delivery(now, &excluded).await?.is_none());
+                assert_eq!(store.delivery_skipped().await?, Some(1));
+                TestResult::Ok(())
+            })
+        })?;
+        let marked: bool = db
+            .query_one(
+                &format!("SELECT EXISTS(SELECT 1 FROM {schema}.settings WHERE key=$1)"),
+                &[&format!("delivery.skipped:{damaged_seq}")],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("check the skip marker"))?;
+        assert!(marked, "the skip marker names the unreadable delivery");
+        let text = std::fs::read_to_string(output.path())?;
+        let warnings: Vec<_> = text
+            .lines()
+            .filter(|line| line.contains("delivery.claim.head_skipped"))
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        let delivery_field = format!("delivery_seq={damaged_seq}");
+        assert!(
+            warnings[0]
+                .split_whitespace()
+                .any(|field| field == delivery_field)
+                && warnings[0].contains(&channel),
+            "the warning names the unreadable delivery and its channel"
+        );
+
+        assert_eq!(
+            db.execute(&update, &[&event_seq, &original])
+                .map_err(safe("repair source data"))?,
+            1
+        );
+        rt.block_on(async {
+            let batch = store
+                .claim_delivery(now, &excluded)
+                .await?
+                .ok_or("batch required after source repair")?;
+            assert!(
+                batch.payload.message_ids == [healthy, damaged],
+                "the batch keeps both messages in order"
+            );
+            store
+                .finish_delivery_with_failure(&batch, DeliveryOutcome::Delivered, None, now)
+                .await?;
+            assert_eq!(store.delivery_counts().await?.get("delivered"), Some(&2));
+            assert_eq!(store.delivery_skipped().await?, Some(1));
+            TestResult::Ok(())
+        })
+    }
+
+    fn claim_with_unreadable_source(status: bool, data: &str) -> TestResult {
         let workspace = workspace()?;
         let store: Arc<dyn Store> = Arc::new(PgStore::open(
             &workspace.runtime_config(),
@@ -6097,15 +6309,47 @@ mod delivery_r2 {
                     )
                     .await?;
             }
-            let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
-            let change = store
-                .set_waiting(&sender, item, wait, Precondition::default())
-                .await?;
-            let seq = change
-                .events
+            let (events, is_source): (_, fn(&EventBody) -> bool) = if status {
+                store
+                    .add_subscribers(
+                        &sender,
+                        item,
+                        vec![target_id],
+                        Some(board_core::SubscriptionLevel::All),
+                        Precondition::default(),
+                    )
+                    .await?;
+                let current = store.get_item(item).await?.value.card.status_id;
+                let next = store
+                    .list_statuses(board, board_core::ItemKind::Task)
+                    .await?
+                    .value
+                    .into_iter()
+                    .find(|status| status.id != current)
+                    .ok_or("a destination status is required")?;
+                let to = board_core::input::MoveTo {
+                    status: next.id,
+                    position: board_core::input::Position::Bottom,
+                };
+                let change = store
+                    .move_item(&sender, item, to, None, Precondition::default())
+                    .await?;
+                (change.events, |body| {
+                    matches!(body, EventBody::ItemMoved { .. })
+                })
+            } else {
+                let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
+                let change = store
+                    .set_waiting(&sender, item, wait, Precondition::default())
+                    .await?;
+                (change.events, |body| {
+                    matches!(body, EventBody::ItemUpdated { .. })
+                })
+            };
+            let seq = events
                 .iter()
-                .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
-                .ok_or("wait event required")?
+                .find(|event| is_source(&event.body))
+                .ok_or("source event required")?
                 .seq;
             store
                 .send_message(
@@ -6128,7 +6372,7 @@ mod delivery_r2 {
                     "UPDATE {}.events SET data=$2 WHERE seq=$1",
                     workspace.schema
                 ),
-                &[&seq, &"{"],
+                &[&seq, &data],
             )
             .map_err(safe("set event data"))?;
         assert_eq!(count, 1);
@@ -6138,6 +6382,18 @@ mod delivery_r2 {
             .ok_or("a due batch is required")?;
         assert_eq!(batch.agent.id, healthy);
         assert_eq!(batch.attempt, 1);
+        let kept: bool = workspace
+            .admin()?
+            .query_one(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {}.events WHERE seq=$1 AND data=$2)",
+                    workspace.schema
+                ),
+                &[&seq, &data],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("check source event"))?;
+        assert!(kept, "the claim keeps source data");
         Ok(())
     }
 

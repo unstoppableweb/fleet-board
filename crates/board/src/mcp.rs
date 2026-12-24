@@ -1028,7 +1028,7 @@ fn call_error(error: &ClientError, method: &str, change: Change) -> ApiError {
     }
     match (change, error) {
         (Change::Unkeyed, _) => board_mcp::unknown_outcome(method),
-        // `timeout` already says "outcome unknown, retry with the same key".
+        // The timeout error includes recovery guidance.
         (Change::Keyed, ClientError::Timeout { .. }) | (Change::Read, _) => api_error(error),
         (Change::Keyed, _) => lost_change(method),
     }
@@ -1089,7 +1089,7 @@ fn unknown_after_reply(error: &ClientError, method: &str) -> ApiError {
     details.insert("method".to_owned(), json!(method));
     reply.details = Some(Value::Object(details));
     reply.message = format!(
-        "{} An earlier attempt of this change may have applied, so the outcome is unknown: once this is resolved, retry with the same idempotency_key (the daemon replays a change it applied), or check the state first.",
+        "{} The first write may have committed. Read the current state first. If you retry after you address the error, use the original key and arguments.",
         reply.message
     );
     reply
@@ -1099,7 +1099,7 @@ fn unknown_after_reply(error: &ClientError, method: &str) -> ApiError {
 fn lost_change(method: &str) -> ApiError {
     ApiError::with_details(
         ErrorCode::Unavailable,
-        "the connection to the board daemon was lost after the change was sent; the change may have applied. Retry with the same idempotency_key: the daemon replays a change it applied.",
+        "The write may have committed. Read the current state first. If you retry, use the original key and arguments.",
         Some(json!({ "outcome": "unknown", "method": method })),
         true,
     )
@@ -1213,7 +1213,7 @@ fn api_error(error: &ClientError) -> ApiError {
         ClientError::Unsupported(message) => ApiError::new(ErrorCode::Unsupported, message.clone()),
         ClientError::Timeout { method, .. } => ApiError::with_details(
             ErrorCode::Timeout,
-            "request timed out; outcome is unknown. Retry with the same idempotency_key, or check state first.",
+            "The request timed out. Its outcome is unknown. Read the current state first. If you retry a keyed write, use the original key and arguments.",
             Some(json!({ "outcome": "unknown", "method": method })),
             true,
         ),
@@ -1261,6 +1261,7 @@ mod tests {
     fn lost() -> ClientError {
         ClientError::ResponseLost {
             method: "add_comment",
+            retryable: true,
             source: io::Error::other("connection closed before message completed"),
         }
     }
@@ -1288,6 +1289,7 @@ mod tests {
     fn timeout() -> ClientError {
         ClientError::Timeout {
             method: "add_comment",
+            retryable: true,
             timeout: Duration::from_secs(30),
             log: "boardd.log".into(),
         }
