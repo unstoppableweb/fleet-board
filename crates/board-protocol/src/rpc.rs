@@ -2309,6 +2309,9 @@ pub struct DaemonStatus {
     /// Failed or cancelled delivery reaps since daemon startup.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delivery_unresolved: Option<u64>,
+    /// Number of distinct delivery heads skipped for unreadable data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_skipped: Option<u64>,
     /// The `fleet` executable fleet delivery runs (`--fleet-bin` /
     /// `$BOARD_FLEET_BIN`, or `fleet` found on `PATH` at start); absent when
     /// none was configured or found.

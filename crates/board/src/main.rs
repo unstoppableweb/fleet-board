@@ -3545,8 +3545,11 @@ async fn daemon(app: &App, command: Daemon) -> Result<u8> {
             }
             _ => String::new(),
         };
+        let skipped = result["delivery_skipped"]
+            .as_u64()
+            .map_or_else(String::new, |count| format!(" delivery-skipped={count}"));
         println!(
-            "running pid={} {} fleet-bin={}{delivery}",
+            "running pid={} {} fleet-bin={}{delivery}{skipped}",
             result["pid"],
             result["http_url"].as_str().unwrap_or(""),
             result["fleet_bin"].as_str().unwrap_or("not found")

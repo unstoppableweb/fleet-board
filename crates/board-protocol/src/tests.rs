@@ -2084,6 +2084,7 @@ fn an_older_daemon_status_omits_delivery_counts() {
     let status = value.as_object_mut().unwrap();
     status.remove("delivery_held");
     status.remove("delivery_unresolved");
+    status.remove("delivery_skipped");
     let decoded: DaemonStatus = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(decoded).unwrap(), value);
 }
@@ -2130,6 +2131,7 @@ fn results() -> Vec<(String, Value)> {
                 subscribers: 2,
                 delivery_held: Some(1),
                 delivery_unresolved: Some(1),
+                delivery_skipped: Some(2),
                 fleet_bin: Some("/usr/local/bin/fleet".to_owned()),
             })
             .unwrap(),

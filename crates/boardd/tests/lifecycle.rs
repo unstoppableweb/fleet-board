@@ -1976,6 +1976,7 @@ fn postgres_command(home: &Path, schema: &str, url_file: &Path) -> Command {
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
+    const INBOX_TEXT: &str = "daemon-inbox-marker-1fd3";
     let server = std::env::var("BOARD_TEST_POSTGRES_URL")
         .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
     let mut workspace = LiveWorkspace::new(&server)?;
@@ -2154,10 +2155,10 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         // Direct inbox sends succeed over PostgreSQL.
         let sent = send(
             "send_message",
-            json!({"recipients":["first"],"body":"hello"}),
+            json!({"recipients":["first"],"body":INBOX_TEXT}),
         )
         .await?;
-        assert_eq!(sent["ok"], json!(true), "{sent}");
+        assert_eq!(sent["ok"].as_bool(), Some(true));
         // Attachment listings succeed over PostgreSQL.
         let listed = send("list_attachments", json!({"item":item})).await?;
         assert_eq!(listed["ok"], json!(true), "{listed}");
@@ -2235,6 +2236,9 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(status.code(), Some(0));
         assert!(!home.path().join("run/daemon.json").exists());
         daemon_output = tokio::fs::read_to_string(&log).await?;
+        for marker in [token, INBOX_TEXT, "executing statement", "with parameters"] {
+            assert!(!daemon_output.contains(marker), "daemon log contains private data or driver output");
+        }
         TestResult::Ok(())
     })?;
     // 7. No URL part is in the output of the daemon, also at
@@ -2258,6 +2262,160 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     }
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
+    check_postgres_skip_log(&runtime, home.path(), &runtime_file, &mut workspace)?;
+    Ok(())
+}
+
+fn check_postgres_skip_log(
+    runtime: &tokio::runtime::Runtime,
+    home: &Path,
+    runtime_file: &Path,
+    workspace: &mut LiveWorkspace,
+) -> TestResult {
+    use board_core::{ActorRef, AgentRef, MessageBody, Timestamp, TokenDigest};
+    use board_store::{SendMessage, Store, WriteCtx};
+
+    const MESSAGE: &str = "private-message-marker-a019";
+    const RECORD: &str = "private-record-marker-f74b";
+    let config = checked_destination(&workspace.runtime_url)?;
+    let store =
+        board_store_postgres::PgStore::open(&config, postgres::NoTls, &workspace.schema, None)?;
+    let (message, channel) = runtime.block_on(async {
+        let ctx = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp::now(),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        let new = serde_json::from_value(json!({
+            "name": "skip-recipient", "kind": "agent",
+            "delivery_channels": [{"kind": "exec", "argv": ["true"]}]
+        }))?;
+        let token_digest = TokenDigest::new([87; 32]);
+        let agent = store.register_agent(&ctx, new, token_digest).await?.value;
+        let sender = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: AgentRef::from(&agent),
+                token_digest,
+            },
+            ..ctx
+        };
+        let sent = store
+            .send_message(
+                &sender,
+                SendMessage {
+                    recipients: vec![agent.id],
+                    subject: None,
+                    body: MessageBody::parse(MESSAGE)?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+        let message = sent
+            .value
+            .ids
+            .first()
+            .ok_or("message required")?
+            .to_string();
+        let channel = agent
+            .delivery_channels
+            .first()
+            .ok_or("channel required")?
+            .id
+            .clone();
+        store.close().await?;
+        TestResult::Ok((message, channel))
+    })?;
+    let sql = format!(
+        "UPDATE {}.messages SET data=$1 WHERE id=$2",
+        workspace.schema
+    );
+    let changed = workspace
+        .admin
+        .execute(&sql, &[&RECORD, &message])
+        .map_err(|_| "set fixture data")?;
+    assert_eq!(changed, 1);
+    let sql = format!(
+        "SELECT seq FROM {}.deliveries WHERE message_id=$1",
+        workspace.schema
+    );
+    let seq: i64 = workspace
+        .admin
+        .query_one(&sql, &[&message])
+        .and_then(|row| row.try_get(0))
+        .map_err(|_| "read delivery sequence")?;
+
+    runtime.block_on(async {
+        let log = home.join("skip.log");
+        let mut child = postgres_command(home, &workspace.schema, runtime_file)
+            .args(["--log", "trace"])
+            .env("BOARD_HTTP_ADDR", "127.0.0.1:0")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log)?)
+            .spawn()?;
+        let info = ready(home, &mut child).await?;
+        let warning = |line: &str| line.contains("delivery.claim.head_skipped");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if tokio::fs::read_to_string(&log).await?.lines().any(warning) {
+                    return TestResult::Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .map_err(|_| "store warning missing from daemon log")??;
+        // The worker checks the due head again on its next scheduler pass.
+        tokio::time::sleep(Duration::from_millis(2300)).await;
+        let status = rpc(
+            &info.socket,
+            json!({"method": "daemon_status", "params": {}}),
+        )
+        .await?;
+        assert_eq!(status["result"]["delivery_skipped"].as_u64(), Some(1));
+        let signal = Command::new("kill")
+            .arg("-TERM")
+            .arg(signal_target(&child, &info)?)
+            .status()
+            .await?;
+        assert!(signal.success());
+        assert!(exited(&mut child).await?.success());
+        let text = tokio::fs::read_to_string(&log).await?;
+        assert_eq!(text.lines().filter(|line| warning(line)).count(), 1);
+        assert!(
+            text.lines().filter(|line| warning(line)).any(|line| {
+                line.contains(&format!("delivery_seq={seq}")) && line.contains(&channel)
+            }),
+            "warning identifies the delivery and channel"
+        );
+        for marker in [
+            MESSAGE,
+            RECORD,
+            "executing statement",
+            "with parameters",
+            "postgresql://",
+        ] {
+            assert!(
+                !text.contains(marker),
+                "daemon log contains private data or driver output"
+            );
+        }
+        TestResult::Ok(())
+    })?;
+    let retained: bool = workspace
+        .admin
+        .query_one(
+            &format!(
+                "SELECT EXISTS(SELECT 1 FROM {}.deliveries WHERE seq=$1 AND state='pending')",
+                workspace.schema
+            ),
+            &[&seq],
+        )
+        .and_then(|row| row.try_get(0))
+        .map_err(|_| "check retained delivery")?;
+    assert!(retained, "the skipped delivery stays pending");
     Ok(())
 }
 

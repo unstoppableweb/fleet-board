@@ -6065,6 +6065,16 @@ mod delivery_r2 {
 
     #[test]
     fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_event() -> TestResult {
+        claim_with_unreadable_source(false, "{")
+    }
+
+    #[test]
+    fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_status_source() -> TestResult {
+        claim_with_unreadable_source(true, "{")?;
+        claim_with_unreadable_source(true, "{}")
+    }
+
+    fn claim_with_unreadable_source(status: bool, data: &str) -> TestResult {
         let workspace = workspace()?;
         let store: Arc<dyn Store> = Arc::new(PgStore::open(
             &workspace.runtime_config(),
@@ -6097,15 +6107,47 @@ mod delivery_r2 {
                     )
                     .await?;
             }
-            let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
-            let change = store
-                .set_waiting(&sender, item, wait, Precondition::default())
-                .await?;
-            let seq = change
-                .events
+            let (events, is_source): (_, fn(&EventBody) -> bool) = if status {
+                store
+                    .add_subscribers(
+                        &sender,
+                        item,
+                        vec![target_id],
+                        Some(board_core::SubscriptionLevel::All),
+                        Precondition::default(),
+                    )
+                    .await?;
+                let current = store.get_item(item).await?.value.card.status_id;
+                let next = store
+                    .list_statuses(board, board_core::ItemKind::Task)
+                    .await?
+                    .value
+                    .into_iter()
+                    .find(|status| status.id != current)
+                    .ok_or("a destination status is required")?;
+                let to = board_core::input::MoveTo {
+                    status: next.id,
+                    position: board_core::input::Position::Bottom,
+                };
+                let change = store
+                    .move_item(&sender, item, to, None, Precondition::default())
+                    .await?;
+                (change.events, |body| {
+                    matches!(body, EventBody::ItemMoved { .. })
+                })
+            } else {
+                let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
+                let change = store
+                    .set_waiting(&sender, item, wait, Precondition::default())
+                    .await?;
+                (change.events, |body| {
+                    matches!(body, EventBody::ItemUpdated { .. })
+                })
+            };
+            let seq = events
                 .iter()
-                .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
-                .ok_or("wait event required")?
+                .find(|event| is_source(&event.body))
+                .ok_or("source event required")?
                 .seq;
             store
                 .send_message(
@@ -6128,7 +6170,7 @@ mod delivery_r2 {
                     "UPDATE {}.events SET data=$2 WHERE seq=$1",
                     workspace.schema
                 ),
-                &[&seq, &"{"],
+                &[&seq, &data],
             )
             .map_err(safe("set event data"))?;
         assert_eq!(count, 1);
@@ -6138,6 +6180,18 @@ mod delivery_r2 {
             .ok_or("a due batch is required")?;
         assert_eq!(batch.agent.id, healthy);
         assert_eq!(batch.attempt, 1);
+        let kept: bool = workspace
+            .admin()?
+            .query_one(
+                &format!(
+                    "SELECT EXISTS(SELECT 1 FROM {}.events WHERE seq=$1 AND data=$2)",
+                    workspace.schema
+                ),
+                &[&seq, &data],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(safe("check source event"))?;
+        assert!(kept, "the claim keeps source data");
         Ok(())
     }
 
