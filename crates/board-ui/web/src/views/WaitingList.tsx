@@ -74,8 +74,8 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
   const self = p.waiting.feed.self;
   const key = formKey(self, p.item.id);
   const answering = (): OpenForm | undefined => openForms().get(key);
-  const questions = () => (!p.gone && p.item.waiting_questions !== undefined && p.item.waiting_questions.length > 0 ? p.item.waiting_questions : undefined);
-  const count = () => p.gone ? 0 : p.item.question_count ?? questions()?.length ?? 0;
+  const questions = () => p.item.waiting_questions ?? (answering()?.waitId === p.item.wait_id ? answering()?.questions : undefined);
+  const count = () => p.item.question_count ?? questions()?.length ?? 0;
   const [loading, setLoading] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   let disposed = false;
@@ -120,7 +120,8 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
         </span>
         {"\n\n"}
         <span class="waiting-question" data-testid="waiting-question">
-          {count() ? `${questionCount(count())}: ` : ""}{redactText(questions()?.map((entry) => entry.header).join(" · ") ?? p.item.waiting_question ?? "")}
+          {count() ? questionCount(count()) : redactText(p.item.waiting_question ?? "")}
+          {questions() && redactText(`: ${questions()?.map((entry) => entry.header).join(" · ")}`)}
         </span>
       </a>
       {"\n\n"}
@@ -165,7 +166,7 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
               {"\n\n"}
               <Show when={why() !== null}>
                 <Show
-                  when={count()}
+                  when={!p.gone && count()}
                   fallback={
                     <button type="button" class="tool" data-testid="waiting-answer-dismiss" onClick={dismiss}>
                       Dismiss the old questions
@@ -236,7 +237,6 @@ export default function WaitingList(props: { waiting: WaitingUi; close: () => vo
   const ids = createMemo(() => [...live().keys(), ...kept().keys()]);
   const cardOf = (id: string): ItemCard | undefined => live().get(id) ?? kept().get(id)?.card;
   return (
-    <div class="settings-menu waiting-menu" id="waiting-panel" role="dialog" aria-label="Waiting on me" data-testid="waiting-panel">
     <Show when={feed().loaded} fallback={<p class="muted">{feed().error ? "Could not load what waits on you." : "Loading…"}</p>}>
       <Show when={ids().length > 0} fallback={<p class="muted" data-testid="waiting-empty">Nothing is waiting on you.</p>}>
         <ul class="waiting-list" data-testid="waiting-list">
@@ -249,6 +249,5 @@ export default function WaitingList(props: { waiting: WaitingUi; close: () => vo
         </Show>
       </Show>
     </Show>
-    </div>
   );
 }

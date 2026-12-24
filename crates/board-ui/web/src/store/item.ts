@@ -113,7 +113,7 @@ function before(a: Comment, b: Comment): boolean {
  * description, links and dependency list (a dependency's done state moves
  * the counters).
  */
-const DETAIL_FIELDS: ReadonlySet<string> = new Set(["description", "links", "dependencies", "dependents", "open_deps", "dep_count", "waiting_on"]);
+const DETAIL_FIELDS: ReadonlySet<string> = new Set(["description", "links", "dependencies", "dependents", "open_deps", "dep_count"]);
 
 /** Events about a dependency that can change its row (title, status, done state, existence). */
 // A move to another board (phase 17) too: the row's board and number change, and the re-read row (now cross-board) is then kept fresh by the cross-board re-reads.
@@ -279,6 +279,7 @@ class PagedList<T> {
 export interface ItemEventEffect {
   /** The description or links changed past what is held: re-pull `get_item`. */
   repull: boolean;
+  waits?: boolean;
   /** The item was deleted (now, by this event). */
   deleted: boolean;
 }
@@ -446,8 +447,8 @@ export class ItemStore {
     if (this.currentCard !== null && item.id !== this.currentCard.id) return;
     this.currentStoreId ??= cursorStoreId(cursor);
     this.mergeCard(cardOf(item), cursorSeq(cursor));
+    if (item.version >= this.textVersion) this.activeWaits = item.active_waits;
     if (item.version > this.textVersion) {
-      this.activeWaits = item.active_waits;
       this.text = item.description ?? "";
       this.currentLinks = item.links ? [...item.links] : [];
       this.textVersion = item.version;
@@ -673,11 +674,13 @@ export class ItemStore {
     if (this.currentStoreId !== null && cursorStoreId(event.cursor) !== this.currentStoreId) return none;
     const data = isRecord(event.data) ? event.data : {};
     let repull = false;
+    let waits = false;
     let deleted = false;
     if (CARD_EVENTS.has(event.kind)) {
       const card = readCard(data.item);
       if (card !== undefined && card.id === this.id) {
         const fields = Array.isArray(data.fields) ? data.fields : [];
+        waits = fields.includes("waiting_on") && !!card.waits?.length;
         if (event.kind === "item_updated" && isCategoryOnly(fields)) this.mergeCategory(card);
         else this.mergeCard(card, event.seq, data.dependency_counts_omitted === true);
         if (event.kind === "item_updated" && fields.some((field) => DETAIL_FIELDS.has(String(field))) && card.version > this.textVersion) {
@@ -741,7 +744,7 @@ export class ItemStore {
     // A newer read is wanted for the text, the mentions or a subscriber's level.
     repull = this.textStale || this.mentionsStale || this.levelsWanted > this.levelsVersion;
     this.notify();
-    return { repull, deleted };
+    return { repull, deleted, waits };
   }
 
   /** Notifies subscribers of a change outside the item (status names loaded). */

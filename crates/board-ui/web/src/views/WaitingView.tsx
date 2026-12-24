@@ -794,7 +794,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                           </span>
                         </span>
                         {"\n\n"}
-                        <span class="waiting-row-title muted">{redactText(row().card.waiting_question ?? "")}</span>
+                        <span class="waiting-row-preview muted">{redactText(row().card.waiting_questions?.map((entry) => entry.header).join(" · ") ?? (row().card.question_count ? "" : row().card.waiting_question ?? ""))}</span>
                         <span class="waiting-row-line">
                           <span class="waiting-row-meta">
                             <span class="waiting-row-asker">{askedBy(row().card) === null ? "asked" : redactText(`@${askedBy(row().card)}`)}</span>

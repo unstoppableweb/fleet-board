@@ -12,7 +12,7 @@
 // - an open board's event changes a wait on the agent, or touches an item
 //   in the list (cleared, re-asked of someone else, renamed, deleted).
 // Who asked is on the card (`waiting_by`), so the view reads nothing else.
-import type { EventEnvelope, InboxEventEnvelope, ItemCard, Rpc } from "../api/types";
+import { recipientIds, type EventEnvelope, type InboxEventEnvelope, type ItemCard, type Rpc } from "../api/types";
 
 export const WAITING_PAGE = 50;
 
@@ -122,8 +122,7 @@ export class WaitingFeed {
     }
     if (event.kind !== "item_updated" || !event.item || !Array.isArray(data?.fields)) return;
     const { fields, item } = data;
-    const mine = item?.waiting_on?.id === this.self || (Array.isArray(item?.waits) && item.waits.some((wait) => wait?.agent?.id === this.self));
-    if (fields.includes("waiting_on") ? mine || this.listed(event.item) : fields.includes("title") && this.listed(event.item)) void this.load();
+    if (fields.includes("waiting_on") ? this.listed(event.item) || recipientIds(item).includes(this.self) : fields.includes("title") && this.listed(event.item)) void this.load();
   }
 
   private listed(id: string): boolean {

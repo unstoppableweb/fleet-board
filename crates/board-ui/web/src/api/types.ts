@@ -1408,9 +1408,9 @@ export type ReplacedWait = { wait_id: WaitId; question_preview: string };
 export type WaitEntry = ReplacedWait & { agent: AgentRef; asker?: AgentRef; since: Timestamp; question_count?: number; question_truncated?: boolean };
 
 export const recipients = (card?: ItemCard | null): AgentRef[] =>
-  card?.waits?.length ? card.waits.map((wait) => wait.agent) : card?.waiting_on ? [card.waiting_on] : [];
+  Array.isArray(card?.waits) && card.waits.length ? card.waits.map((wait) => wait?.agent) : card?.waiting_on ? [card.waiting_on] : [];
 
-export const recipientIds = (card?: ItemCard | null): string[] => recipients(card).map((agent) => agent.id);
+export const recipientIds = (card?: ItemCard | null): string[] => recipients(card).map((agent) => agent?.id);
 
 export interface WaitingSnapshot {
   agent: AgentRef;

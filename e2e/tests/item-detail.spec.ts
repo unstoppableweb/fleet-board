@@ -294,17 +294,19 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   await panel.getByTestId("waiting-question-input").fill("Redirected?");
   await panel.getByTestId("waiting-submit").click();
   await expect(panel.getByTestId("waiting-replaced")).toContainText(params.question);
-  await expect(panel.getByTestId("waiting-text")).toHaveText(["Redirected?", "Keep me?"]);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Redirected?"]);
   const chip = page.getByTestId("waiting-chip");
   await expect(chip).toHaveAttribute("aria-label", `Waiting on @${state.agent.name} +1: Keep me?`);
+  await expect(chip.locator("span").last()).toHaveText("+1");
   await panel.getByTestId("waiting-ask").click();
   await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
   await panel.getByTestId("waiting-question-input").fill("Rewritten?");
   await panel.getByTestId("waiting-submit").click();
   await expect(panel.getByTestId("waiting-error")).toContainText("Redirected?");
+  await expect(panel.getByTestId("waiting-submit")).toHaveText("Replace");
   await panel.getByTestId("waiting-submit").click();
   await expect(panel.getByTestId("waiting-replaced")).toContainText("Redirected?");
-  await expect(panel.getByTestId("waiting-text")).toHaveText(["Rewritten?", "Keep me?"]);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Rewritten?"]);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {

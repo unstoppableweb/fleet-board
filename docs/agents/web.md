@@ -2429,7 +2429,7 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   without the signed-in human, a question, `set_waiting`). With `wait.multi`,
   Ask adds a recipient. Confirm rewriting your question for the same
   recipient by ID. Only Redirect sends `replace`, for your sole question.
-  Guard both with `if_version` and show the `replaced_wait` ID and preview.
+  Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
   Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other

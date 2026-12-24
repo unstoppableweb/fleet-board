@@ -79,10 +79,10 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
   const p = props.panel;
   const [busy, setBusy] = createSignal(false);
   const [asking, setAsking] = createSignal(props.startAsking);
-  let replaceWait: string | undefined;
+  const [replaceWait, setReplaceWait] = createSignal<string>();
   const multi = p.features?.includes("wait.multi");
   const [redirect, setRedirect] = createSignal<string>();
-  const [receipt, setReceipt] = createSignal<string>();
+  const [receipt, setReceipt] = createSignal<{ id: string; text: string }>();
   const [agent, setAgent] = createSignal("");
   const [question, setQuestion] = createSignal("");
   const [refused, setRefused] = createSignal<string | null>(null);
@@ -97,12 +97,12 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
     if (!current?.waiting_on) return [];
     if (!multi || !current.waits) return [current];
     return current.waits.map((wait) => withWait(current, wait, p.controller.store.activeWaits))
-      .sort((left, right) => Number(left.waiting_on?.id === p.self) - Number(right.waiting_on?.id === p.self));
+      .sort((left, right) => Number(right.waiting_on?.id === p.self) - Number(left.waiting_on?.id === p.self));
   });
   const card = () => rows().find((row) => row.waiting_on?.id === p.self);
   const own = createMemo(() => rows().filter((row) => row.waiting_by?.id === p.self));
   const begin = (id?: string) => {
-    replaceWait = multi ? undefined : item()?.wait_id;
+    setReplaceWait(multi ? undefined : item()?.wait_id);
     setRedirect(id);
     setReceipt(undefined);
     setRefused(null);
@@ -130,19 +130,20 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
     setRefused(null);
     void p.write("ask the question", setBusy, async () => {
       try {
-        const changed = await askQuestion(p.controller, agent(), text, replaceWait, multi && p.self ? { self: p.self, redirect: redirect() } : undefined);
+        const expected = replaceWait();
+        const before = rows();
+        const previous = (id: string) => before.find((row) => row.wait_id === id);
+        if (multi) setReplaceWait(undefined);
+        const changed = await askQuestion(p.controller, agent(), text, expected, multi && p.self ? { self: p.self, redirect: redirect() } : undefined);
         if (typeof changed === "string") {
-          replaceWait = changed;
-          const preview = rows().find((row) => row.wait_id === changed)?.waiting_question;
-          setRefused(`Ask again to replace ${changed}: ${preview ?? ""}`);
+          setReplaceWait(changed);
+          const old = previous(changed);
+          setRefused(`This replaces your question to @${old?.waiting_on?.name}: ${old?.waiting_question ?? ""}`);
           return;
         }
-        if (changed) setReceipt(`Replaced ${changed.wait_id}: ${changed.question_preview}`);
+        if (changed) setReceipt({ id: changed.wait_id, text: `Replaced the question to @${previous(changed.wait_id)?.waiting_on?.name}: ${changed.question_preview}` });
       } catch (error) {
-        if (multi && errorCode(error) === "conflict") {
-          replaceWait = undefined;
-          await p.controller.repull();
-        }
+        if (multi && errorCode(error) === "conflict") await p.controller.repull();
         const why = askRefusal(error);
         if (why === undefined) throw error;
         setRefused(why);
@@ -155,6 +156,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
   };
   /** Clears the rendered wait: its id (`wait.identity`) and the version at the press; a replacement question is refused. */
   const clear = (wait: string | undefined): void => {
+    if (multi) setReplaceWait(undefined);
     setRefused(null);
     const target = { wait: multi || p.features?.includes("wait.identity") ? wait : undefined, version: item()?.version };
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
@@ -310,11 +312,11 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
                   {redactText(count() ? `${questionCount(count())}: @${on()?.name} answers them all at once.` : `A comment by @${on()?.name} answers and clears it.`)}
                 </span>
                 <span class="spacer" />
-                <Show when={multi && p.features?.includes("wait.guard") && !asking() && own().length === 1 && own()[0]?.wait_id === key}>
-                  <Button size="sm" testid="waiting-redirect" disabled={busy() || frozen()} onClick={() => begin(key)}>Redirect…</Button>
+                <Show when={multi && p.features?.includes("wait.guard") && !asking() && own().length === 1 && own()[0] === row()}>
+                  <Button size="sm" testid="waiting-redirect" disabled={busy() || frozen()} onClick={() => begin(row()?.wait_id)}>Redirect…</Button>
                 </Show>
                 <Show when={(mine() || row()?.waiting_by?.id === p.self) && (!multi || row()?.wait_id)}>
-                  <Button variant="secondary" size="sm" testid="waiting-clear" disabled={busy() || frozen()} onClick={() => clear(multi ? key : row()?.wait_id)}>Clear</Button>
+                  <Button variant="secondary" size="sm" testid="waiting-clear" aria-label={redactText(`Clear the question to @${on()?.name}`)} disabled={busy() || frozen()} onClick={() => clear(row()?.wait_id)}>Clear</Button>
                 </Show>
               </div>
             </Show>
@@ -393,9 +395,9 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       </Show>
       <Show when={asking() && !readOnly()}>
         <form ref={countEdits} class="waiting-form" data-testid="waiting-form" onSubmit={ask}>
-          <Show when={redirect()}>{(id) => <p class="waiting-text">{redactText(`Redirect ${id()}: ${own().find((row) => row.wait_id === id())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
+          <Show when={redirect()}>{(id) => <p class="waiting-text">{redactText(`Redirect: ${own().find((row) => row.wait_id === id())?.waiting_question ?? "Question changed"}`)}</p>}</Show>
           <select class="picker-select" data-testid="waiting-agent" aria-label="Ask whom" value={agent()} onChange={(event) => {
-            if (multi) replaceWait = undefined;
+            if (multi) setReplaceWait(undefined);
             setRefused(null);
             setAgent(event.currentTarget.value);
           }} disabled={p.agents() === undefined}>
@@ -411,7 +413,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
             maxLength={MAX_WAITING_QUESTION}
             value={question()}
             onInput={(e) => {
-              if (multi) replaceWait = undefined;
+              if (multi) setReplaceWait(undefined);
               setQuestion(e.currentTarget.value);
               setRefused(null);
             }}
@@ -426,15 +428,15 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
               Cancel
             </Button>
             <Button variant="primary" size="sm" type="submit" testid="waiting-submit" disabled={!canAsk()}>
-              {busy() ? "Asking…" : redirect() ? "Redirect" : "Ask"}
+              {busy() ? "Asking…" : redirect() ? "Redirect" : multi && replaceWait() ? "Replace" : "Ask"}
             </Button>
           </div>
         </form>
       </Show>
-      <Show when={receipt()}>{(text) => <p class="waiting-text" role="status" data-testid="waiting-replaced">{redactText(text())}</p>}</Show>
+      <Show when={receipt()}>{(result) => <p class="waiting-text" role="status" data-wait={result().id} data-testid="waiting-replaced">{redactText(result().text)}</p>}</Show>
       <Show when={refused()}>
         {(message) => (
-          <p class="notice error pr-invalid" role="alert" data-testid="waiting-error">
+          <p class={multi && replaceWait() ? "waiting-text" : "notice error pr-invalid"} role="alert" data-testid="waiting-error">
             {redactText(message())}
           </p>
         )}

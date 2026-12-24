@@ -676,8 +676,7 @@ export class ItemController {
     // Before any read this event starts, so that read counts as after it.
     this.noteDependencyEvent(event);
     if (effect.repull) void this.repull();
-    else if (this.store.concernsDependency(event)) this.refreshDependencies();
-    else if (this.concernsRelated(event)) this.refreshDependencies();
+    else if (effect.waits || this.store.concernsDependency(event) || this.concernsRelated(event)) this.refreshDependencies();
   }
 
   /**
@@ -1256,7 +1255,7 @@ export class ItemController {
   async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number, clear_wait?: string): Promise<CommentWritten> {
     const params = { item: this.requireId(), body, kind, if_version: ifVersion, clear_wait };
     const timeline = this.timelineCount;
-    const result = await (key === undefined ? this.call("add_comment", params) : this.call("add_comment", params, undefined, { idempotency_key: key }));
+    const result = await this.call("add_comment", params, undefined, key === undefined ? undefined : { idempotency_key: key });
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
   }

@@ -48,6 +48,7 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   const rows = page.getByTestId("waiting-row");
   await expect(rows).toHaveCount(5);
   await expect(rows.nth(0)).toHaveAttribute("data-ref", newest);
+  await expect(rows.nth(0)).not.toContainText("###");
   await expect(rows.nth(1)).toHaveAttribute("data-ref", middle);
   await expect(rows.nth(2)).toHaveAttribute("data-ref", oldest);
   // The address names the board by id: a slug can pass to another board.
@@ -113,9 +114,10 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await expect(page.getByTestId("waiting-panel")).toBeVisible();
   expect(page.url()).toBe(before);
   const quick = page.getByTestId("waiting-panel").locator("li").filter({ hasText: "Choose the cache" });
-  await expect(quick.getByTestId("waiting-question")).toContainText("1 question");
+  await expect(quick.getByTestId("waiting-question")).toHaveText("1 question");
   await quick.getByTestId("waiting-answer").click();
   await expect(quick.getByLabel("SQLite")).toBeVisible();
+  await expect(quick.getByTestId("waiting-question")).toHaveText("1 question: Database");
   await page.getByTestId("waiting-toggle").click();
 
   await rpc(state, "clear_waiting", { item: newest, wait: await waitId(newest) }, asker);

@@ -1280,19 +1280,34 @@ describe("ItemController", () => {
   const second = { wait_id: "w2", agent: asked.waiting_on, asker: asked.waiting_by, since: 100, question_preview: "Ship it?" };
   const two = { waiting_on: first.agent, wait_id: first.wait_id, waiting_question: first.question_preview, waits: [first, second] };
 
-  it("pins a non-first reply and keeps the draft if that question changed", async () => {
+  it("coalesces changes to waits without making the description stale", async () => {
+    const fake = fakeRpc({ ...waitReads, get_item: () => ({ item: detail(7, "Text"), cursor: cursor(5) }) });
+    const controller = new ItemController(fake.rpc, itemId, boardId);
+    await controller.load();
+    for (const version of [8, 9]) controller.applyEvent(event(version, "item_updated", { item: card(version, two), fields: ["waiting_on"] }));
+    expect(controller.store.textStale).toBe(false);
+    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(2);
+  });
+
+  it.each([false, true])("pins a non-first reply and refreshes after a clear (during write: %s)", async (duringWrite) => {
     const fake = fakeRpc({
       ...waitReads,
       get_item: (_, read) => ({ item: detail(7 + read, "", read < 3 ? two : { ...two, waits: [first] }), cursor: cursor(5 + read) }),
-      add_comment: () => ({ comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(9), replayed: false }),
+      add_comment: () => {
+        if (duringWrite) throw conflict("wait_cleared");
+        return { comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(9), replayed: false };
+      },
     });
     const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await controller.load();
     const draft = { text: "Yes.", wait: waitIdentity(card(8, { ...two, ...asked, wait_id: "w2" })), key: new DraftKey(() => "reply-key") };
     const send = () => sendQuickReply(controller, draft, "agt_me", [...features, "wait.multi"]);
-    await send();
-    expect(fake.calls.find((call) => call.method === "add_comment")?.params).toMatchObject({ clear_wait: "w2", if_version: 9 });
+    if (!duringWrite) await send();
     await expect(send()).rejects.toThrow("The question changed");
+    expect(fake.calls.find((call) => call.method === "add_comment")?.params).toMatchObject({ clear_wait: "w2", if_version: 9 });
+    expect(controller.store.card?.waits).toEqual([first]);
+    expect(draft.key.sent(draft.text, 12).params).toBe(12);
+    expect(waitIdentity(card(11, { ...asked, wait_id: "w2", waiting_since: 200 }))).not.toBe(draft.wait);
     expect(draft.text).toBe("Yes.");
     expect(fake.calls.filter((call) => call.method === "add_comment")).toHaveLength(1);
   });
@@ -1313,6 +1328,8 @@ describe("ItemController", () => {
     await redirect();
     controller.store.applyWritten(card(9, { ...two, waits: [first, { ...second, wait_id: "w3" }] }));
     await expect(redirect()).rejects.toThrow();
+    controller.store.applyWritten(card(10));
+    await expect(askQuestion(controller, "agt_me", "Again?", "w2", multi)).rejects.toThrow("changed");
     const writes = fake.calls.filter((call) => call.method === "set_waiting");
     expect(writes.map((call) => call.params.replace)).toEqual([undefined, undefined, true]);
     expect(writes[1]?.params.if_version).toBe(8);

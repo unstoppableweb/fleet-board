@@ -9,7 +9,7 @@ const itemChanged = "The item changed. Check it, then send again.";
 const needsVersionCheck = "This reply needs a daemon that checks the item version. Use the comment box.";
 
 export const waitIdentity = (card: ItemCard | null | undefined): string =>
-  card?.wait_id ?? [card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].join("\n");
+  card?.wait_id ? `${card.wait_id}:${card.waiting_since}` : [card?.waiting_on?.id, card?.waiting_by?.id, card?.waiting_since, card?.waiting_question].join("\n");
 
 export async function askQuestion(controller: ItemController, agent: string, question: string, expected?: string, multi?: { self: string; redirect?: string }) {
   const card = controller.store.card;
@@ -20,6 +20,7 @@ export async function askQuestion(controller: ItemController, agent: string, que
     if (target || own?.length !== 1 || own[0]?.wait_id !== multi.redirect) throw new Error("Cannot redirect. Check the questions and choose a free recipient.");
   } else if (multi && target && target.asker?.id !== multi.self) throw new Error("Someone else already asked this person.");
   else if (wait && wait !== expected) return wait;
+  else if (multi && expected && !wait) throw new Error(questionChanged);
   return controller.setWaiting(agent, question, multi ? (multi.redirect ? true : undefined) : !!wait);
 }
 
@@ -81,8 +82,9 @@ export async function sendQuickReply(controller: ItemController, draft: ReplyDra
     draft.key.settle(key);
     throw new Error(itemChanged);
   }
-  const result = await controller.addComment(draft.text, "comment", key, version, features.includes("wait.multi") ? draft.wait : undefined).catch(async (error: unknown) => {
-    if (errorCode(error) !== "conflict" || errorReason(error) !== "version_mismatch") throw error;
+  const wait = features.includes("wait.multi") ? forRecipient(read, agent ?? "").wait_id : undefined;
+  const result = await controller.addComment(draft.text, "comment", key, version, wait).catch(async (error: unknown) => {
+    if (errorCode(error) !== "conflict" || !(errorReason(error) === "version_mismatch" || (wait && errorReason(error) === "wait_cleared"))) throw error;
     draft.key.settle(key);
     const fresh = await controller.repull();
     throw new Error(fresh && !matches(fresh) ? questionChanged : itemChanged);

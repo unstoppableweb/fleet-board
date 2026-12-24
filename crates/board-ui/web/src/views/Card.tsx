@@ -136,10 +136,11 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
   };
   const mine = () => card()?.waits?.find((wait) => wait.agent.id === props.ctx.store.self);
   const recipient = () => mine()?.agent ?? card()?.waiting_on;
-  const waiting = () => {
+  const extra = () => {
     const count = card()?.waits?.length ?? 1;
-    return `Waiting on @${recipient()?.name}${count > 1 ? ` +${count - 1}` : ""}`;
+    return count > 1 ? ` +${count - 1}` : "";
   };
+  const waiting = () => `Waiting on @${recipient()?.name}${extra()}`;
   const tooltip = () => redactText(`${waiting()}: ${mine()?.question_preview ?? card()?.waiting_question ?? ""}`);
   const blocked = (c: ItemCard): string =>
     (c.duplicate_of ? `, duplicate of #${c.duplicate_of.number}` : "") +
@@ -236,7 +237,7 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
             <DuplicateChip card={c()} ctx={props.ctx} />
             <BlockedBadge open={c().open_deps} />
             <Show when={recipient()}>
-              {(on) => <span class="waiting-chip" data-testid="waiting-chip" data-agent={on().id} role="img" aria-label={tooltip()} title={tooltip()}>{redactText(waiting())}</span>}
+              {(on) => <span class="waiting-chip" data-testid="waiting-chip" data-agent={on().id} role="img" aria-label={tooltip()} title={tooltip()}>Waiting on <span>{redactText(`@${on().name}`)}</span><span>{extra()}</span></span>}
             </Show>
             <Show when={c().owner}>
               {(owner) => (

@@ -38,7 +38,7 @@ export function WaitingShell(p: WaitingProps): JSX.Element {
     if (asked() || card.waiting_on || panelForms.has(key) || replyDrafts.has(key)) shownFor = card.id;
     return shownFor === card.id;
   });
-  const preload = (): void => void load().catch(() => undefined);
+  const preload = LazyWaitingSection.preload;
   return (
     <Show
       when={full()}
