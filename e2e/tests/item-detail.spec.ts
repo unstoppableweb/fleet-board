@@ -1439,6 +1439,92 @@ test("status, priority and owner picks keep pick order; a panel status change ma
   await expect(page.getByTestId("toast")).toHaveCount(0);
 });
 
+test("panel properties wait for earlier card choices", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "card-pick-order");
+  await rpc(state, "create_label", { board, name: "Check" });
+  const { item } = await createTask(state, board, "Order property edits");
+  const ref = `${board}#${item.number}`;
+  await openBoard(page, state, board);
+  const card = page.locator(`article.card[data-ref="${ref}"]`);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.add_labels !== undefined);
+  const panel = itemPanel(page);
+  const priority = panel.getByTestId("item-priority");
+  try {
+    await card.focus();
+    await page.keyboard.press("l");
+    await page.getByTestId("labels-menu").getByTestId("label-option").click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await page.keyboard.press("Escape");
+    await card.focus();
+    await page.keyboard.press("p");
+    await page.getByTestId("priority-high").click();
+    await card.click();
+    await expect(priority).toBeDisabled();
+    await expect(panel.getByTestId("item-fields")).toContainText("Saving");
+    await priority.dispatchEvent("click");
+    await expect(page.getByTestId("priority-menu")).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect(priority).toHaveAccessibleName("Priority: High");
+  await priority.click();
+  await page.getByTestId("priority-low").click();
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.priority).toBe("low");
+});
+
+test("an owner question survives a refresh and closes when the owner changes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "owner-refresh");
+  const owner = await newAgent(state, "refresh-owner");
+  await joinBoard(state, board, owner);
+  const { item } = await createTask(state, board, "Confirm the owner");
+  await rpc(state, "set_owner", { item: item.id, owner: owner.agent.id }, owner);
+  const refresh = await holdReload(page, item.id, { title: item.title });
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, board, item.number);
+  const panel = itemPanel(page);
+  await panel.getByTestId("owner-picker").click();
+  await page.getByTestId("owner-me").click();
+  const question = page.getByTestId("steal-confirm");
+  await expect(question).toBeVisible();
+  try {
+    refresh.arm();
+    stream.end();
+    await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
+    await expect(question).toBeVisible();
+    await expect(question.getByTestId("steal-confirm-yes")).toBeDisabled();
+  } finally {
+    refresh.release();
+  }
+  await expect(question.getByTestId("steal-confirm-yes")).toBeEnabled();
+  await rpc(state, "set_owner", { item: item.id, owner: state.agent.id, steal: true, if_owner: { id: owner.agent.id, name: owner.agent.name } });
+  await expect(question).toHaveCount(0);
+  await expect(panel.getByText("The owner changed while you were deciding.")).toBeVisible();
+});
+
+test("a held picker write can finish after the panel closes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "label-after-close");
+  const { label } = await rpc(state, "create_label", { board, name: "Check" });
+  const { item } = await createTask(state, board, "Finish the label edit");
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "update_item" && params.add_labels !== undefined);
+  try {
+    await panel.getByTestId("labels-edit").click();
+    await page.getByTestId("labels-menu").getByTestId("label-option").click();
+    await expect.poll(() => requested("update_item")).toBe(1);
+    await panel.getByTestId("item-close").click();
+    await expect(panel).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect.poll(async () => (await rpc(state, "get_item", { item: item.id })).item.labels).toEqual([label.id]);
+});
+
 test("a held picker write cannot affect a task after a board move", async ({ page }) => {
   const state = readState();
   const intake = await createBoard(state, "pick-intake");
@@ -1467,6 +1553,7 @@ test("a held picker write cannot affect a task after a board move", async ({ pag
   expect(after.board_id).not.toBe(item.board_id);
   expect(after.labels ?? []).toEqual([]);
   expect(requested("update_item")).toBe(1);
+  await expect(page.getByText("Could not change the labels.")).toBeVisible();
 });
 
 test("property shortcuts: S, L and Shift P on the focused card, I on the hovered one; ignored while typing; a card never takes another's item", async ({ page }) => {

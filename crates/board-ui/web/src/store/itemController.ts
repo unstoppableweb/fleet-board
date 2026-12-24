@@ -1063,8 +1063,7 @@ export class ItemController {
 
   /**
    * Sets the priority (`update_item { priority }`) under the caller's
-   * idempotency key, guarded by `ifVersion`: every caller (the select and
-   * the menus, through the pickers' write queue) sends the item's version,
+   * idempotency key, guarded by `ifVersion`. The caller sends the item's version,
    * so a change by another client meanwhile is a conflict, not a lost update.
    */
   async setPriority(priority: Priority, key: string, ifVersion: number): Promise<ItemCard> {
@@ -1072,9 +1071,9 @@ export class ItemController {
   }
 
   /** Applies a property write's answer even before its event arrives. */
-  async updateProperties(params: Omit<ParamsOf<"update_item">, "item">, key: string): Promise<ItemCard> {
+  async updateProperties(params: Omit<ParamsOf<"update_item">, "item">, key: string, send = this.call): Promise<ItemCard> {
     const timeline = this.timelineCount;
-    const result = await this.call("update_item", { ...params, item: this.requireId() }, undefined, { idempotency_key: key });
+    const result = await send("update_item", { ...params, item: this.requireId() }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }
@@ -1270,7 +1269,7 @@ export class ItemController {
    * meanwhile (`owner_mismatch`, `version_mismatch`, `already_owned`) reads
    * the item again and asks again; no leaves the item unchanged. Without
    * `confirm` every refusal rejects as before. `ifVersion` (always sent: the
-   * pickers' write queue passes the item's version) guards the first write;
+   * panel captures the item's version at the pick) guards the first write;
    * a version refusal of it rejects.
    */
   async setOwner(owner: string | null, confirm: ConfirmSteal | undefined, ifVersion: number): Promise<OwnerOutcome> {

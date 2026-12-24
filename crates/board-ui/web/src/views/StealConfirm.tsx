@@ -8,10 +8,12 @@ import { ConfirmDialog } from "../ui/ConfirmDialog";
  * yes. The kit's ConfirmDialog: focus is trapped, Esc answers no without
  * closing the panel, and focus returns to the Owner field.
  */
-export function StealConfirm(p: { ask: StealAsk & { to: string | null }; answer: (yes: boolean) => void }): JSX.Element {
+export function StealConfirm(p: { ask: StealAsk & { to: string | null }; answer: (yes: boolean) => void; waiting: boolean }): JSX.Element {
   return (
     <ConfirmDialog
       open
+      busy={p.waiting}
+      busyAction="Refreshing…"
       // Agent-written names: shown with no sign-in token (#106).
       title={redactText(p.ask.release || p.ask.to === null ? `Remove @${p.ask.from.name} as the owner?` : `Reassign from @${p.ask.from.name} to ${p.ask.to}?`)}
       action={p.ask.release ? "Remove owner" : "Reassign"}

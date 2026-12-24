@@ -1468,18 +1468,18 @@ activity feed (history with values and comments interleaved by time; see
   There is one kind of comment: no kind picker, and a
   `progress` note from an older client renders exactly like a comment (no
   label, no border; history says "commented").
-- Priority (`item-priority`): a select of the levels in
+- Priority (`item-priority`): a menu of the levels in
   Linear's order (No priority, Urgent, High, Medium, Low; a level this
   client does not know shows as "Unknown" until changed) with the level's
   `PriorityIcon`, editable like the owner picker: disabled while a write or
   a reload is pending, refusals worded like the other writes (a non-member
   gets the join prompt). `update_item { priority }` with one idempotency key
   per choice (`DraftKey`: a retry of the same choice replays its answer) and
-  the item's version as `if_version`, sent by the pickers' write queue (a
-  conflict reads the item again; `setPriority` requires the version). The
+  the displayed item's version as `if_version`. A conflict reads the item
+  again before the panel accepts another pick. The
   e2e priority path checks it on the wire. The answer applies
   on its timeline and the live `item_updated` by the card's version rule;
-  after a failure the select shows the item's priority again.
+  after a failure the row shows the item's priority.
 - Pickers: owner (`set_owner`) and subscribers (`add_subscribers`,
   `remove_subscribers`) from `list_agents` (active agents; the owner is not
   offered as a subscriber), and Watch / Unsubscribe for the signed-in human (hidden
@@ -3112,14 +3112,13 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     read again).
   - **Priority**: above.
   - **Owner** (`owner-me` "Assign to me", `owner-none`, `owner-option`): the
-    board's active agents. The menu opens at once with its two quick rows;
-    the agents join when they are read (once per page). From a card, `set_owner` with `if_owner` (the
+    board's active agents. Card menus share a directory read and can
+    refresh it on reopening. The panel uses its current directory. From a card, `set_owner` with `if_owner` (the
     owner as shown): another agent's item is never taken over from a card;
     the refusal says "Someone else owns demo#4 now. Open the task to take it
-    over." The panel's owner select keeps its take-over confirmation, and
-    `A` there opens the menu at the select, writing through the same path.
-    The panel's Priority and Owner selects and `I` pick through the queue
-    too.
+    over." The panel's Owner row and `A` open the same menu.
+    Its take-over confirmation stays open through a refresh. A change of
+    owner or access closes the question and gives the reason.
   - **Labels** (`label-option`, `label-group`): multi-select (the menu stays
     open). A label group is a nested submenu of radio rows: picking another
     label of the group swaps it in (the daemon's exclusive groups). A
@@ -3130,8 +3129,8 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     (`create_label`), then applied; a name another session took meanwhile is
     read back from `list_labels` and used. A name the board already has in
     another group (or a grouped label named as the group) is refused, never
-    reused: names are unique on a board. An inline creation is one write in
-    the queue from the pick, its catalog writes included. A group shows its
+    reused: names are unique on a board. The same choice runs the catalog
+    writes and applies the label. A group shows its
     labels that apply to the item even when the group label itself applies
     to the other kind.
   - **Project and parent** (`project-option`, `parent-option`,
@@ -3140,8 +3139,9 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
     detaches.
 - **Writes**: card pickers use the existing per-item queue
   (`properties/queue.ts`). Task and project panels use one in-flight
-  property write. Their rows disable during a write or a refresh. An
-  open picker keeps its place and shows “Saving…” while its choices wait.
+  property write. Their rows disable during a write or refresh and while
+  card choices are pending for the item. An open picker shows “Saving…”
+  for pending writes. An ordinary refresh dismisses an idle picker.
   A pick uses the displayed item version at the time of selection. A
   refusal shows by the property. The panel applies successful answers
   before their events arrive.

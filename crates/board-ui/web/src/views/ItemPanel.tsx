@@ -47,6 +47,7 @@ import { ItemActionsTrigger, PageHeader, pageSiblings } from "./TaskPage";
 import { createToast } from "./Topbar";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
+import { queues } from "./properties/queueState";
 import type { PropertyKind } from "./properties/model";
 import type { PropertyTarget } from "./properties/target";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -1172,6 +1173,7 @@ type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
 
 function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; pickerReset: Accessor<number>; project: Accessor<Related | undefined>; projectFallback: () => string; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
+  const navigation = useContext(Navigation);
   const [busy, setBusy] = createSignal(false);
   const writeBlocked = (): boolean => p.blocked() || props.member() === false;
   /** The property pickers require membership and a current item read. */
@@ -1184,13 +1186,18 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     return controller.store.card ?? p.card;
   };
   type WriteRow = PropertyKind | "estimate" | "due" | "subscribers";
-  const disabled = (): boolean => busy() || frozen();
+  const queued = (): boolean => Array.from(queues().get(card().id)?.picks().values() ?? []).some((pick) => pick.version === undefined);
+  const waiting = (): boolean => busy() || queued();
+  const disabled = (): boolean => waiting() || frozen();
   const [failure, setFailure] = createSignal<{ row: WriteRow; text: string }>();
   const save = (row: WriteRow, what: string, send: (version: number) => Promise<unknown>): Promise<boolean> => {
     if (disabled()) return Promise.resolve(false);
     const { version } = card();
     setFailure(undefined);
-    return p.write(what, setBusy, async () => send(version), (text) => setFailure({ row, text: redactText(text) }));
+    return p.write(what, setBusy, async () => send(version), (text) => {
+      if (disposed && (row === "labels" || row === "project" || row === "parent")) navigation?.notify(`Could not ${what}.`);
+      else setFailure({ row, text: redactText(text) });
+    });
   };
   const RowError = (r: { row: WriteRow }): JSX.Element => (
     <Show when={failure()?.row === r.row}>
@@ -1225,7 +1232,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const answerSteal = (yes: boolean): void => {
     const open = steal();
     setSteal(null);
-    open?.resolve(yes && !frozen());
+    open?.resolve(yes && !writeBlocked());
   };
   let disposed = false;
   let releaseWait!: () => void;
@@ -1242,14 +1249,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const confirmSteal =
     (to: string | null) =>
     async (ask: StealAsk): Promise<boolean> => {
-      if (disposed || frozen()) return false;
+      if (disposed || writeBlocked()) return false;
       try {
         await Promise.race([loadStealConfirm(), gone]);
       } catch (error) {
         if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
         return false;
       }
-      if (disposed || frozen()) return false;
+      if (disposed || writeBlocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   const scale = (): EstimateScale | undefined => props.estimateScale?.();
@@ -1283,7 +1290,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       key: DUE_KEY,
       scope: "panel",
       label: "Set due date",
-      when: () => !!props.due && !busy() && !frozen() && dueButton?.closest("[hidden]") === null,
+      when: () => !!props.due && !disabled() && dueButton?.closest("[hidden]") === null,
       // From the row, so the picker gives the focus back to it (the popover returns it to its opener).
       run: () => {
         dueButton?.focus();
@@ -1339,7 +1346,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule } | null>(null);
   let fields: HTMLElement | undefined;
   type RowKind = PropertyKind | "estimate";
-  const menuBlocked = (kind?: RowKind): boolean => frozen() || (kind === "estimate" && !estimatesOn(scale()));
+  const menuBlocked = (kind: RowKind): boolean => disabled() || (kind === "estimate" && !estimatesOn(scale()));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
   const closePicker = (): void => {
@@ -1355,7 +1362,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   createEffect(on(p.pickerReset, closePickers, { defer: true }));
   const openMenu = (kind: RowKind, from?: HTMLElement): void => {
     const anchor = from ?? buttons[kind];
-    if (!anchor || busy() || menuBlocked(kind)) return;
+    if (!anchor || menuBlocked(kind)) return;
     const active = document.activeElement;
     const back = active instanceof HTMLElement && fields?.closest("aside")?.contains(active) ? active : anchor;
     const ticket = (opening += 1);
@@ -1368,7 +1375,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         stop();
         const now = document.activeElement;
         const stayed = now === active || now === null || now === document.body;
-        if (ticket === opening && stayed && anchor.isConnected && !busy() && !menuBlocked(kind)) setMenu({ kind, anchor, back, mod });
+        if (ticket === opening && stayed && anchor.isConnected && !menuBlocked(kind)) setMenu({ kind, anchor, back, mod });
       },
       () => {
         stop();
@@ -1380,7 +1387,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     opening += 1;
   });
   const update = (params: Omit<UpdateItemParams, "item">, version: number): Promise<ItemCard> =>
-    controller.updateProperties({ ...params, if_version: version }, newIdempotencyKey());
+    controller.updateProperties({ ...params, if_version: version }, newIdempotencyKey(), props.rpc);
   const assignMe = (self: string): void => {
     if (card().owner?.id !== self) void save("owner", PANEL_WHAT.owner, (version) => target.write.owner(self, version));
   };
@@ -1427,7 +1434,14 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   createEffect(on(overlayBlocked, (blocked) => {
     if (blocked) closePickers();
   }));
-  createEffect(on(frozen, (blocked) => { if (blocked) answerSteal(false); }));
+  createEffect(() => {
+    const ask = steal();
+    if (!ask) return;
+    const lost = writeBlocked();
+    if (!lost && card().owner?.id === ask.from.id) return;
+    p.notify(lost ? "You can no longer change the owner." : "The owner changed while you were deciding.");
+    answerSteal(false);
+  });
   // A focused read-only panel still owns its shortcuts.
   onCleanup(setPanelSurface({
     open: openMenu,
@@ -1477,7 +1491,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   return (
     <>
       <section class="item-properties item-section" ref={fields} data-testid="item-fields" data-version={card().version}>
-        <h3>Properties</h3>
+        <h3>Properties <Show when={queued()}><span class="muted" role="status">Saving…</span></Show></h3>
         <PropButton kind="status" label={redactText(`Status: ${statusName()}. Change status`)} testid="status-edit">
           <StatusGlyph category={statusInfo()?.category ?? "unknown"} color={statusInfo()?.color} />
           <span data-testid="item-status">{redactText(statusName())}</span>
@@ -1533,7 +1547,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 <PropertyValue icon={CalendarIcon} text={dueText()} />
               </button>
               <Show when={dueOpen()}>
-                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={busy()} notice={failure()?.row === "due" ? failure()?.text : undefined} />
+                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={waiting()} notice={failure()?.row === "due" ? failure()?.text : undefined} />
               </Show>
             </Show>
             <RowError row="due" />
@@ -1653,7 +1667,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={closePicker}
-              saving={busy()}
+              saving={waiting()}
               notice={failure()?.row === was.kind ? failure()?.text : undefined}
               save={(prop: PropertyKind, send: (version: number) => Promise<unknown>) => save(prop, PANEL_WHAT[prop], send)}
               agents={props.agents}
@@ -1669,7 +1683,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       <Show when={steal()}>
         {(ask) => (
           // ConfirmDialog renders on the body, above the panel (its own stacking context).
-          <StealConfirm ask={ask()} answer={answerSteal} />
+          <StealConfirm ask={ask()} answer={answerSteal} waiting={frozen()} />
         )}
       </Show>
     </>

@@ -1,7 +1,5 @@
-// The pickers' write queue (lazy, with the menus). Every property
-// write of an item, from every surface (a card's menus and keys, the item
-// panel's menus and selects), goes through one queue per item: one write at
-// a time, in pick order, so a later pick never reaches the daemon first.
+// Card and subtask property choices share a queue per item. The item
+// panel waits for those choices before starting a property write.
 //
 // - A pick shows at once (`shown`), and stays shown until the item shows a
 //   version at or after the write's answer. So a pick back to the value the
@@ -20,6 +18,7 @@ import { isApiError } from "../../api/client";
 import type { ItemCard } from "../../api/types";
 import type { PropertyKind } from "./model";
 import type { PropertyTarget } from "./target";
+import { queues, setQueues } from "./queueState";
 
 export type Prop = PropertyKind;
 export type Value = string | null;
@@ -41,20 +40,20 @@ interface Pick {
   /** The version of the write's answer, once answered. */
   version?: number;
 }
-interface ItemQueue {
+export interface ItemQueue {
   tail: Promise<unknown>;
   /** The newest version of the item that a write's answer or a read showed. */
   version: number;
   picks: Accessor<ReadonlyMap<Prop, Pick>>;
   setPicks: Setter<ReadonlyMap<Prop, Pick>>;
 }
-const queues = new Map<string, ItemQueue>();
 function queueOf(item: string): ItemQueue {
-  let queue = queues.get(item);
+  const items = queues();
+  let queue = items.get(item);
   if (queue === undefined) {
     const [picks, setPicks] = createSignal<ReadonlyMap<Prop, Pick>>(new Map());
     queue = { tail: Promise.resolve(), version: 0, picks, setPicks };
-    queues.set(item, queue);
+    setQueues(items.set(item, queue));
   }
   return queue;
 }
@@ -107,18 +106,15 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
   const read = READ[prop];
   const base = value === undefined ? undefined : shown(target, prop);
   const board = target.card()?.board_id ?? target.boardId;
-  let mine: Pick | undefined;
-  if (value !== undefined) {
-    mine = { value };
-    queue.setPicks(new Map(queue.picks()).set(prop, mine));
-  }
+  const mine = { value: value ?? null };
+  queue.setPicks(new Map(queue.picks()).set(prop, mine));
   const run = queue.tail.then(() => dispatch()).catch((): { ok: boolean; version?: number } => ({ ok: false }));
   queue.tail = run;
   return run.then(({ ok, version }) => {
-    if (mine !== undefined && queue.picks().get(prop) === mine) {
+    if (queue.picks().get(prop) === mine) {
       const next = new Map(queue.picks());
       // Failed: the item's own value shows again. Written: shown until the item shows the answer's version.
-      if (ok && version !== undefined) next.set(prop, { value: mine.value, version });
+      if (value !== undefined && ok && version !== undefined) next.set(prop, { value, version });
       else next.delete(prop);
       queue.setPicks(next);
     }
