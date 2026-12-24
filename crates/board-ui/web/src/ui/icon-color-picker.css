@@ -54,7 +54,7 @@
   --swatch-edge: light-dark(var(--fg-secondary), transparent);
 }
 
-.appearance-colors > :nth-child(8) {
+.appearance-colors > :is(:nth-child(7), :nth-child(8)) {
   --swatch-edge: light-dark(transparent, var(--fg-secondary));
 }
 
