@@ -59,7 +59,7 @@ describe("reload after access ends", () => {
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it("receives the mark once in hosted mode and sends no mark in reply", () => {
+  it("acts on the mark one time in hosted mode and sends no mark in reply", () => {
     const mark = Object.assign(new Event("storage"), { key: "boardAccessEnd", newValue: "100000", storageArea: localStorage });
     setHostedRpc(false);
     browser.dispatchEvent(mark);

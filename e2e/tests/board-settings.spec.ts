@@ -394,7 +394,7 @@ test("a successful hosted self-removal reloads after a board stream reset", asyn
   }
 });
 
-test("a hosted self-removal reloads a second tab once", async ({ page, context }) => {
+test("a hosted self-removal reloads a second tab one time", async ({ page, context }) => {
   const state = readState();
   const board = await createBoard(state, "set-self-removal");
   const other = await createBoard(state, "set-other-board");
