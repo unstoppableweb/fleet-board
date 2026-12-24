@@ -1535,6 +1535,11 @@ export class ItemController {
     return found;
   }
 
+  retryQuestions(retryLoad: () => void): void {
+    if (this.loadError !== null) retryLoad();
+    else void this.repull();
+  }
+
   /**
    * Applies a full item read and returns the exact detail it read, or false if
    * it could not apply it. The held card may already be newer than the read.

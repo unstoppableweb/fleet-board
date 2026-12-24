@@ -1300,6 +1300,13 @@ describe("ItemController", () => {
       await expect(controller.load()).rejects.toBe(failure);
       expect(await pending).toBe(false);
       expect.soft(observed, initial ? "first load" : "reload").toEqual(waits);
+      const reads = () => fake.calls.filter((call) => call.method === "get_item").length;
+      const before = reads();
+      offline = false;
+      controller.retryQuestions(() => void controller.load());
+      expect(reads()).toBe(before + 1);
+      await settle();
+      expect(controller.loadError).toBeNull();
     }
   });
 
