@@ -190,14 +190,14 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 370,258 B** (about 361.6 KB) covers all JS and CSS in
+- **Total at most 370,495 B** (about 361.8 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (370,158 B) with deferred drag
+  The cap uses the measured total (370,395 B) with deferred drag
   and the move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used

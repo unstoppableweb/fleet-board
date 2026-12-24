@@ -1,6 +1,6 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { admin, authorize, blockLiveUpdates, boardUrl, column, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc } from "../helpers";
+import { admin, authorize, blockLiveUpdates, boardUrl, column, createBoard, createTask, getItem, joinBoard, newAgent, openBoard, readState, rpc, waitForDrag } from "../helpers";
 import { E2E_HUMAN } from "../rpc";
 
 const signedIn = (page: Page) => page.locator('[data-testid="signed-in"]');
@@ -10,6 +10,7 @@ const waitingEntry = (page: Page) => page.locator('[data-testid="waiting-toggle"
 /** Lifts the focused card, moves it one column right and drops it: one move_item request. */
 async function keyboardMoveRight(page: Page, reference: string): Promise<void> {
   const card = page.locator(`article.card[data-ref="${reference}"]`);
+  await waitForDrag(card);
   await card.focus();
   await card.press("Shift+Space");
   await card.press("ArrowRight");
