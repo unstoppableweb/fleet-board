@@ -1,4 +1,4 @@
-import { createMemo, createSignal, For, type JSX } from "solid-js";
+import { createMemo, createSignal, type JSX } from "solid-js";
 import "./entity-icon.css";
 
 // Keep these names in the order of board-core's appearance allowlist and the path table.
@@ -9,14 +9,14 @@ const names = "kanban folder box flag target briefcase calendar clipboard-list b
 const iconNames = names.split(" ");
 const kanban = ["M6 5v11M12 5v6M18 5v14"];
 const [drawings, setDrawings] = createSignal<readonly (readonly string[])[]>();
-let loading = false;
+let loading: Promise<unknown> | undefined;
 
 // Gray, red, orange, yellow, green, teal, blue, indigo, pink.
 const presets = ["#71717a", "#dc2626", "#ea580c", "#ca8a04", "#16a34a", "#0d9488", "#2563eb", "#4f46e5", "#db2777"];
 
 function preset(id: string): string {
   let hash = 0;
-  for (let i = 0; i < id.length; i++) hash = Math.imul(hash, 31) + id.charCodeAt(i) | 0;
+  for (let i = 0; i < id.length; i++) hash = (hash * 31 + id.charCodeAt(i)) | 0;
   return presets[(hash >>> 0) % presets.length]!;
 }
 
@@ -34,16 +34,13 @@ export function EntityIcon(props: {
   const paths = createMemo(() => {
     const index = iconNames.indexOf(props.icon ?? "");
     if (index <= 0) return kanban;
-    const ready = drawings();
-    if (!ready && !loading) {
-      loading = true;
-      void import("./entityDrawings").then(({ default: paths }) => setDrawings(paths), () => { loading = false; });
-    }
-    return ready?.[index - 1] ?? kanban;
+    loading ??= import("./entityDrawings").then((module) => setDrawings(module.default), () => { loading = undefined; });
+    return drawings()?.[index - 1] ?? kanban;
   });
-  return <svg class="entity-icon" data-size={props.size ?? 14} viewBox="0 0 24 24" aria-hidden="true"
+  const size = () => props.size ?? 14;
+  return <svg class="entity-icon" width={size()} height={size()} viewBox="0 0 24 24" aria-hidden="true"
     fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"
     style={{ "--entity-color": color() }}>
-    <For each={paths()}>{(path) => <path d={path} />}</For>
+    {paths().map((path) => <path d={path} />)}
   </svg>;
 }
