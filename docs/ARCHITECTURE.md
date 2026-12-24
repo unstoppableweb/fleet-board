@@ -6806,8 +6806,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `NoMatches.tsx` also loads lazily. The Members list is lazy while the
   presence dots and cache stay in the entry. The first load stays within
   80 KB. Playwright measures a typical task open in CI. All views share
-  the navigation shell, so only its named files have a separate limit
-  (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
+  the navigation shell. Its named files have a separate 7,831 B limit
+  (7,731 B measured plus 100 B of room). A configured board icon loads
+  `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
+  plus 100 B of room, at most 4,000 B). It counts toward the total.
+  Playwright checks that a default board does not request it. Other scripts and
   stylesheets, including the first load, stay within 166,501 B together
   (166,401 B measured with board identity, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.

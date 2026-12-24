@@ -165,16 +165,20 @@ everywhere; it fails above a checked limit:
   it can show a board.
 - **Task content ≤ 166,501 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
-  is measured, never listed: the Playwright case "a typical task open loads
-  at most 166,501 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
-  and asset requests stop for two frames. It reports content, shell and sum.
+  and asset requests stop for two frames. It runs with a default and a
+  configured board icon and reports content, shell, drawings and sum
+  (`e2e/tests/item-detail.spec.ts`).
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 166,501 B
+  build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
+  cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
+  configured icon to load that chunk and the default icon to skip it.
+  Count all other files against the 166,501 B
   content cap (166,401 B measured with board identity, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
@@ -185,11 +189,12 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load, task content and navigation shell have separate limits.
+The first load, task content, navigation shell and drawings have separate limits.
 Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
+  The drawing chunk also keeps its 3,393 B cap and counts in the total.
 - **Total at most 376,904 B** (about 368.1 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
