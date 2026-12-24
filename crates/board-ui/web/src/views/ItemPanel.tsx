@@ -858,6 +858,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 <Show when={props.waiting}>
                   <WaitingShell
                     controller={controller}
+                    retry={retry}
                     track={track}
                     write={write}
                     beginWrite={beginWrite}

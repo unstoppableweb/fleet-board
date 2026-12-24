@@ -175,7 +175,7 @@ everywhere; it fails above a checked limit:
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
   build hash in each name. Count all other files against the 165,305 B
-  content cap (165,205 B measured, plus 100 B of room). This includes
+  content cap. Main measures 165,238 B. This includes
   the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -190,13 +190,14 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 373,956 B** (about 365.2 KB) covers all JS and CSS in
+- **Total at most 374,126 B** (about 365.4 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
+  The merged build measures 374,026 B, with 100 B of room in the cap.
   The previous cap used 371,867 B with multiple waits, plus
   100 B of room. The prior cap (370,495 B) used 370,395 B with deferred drag
   and the move-message dialog in the entry bundle, plus 100 B of room.
