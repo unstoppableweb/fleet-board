@@ -284,6 +284,8 @@ impl WriterClockSlot {
 /// the commit succeeds.
 #[derive(Debug, Default)]
 pub(crate) struct RedactionCounters {
+    #[cfg(feature = "test-support")]
+    before_commit: Mutex<Option<RevokingCommitHold>>,
     started: AtomicU64,
     finished: AtomicU64,
     committed: AtomicU64,
@@ -1334,6 +1336,8 @@ fn writer_loop(
             redaction
                 .started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            #[cfg(feature = "test-support")]
+            CommitProbeSlot::hold(&redaction.before_commit);
         }
         let mut revocations: Vec<_> = replies
             .iter()
@@ -1455,11 +1459,17 @@ fn writer_loop(
         } else {
             conn.execute_batch("COMMIT")
         };
+        let may_have_committed = if committed.is_err() {
+            let _ = conn.execute_batch("ROLLBACK");
+            !conn.is_autocommit()
+        } else {
+            true
+        };
         // The counters before the watches settle: a reader that a settled
         // watch wakes sees the outcome of this batch's redaction.
         if redacting {
             let started = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
-            if committed.is_ok() {
+            if may_have_committed {
                 let item_delete = replies
                     .iter()
                     .filter_map(|(_, result)| result.as_ref().ok())
@@ -1487,7 +1497,7 @@ fn writer_loop(
             commit_probe.hold_after_revoking_commit();
         }
         for (watch, marked, seqs) in pending {
-            watch.finish_end(marked, committed.is_ok(), &seqs);
+            watch.finish_end(marked, may_have_committed, &seqs);
         }
         drop(fence);
         match committed {
@@ -1540,7 +1550,6 @@ fn writer_loop(
                 }
             }
             Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
                 for (reply, _) in replies {
                     let _ = reply.send(Err(StoreError::Unavailable(error.to_string())));
                 }
@@ -2287,6 +2296,19 @@ pub mod test_support {
             .finished
             .store(started, std::sync::atomic::Ordering::SeqCst);
         store.redaction.settled.notify_waiters();
+    }
+
+    /// Holds the next redaction after `started` rises and before the commit.
+    /// Drop the sender to let the writer continue.
+    pub fn hold_next_redaction(
+        store: &crate::SqliteStore,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at_hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = store.redaction.before_commit.lock() {
+            *slot = Some((reached, released));
+        }
+        (at_hold, release)
     }
 
     /// Holds the writer after the commit of the next batch that ends a read

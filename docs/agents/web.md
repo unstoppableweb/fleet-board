@@ -163,19 +163,24 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 165,932 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,836 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
-  is measured, never listed: the Playwright case "a typical task open loads
-  at most 165,932 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
-  and asset requests stop for two frames. It reports content, shell and sum.
+  and asset requests stop for two frames. It runs with a default and a
+  configured board icon and reports content, shell, drawings and sum
+  (`e2e/tests/item-detail.spec.ts`).
   Navigation belongs to the app shell because every view shares it. A task
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 165,932 B
-  content cap (165,832 B measured with the header link, plus 100 B of room).
+  build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
+  cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
+  configured icon to load that chunk and the default icon to skip it.
+  Count all other files against the 166,836 B
+  content cap (166,736 B measured with the header link, plus 100 B of room).
+  This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
@@ -184,21 +189,23 @@ everywhere; it fails above a checked limit:
   `scripts/build-ui.sh` moves the manifest out of `dist/` into
   `dist-manifest/` once checked: it is neither embedded nor served.
 
-The first load, task content and navigation shell have separate limits.
+The first load, task content, navigation shell and drawings have separate limits.
 Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 379,860 B** (about 371.0 KB) covers all JS and CSS in
+  The drawing chunk also keeps its 3,393 B cap and counts in the total.
+- **Total at most 381,386 B** (about 372.4 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with the board picker (379,760 B), plus
-  100 B of room. The cap before it (370,760 B) used 370,660 B with the
-  early drag guard and move-message loading shell, plus 100 B of room.
+  The cap uses the measured total with the board picker (381,286 B), plus
+  100 B of room. Main measured 376,698 B with board identity before the picker.
+  The prior cap (370,495 B) used 370,395 B with deferred drag and the
+  move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -831,6 +838,8 @@ Every board UI response except the fixed report shell carries
   `//` (`http://<listener>//other.example/`) would otherwise write an
   address of another origin, which history refuses (a SecurityError, the
   token left in the address; PR #93 gate).
+  While the hosted access-end notice is active, `main.tsx` calls `stripToken`
+  on `popstate` and `hashchange`. It discards the result.
 - **The questions are a lazy chunk** (`views/prompts.ts`: `TokenSwitch` and
   `UnsavedPrompt`). App starts fetching it as soon as a link is being
   checked or a draft blocks a move, so the question usually shows with the
@@ -2413,23 +2422,32 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   open board's events that
   change a wait on the agent or touch a listed item (cleared, re-asked,
   renamed, deleted).
-  Who asked comes from the card (`waiting_by`), so nothing else is read.
+  With `wait.multi`, select the viewer's `waits` entry before sorting or
+  reconciling rows. Use its asker, age, preview and question count, not
+  the oldest wait's. With choices, answer in the list. With only a count,
+  the row says “2 questions: open the task” (or project) and links to the
+  item panel. Only the panel loads choices. Keep an old draft read-only.
   A wait on the agent that changes on a board it does not have open
   reaches the view only through that notice (one is sent when someone else
   clears or re-asks it; an answer by the agent's own comment happens in an
   open board, whose event refreshes the view).
-- **Card**: "waiting on @x" (`waiting-chip`) in the meta row; the question
-  only in its tooltip and accessible label; the card's own label names the
-  wait too.
+- **Card**: one `waiting-chip` for the viewer's question or the oldest,
+  with `+N` for other recipients, also in the accessible name. Local
+  filters and board move previews include every recipient.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
-  kinds): who is waited on, who asked (`waiting_by`), when, the question;
+  kinds): show each open question by ID, who asked whom and when.
   Clear appears only for the asker and recipient
   (`clear_waiting` with the shown wait's id under `wait.identity` and the item
   version at the press; the button belongs to the shown question, so a press
   begun before a replacement clears nothing); "Ask…" (an agent picker
-  without the signed-in human, a question, `set_waiting`). Only the asker
-  can replace the displayed wait with "Ask someone else…". If the question
-  changed, the panel asks for confirmation before replacement. A question
+  without the signed-in human, a question, `set_waiting`). With `wait.multi`,
+  Ask adds a recipient. Confirm rewriting your question for the same
+  recipient. Only Redirect sends `replace`, for your sole question.
+  Check the ID and start time for both: a restored question keeps its ID.
+  Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
+  Show the count while loading choices. Offer Try again only when the latest
+  read for that activation ends without choices. Keep the panel and drafts.
+  Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
@@ -2443,7 +2461,8 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   posts a text-only comment through the lazy `store/quickReply.ts`. Use
   the normal comment box to reply with files. Quick reply requires the
   daemon's `comment.if_version` feature and sends the exact version of
-  the item read that verified the draft's wait. If the panel already
+  the item read that verified the draft's wait, plus that question's ID
+  in `clear_wait` with `wait.multi`. If the panel already
   holds a newer version, it reads the item again first. A changed question
   or confirmed version conflict keeps the draft and settles its key;
   the panel applies the full item read and returns focus to the editor.
@@ -2474,10 +2493,9 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   another column", **off by default**, stored per viewer in `localStorage`
   (`board.settings`); unavailable storage falls back to off and keeps a
   change for the open view only.
-- **Drop message**: with the setting on, a drop into another column loads
-  and opens a dialog (optional markdown, at most 4 KiB) before the move.
-  Escape and Cancel work while the form loads.
-  If the dialog fails to load, the view shows an error and cancels the drop.
+- **Drop message**: with the setting on, a drop into another column opens
+  a dialog (optional markdown, at most 4 KiB) before the move. The dialog
+  ships in the entry bundle.
   `move_item { message }` keeps it in the status-change event (history,
   notifications). Cancel leaves the card. Reorders within a column never ask (under the
   activity sort they are off, see "Board filters and sort").
@@ -2529,15 +2547,14 @@ left and one section at a time, each with its own address.
   form there.
 - **Icon and color.** General offers the picker to confirmed admins when
   the daemon announces `board.appearance` and `board.appearance_guard`.
-  The board icon in the header links to General and opens the picker
-  for an admin. The picker and its CSS load when it opens. Apply adds the
-  choice to the General draft. Save checks the current connection's
-  manifest and sends the changed fields with `if_appearance` through
-  `update_board`. A conflicting appearance keeps the draft and offers
-  Use current and Save mine. Save mine uses the current appearance as its next precondition. A failed save keeps the draft.
-  Confirmed access loss closes the picker and removes its draft.
-  The picker follows Linear's grouped choices and keeps the existing
-  General Save action.
+  The board icon in the header links to General and opens the picker for an
+  admin. The picker and its CSS load when it opens. Apply adds the choice to
+  the General draft. Save checks the current connection's manifest and sends
+  the changed fields with `if_appearance` through `update_board`. A failed
+  save keeps the draft. A conflict offers Use current and Save mine. Save mine
+  uses the current appearance as its next precondition. The hosted access-end
+  reload clears the draft. The picker follows Linear's grouped choices and
+  keeps the existing General Save action.
 - **Unsaved changes.** Each section registers what it holds unsaved
   (`trackDirty`, which puts it in the tab's draft registry under the
   section's name; see "Unsaved drafts"): General's drafts (name, description, move policy, icon and color, a typed
@@ -3021,10 +3038,11 @@ follows Linear's in-view filter and `⌘K`:
   prefix, substring, subsequence (3+ letters, not spread out), one typo (4+
   letters; two from 8), each word scored and averaged; it returns the
   matched spans for highlighting. `src/search/cards.ts` applies it to a card.
-- **The address:** the query is `?q=` on the view's hash (`#/b/web?q=login`,
+- **The address:** in local mode, the query is `?q=` on the view's hash (`#/b/web?q=login`,
   `#/unified?q=login`, kept when an item opens or closes), one free-text
   criterion that the filter text can carry later (the free-text
-  chip). `route.ts` strips it before matching a route.
+  chip). `route.ts` strips it before matching a route. Hosted mode keeps
+  the query in page memory.
 - **Quick open:** `⌘K` / `Ctrl+K` (from anywhere in the view, a field too)
   opens the palette (`src/search/Palette.tsx`, a lazy chunk): a modal
   combobox over providers (`src/search/providers.ts`). The board view's are
@@ -3376,8 +3394,17 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   first). After a burst of events it is confirmed with `inbox_counts`;
   that answer, and `X-Board-Unread` on any RPC response, are dropped when an
   event was applied after their request was sent.
-- **Reset**: a stream `reset`, a 410 or an event from another store re-lists
-  and restreams from the new list's cursor.
+- **Reset**: when the server resets the inbox stream (no replay from the cursor), the hosted page
+  reloads through the same access-end path as a removal notice, with the
+  same one-minute reload limit. In local mode the inbox re-lists and
+  restarts from the new list's cursor. Replaying events after a reconnect
+  does not itself reload the page. An overflow digest keeps the page open.
+- **Board access**: after a hosted grant ends, the server refuses every
+  read and write for that board in all cases. The tab stores its reload time
+  and pending notice in session storage. The session check consumes the
+  pending notice and keeps the reload time. The navigation list reads
+  again on focus, certain view changes, board changes and stream recovery.
+  The hosted unified view also checks every 15 seconds.
 - Opening a message calls `read_messages`; its body (and, for
   `board_joined`/`instructions_changed`, the referenced instructions) is
   shown as plain text. Its `ref` links to the item's detail panel on its

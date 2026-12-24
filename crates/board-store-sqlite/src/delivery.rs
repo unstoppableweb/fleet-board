@@ -464,8 +464,9 @@ fn read_message_record(
 /// on each pass and with no use of the names that the payload holds. Each
 /// message with an item gets the item's current reference and title when
 /// `member` holds a grant on the item's current board (an expired wait
-/// target's notice gets no title), and no names otherwise. The wait answerer
-/// also requires a grant on the source board. In summary mode,
+/// target's notice gets no title), and no names otherwise. The wait answerer,
+/// the status names and a comment author's name also require a grant on the
+/// source board. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
 /// the message names, and is left out otherwise; a removal notice needs no
@@ -494,6 +495,12 @@ fn scope_item_names_checked(
 ) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
         let wait_target = message.wait_target.take();
+        // The status names and a notice's author name are text of its task.
+        message.status_from = None;
+        message.status_to = None;
+        if message.sender.is_none() {
+            message.sender_name = Some("fleet-board".to_owned());
+        }
         let Some(reference) = &message.reference else {
             continue;
         };
@@ -507,18 +514,40 @@ fn scope_item_names_checked(
             if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
             }
-            // A source grant can exist only while its board exists.
-            if message.topic == Some(Topic::WaitingOn)
-                && message.item_title.is_some()
-                && let Some(source) = reference.board
-                && (source == board || db::is_board_member(conn, source, member)?)
-            {
-                message.wait_target = wait_target;
-                if message.wait_target.is_none()
-                    && let Some(notice) = read_message_record(conn, message.id)?
-                {
-                    message.wait_target = resolve_wait_target(conn, &notice)?;
+            // Text that the notice took from its task also needs a grant on
+            // the board that it stored. That grant can exist only while the
+            // board exists.
+            let Some(source) = reference.board else {
+                continue;
+            };
+            if source != board && !db::is_board_member(conn, source, member)? {
+                continue;
+            }
+            match message.topic {
+                Some(Topic::WaitingOn) if message.item_title.is_some() => {
+                    message.wait_target = wait_target;
+                    if message.wait_target.is_none()
+                        && let Some(notice) = read_message_record(conn, message.id)?
+                    {
+                        message.wait_target = resolve_wait_target(conn, &notice)?;
+                    }
                 }
+                Some(Topic::Status) => {
+                    if let Some(seq) = seq_of(message)
+                        && let Some((from, to)) = event_transition(conn, seq)?
+                    {
+                        message.status_from = Some(from);
+                        message.status_to = Some(to);
+                    }
+                }
+                Some(Topic::Comment | Topic::Mentioned) => {
+                    if let Some(notice) = read_message_record(conn, message.id)?
+                        && let Some(author) = board_core::comment_notice_author(&notice)
+                    {
+                        message.sender_name = Some(author);
+                    }
+                }
+                _ => {}
             }
         }
     }

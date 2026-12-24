@@ -9,6 +9,7 @@
 // cap), so the entry carries no paging code.
 import type { ItemCard, ItemKind, PageToken, Rpc } from "../api/types";
 import { WAITING_PAGE } from "./waiting";
+import { forRecipient } from "./selectedWait";
 
 export interface TriageRow {
   card: ItemCard;
@@ -78,6 +79,7 @@ export class WaitingPages<Before = undefined> {
     /** Told after each read (not after `dispose`): `ok` is false when it failed (the items stay as they were). */
     private readonly changed: (ok: boolean, before: Before | undefined) => void,
     private readonly starting?: () => Before,
+    private readonly self = "",
   ) {}
 
   onInboxReset = (): void => {
@@ -134,7 +136,7 @@ export class WaitingPages<Before = undefined> {
         let read = 0;
         do {
           const page = await this.rpc("query_items", { all_boards: true, kind, filter: "waiting:@me", order: "waiting_desc", limit: WAITING_PAGE, ...(after === undefined ? {} : { after }) }, this.abort.signal);
-          for (const item of page.items) items.set(item.id, item);
+          for (const item of page.items) items.set(item.id, forRecipient(item, this.self));
           after = page.next;
         } while (after !== undefined && epoch === this.epoch && ++read < PAGE_CAP);
         if (epoch !== this.epoch) return;

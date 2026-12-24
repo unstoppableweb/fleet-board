@@ -83,6 +83,7 @@
   min-width: 0;
 }
 
+.waiting-row-preview,
 .waiting-row-title {
   flex: 1 1 auto;
   font-size: var(--text-s);
@@ -90,6 +91,7 @@
 }
 
 .waiting-row-title,
+.waiting-row-preview,
 .waiting-row-slug,
 .waiting-row-asker {
   min-width: 0;

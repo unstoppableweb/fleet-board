@@ -1,3 +1,4 @@
+import { CARD_CONTROL } from "../dnd/targets";
 // The unified view (`#/unified`, owner request): every board's tasks that the
 // viewer can read (every board `list_boards` returns) in six status-category
 // columns, for viewing across boards. A lazy chunk (`lazyPanel` in `App.tsx`):
@@ -50,8 +51,7 @@ import { allBoards, boardResource } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { DropMessage } from "./dropMessageLazy";
-import type { PendingDrop } from "./DropMessage";
+import { DropMessage, type PendingDrop } from "./BoardView";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
@@ -288,7 +288,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   const [prText, setPrText] = createSignal("");
   const [staleMs, setStaleMs] = createSignal(0);
   const prFilter = createMemo(() => (prFeature ? parsePrFilter(prText()) : null));
-  /** The omni-search's text: filters every column in place, kept in the address as `?q=`. */
+  /** The omni-search filters every column in place. Local mode keeps `?q=` in the address. */
   const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch();
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;
@@ -1156,7 +1156,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       },
     });
     const cardAt = (target: EventTarget | null): Openable | undefined => {
-      if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
+      if (!(target instanceof Element) || target.closest(CARD_CONTROL)) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
       return id === undefined ? undefined : opener.walk.card(id);
     };
@@ -1655,7 +1655,6 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
         {(pending) => (
           <DropMessage
             drop={pending().drop}
-            notify={notify}
             readOnly={(pending().entry.view.board(), pending().entry.store.member === false)}
             join={selfJoinAllowed ? async () => {
               try {

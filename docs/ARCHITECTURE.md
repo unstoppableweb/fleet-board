@@ -417,7 +417,9 @@ messages and enforces ownership.
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
   from the items' current boards and titles, or leaves them out without a
-  grant, and reads a summary from the newest message's inbox row only with
+  grant. It gives the status names, the comment author's name and the wait
+  answerer only with a grant on the item's current board and on the board
+  that the notice stored. It reads a summary from the newest message's inbox row only with
   a grant on its item's current board and on the board it names. A removal
   notice needs no grant: its summary gives the board and the number of the
   claims, with no task key or title. A
@@ -605,19 +607,23 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions?, replace? }` sets a wait or
-    replaces the asker's sole wait on the same recipient. To change the
-    recipient, the asker must send `replace: true` (`ask --replace`).
-    Otherwise a new question could silently remove an unrelated one.
-    Another asker's active wait always gives `conflict/wait_exists`, as
-    does a change of recipient without consent. The store checks the active
+    replaces the asker's own wait on that recipient. A new recipient adds
+    a separate question. `replace: true` (`ask --replace`) redirects the
+    asker's sole wait atomically or creates one if absent. Other askers keep
+    their waits. Multiple own waits give `conflict/ambiguous_wait` with their IDs.
+    An occupied destination, even your own, gives `conflict/wait_exists` with its ID.
+    A rewrite returns `replaced_wait` beside `item`: the old `wait_id` and
+    `question_preview` (first 500 characters), including on keyed replay.
+    Never infer the new ID from the oldest wait. The store checks the active
     wait in the write transaction. Omitted and false have the same request
     fingerprint. True changes it. Older daemons ignore the field and can
     replace the asker's wait on another recipient even without the flag.
-    The CLI and MCP require `wait.guard` before sending `replace: true`.
+    The CLI and MCP require `wait.guard` for asks.
     This prevents an older daemon from committing a keyed replacement
     without `replace` in its fingerprint. A retry of such a request
-    after an upgrade would conflict. Plain asks retain legacy behavior
-    until the daemon upgrades. The CLI and daemon are installed together.
+    after an upgrade would conflict. Without `wait.multi`, a guarded daemon
+    refuses a second recipient without explicit replacement.
+    After rollback, `--replace` can end your own wait even if the destination is occupied.
     A non-member target joins with the board's
     instructions. Both stores accept structured groups on tasks and
     projects. The store
@@ -653,7 +659,7 @@ that duplicate's board.
     `clear_waiting` takes an optional `wait` (the `wait_id` the caller
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the
-    identity check: another wait, or no wait, is `conflict/wait_cleared` and
+    identity check: a missing or inactive named ID is `conflict/wait_cleared` and
     writes nothing. A missing or null `wait` turns the check off. A clear
     without a target requires at most one active wait on the item.
     `if_version` works with or without `wait`, and a replacement wait
@@ -663,19 +669,24 @@ that duplicate's board.
     distinguish a reply from a withdrawal. The recipient can answer
     (`answered`), comment (`commented`) or explicitly clear (`cleared`).
     An asker who is not the recipient withdraws the wait (`withdrawn`).
-    A wait ID alone only guards identity. All others, including board and
-    local administrators, must send both `wait` and `force: true`
+    A wait ID alone only guards identity. Other members, including board
+    administrators, must send both `wait` and `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). With `wait.guard`,
     the CLI sends both only for `--clear --wait ID --force`. MCP requires
     `wait` with explicit `force: true` for the same action. The web never sends
     `force`. The event records the actor and, for a third party,
-    `forced: true` and `clear_kind: "forced"`.
+    `forced: true` and `clear_kind: "forced"`. A local administrator without an agent
+    cannot clear and restores by ID only via local RPC/HTTP, not CLI or MCP.
+    In hosted mode nobody can restore a wait that ended on another board.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
     or a local administrator can reactivate a withdrawal. It takes no late
-    answer. Forced, replaced, answered and unknown ends allow neither action.
-    `get_wait { item }` reads the oldest active row, else
+    answer. A forced end also refuses late answers. Only the asker, the
+    member who forced that clear or a local administrator can restore it,
+    with its explicit ID. Replaced, answered and unknown ends allow neither.
+    `get_wait { item, wait? }` selects that ID or returns all active `waits`
+    with `wait` set to the oldest active row, else
     the visible end with greatest `ended_seq`. Only items without rows
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
@@ -701,8 +712,8 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Reactivating the active wait writes nothing. In single-wait mode,
-    another active wait gives `conflict/wait_exists` for an eligible end.
+    Reactivating an active ID writes nothing. An occupied recipient gives
+    `conflict/wait_exists` for an eligible end. Other recipients stay active.
     An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     late answer with the same `wait_id`: it records the answer comment and
@@ -711,13 +722,21 @@ that duplicate's board.
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
-  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
+  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi`): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
-    mirror the oldest by `(since, wait_id)`. The daemon still uses single-wait
-    writes. The multi-wait store method `set_waiting_with_replace` replaces
-    only the caller's wait on that recipient. A different asker or a competing
+    mirror the oldest by `(since, wait_id)`. Older readers can miss other waits.
+    Match the recipient in `waits` (previews) or `active_waits` (detail),
+    even with `find_items { waiting_on, sort: "waiting" }`. `list_items`
+    refuses that sort. A different asker for the same recipient or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
-    an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    an untargeted clear or restore of several waits returns `conflict/ambiguous_wait`.
+    The 33rd slot gives `conflict/too_many_waits`. A comment ends only the
+    author's wait. `add_comment.clear_wait` checks its ID before writing.
+    `replace_wait`, recipient and asker selectors and clear reasons remain reserved.
+    Direct notices use `waiting_on` per ID: ask and restore to the recipient,
+    answer and recipient clear to the asker, withdrawal to the recipient,
+    force and duplicate to both. Redirect notifies both recipients; rewriting
+    the same slot sends only the new question. Self preferences still apply.
     PostgreSQL supports wait writes and recipient searches. It also serves
     `find_items`, `resolve_items` and `filter_catalog`, with member scoping
     for hosted reads.
@@ -1450,9 +1469,12 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   a current grant on each board that a new notification references or quotes.
   The store admits the explicit `member_removed` notice after the grant ends.
 - **Read state.** `read_messages { ids }` returns the full messages and marks
-  them read; `mark_read` marks without returning, and can mark all unread
-  at once. Reading an already read message keeps its first `read_at`.
+  them read. `mark_read` returns the IDs of the messages it marks read.
+  Reading an already read message keeps its first `read_at`.
   Unread messages are kept until read.
+  Mark-all-read uses the unread rows in its write transaction. It can mark a
+  notice that arrived after the page's cursor. The private stream can still
+  replay that notice's `message_received` event before its `messages_read` event.
 - **Retention.** Read messages are deleted once they have been read for
   longer than `inbox.read_retention`: default 7 days, configurable with
   `set_settings` (daemon-wide; 1 hour to 365 days, carried on the wire as
@@ -1467,17 +1489,17 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   once an hour, in batches of 1,000 rows, writing a `messages_removed`
   (reason `expired`)
   inbox event for each affected agent.
-- **Admission, not eviction.** No unread message is ever dropped. Each agent
-  holds at most 10,000 unread messages:
-  - **Direct messages** beyond that bound are refused to the sender
-    (`conflict/inbox_full`).
-  - **Notifications** beyond it are folded into one per-agent **overflow
-    digest** message (topic `overflow`). The digest counts what was folded
-    in, by topic and item, and points to the item histories, which hold
-    every change.
-  - Direct messages and notifications both count toward the bound. The
-    digest is exempt (one per agent), so an inbox full of direct messages
-    still records every notification it could not take.
+- **Admission, not eviction.** No unread message is ever dropped. The limit for ordinary admission is 10,000 unread
+  rows per agent. Only the overflow digest is exempt from this count.
+  - At or above the limit, the store refuses **direct messages** with
+    `conflict/inbox_full`.
+  - The store always inserts a **removal notice** (`member_removed`) as its
+    own row and leaves the digest unchanged. Each unread removal notice
+    counts toward the limit. These notices can raise the count above it.
+  - At or above the limit, the store folds other **notifications** into one
+    per-agent **overflow digest** (topic `overflow`). The digest counts
+    folded notices by topic and item. It points to the item histories,
+    which hold every change.
   - Folding **replaces** the digest with a new message carrying the
     cumulative counts. In the same transaction, the old digest row is
     deleted and announced with `messages_removed { reason: superseded }`.
@@ -1487,8 +1509,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - The digest counts at most the 50 items with the most folded
     notifications, then "and N more items", which keeps it well under the
     16 KiB message limit.
-  - A transactionally maintained `unread_count` per agent feeds
-    `inbox_counts` and the `X-Board-Unread` notice without counting rows.
+  - The store updates `unread_count` in the same transaction as the rows.
+    This count includes every unread row, including the digest and each
+    removal notice. It feeds `inbox_counts` and `X-Board-Unread`.
     The daemon caches each agent's count in memory (5 s TTL, at most
     10,000 agents). A cache hit skips the store read entirely.
     A generation counter guards against stale writes: the reader
@@ -3063,22 +3086,33 @@ one text copy, above), `mention_events` keeps agent ids, and
 store keeps a redaction generation (`started`, `finished`, `committed`):
 the writer raises `started` before a batch with a delete or a purge
 commits (such a job runs alone, §6), sets `committed` to that `started`
-value when the commit succeeds, and then sets `finished`. A rolled-back
-batch moves `started` and `finished` and leaves `committed`, so
-`committed_since(noted)` (a noted `finished`) tells whether a delete that
-began after the note committed. A hosted release registers for
-`Store::redaction_settled` before it checks these counters. The writer
-wakes all readers after it sets `finished` on commit or rollback. Each
+value when the commit succeeds, and then sets `finished`. After a failed
+commit, the SQLite writer runs `ROLLBACK` before it sets `finished` and
+settles the read watches. If the transaction stays open, the counters
+and watches treat the batch as committed. The write still returns the
+commit error. A confirmed rollback advances `started` and `finished`
+but does not change `committed`. Readers use `committed_since(noted)`
+with the `finished` value they noted before the read. A reader that waits
+registers for `Store::redaction_settled` before it checks these counters.
+The writer wakes all readers after it sets `finished`. Each
 reader checks the counters again within the same deadline. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
 the transport hand-off. So each send path checks `started` right before
 each send, with no await after the check. When it changed, the path
-reloads the data from the store (it never runs a mutation again) or ends
-the response. Send paths re-check the redaction
+confirms a rollback, reloads the data from the store (it never runs a
+mutation again) or ends the response. Send paths re-check the redaction
 generation right before they send:
 
+- **Event stream continuity.** Local and hosted board SSE, inbox SSE and
+  HTTP MCP streams keep the queued frame when all deletes and purges since
+  its generation rolled back. They check the frame again and continue on
+  the same stream without skipping or repeating an event. The wait uses
+  the frame's decision budget (5 s for SSE, 10 s by default for MCP).
+  If a delete or purge committed, or the outcome is unknown at the
+  deadline, the stream ends before it sends the frame. No deleted text
+  leaves. The client resumes from its last cursor.
 - **SSE subscription.** It notes `finished` before it subscribes to the
   live feed, and again only when it reloads. Its replay page and its feed
   queue share that note: a replay read does not note it again, because the
@@ -3094,10 +3128,9 @@ generation right before they send:
   100 more: the chunks of one page of a hosted inbox stream, one chunk on
   any other stream. It also keeps one hub item in the held slot: the
   item that ended the page. When a chunk leaves the queue, the handler
-  compares the tag with
-  `started` again: when they differ, the stream ends there and drops the
-  queue, and the client resumes with `Last-Event-ID` and gets the redacted
-  replay.
+  compares the tag with `started` again and applies the continuity rule.
+  If the stream ends, the client resumes with `Last-Event-ID` and gets
+  the redacted replay.
 - **HTTP RPC reply.** The handler notes `finished` before the dispatch. A
   read checks `started` after its credential check and runs again when it
   changed. A keyed replay reads its stored result again
@@ -6583,7 +6616,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   overscan are in the DOM) and load further pages on scroll.
 - **Omni-search**: a search field on the board and unified
   views filters the cards in place with a client-side fuzzy matcher
-  (`src/search/fuzzy.ts`), kept in the address as `?q=`; `⌘K` opens a lazy
+  (`src/search/fuzzy.ts`). Local mode keeps `?q=` in the address. Hosted
+  mode keeps the search in page memory. `⌘K` opens a lazy
   quick-open palette over providers: the loaded cards, then `find_items {
   title }` for items not loaded yet, then boards from `list_boards` and
   the Unified view once the other providers settle (`docs/agents/web.md`,
@@ -6770,28 +6804,33 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
   stylesheets it imports. The board and Unified views request the drag
-  module on mount. A drop that needs a message requests the move-message
-  dialog before any move. Per-chunk CSS: item-panel, activity, markdown, and
+  module on mount. The move-message dialog ships in the entry bundle.
+  Per-chunk CSS: item-panel, activity, markdown, and
   mentions rules load through `views/panelStyles.ts`. Inbox and create-form
   rules load through `views/sidePanelStyles.ts`, and board settings rules
   load directly with `BoardSettings.tsx`. The board empty-filter summary
   `NoMatches.tsx` also loads lazily. The Members list is lazy while the
   presence dots and cache stay in the entry. The first load stays within
   80 KB. Playwright measures a typical task open in CI. All views share
-  the navigation shell, so only its named files have a separate limit
-  (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
-  stylesheets, including the first load, stay within 165,932 B together
-  (165,832 B measured with the header link, plus 100 B of room).
+  the navigation shell. Its named files have a separate 7,831 B limit
+  (7,731 B measured plus 100 B of room). A configured board icon loads
+  `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
+  plus 100 B of room, at most 4,000 B). It counts toward the total.
+  Playwright checks that a default board does not request it. Other scripts and
+  stylesheets, including the first load, stay within 166,836 B together
+  (166,736 B measured with the header link, plus 100 B of room). The task
+  open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 379,860 B (about 371.0 KB)
+  and the total JS and CSS stays at or below 381,386 B (about 372.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses the measured total with the board picker (379,760 B), plus
-  100 B of room. The cap before it (370,760 B) used 370,660 B with the
-  early drag guard and move-message loading shell, plus 100 B of room.
+  The cap uses the measured total with the board picker (381,286 B), plus
+  100 B of room. Main measured 376,698 B with board identity before the picker.
+  The prior cap (370,495 B) used 370,395 B with deferred drag and the
+  move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -7012,7 +7051,10 @@ its 250 ms budget is left out of that reply).
   that waits for the lock behind a held change can delay a second change
   for at most its 10 s wait cap, then it ends its response): it drops
   queued frames after a revocation or the credential's expiry time, and
-  ends the response after a delete or when a change's outcome is unknown.
+  applies the event stream continuity rule (§5) to deletes and purges
+  since the gate noted `finished` before the handler ran. After a confirmed
+  rollback, the gate uses the confirmed generation for the frames that
+  follow, and checks `started` before it hands off each frame.
   A revoked or expired token, or a shutdown, ends every stream; on stdio
   `board mcp` reads its credential's expiry once at the connect, and a
   failed revocation watch ends the stream with a retryable error (ADR
@@ -7108,7 +7150,7 @@ approve.
 |---|---|---|---|
 | `exec` | an argv template (placeholders `{agent}`, `{count}`, `{session}` fill only whole elements, from a strict character set), working dir, timeout (≤ 60 s), an env allowlist | spawns it directly, never through `sh -c`, in its own process group, with the payload as JSON on stdin; exit 0 = delivered, 75 = retry, anything else = failure | anything with a CLI: custom relays, the `fleet` CLI, `opencode` clients |
 | `webhook` | URL (no userinfo), `format` (`board_v1`, or `opencode_v1` for OpenCode 1.x's `POST /session/{id}/prompt_async`), an optional secret name, timeout | POSTs the payload with `X-Board-Signature: t=<unix>,v1=<hmac-sha256>` and `Idempotency-Key`; see the security rules below | agents' own servers, OpenCode 1.x, Cursor cloud relays |
-| `fleet` | fleet session id, optional `FLEET_HOME`, `wake` (default `idle`, `parked`, `running`; `stopped` only when listed) | one guarded call, `fleet --json session send <ses> - [--steer] --if-state <wake states>` (fleet-rs #39): fleet checks the state atomically in its daemon, then starts a turn (idle), resumes (parked) or, with `--steer` (added when `running` is listed), adds the notice to the active turn (Claude and Codex sessions; an ACP session refuses). Exit 4 (`state_mismatch`) means nothing happened and is a **wait**, not a failure (see Retries below); exit 1 or 3 is retried, except fleet's caller refusal (exit 1, and stderr exactly the refusal line for this channel's session; see Failure reasons), which is `unauthorized_caller`: dead at once, and the channel degrades at once (see Failure reasons below). Exit 5 is classified from fleet's error (under `--json`, fleet-rs #58 writes one stderr object `{"code":"unsupported_feature","details":{"feature":…}}`; older fleets print a line of text, matched instead). stderr is capped at 8 KiB, never logged and never stored; for the caller refusal, boardd stores only a template detail built from parsed values, as the channel's `last_error` (Failure reasons below). A **steering refusal** (`steer_mid_turn`, or any other exit-5 text, such as "harness cannot steer a running turn") retries the same attempt at once without `--steer` and with `running` dropped from `--if-state`, and that channel alone sends without steering for ten minutes (a wake list of only `running` then cannot be delivered: it is retried as a failure, not a wait, so the channel degrades and its escalation agent is told). A `fleet` without send options (`send_turn.options`, or a usage error for the flags, exit 2) is driven the old way for ten minutes before the guarded call is tried again: `fleet --json session show <ses>`, then `fleet --json session send <ses> -` when the state is idle, parked or (if listed) stopped; any other state is a wait (a running session waits for its turn to end, since an older fleet cannot steer), except that a wake list of only `running` fails as above. **Known limitation, older `fleet` only:** a session that stops between that show and send is restarted even without `wake: stopped`; the window is one CLI round trip. | every harness fleet runs |
+| `fleet` | fleet session id, optional `FLEET_HOME`, `wake` (default `idle`, `parked`, `running`; `stopped` only when listed) | one guarded call, `fleet --no-start --json session send <ses> - [--steer] --if-state <wake states>` (fleet-rs #39): fleet checks the state atomically in its daemon, then starts a turn (idle), resumes (parked) or, with `--steer` (added when `running` is listed), adds the notice to the active turn (Claude and Codex sessions; an ACP session refuses). Exit 4 (`state_mismatch`) means nothing happened and is a **wait**, not a failure (see Retries below); exit 3 with `daemon_not_running` also waits. Other exit 3 and exit 1 errors are retried, except fleet's caller refusal (exit 1, and stderr exactly the refusal line for this channel's session; see Failure reasons), which is `unauthorized_caller`: dead at once, and the channel degrades at once (see Failure reasons below). Exit 5 is classified from fleet's error (under `--json`, fleet-rs #58 writes one stderr object `{"code":"unsupported_feature","details":{"feature":…}}`; older fleets print a line of text, matched instead). stderr is capped at 8 KiB, never logged and never stored; for the caller refusal, boardd stores only a template detail built from parsed values, as the channel's `last_error` (Failure reasons below). A **steering refusal** (`steer_mid_turn`, or any other exit-5 text, such as "harness cannot steer a running turn") retries the same attempt at once without `--steer` and with `running` dropped from `--if-state`, and that channel alone sends without steering for ten minutes (a wake list of only `running` then cannot be delivered: it is retried as a failure, not a wait, so the channel degrades and its escalation agent is told). A `fleet` without send options (`send_turn.options`, or a usage error for the flags, exit 2) is driven the old way for ten minutes before the guarded call is tried again: `fleet --no-start --json session show <ses>`, then `fleet --no-start --json session send <ses> -` when the state is idle, parked or (if listed) stopped; any other state is a wait (a running session waits for its turn to end, since an older fleet cannot steer), except that a wake list of only `running` fails as above. **Known limitation, older `fleet` only:** a session that stops between that show and send is restarted even without `wake: stopped`; the window is one CLI round trip. | every harness fleet runs |
 | `mcp` (reserved; deferred) | that the agent is connected through `board mcp` | piggybacks on tool results (that part ships with Phase 13 for every MCP caller, §8.3); would push a `claude/channel` notification where Claude Code channels are enabled. The push waits for a target-client test showing it starts a turn (ADR 0002). | MCP-connected agents |
 
 Later kinds stay behind feature flags until their interfaces are documented
@@ -7131,6 +7173,8 @@ comments use the author's `@name` in the Fleet text and in `sender_name`
 for exec and webhook payloads. The Fleet text for an active wait names its
 answerer. The answerer's inbox subject names the answerer after "Waiting on
 you". Hooks and push summaries use that subject.
+A hosted daemon gives these names and the status transitions only with the
+grants of section 3.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
@@ -7344,7 +7388,7 @@ pending | retrying → cancelled
   `pending_session`, cancels that channel's frozen batch and re-arms its
   unread messages once; the channel id and its other options are kept.
   Before that channel's next send, the delivery worker runs
-  `fleet --json session show` for the current and the pending session and
+  `fleet --no-start --json session show` for the current and the pending session and
   accepts the repoint only when both are shown with the same `worktree_id`
   and `project_id`. A complete `NotFound` reply means `session_unknown`.
   Other lookup errors, incomplete or invalid replies and failed status checks
@@ -7372,8 +7416,12 @@ pending | retrying → cancelled
   The status check, lookups and fallback sends share one 60-second deadline.
   Sends need at least 15 seconds left. The worker retries if the fallback
   lookup lacks a state or exit 5 has empty or truncated stderr.
-  If fleetd stops after the check, any session command during the rest of
-  that job can still restart it.
+  Each session command also uses `--no-start`, including fallback calls.
+  If fleetd stops after the check, exit 3 with a complete `daemon_not_running`
+  JSON error waits without charging the batch or refusing a pending repoint.
+  Only an older CLI's exit 2 with `unexpected argument '--no-start' found`
+  repeats that command without the flag. Only then can a session command
+  restart fleetd between the status check and the job deadline.
   Use a `fleet` channel. An `exec` channel that runs `fleet` skips the check and can start fleetd without `--no-start`.
 - **Failure reasons**. Each failed attempt has a reason:
   `unauthorized_caller`, `exit_status`, `timeout`, `spawn_failed` (the
@@ -7655,8 +7703,8 @@ is held back (manifest feature `delivery.urgency`).
   owner; `deps_cleared`; `mentioned`; `member_removed`; `role_changed`;
   the four delivery escalation topics. A `wait_requested` notice asks for
   a response, so the classifier always assigns it `immediate` urgency.
-  The protocol reserves `wait_requested` for `wait.multi`. Without this
-  feature, the daemon omits the topic from the manifest and rejects it
+  `wait_requested` stays reserved even with `wait.multi`. The daemon
+  does not send it, omits it from the manifest and rejects it
   in delivery preferences and inbox filters.
   `digest`: `comment`, `status` (to recipients
   other than the owner, and to the owner for every other category), `subscribe`, `item_created`, `board`, `duplicate`,

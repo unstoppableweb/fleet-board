@@ -783,7 +783,7 @@ pub(crate) enum Task {
     /// comment or reopened duplicate also permits a late answer.
     Answer {
         item: String,
-        /// Expected wait id. Omitted: the wait of the task card, or, when the task has no active wait, its latest end if eligible.
+        /// Default: your active wait, or (when none are active) the latest visible end if eligible.
         #[arg(long)]
         wait: Option<WaitId>,
         /// Read JSON answers from a file or '-' for stdin; omit for a TTY prompt.
@@ -1037,7 +1037,7 @@ pub(crate) enum Item {
     Query(QueryArgs),
     /// Show complete item details.
     Show { item: String },
-    /// Ask an agent a question while this item is waiting, or clear the wait.
+    /// Add a recipient, rewrite your question to that recipient, clear or restore a wait.
     // clap lists a required group before the positionals, which read as
     // `<--clear|AGENT> <ITEM>`; state the parser's order instead.
     #[command(
@@ -1046,11 +1046,12 @@ pub(crate) enum Item {
     )]
     Ask {
         item: String,
-        /// Replace your open question even if the recipient changes.
+        /// Redirect your sole wait on this item to a free recipient. Other askers keep their waits.
         #[arg(long, requires = "agent", conflicts_with_all = ["clear", "reactivate", "wait"])]
         replace: bool,
         /// Clear as the recipient without answering, or withdraw as the asker.
-        /// Other members and administrators must specify `--wait WAIT_ID --force`.
+        /// Other members, including board administrators, must specify `--wait WAIT_ID --force`.
+        /// A local administrator without an agent cannot clear, even with force.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
         /// Deliberately clear another member's question. Requires `--clear --wait WAIT_ID`.
@@ -1061,13 +1062,14 @@ pub(crate) enum Item {
         )]
         force: bool,
         /// Reactivate a wait after a recipient clear, a comment or reopening
-        /// a duplicate. Only the asker or a local administrator can reactivate
-        /// a withdrawal. Selecting the active wait changes nothing.
+        /// a duplicate. In the CLI only the asker can undo a withdrawal. Only the asker
+        /// or forcing member can undo a forced clear with `--wait ID`.
+        /// A local administrator restores by ID through local RPC/HTTP only.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
         reactivate: bool,
-        /// With `--clear`: clear only this wait (the card's `wait_id`);
-        /// the ID alone does not grant permission. Another wait or no wait is a conflict (`wait_cleared`). With
-        /// `--reactivate`: re-activate only this wait.
+        /// Select the recipient by `agent.id` in `item.waits[]` and use its `wait_id`, not the oldest ID.
+        /// Required for multiple active waits and for `--force`. The ID alone grants no permission.
+        /// A missing active ID on clear gives `wait_cleared`. With `--reactivate`, use the ended ID.
         #[arg(
             long,
             value_name = "WAIT_ID",

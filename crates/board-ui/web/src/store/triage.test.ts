@@ -33,6 +33,16 @@ const pagedRpc = (all: () => ItemCard[]) => {
 };
 
 describe("WaitingPages", () => {
+  it("sorts by my question, not an older sibling, before slicing", async () => {
+    const mine = { wait_id: "wait_mine", since: 3, question_preview: "Ready?", agent: { id: "me", name: "me" } };
+    const first = { ...mine, wait_id: "wait_first", since: 1, agent: { id: "other", name: "other" } };
+    const fake = pagedRpc(() => [{ ...card(1), waits: [first, mine], wait_id: first.wait_id, waiting_on: first.agent }, card(2)]);
+    const pages = new WaitingPages(fake.rpc, () => {}, undefined, "me");
+    pages.refresh();
+    await expect.poll(() => pages.items?.[0]?.wait_id).toBe("wait_mine");
+    pages.dispose();
+  });
+
   it("reads the newest waits up to the cap across boards, newest first, and says more wait past it", async () => {
     const fake = pagedRpc(() => Array.from({ length: 520 }, (_, i) => card(i)));
     let ok: boolean | null = null;

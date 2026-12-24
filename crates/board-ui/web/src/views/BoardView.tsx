@@ -1,5 +1,6 @@
+import { CARD_CONTROL } from "../dnd/targets";
 import { createEffect, createMemo, createResource, createSignal, For, mapArray, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
-import { relocate } from "../navGuard";
+import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
 import { EventStream, type ConnectionState } from "../api/sse";
@@ -10,7 +11,7 @@ import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
 import { EntityIcon } from "../ui/EntityIcon";
 import { Notice } from "../ui/Notice";
-import { keepFocusOnChange } from "../ui/layers";
+import { keepFocusOnChange, wrapTab } from "../ui/layers";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, askForDropMessage, writePreference } from "../settings";
@@ -29,8 +30,6 @@ import { parsePrFilter } from "../pullRequests";
 import { BoardActivityPanel, createToast, Topbar, TopbarMore, type Drawer } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
-import { DropMessage } from "./dropMessageLazy";
-import type { PendingDrop } from "./DropMessage";
 import { loadBoardsOnFailure } from "./Navigation";
 import type { TaskRefScope } from "./ItemPanel";
 import { propertyPicker, propertyShortcuts } from "./properties";
@@ -72,6 +71,94 @@ export function InstructionsText(props: { text: string; refs?: TaskRefScope }): 
   );
 }
 
+/** A drop waiting for its optional message. */
+export interface PendingDrop {
+  task: string;
+  status: string;
+  position: Position;
+  label: string;
+  to: string;
+}
+
+export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; readOnly: boolean; join?: () => Promise<void>; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
+  const [message, setMessage] = createSignal("");
+  const [joining, setJoining] = createSignal(false);
+  // A move message typed and not sent asks before a move or a session switch drops it (`navGuard.ts`).
+  onCleanup(registerDraft("a move message", () => message().trim() !== ""));
+  let text: HTMLTextAreaElement | undefined;
+  let form: HTMLFormElement | undefined;
+  const task = props.drop.task;
+  onCleanup(() => queueMicrotask(() => {
+    if (document.activeElement === document.body) document.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`)?.focus();
+  }));
+  const submit = (): void => { if (!props.hidden && !props.readOnly) props.confirm(message()); };
+  createEffect(() => { if (!props.hidden) text?.focus(); });
+  keepFocusOnChange(() => props.readOnly, (element) => form?.contains(element) === true, () => props.hidden ? undefined : text);
+  return (
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
+      <form
+        ref={(el) => countEdits((form = el))}
+        class="dialog"
+        role="dialog"
+        aria-modal={props.hidden ? undefined : "true"}
+        aria-labelledby="drop-message-title"
+        data-testid="drop-message"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+        onKeyDown={(e) => {
+          if (props.hidden) return;
+          if (e.key === "Escape") {
+            e.preventDefault();
+            props.cancel();
+          } else if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
+            e.preventDefault();
+            submit();
+          } else if (e.key === "Tab" && form) {
+            wrapTab(e, form);
+          }
+        }}
+      >
+        <h2 id="drop-message-title">
+          {redactText(`Move ${props.drop.label} to ${props.drop.to}`)}
+        </h2>
+        <Show when={props.readOnly}>
+          <Notice actions={props.join ? (
+            <Button variant="primary" size="sm" busy={joining()} onClick={() => {
+              setJoining(true);
+              void props.join?.().finally(() => setJoining(false));
+            }}>{joining() ? "Joining…" : "Join board"}</Button>
+          ) : undefined}>
+            {boardMembershipGuidance("Join this board to move this item.", props.join !== undefined)}
+          </Notice>
+        </Show>
+        <textarea
+          ref={text}
+          class="editor"
+          data-testid="drop-message-text"
+          aria-label="Message (optional, markdown)"
+          rows={4}
+          maxLength={4096}
+          placeholder="Why it moved (optional)"
+          value={message()}
+          onInput={(e) => setMessage(e.currentTarget.value)}
+        />
+        <div class="editor-actions">
+          <span class="muted">Kept in the item's history and sent to its subscribers.</span>
+          <span class="spacer" />
+          <button type="button" class="tool" data-testid="drop-message-cancel" onClick={() => props.cancel()}>
+            Cancel
+          </button>
+          <Button type="submit" size="sm" variant={props.readOnly ? "secondary" : "primary"} disabled={props.readOnly} testid="drop-message-move">
+            Move
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 export function BoardView(props: {
   slug: string;
   boardId?: string;
@@ -105,8 +192,8 @@ export function BoardView(props: {
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
-    onUnavailable: manifestAllowsSelfJoin ? undefined : (id) => {
-      props.client.onBoardsChanged?.(undefined, id);
+    onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
+      props.client.onBoardsChanged?.();
       closeStream();
       setError(null);
       setUnavailable(true);
@@ -127,7 +214,7 @@ export function BoardView(props: {
   const [prFilterText, setPrFilterText] = createSignal("");
   /** "" for every status category, else one category (the card's `status_category`, else its status's). */
   const [categoryFilter, setCategoryFilter] = createSignal<StatusCategory | "">("");
-  /** The omni-search's text: filters the cards in place, kept in the address as `?q=`. */
+  /** The omni-search filters the cards in place. Local mode keeps `?q=` in the address. */
   const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch(() => settingsOpen() || deleted() || unavailable());
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;
@@ -292,10 +379,6 @@ export function BoardView(props: {
     if (isApiError(e) && e.code === "not_found") setError(`No board named “${props.slug}”.`);
     else setError(e instanceof Error ? e.message : String(e));
   };
-  if (!manifestAllowsSelfJoin && props.inbox) onCleanup(props.inbox.onReset((id) => {
-    const current = store.board();
-    if (current && (!id || id === current.id)) void controller.reset().catch(fail);
-  }));
 
   let untrackStream = (): void => undefined;
   const closeStream = (): void => {
@@ -433,6 +516,7 @@ export function BoardView(props: {
     view.board();
     return unavailable() ? null : store.board();
   });
+  const boardName = () => redactText(board()?.name ?? props.slug);
   const deleted = createMemo(() => {
     view.board();
     return store.boardDeleted;
@@ -461,8 +545,6 @@ export function BoardView(props: {
     return store.outOfSync;
   });
   const reloading = createMemo(() => (view.board(), store.reloading));
-  const appearance = props.client.manifest?.features.includes("board.appearance_guard");
-  const titleBoard = () => deleted() || reloading() || outOfSync() ? null : board();
   const member = createMemo(() => {
     view.board();
     return store.member;
@@ -755,7 +837,7 @@ export function BoardView(props: {
     });
     // A click (not a drag) on a card, or Enter on a focused one, opens its detail panel.
     const cardAt = (target: EventTarget | null): number | undefined => {
-      if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
+      if (!(target instanceof Element) || target.closest(CARD_CONTROL)) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
       return id === undefined ? undefined : store.card(id)?.number;
     };
@@ -824,6 +906,20 @@ export function BoardView(props: {
   const moreSelect = (item: MenuItem): void | "keep" => {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
   };
+  const appearance = props.client.manifest?.features.includes("board.appearance_guard");
+  const heading = () => {
+    const current = board();
+    return (
+      <span class="entity-label">
+        {current && <a class="entity-label"
+          href={appearance && admin() ? settingsHash(current.slug, "appearance") : undefined}
+          aria-label={appearance && admin() ? "Change board icon and color" : undefined}>
+          <EntityIcon icon={current.icon} color={current.color} size={20} fallback={current.id} />
+        </a>}
+        <span>{boardName()}</span>
+      </span>
+    );
+  };
 
   return (
     <div class="app">
@@ -833,23 +929,10 @@ export function BoardView(props: {
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
-        title={
-          <Show when={titleBoard()} fallback={redactText(props.slug)}>
-            {(b) => (
-              <span class="entity-label">
-                <a class="entity-label" href={appearance && admin() ? settingsHash(b().slug, "appearance") : undefined}
-                  aria-label={appearance && admin() ? "Change board icon and color" : undefined}>
-                  <EntityIcon icon={b().icon} color={b().color} size={20} fallback={b().id} />
-                </a>
-                <a class="entity-label" href={boardHash(b().slug, "task")} title={redactText(b().slug)}>
-                  <span>{redactText(b().name)}</span>
-                </a>
-              </span>
-            )}
-          </Show>
-        }
+        title={heading()}
+        titleTooltip={boardName()}
         afterTitle={
-          <Show when={titleBoard()}>
+          <Show when={board()}>
             {(b) => (
               <span class="board-slug" title={b().slug}>
                 {b().slug}
@@ -1252,7 +1335,6 @@ export function BoardView(props: {
             readOnly={member() === false}
             join={selfJoinAllowed() ? async () => { await joinBoard(); } : undefined}
             drop={drop()}
-            notify={notify}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {
               const d = drop();

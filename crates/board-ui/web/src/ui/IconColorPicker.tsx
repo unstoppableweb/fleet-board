@@ -17,10 +17,10 @@ interface Props {
   fallback: string;
   onApply(initial: Appearance, value: Appearance): void;
   onCancel(): void;
-  disabled?: boolean;
 }
 
-const { iconNames, presets } = EntityIcon.choices;
+const { presets } = EntityIcon.choices;
+const iconNames = ["kanban", ...EntityIcon.choices.iconNames];
 EntityIcon.choices.setDrawings(drawings);
 
 const label = (name: string) => name[0]!.toUpperCase() + name.slice(1).replaceAll("-", " ");
@@ -137,7 +137,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
     }}
   >
     <div class="appearance-scroll">
-      <fieldset disabled={props.disabled}>
+      <fieldset>
         <label>Search icons…
           <input class="editor" type="search" onInput={(event) => setSearch(event.currentTarget.value)} />
         </label>
@@ -180,10 +180,10 @@ export default function IconColorPicker(props: Props): JSX.Element {
       </fieldset>
     </div>
     <div class="editor-actions">
-      <Button size="sm" variant="ghost" disabled={props.disabled} onClick={() => { setIcon(undefined); selectColor(); }}>Reset</Button>
+      <Button size="sm" variant="ghost" onClick={() => { setIcon(undefined); selectColor(); }}>Reset</Button>
       <span class="spacer" />
       <Button size="sm" onClick={props.onCancel}>Cancel</Button>
-      <Button size="sm" variant="primary" disabled={props.disabled} onClick={apply}>Apply</Button>
+      <Button size="sm" variant="primary" onClick={apply}>Apply</Button>
     </div>
   </Popover>;
 

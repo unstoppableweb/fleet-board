@@ -268,7 +268,7 @@ export class ApiClient {
   onForbidden: ((reason: string | undefined) => void) | null = null;
   /** Called whenever one of this token's event streams connects (the first time and on each reconnect). */
   onStreamConnected: (() => void) | null = null;
-  onBoardsChanged?: (event?: EventEnvelope, unreadable?: string) => void;
+  onBoardsChanged?: (event?: EventEnvelope) => void;
   /** What the daemon offers, once `hello` has answered. */
   manifest: Manifest | null = null;
   /**

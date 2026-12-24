@@ -57,7 +57,7 @@ export function Topbar(props: {
   return (
     <>
       <header class="topbar">
-        <h1 tabindex="-1" class="board-name" title={props.titleTooltip}>
+        <h1 tabindex="-1" class="board-name" title={props.titleTooltip} aria-label={props.titleTooltip}>
           {props.title}
         </h1>
         {props.afterTitle}

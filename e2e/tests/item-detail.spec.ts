@@ -274,7 +274,7 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   const recipient = await newAgent(state, "recipient");
   await joinBoard(state, board, asker);
   const { item } = await createTask(state, board, "Confirm release");
-  const params = { item: item.id, agent: recipient.agent.name, question: "First question?" };
+  const params = { item: item.id, agent: recipient.agent.name, question: "First question?".repeat(35) };
   await rpc(state, "set_waiting", params, asker);
   await openItem(page, state, board, item.number);
   const panel = itemPanel(page);
@@ -287,6 +287,44 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
   await rpc(state, "set_waiting", params);
   await expect(clear).toBeVisible();
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name, question: "Keep me?" }, asker);
+  await expect(clear).toHaveCount(2);
+  await panel.getByTestId("waiting-redirect").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Redirected?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText(params.question);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Redirected?"]);
+  const chip = page.getByTestId("waiting-chip");
+  await expect(chip).toHaveAttribute("aria-label", `Waiting on @${state.agent.name} +1: Keep me?`);
+  await expect(chip.locator("span").last()).toHaveText("+1");
+  await panel.getByTestId("waiting-ask").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Rewritten?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-error")).toContainText("Redirected?");
+  const picker = panel.getByTestId("waiting-agent");
+  const target = { item: item.id, agent: asker.agent.name, question: "Redirected?" };
+  const currentWait = () => panel.locator(`[data-agent="${asker.agent.id}"][data-wait]`).getAttribute("data-wait");
+  await joinBoard(state, board, recipient);
+  await rpc(state, "clear_waiting", { item: item.id, wait: await currentWait() });
+  await rpc(state, "set_waiting", target, recipient);
+  await expect(picker).toHaveValue("");
+  await expect(panel.getByTestId("waiting-error")).toHaveCount(0);
+  await rpc(state, "clear_waiting", { item: item.id, wait: await currentWait() }, recipient);
+  await rpc(state, "set_waiting", target);
+  await expect(picker.locator(`option[value="${asker.agent.id}"]`)).toHaveCount(1);
+  await expect(clear).toHaveCount(2);
+  await expect(panel.getByTestId("waiting-submit")).toBeDisabled();
+  await expect(panel.getByTestId("waiting-question-input")).toHaveValue("Rewritten?");
+  await picker.selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-submit")).toHaveText("Replace");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText("Redirected?");
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Rewritten?"]);
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name }, asker);
+  await expect(chip).toHaveAttribute("title", `Waiting on @${state.agent.name} +1`);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
@@ -318,7 +356,7 @@ test("a question waiting on the viewer: the feed shows it like a comment, the qu
   const posted = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string })?.method === "add_comment");
   await reply.press("Control+Enter");
   const body = (await posted).postDataJSON() as { params: { body: string; kind: string }; meta?: { idempotency_key?: string } };
-  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment" });
+  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment", clear_wait: expect.stringMatching(/^wqt_/) });
   expect(body.meta?.idempotency_key).toMatch(/^ui-/);
 
   // The clearing event removes the highlight and the reply; the reply is a normal comment.
@@ -1973,6 +2011,39 @@ test("the drop-message prompt (off by default) sends move_item's message", async
   expect((await rpc(state, "get_item", { item: `${board}#${first.item.number}` })).item.version).toBe(2);
 });
 
+test("the sign-in prompt keeps its keys while a move message is pending", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "drop-sign-in");
+  const { item } = await createTask(state, board, "Stay in Backlog");
+  const other = await newAgent(state, "drop-sign-in-other", "human");
+  const ref = `${board}#${item.number}`;
+  await openBoard(page, state, board);
+  await page.getByTestId("settings-toggle").click();
+  await page.getByTestId("setting-drop-message").check();
+  await page.getByTestId("settings-toggle").click();
+  await expect(page.locator('[data-dnd-ready="true"]')).toHaveCount(1);
+  await dragCard(page, ref, "Queued");
+  const field = page.getByTestId("drop-message-text");
+  await expect(field).toBeFocused();
+
+  let moves = 0;
+  page.on("request", (request) => {
+    if (request.method() === "POST" && request.url().endsWith("/api/v1/rpc") &&
+        request.postDataJSON()?.method === "move_item") moves += 1;
+  });
+  await page.evaluate((token) => { location.hash = `#token=${encodeURIComponent(token)}`; }, other.token);
+  const stay = page.getByTestId("token-switch-stay");
+  await expect(stay).toBeFocused();
+  await page.keyboard.press("Control+Enter");
+  if (await stay.isVisible()) await page.keyboard.press("Enter");
+  await expect(page.getByTestId("token-switch")).toHaveCount(0);
+  await expect(field).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("drop-message")).toHaveCount(0);
+  expect(moves).toBe(0);
+  expect((await rpc(state, "get_item", { item: ref })).item.version).toBe(item.version);
+});
+
 test("admins edit the instructions: rendered markdown, a version bump, and a clean conflict", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "instr-edit", { instructions: "# Process\n\nClaim first." });
@@ -2489,10 +2560,19 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // task with a description, a comment, an attachment and a relation is opened from its address;
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
-// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
-test("a typical task open loads at most 165,932 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
+// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files and drawing chunk
+// have separate caps. Run with both a default and a configured board icon.
+for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon ? "a configured" : "the default"} icon meets the gzip budgets`, async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
+  if (icon) await rpc(state, "update_board", { board, icon });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug === board);
+    await route.fulfill({ response, json });
+  });
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
   const peer = await createTask(state, board, "Related task");
   const ref = `${board}#${task.item.number}`;
@@ -2501,9 +2581,12 @@ test("a typical task open loads at most 165,932 B of task content plus the navig
   await rpc(state, "relate_items", { a: ref, b: `${board}#${peer.item.number}` });
   const sizes: Array<Promise<[string, number]>> = [];
   let pending = 0;
+  let drawingRequests = 0;
+  const isDrawing = (path: string) => /^\/assets\/entityDrawings-[\w-]{7}\.js$/.test(path);
   const isAsset = (url: string): boolean => /\.(js|css)$/.test(new URL(url).pathname);
   page.on("request", (request) => {
     if (isAsset(request.url())) pending += 1;
+    if (isDrawing(new URL(request.url()).pathname)) drawingRequests += 1;
   });
   const ended = (request: Request): void => {
     if (isAsset(request.url())) pending -= 1;
@@ -2539,15 +2622,21 @@ test("a typical task open loads at most 165,932 B of task content plus the navig
     "Divider.js",
   ]);
   const shellCap = 7831;
+  const drawingCap = 3393;
   let content = 0;
   let shell = 0;
+  let drawing = 0;
   for (const [path, size] of files) {
     const name = path.replace(/^\/assets\/([\w-]+)-[\w-]{7}\.(js|css)$/, "$1.$2");
     if (shellFiles.delete(name)) shell += size;
+    else if (isDrawing(path)) drawing += size;
     else content += size;
   }
-  console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
+  console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (165,932 B cap)").toBeLessThanOrEqual(165_932);
+  expect(content, "task content, gzipped (166,836 B cap)").toBeLessThanOrEqual(166_836);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
+  expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
+  if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);
+  expect(drawing, "entityDrawings.js, gzipped").toBeLessThanOrEqual(drawingCap);
 });

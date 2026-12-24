@@ -1,5 +1,5 @@
-// Lucide Static 0.468.0. See LICENSE-LUCIDE.md.
-// Drawings follow EntityIcon's names after kanban. Original paths are verbatim.
+// Lucide Static 0.468.0. See public/LICENSE-LUCIDE.txt.
+// Drawings follow EntityIcon's non-default names. Original paths are verbatim.
 // Other SVG shapes use equivalent paths at their original precision.
 export default [
   ["M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"], // folder

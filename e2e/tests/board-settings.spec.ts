@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, waitForDrag, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -170,6 +170,7 @@ test("statuses: create, edit with the category warning, reorder by keyboard and 
   await reread;
 
   // Keyboard reorder: Shift+Space lifts, arrows move, Space drops.
+  await waitForDrag(row(page, "Quality"));
   await row(page, "Quality").focus();
   await expect(row(page, "Quality")).toBeFocused();
   await page.keyboard.press("Shift+Space");
@@ -197,6 +198,7 @@ test("statuses: create, edit with the category warning, reorder by keyboard and 
     .toBe(true);
   const { from, to } = boxes;
   if (!from || !to) throw new Error("Could not measure the status rows.");
+  await waitForDrag(row(page, "Backlog"));
   await page.mouse.move(from.x + 40, from.y + from.height / 2);
   await page.mouse.down();
   for (let step = 1; step <= 8; step += 1) await page.mouse.move(from.x + 40, from.y + from.height / 2 + ((to.y + to.height - from.y) * step) / 8);
@@ -343,6 +345,64 @@ test("members: a role change applies, another admin's arrives live, the last adm
   // Another admin's add arrives live (member_joined), with its role.
   await rpc(state, "add_member", { board, agent: newcomer.agent.name, role: "admin" });
   await expect(member(newcomer.agent.name)).toHaveAttribute("data-role", "admin");
+});
+
+test("a successful hosted self-removal reloads after a board stream reset", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "set-self-removal");
+  const viewer = await newAgent(state, "set-viewer", "human");
+  await rpc(state, "add_member", { board, agent: viewer.agent.id, role: "admin" });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  const stream = await holdBoardStream(page);
+  await page.route(/\/api\/v1\/inbox\/events(?:\?|$)/, () => page.waitForEvent("close"));
+  const held = Promise.withResolvers<void>();
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "inbox_after") return route.fulfill({ json: { ok: true, result: { events: [], cursor: params.after } } });
+    if (method !== "remove_member") return route.fallback();
+    await held.promise;
+    await route.continue();
+  });
+  await authorize(page, state, viewer);
+  const settingsUrl = `${boardUrl(state, board)}/settings`;
+  await page.goto(settingsUrl);
+  await page.locator('[data-testid="settings-nav"][data-section="members"]').click();
+  const self = page.locator(`[data-testid="settings-member"][data-name="${viewer.agent.name}"]`);
+  const confirm = page.getByTestId("confirm");
+  const call = (method: string) => (request: import("@playwright/test").Request) =>
+    request.url().endsWith("/api/v1/rpc") && request.postDataJSON()?.method === method;
+  try {
+    await self.getByTestId("member-remove").click();
+    const sending = page.waitForRequest(call("remove_member"));
+    await confirm.getByTestId("confirm-ok").click();
+    const request = await sending;
+    const refreshed = page.waitForResponse((response) => call("get_board_view")(response.request()) && response.ok());
+    stream.end();
+    await refreshed;
+    await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live");
+    await expect(self).toBeVisible();
+    const navigation = page.waitForRequest((request) => request.isNavigationRequest() && request.frame() === page.mainFrame(), { timeout: 7000 });
+    held.resolve();
+    expect((await request.response())?.ok()).toBe(true);
+    await navigation;
+    const notice = page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true });
+    await expect(notice).toBeVisible();
+    await expect(self).toHaveCount(0);
+    await page.goBack();
+    await expect(page).toHaveURL(settingsUrl);
+    await expect(notice).toBeVisible();
+    await page.goForward();
+    await expect(page).toHaveURL(`${settingsUrl}/members`);
+    await expect(notice).toBeVisible();
+  } finally {
+    held.resolve();
+    await rpc(state, "delete_board", { board });
+  }
 });
 
 test("danger zone: deleting the board needs its slug typed, then goes to the board picker", async ({ page }) => {
@@ -736,10 +796,16 @@ const appearanceTest = test.extend<{ appearanceBoard: string }>({
   },
 });
 
-appearanceTest("appearance: access loss closes the picker and discards both drafts", async ({ page, appearanceBoard: board }) => {
+appearanceTest("appearance: hosted access loss reloads and discards both drafts", async ({ page, appearanceBoard: board }) => {
   const state = readState();
   const viewer = await newAgent(state, "picker-viewer", "human");
   await joinBoard(state, board, viewer);
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
   let writes = 0;
   await page.route("**/api/v1/rpc", (route) => {
     if (route.request().postDataJSON()?.method === "update_board") writes += 1;
@@ -760,17 +826,14 @@ appearanceTest("appearance: access loss closes the picker and discards both draf
   await trigger.click();
   await picker.getByRole("button", { name: "Red", exact: true }).click();
 
-  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "member" });
-  await expect(settings).toHaveAttribute("data-access", "read-only");
+  const reload = page.waitForRequest((request) => request.isNavigationRequest() &&
+    request.frame() === page.mainFrame());
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
   await expect(picker).toHaveCount(0);
   await expect(trigger).toHaveCount(0);
-  await page.keyboard.press("Enter");
-
-  await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
-  await expect(page.getByTestId("general-save")).toBeDisabled();
-  await trigger.click();
-  await expect(picker.getByRole("button", { name: "Folder", exact: true })).toHaveAttribute("aria-pressed", "false");
-  await expect(picker.getByRole("button", { name: "Red", exact: true })).toHaveAttribute("aria-pressed", "false");
+  expect(await page.evaluate(() => (performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming).type)).toBe("reload");
   expect(writes).toBe(0);
 });
 
@@ -804,7 +867,7 @@ appearanceTest("appearance: a role change during the feature check prevents the 
   releaseCheck();
   await checked;
   await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
-  await expect(page.getByTestId("general-save")).toBeDisabled();
+  await expect(page.getByTestId("general-save")).toBeEnabled();
   expect(writes).toBe(0);
 });
 

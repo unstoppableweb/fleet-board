@@ -105,6 +105,51 @@ test("board appearance uses only local drawings and validated hex colors", async
   expect(requests).toEqual([]);
 });
 
+test("confirmed board access loss reloads and removes the board identity", async ({ page }) => {
+  const state = readState();
+  const name = "Board before access ends";
+  const board = await createBoard(state, "appearance-access", { name });
+  const viewer = await newAgent(state, "appearance-reader", "human");
+  await joinBoard(state, board, viewer);
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await openBoard(page, state, board, viewer);
+  const glyph = page.locator("h1 .entity-icon");
+  const rowGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await expect(glyph).toHaveAttribute("style", /#12ab34/);
+  await expect(glyph.locator("path")).toHaveCount(4);
+  await expect(rowGlyph).toHaveAttribute("style", /#12ab34/);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+
+  const reload = page.waitForRequest((request) => request.isNavigationRequest() &&
+    request.frame() === page.mainFrame());
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  expect(await page.evaluate(() => performance.getEntriesByType("navigation")
+    .map((entry) => (entry as PerformanceNavigationTiming).type))).toEqual(["reload"]);
+  await expect(page.getByText(name, { exact: true })).toHaveCount(0);
+  await expect(page.locator(".entity-icon")).toHaveCount(0);
+  await expect(page.locator('[style*="#12ab34"]')).toHaveCount(0);
+});
+
+test("boardd serves the drawing license notices", async ({ request }) => {
+  const { httpUrl } = readState();
+  const notice = await request.get(`${httpUrl}/LICENSE-LUCIDE.txt`);
+  expect(notice.ok()).toBe(true);
+  expect(notice.headers()["content-type"]).toContain("text/plain");
+  const text = await notice.text();
+  expect(text).toContain("Lucide Static 0.468.0");
+  expect(text).toContain("ISC License");
+  expect(text).toContain("The MIT License (MIT)");
+});
+
 // An access link to this daemon (its origin, or a host
 // it answers for on its port: `127.0.0.1`, `localhost`, `[::1]`; `token=` in
 // the fragment or the query) in anything an agent writes would sign whoever
@@ -2955,11 +3000,16 @@ test("unified board names and list row links redact token-shaped text", async ({
 
     await page.getByTestId("board-filter-toggle").click();
     const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    // Type the slug so the menu filters the inventory before it caps the rows.
+    await menu.focus();
+    await page.keyboard.type(slug);
     const board = menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`);
     const redacted = `Unified ${prefix}…`;
     await expect.poll(async () => (await board.locator(".ui-menu-label").textContent()) === redacted).toBe(true);
     await expect.poll(async () => (await board.getAttribute("title")) === `${redacted} (${slug})`).toBe(true);
     await board.click();
+    // The first Escape clears the menu filter. The second closes the menu.
+    await page.keyboard.press("Escape");
     await page.keyboard.press("Escape");
 
     const piece = body.slice(0, 20);
@@ -3057,11 +3107,16 @@ test("unified list server-mode filter notices redact token-shaped error messages
     const page = await context.newPage();
     await authorize(page, state);
 
-    // Intercept query_items to reply with a 400 error that includes the token-shaped string.
     await page.route("**/api/v1/rpc", async (route) => {
-      const req = route.request();
-      const pd = req.postData() ?? "";
-      if (req.method() === "POST" && pd.includes("query_items")) {
+      const method = route.request().postDataJSON()?.method;
+      // Render only this board so other tests' fixtures cannot reach the backstop.
+      if (method === "list_boards") {
+        const response = await route.fetch();
+        const json = await response.json();
+        json.result.items = json.result.items.filter((board: { slug: string }) => board.slug === slug);
+        return route.fulfill({ response, json });
+      }
+      if (method === "query_items") {
         await route.fulfill({
           status: 400,
           contentType: "application/json",

@@ -83,9 +83,11 @@ pub enum ConflictReason {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         asker: Option<Box<AgentRef>>,
     },
-    /// Multiple active waits matched an untargeted clear.
-    #[error("{count} active waits match; specify wait, agent or asker")]
+    /// Multiple active waits matched an untargeted operation.
+    #[error("{count} active waits match; {}", .hint.as_deref().unwrap_or("specify a wait ID"))]
     AmbiguousWait {
+        #[serde(skip)]
+        hint: Option<String>,
         /// Number of matching active waits.
         count: u64,
     },

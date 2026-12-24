@@ -8,6 +8,7 @@
 // Linear's team settings: a section nav on the left, one section at a time,
 // the danger zone at the end of General.
 import { createEffect, createMemo, createResource, createSignal, For, Match, onCleanup, Show, Switch, type Accessor, type JSX } from "solid-js";
+import { reloadOnAccessEnd } from "../accessEnd";
 import { Button } from "../ui/Button";
 import { aliasError, AliasList, ALIAS_RELEASE_FEATURE } from "../store/aliases";
 import { errorCode, errorReason, newIdempotencyKey, type ApiClient, type ApiError } from "../api/client";
@@ -192,15 +193,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
     ctx.view.board();
     return ctx.editable() && store.admin === true && !store.outOfSync && !store.reloading;
   };
-  createEffect(() => {
-    ctx.view.board();
-    if (ctx.lost() || store.boardUnavailable) {
-      setConfirming(false);
-      setAnchor(undefined);
-      setDraft(undefined);
-      setRefused(undefined);
-    }
-  });
+  onReadOnly(ctx, () => setConfirming(false));
   createEffect(() => {
     if (props.openAppearance && offered && mayEdit()) {
       appearanceTrigger.focus();
@@ -208,7 +201,6 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
       relocate(settingsHash(props.board().slug, "general"));
     }
   });
-  onCleanup(() => setDraft(undefined));
   const latest = (): CurrentAppearance => {
     const live = props.board();
     const newer = refused();
@@ -371,7 +363,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             </select>
           </label>
         </Show>
-        <Show when={offered && (mayEdit() || anchor())}>
+        <Show when={offered && mayEdit()}>
           <div class="settings-form">
             <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={busy() || !mayEdit()}
               onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget as HTMLButtonElement)}>
@@ -379,9 +371,12 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
             </Button>
           </div>
         </Show>
-        <Show when={anchor()} keyed>
-          {(element) => <Picker value={draft()?.value ?? latest()} anchor={element} fallback={props.board().id}
-            disabled={!mayEdit()} onApply={applyAppearance} onCancel={() => setAnchor(undefined)} />}
+        <Show when={mayEdit() && anchor()} keyed>
+          {(element) => {
+            onCleanup(() => setAnchor(undefined));
+            return <Picker value={draft()?.value ?? latest()} anchor={element} fallback={props.board().id}
+              onApply={applyAppearance} onCancel={() => setAnchor(undefined)} />;
+          }}
         </Show>
         <Show when={conflict()}>
           <p class="settings-form" role="alert">The board icon or color changed.</p>
@@ -529,6 +524,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
 
 function Members(props: {
   ctx: SettingsCtx;
+  rpc: ApiClient["rpc"];
   list: MembersList;
   tick: () => void;
   presence: PresenceUi | null;
@@ -590,9 +586,9 @@ function Members(props: {
       if (result === undefined) return;
       if (props.ctx.accept(result)) {
         props.list.applyLeft(id, result.cursor);
-        // Removing oneself is leaving: the page turns read-only.
         if (id === props.self) props.ctx.store.applyMembership(false, cursorSeq(result.cursor));
       }
+      if (id === props.self) reloadOnAccessEnd(props.rpc);
       if (removing()?.agent.id === id) setRemoving(null);
     });
   };
@@ -1087,7 +1083,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
         const sent = store.timeline;
         if (canSend) {
           const welcome = await props.client.hello();
-          if (!canSend() || sent !== store.timeline || mark !== store.membershipMark) return undefined;
+          if (!canSend() || sent !== store.timeline) return undefined;
           if (!canSetAppearance(welcome.manifest?.features)) throw new Error("Board appearance editing is unavailable.");
         }
         const result = await props.client.rpc(method, params, undefined, { idempotency_key: entry.key });
@@ -1294,6 +1290,7 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
                 <Match when={section() === "members"}>
                   <Members
                     ctx={ctx}
+                    rpc={props.client.rpc}
                     list={members}
                     tick={tick}
                     presence={props.presence}

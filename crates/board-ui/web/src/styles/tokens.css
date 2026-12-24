@@ -201,13 +201,16 @@
   /* In XYZ, y is relative luminance. The selected rail bounds y to 0.21
      in light and 0.175 in dark for 3:1, which also covers hover and normal.
      Mix toward the respective primary inks: black and #CECECE (XYZ
-     coordinates 0.587, 0.617, 0.672). Preserve the input within the bounds. */
+     coordinates 0.587, 0.617, 0.672). Clamp only outside the bounds. */
+  /* Lift dark greens and teals before the contrast check. Taper the
+     adjustment near the hue boundaries, neutral colors, and lighter tones. */
+  --entity-night: hsl(from var(--entity-color) h s calc(l + clamp(0, min(s, h - 120, 203 - h, 64 - l), 9)));
   --entity-shade: min(1, 0.21 / max(y, 0.001));
   --entity-tint: max(0, (var(--entity-floor, .175) - y) / max(0.001, 0.617 - y));
   color: var(--fg-primary);
   color: light-dark(
     color(from var(--entity-color) xyz-d65 calc(x * var(--entity-shade)) min(y, 0.21) calc(z * var(--entity-shade))),
-    color(from var(--entity-color) xyz-d65
+    color(from var(--entity-night) xyz-d65
       calc(x + (0.587 - x) * var(--entity-tint)) max(y, var(--entity-floor, .175)) calc(z + (0.672 - z) * var(--entity-tint)))
   );
 }

@@ -598,6 +598,7 @@ pub(in crate::store) fn wait_read(
 #[derive(Clone, Copy)]
 pub(in crate::store) enum WaitMode {
     Single { replace: bool },
+    Redirect,
     Multiple,
 }
 
@@ -621,7 +622,7 @@ pub(in crate::store) fn set_waiting(
         Option<WaitId>,
         Precondition,
     ),
-) -> Result<ItemCard> {
+) -> Result<board_store::WaitSet> {
     let waiting = waiting.validate()?;
     let mut t = item(m, id, false)?;
     if let Some(questions) = waiting.questions.as_deref() {
@@ -637,11 +638,29 @@ pub(in crate::store) fn set_waiting(
             check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
             current
         }
+        WaitMode::Redirect => {
+            let rows = active_for_item(&mut m.c, id)?;
+            let mine = rows.iter().filter(|row| row.asker_id == asker_id);
+            let count = mine.clone().count();
+            if count > 1 {
+                let choices = mine
+                    .map(|row| format!("{} ({})", row.data.agent, row.wait_id))
+                    .collect::<Vec<_>>();
+                return Err(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(count).map_err(invalid)?,
+                    hint: Some(format!("your waits: {}", choices.join(", "))),
+                }
+                .into());
+            }
+            check_wait_slot(rows.iter().find(|row| row.agent_id == waiting.agent))?;
+            rows.into_iter().find(|row| row.asker_id == asker_id)
+        }
         WaitMode::Single { replace } => {
             let mut rows = active_for_item(&mut m.c, id)?;
             check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(rows.len()).map_err(invalid)?,
                 }));
             }
@@ -719,7 +738,12 @@ pub(in crate::store) fn set_waiting(
     };
     m.expect_notice((id, EventKind::ItemUpdated), Notice::before(&before));
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
-    Ok(t.card)
+    Ok(board_store::WaitSet::new(
+        t.card,
+        existing
+            .as_ref()
+            .map(|old| (old.wait_id, old.question.as_str())),
+    ))
 }
 
 /// Clears one targeted active wait of an item.
@@ -727,6 +751,9 @@ pub(in crate::store) fn clear_waiting(
     m: &mut Mutation<'_, '_>,
     (id, clear, pre): (ItemId, ClearWaiting, Precondition),
 ) -> Result<ItemCard> {
+    if clear.force && clear.wait.is_none() {
+        return Err(invalid("force requires wait"));
+    }
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(invalid)?;
     let mut t = item(m, id, true)?;
@@ -747,6 +774,7 @@ pub(in crate::store) fn clear_waiting(
     let count = selected.count() + 1;
     if count > 1 {
         return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            hint: None,
             count: u64::try_from(count).map_err(invalid)?,
         }));
     }
@@ -795,7 +823,7 @@ pub(in crate::store) fn reactivate_wait(
         return Err(gone());
     }
     let member_id = hosted(m);
-    let hosted_board = member_id.map(|_| t.card.board_id);
+    let hosted_board = m.admin_grants_only.then_some(t.card.board_id);
     let active_rows = active_for_item(&mut m.c, id)?;
 
     let (stored_row, fallback_ended) = if let Some(wid) = expected {
@@ -828,6 +856,7 @@ pub(in crate::store) fn reactivate_wait(
                 return Ok(t.card);
             }
             return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                hint: None,
                 count: u64::try_from(active_rows.len()).map_err(invalid)?,
             }));
         }
@@ -840,6 +869,10 @@ pub(in crate::store) fn reactivate_wait(
         }
     };
 
+    let ended_by = stored_row
+        .as_ref()
+        .and_then(|row| row.ended_by)
+        .or_else(|| fallback_ended.as_ref().and_then(|end| end.ended_by));
     let (wait_id, snapshot, kind) = if let Some(row) = &stored_row {
         (row.wait_id, row.to_snapshot(), row.effective_clear_kind())
     } else if let Some(ended) = fallback_ended {
@@ -848,12 +881,14 @@ pub(in crate::store) fn reactivate_wait(
         return Err(gone());
     };
     let asker_id = snapshot.asker.as_deref().map(|a| a.id);
-    if !kind.is_some_and(|kind| kind.allows_reactivation(&m.ctx.actor, asker_id)) {
+    if !kind.is_some_and(|kind| {
+        kind.allows_reactivation(&m.ctx.actor, asker_id, ended_by, expected.is_some())
+    }) {
         return Err(gone());
     }
     check_wait_slot(match mode {
         WaitMode::Single { .. } => active_rows.first(),
-        WaitMode::Multiple => active_rows
+        WaitMode::Multiple | WaitMode::Redirect => active_rows
             .iter()
             .find(|row| row.agent_id == snapshot.agent.id),
     })?;
@@ -924,7 +959,7 @@ pub(in crate::store) fn answer_wait(
 ) -> Result<WaitAnswered> {
     let expected = answer
         .wait
-        .ok_or_else(|| invalid("wait is required: pass the wait_id from the item card"))?;
+        .ok_or_else(|| invalid("wait is required: pass your active or eligible ended wait_id"))?;
     let t = item(m, id, false)?;
     let member_id = hosted(m);
     let hosted_board = member_id.map(|_| t.card.board_id);

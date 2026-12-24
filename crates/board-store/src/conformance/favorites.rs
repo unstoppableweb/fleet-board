@@ -280,6 +280,50 @@ async fn hosted_add(store: &dyn Store, ctx: &WriteCtx, task: ItemId) -> CaseResu
     .await
 }
 
+#[doc(hidden)]
+pub async fn board_delete_favorites_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "delete-favorites", 1).await?.board.id;
+    let owner = context(store.as_ref(), 2).await?;
+    let reader = context_as(store.as_ref(), "reader", 3).await?;
+    let observer = context_as(store.as_ref(), "observer", 4).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    for ctx in [&reader, &observer] {
+        let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+        store
+            .add_member(&owner, board, AgentLookup::Id(agent), None)
+            .await?;
+    }
+    let first = make_item(&store, board, None, "First", 5).await?.item.id;
+    let second = make_item(&store, board, None, "Second", 6).await?.item.id;
+    store.set_admin_grants_only(true);
+    for ctx in [&owner, &reader] {
+        for item in [first, second] {
+            hosted_add(store.as_ref(), ctx, item).await?;
+        }
+    }
+    let mut recipients = Vec::new();
+    for (ctx, count) in [(&owner, 1), (&reader, 1), (&observer, 0)] {
+        let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+        recipients.push((agent, store.inbox_head(agent).await?, count));
+    }
+    run(
+        owner_id,
+        "delete_board",
+        Target::AdminBoard(BoardRef::Id(board)),
+        store.delete_board(&owner, board),
+    )
+    .await?;
+    for (agent, before, count) in recipients {
+        let events = store.inbox_after(agent, &before, 10).await?;
+        assert_eq!(events.len(), count, "board delete events for {agent}");
+        for event in events {
+            assert_eq!(event.recipient, agent);
+            assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
+        }
+    }
+    Ok(())
+}
+
 async fn check_pages(
     store: &dyn Store,
     actor: &ActorRef,

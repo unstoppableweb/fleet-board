@@ -3400,7 +3400,7 @@ async fn hosted_egress(
     let release = verify_before_release(
         store,
         (watch.as_deref().as_slice(), None),
-        None,
+        chunk.generation,
         Some(auth.credential.as_ref()),
         false,
         || mcp::credential_answers(auth),
@@ -3474,9 +3474,9 @@ async fn board_chunk(
 /// other stream). It also keeps one hub item in the held slot, the item
 /// that ended the page. All of them are in boardd's memory. When a
 /// comment delete or purge began after the hub checked a queued payload,
-/// `redaction_generation().started` no longer equals the chunk's tag: the
-/// stream ends there and drops the queue, so no copy read before the delete
-/// leaves boardd after it. The client resumes with `Last-Event-ID`, and the
+/// the stream keeps the chunk only after a confirmed rollback within the
+/// decision budget. Otherwise the stream ends and drops the queue.
+/// The client resumes with `Last-Event-ID`, and the
 /// hub replays the redacted payloads. Bytes already in hyper's write buffer
 /// or the socket are in flight (ARCHITECTURE §5 "Buffered copies").
 fn egress(
@@ -3496,23 +3496,23 @@ fn egress(
                 if let Some(gate) = &gate {
                     gate.wait_open().await;
                 }
-                let chunk = match &hosted {
-                    Some(hosted) => {
-                        match hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref()).await {
-                            Ok(Some(chunk)) => chunk,
-                            Ok(None) => continue,
-                            Err(()) => return None,
-                        }
+                let chunk = if let Some(hosted) = &hosted {
+                    match hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref()).await {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => continue,
+                        Err(()) => return None,
                     }
-                    None => chunk,
+                } else {
+                    if let Some(before) = chunk.generation
+                        && store.redaction_generation().started != before
+                        && unredacted_since(store.as_ref(), before, release_deadline(), false)
+                            .await
+                            .is_none()
+                    {
+                        return None;
+                    }
+                    chunk
                 };
-                if chunk
-                    .generation
-                    .is_some_and(|generation| store.redaction_generation().started != generation)
-                {
-                    tracing::debug!("sse.egress.redacted: the stream ends for a reload");
-                    return None;
-                }
                 return Some((Ok(chunk.bytes), (!chunk.end).then_some(receiver)));
             }
             None
@@ -3740,8 +3740,12 @@ pub mod test_support {
         }
 
         /// The response body as the gate lets it out.
-        pub fn wrap(self, body: axum::body::Body) -> axum::body::Body {
-            self.0.wrap(body)
+        pub fn wrap(
+            self,
+            body: axum::body::Body,
+            shutdown: tokio::sync::watch::Receiver<bool>,
+        ) -> axum::body::Body {
+            self.0.wrap(body, shutdown)
         }
     }
 

@@ -334,8 +334,10 @@ impl<'a> HostedGate<'a> {
                     Ok(())
                 })
             }
+            "set_waiting" => project(value, |reply: &mut board_store::WaitSet| {
+                self.card(&mut reply.item)
+            }),
             "set_owner"
-            | "set_waiting"
             | "clear_waiting"
             | "reactivate_wait"
             | "add_subscribers"

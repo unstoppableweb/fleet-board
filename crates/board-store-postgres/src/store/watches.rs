@@ -26,6 +26,8 @@ pub(super) const PROBE_ROLLBACK: u8 = 2;
 pub(super) const PROBE_UNCERTAIN: u8 = 3;
 #[cfg(feature = "pg-tests")]
 pub(super) const PROBE_UNCERTAIN_ROLLBACK: u8 = 4;
+#[cfg(feature = "pg-tests")]
+pub(super) const PROBE_WATCH_READER_ROLLBACK: u8 = 5;
 
 /// Tracks comment/item/board redactions across commits so buffered readers
 /// (SSE replay pages, delivery batches) reload once a redaction settles.
@@ -270,8 +272,6 @@ impl ReadRevocation {
         c: &mut Conn<'_, '_>,
         redaction: &RedactionState,
     ) -> super::Result<()> {
-        #[cfg(not(feature = "pg-tests"))]
-        let _ = redaction;
         for (_, change) in changes {
             if let Self::ItemBoard {
                 board: Some(board),
@@ -446,22 +446,10 @@ fn read_board_readers(
     board: BoardId,
     redaction: &RedactionState,
 ) -> super::Result<Option<HashSet<AgentId>>> {
-    #[cfg(not(feature = "pg-tests"))]
-    let _ = redaction;
-    #[cfg(feature = "pg-tests")]
-    let rows = if redaction.take_probe(PROBE_FAIL_READERS) {
-        // Real PostgreSQL statement error inside the savepoint.
-        c.guarded_rows("SELECT 1 / 0", &[])?
-    } else {
-        c.guarded_rows(
-            "SELECT agent_id FROM @.board_members WHERE board_id=$1",
-            &[&board.to_string()],
-        )?
-    };
-    #[cfg(not(feature = "pg-tests"))]
     let rows = c.guarded_rows(
         "SELECT agent_id FROM @.board_members WHERE board_id=$1",
         &[&board.to_string()],
+        redaction,
     )?;
     if let Ok(rows) = rows {
         let parsed = rows

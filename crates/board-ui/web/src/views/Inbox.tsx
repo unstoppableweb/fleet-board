@@ -4,9 +4,9 @@
 // per session, shared by the board picker and every board view.
 import { createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
+import { hostedRpc, reloadOnAccessEnd } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import type { InboxEventEnvelope, Rpc } from "../api/types";
-import { allowsBoardSelfJoin } from "../features";
 import { InboxController } from "../store/inboxController";
 import { inboxEventMessage } from "../store/inbox";
 import type { PresenceUi } from "./Presence";
@@ -27,7 +27,7 @@ export interface InboxUi {
   /** Subscribes to the private stream's events (after the inbox applied each); returns the unsubscribe. */
   onEvent(fn: (event: InboxEventEnvelope) => void): () => void;
   /** Subscribes to private stream resets; returns the unsubscribe. */
-  onReset(fn: (board?: string) => void): () => void;
+  onReset(fn: () => void): () => void;
 }
 
 /** Starts the session's inbox: first page and count, then the private stream. Disposed with its owner. */
@@ -42,10 +42,10 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     if (isApiError(error) && error.code === "unauthorized") onUnauthorized();
   };
   const eventListeners = new Set<(event: InboxEventEnvelope) => void>();
-  const resetListeners = new Set<(board?: string) => void>();
-  const reset = (board?: string) => {
+  const resetListeners = new Set<() => void>();
+  const reset = () => {
     for (const fn of [...resetListeners]) {
-      try { fn(board); } catch { /* A listener cannot interrupt the inbox stream. */ }
+      try { fn(); } catch { /* A listener cannot interrupt the inbox stream. */ }
     }
     presence?.cache.resync();
     void controller.load().catch(fail);
@@ -62,10 +62,11 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
       presence: presence !== null,
       handlers: {
         event: (envelope) => {
-          const message = envelope.kind === "message_received" && inboxEventMessage(envelope.data);
-          if (message && (message.topic === "member_removed" || message.topic === "overflow") && !allowsBoardSelfJoin(client.manifest?.features)) {
+          const topic = hostedRpc === client.rpc && envelope.kind === "message_received" && inboxEventMessage(envelope.data)?.topic;
+          if (topic === "member_removed") return reloadOnAccessEnd(client.rpc);
+          if (topic === "overflow") {
             controller.store.reset(envelope.cursor);
-            reset(message.ref?.board);
+            reset();
           } else controller.applyEvent(envelope);
           for (const fn of eventListeners) {
             try { fn(envelope); } catch { /* A listener cannot interrupt the inbox stream. */ }
@@ -76,7 +77,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
           presence?.handlers.connected();
           client.onStreamConnected?.();
         },
-        reset,
+        reset: () => hostedRpc === client.rpc ? reloadOnAccessEnd(client.rpc) : reset(),
         state: setStream,
         unauthorized: onUnauthorized,
       },
@@ -95,7 +96,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     eventListeners.add(fn);
     return () => eventListeners.delete(fn);
   };
-  const onReset = (fn: (board?: string) => void): (() => void) => {
+  const onReset = (fn: () => void): (() => void) => {
     resetListeners.add(fn);
     return () => resetListeners.delete(fn);
   };

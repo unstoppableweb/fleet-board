@@ -382,6 +382,8 @@ export class ItemController {
   private depTick = 0;
   /** Re-reads (`repull`) in flight. Load reads hold their events and replay them on the adopted rows. */
   private detailReads = 0;
+  private latestRead = 0;
+  settledWaits?: ItemCard["waits"];
   /** Unlisted items with an event while a read was in flight: id → tick of the latest. */
   private depEvents = new Map<string, number>();
   /** The tick at which `depEvents` was full and an event was not remembered (-1: never). */
@@ -508,6 +510,8 @@ export class ItemController {
     if (this.disposed) return;
     const epoch = ++this.epoch;
     const first = !this.everLoaded;
+    const waits = this.store.card?.waits;
+    const read = this.latestRead;
     // Events wait for the read, then apply on top of it. Events held before
     // this read was sent are covered by it, so the buffer starts empty; the
     // recovery obligation of an earlier overflow stays until this read
@@ -558,6 +562,7 @@ export class ItemController {
       } else if (hadError) this.store.touch();
     } catch (error) {
       if (epoch !== this.epoch) return;
+      if (read === this.latestRead) this.settledWaits = waits;
       if (!first) this.endReloadPending();
       if (this.requiresGrant && errorCode(error) === "not_found") {
         this.markUnavailable(error);
@@ -676,8 +681,7 @@ export class ItemController {
     // Before any read this event starts, so that read counts as after it.
     this.noteDependencyEvent(event);
     if (effect.repull) void this.repull();
-    else if (this.store.concernsDependency(event)) this.refreshDependencies();
-    else if (this.concernsRelated(event)) this.refreshDependencies();
+    else if (effect.waits || this.store.concernsDependency(event) || this.concernsRelated(event)) this.refreshDependencies();
   }
 
   /**
@@ -1253,10 +1257,10 @@ export class ItemController {
    * carries it as its idempotency key, so a retry of the same draft (a lost
    * answer) posts one comment and replays the first answer.
    */
-  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number): Promise<CommentWritten> {
-    const params = { item: this.requireId(), body, kind, ...(ifVersion === undefined ? {} : { if_version: ifVersion }) };
+  async addComment(body: string, kind: "comment" | "progress", key?: string, ifVersion?: number, clear_wait?: string): Promise<CommentWritten> {
+    const params = { item: this.requireId(), body, kind, if_version: ifVersion, clear_wait };
     const timeline = this.timelineCount;
-    const result = await (key === undefined ? this.call("add_comment", params) : this.call("add_comment", params, undefined, { idempotency_key: key }));
+    const result = await this.call("add_comment", params, undefined, key === undefined ? undefined : { idempotency_key: key });
     if (this.current(timeline)) this.store.applyOwnComment(result.comment, result.comment_count, result.cursor);
     return result;
   }
@@ -1341,19 +1345,12 @@ export class ItemController {
     if (level !== undefined && this.current(timeline)) for (const agent of agents) this.store.applyWrittenLevel(agent, level, result.item.version);
   }
 
-  /**
-   * Asks `agent` a question about the item (`set_waiting`; manifest
-   * `item.waiting`): return a different active wait for confirmation. The daemon refuses asking
-   * oneself or an inactive agent (`invalid_request`, rejected for the panel
-   * to show).
-   */
-  async setWaiting(agent: string, question: string, expected?: string): Promise<string | undefined> {
+  async setWaiting(agent: string, question: string, replace?: boolean) {
     const id = this.requireId();
     const timeline = this.timelineCount;
-    const card = this.store.card;
-    const wait = card?.wait_id;
-    if (wait && wait !== expected) return wait;
-    this.written((await this.call("set_waiting", { item: id, agent, question, replace: !!wait, if_version: card?.version })).item, timeline);
+    const result = await this.call("set_waiting", { item: id, agent, question, replace, if_version: this.store.card?.version });
+    this.written(result.item, timeline);
+    return result.replaced_wait;
   }
 
   /**
@@ -1378,7 +1375,7 @@ export class ItemController {
     const id = this.requireId();
     const timeline = this.timelineCount;
     const version = target === undefined ? this.store.card?.version : target.version;
-    this.written((await this.call("clear_waiting", { item: id, ...(target?.wait === undefined ? {} : { wait: target.wait }), ...(version === undefined ? {} : { if_version: version }) })).item, timeline);
+    this.written((await this.call("clear_waiting", { item: id, wait: target?.wait, if_version: version })).item, timeline);
   }
 
   /** Changes a current subscriber's level (`set_subscription_level`). */
@@ -1538,6 +1535,11 @@ export class ItemController {
     return found;
   }
 
+  retryQuestions(retryLoad: () => void): void {
+    if (this.loadError !== null) retryLoad();
+    else void this.repull();
+  }
+
   /**
    * Applies a full item read and returns the exact detail it read, or false if
    * it could not apply it. The held card may already be newer than the read.
@@ -1550,6 +1552,10 @@ export class ItemController {
     const epoch = this.epoch;
     const start = this.depTick;
     this.detailReads += 1;
+    const read = ++this.latestRead;
+    const waits = this.store.card?.waits;
+    this.settledWaits = undefined;
+    if (waits?.length) this.store.touch();
     let adopted = false;
     try {
       const result = await this.call("get_item", { item: id });
@@ -1569,6 +1575,10 @@ export class ItemController {
       if (rethrow) throw error;
       return false;
     } finally {
+      if (epoch === this.epoch && read === this.latestRead && waits?.length) {
+        this.settledWaits = waits;
+        this.store.touch();
+      }
       this.settleDetailRead(start, adopted);
     }
   }
