@@ -22,7 +22,7 @@ use board_store::{
 };
 use postgres::{
     IsolationLevel, Row,
-    error::SqlState,
+    error::{DbError, Severity, SqlState},
     types::{FromSql, ToSql},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -327,12 +327,27 @@ impl<'a, 'c> Conn<'a, 'c> {
     /// One query in a savepoint: a refused statement rolls back to the
     /// savepoint and leaves the enclosing transaction usable; savepoint
     /// setup, commit, or rollback failures propagate as store errors.
-    pub(crate) fn guarded_rows(
+    pub(super) fn guarded_rows(
         &mut self,
         sql: &str,
         params: Params<'_>,
+        redaction: &super::watches::RedactionState,
     ) -> Result<std::result::Result<Vec<Row>, postgres::Error>> {
         let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
+        #[cfg(not(feature = "pg-tests"))]
+        let _ = redaction;
+        #[cfg(feature = "pg-tests")]
+        let (sql, params) = if redaction.take_probe(super::watches::PROBE_WATCH_READER_ROLLBACK) {
+            // Remove the savepoint so PostgreSQL rejects the rollback.
+            savepoint
+                .batch_execute("RELEASE SAVEPOINT guarded")
+                .map_err(error)?;
+            ("SELECT 1 / 0", &[] as Params<'_>)
+        } else if redaction.take_probe(super::watches::PROBE_FAIL_READERS) {
+            ("SELECT 1 / 0", &[] as Params<'_>)
+        } else {
+            (sql, params)
+        };
         let result = Conn::new(&mut savepoint, self.schema)
             .with_capture(self.capture)
             .call(sql, params, |tx, sql, p| tx.query(sql, p));
@@ -791,29 +806,35 @@ pub(super) fn commit(
     tx.commit().map_err(|pg_err| {
         if is_confirmed_rollback_sqlstate(
             pg_err.code(),
-            pg_err.as_db_error().map(postgres::error::DbError::severity),
+            pg_err.as_db_error().and_then(DbError::parsed_severity),
         ) {
             JobError::Known(error(pg_err))
         } else {
-            uncertain(error(pg_err))
+            let returned = match pg_err.code() {
+                Some(&(SqlState::T_R_SERIALIZATION_FAILURE | SqlState::T_R_DEADLOCK_DETECTED)) => {
+                    StoreError::Unavailable("PostgreSQL commit outcome is uncertain".into())
+                }
+                _ => error(pg_err),
+            };
+            uncertain(returned)
         }
     })
 }
 
-/// Returns `true` only when a PostgreSQL `COMMIT` error carries a non-FATAL
-/// server SQLSTATE that guarantees transaction rollback (serialization
+/// Returns `true` only when a PostgreSQL `COMMIT` error has parsed severity
+/// `ERROR` and a SQLSTATE that confirms rollback (serialization
 /// failure, deadlock, integrity constraint violation, aborted-tx state,
 /// lock timeout, or query cancel). Connection-class (`08xxx`), shutdown
 /// (`57P0x`), `FATAL`/`PANIC`, internal, unknown, and codeless I/O errors
 /// return `false` so callers treat the outcome as uncertain (fail-closed).
 pub(super) fn is_confirmed_rollback_sqlstate(
-    code: Option<&postgres::error::SqlState>,
-    severity: Option<&str>,
+    code: Option<&SqlState>,
+    severity: Option<Severity>,
 ) -> bool {
     let Some(code) = code else {
         return false;
     };
-    if matches!(severity, Some("FATAL" | "PANIC")) {
+    if severity != Some(Severity::Error) {
         return false;
     }
     let s = code.code();
@@ -1293,7 +1314,7 @@ mod tests {
     #[test]
     fn commit_error_classifier_treats_only_definite_rollbacks_as_rolled_back() {
         use super::is_confirmed_rollback_sqlstate;
-        use postgres::error::SqlState;
+        use postgres::error::{Severity, SqlState};
 
         // Definite server-side rollbacks (non-FATAL).
         for code in [
@@ -1307,7 +1328,7 @@ mod tests {
             SqlState::QUERY_CANCELED,
         ] {
             assert!(
-                is_confirmed_rollback_sqlstate(Some(&code), Some("ERROR")),
+                is_confirmed_rollback_sqlstate(Some(&code), Some(Severity::Error)),
                 "{code:?} must classify as confirmed rollback"
             );
         }
@@ -1323,20 +1344,27 @@ mod tests {
             SqlState::INTERNAL_ERROR,
         ] {
             assert!(
-                !is_confirmed_rollback_sqlstate(Some(&code), Some("ERROR")),
+                !is_confirmed_rollback_sqlstate(Some(&code), Some(Severity::Error)),
                 "{code:?} must classify as uncertain"
             );
         }
         assert!(
             !is_confirmed_rollback_sqlstate(
                 Some(&SqlState::T_R_SERIALIZATION_FAILURE),
-                Some("FATAL")
+                Some(Severity::Fatal)
             ),
             "FATAL severity must classify as uncertain"
         );
         assert!(
-            !is_confirmed_rollback_sqlstate(Some(&SqlState::UNIQUE_VIOLATION), Some("PANIC")),
+            !is_confirmed_rollback_sqlstate(
+                Some(&SqlState::UNIQUE_VIOLATION),
+                Some(Severity::Panic)
+            ),
             "PANIC severity must classify as uncertain"
         );
+        assert!(!is_confirmed_rollback_sqlstate(
+            Some(&SqlState::T_R_SERIALIZATION_FAILURE),
+            None
+        ));
     }
 }
