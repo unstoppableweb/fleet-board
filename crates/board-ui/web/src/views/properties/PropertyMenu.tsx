@@ -10,7 +10,7 @@
 // (names, titles, the typed filter) is shown redacted (`redactText`), in
 // attributes too: an access link or a token in it never reaches the page.
 import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX, type Setter } from "solid-js";
-import type { Agent, AgentRef, EstimateScale, ItemCard, Label } from "../../api/types";
+import type { Agent, AgentRef, EstimateScale, ItemCard, Label, Rpc } from "../../api/types";
 import { estimateLabel, scalePoints } from "../../estimate";
 import { redactText } from "../../safeLinks";
 import { listAgents, agentLabel } from "../../store/agents";
@@ -57,6 +57,26 @@ const SEARCH: Partial<Record<PropertyMenuProps["kind"], string>> = {
   project: "Search projects",
   parent: "Search tasks",
 };
+
+// Card menus share one read per signed-in client. Reopen after a minute to
+// refresh; retry failed reads on the next open. Panels supply their own list.
+const directories = new WeakMap<Rpc, { expires: number; read: Promise<Agent[]> }>();
+function cardAgents(rpc: Rpc): Promise<Agent[]> {
+  const cached = directories.get(rpc);
+  if (cached && performance.now() < cached.expires) return cached.read;
+  const entry = {
+    expires: Infinity,
+    read: listAgents(rpc).then((agents) => {
+      entry.expires = performance.now() + 60_000;
+      return agents;
+    }, (error: unknown) => {
+      directories.delete(rpc);
+      throw error;
+    }),
+  };
+  directories.set(rpc, entry);
+  return entry.read;
+}
 
 type Intent = { want: boolean; answered: boolean };
 /** Per item, shared by every opening of its labels menu: the label picks not yet seen on the item. */
@@ -191,7 +211,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     onCleanup(() => {
       mounted = false;
     });
-    void listAgents(p.target.rpc).then(
+    void cardAgents(p.target.rpc).then(
       (list) => mounted && setAgentList(list),
       () => mounted && p.target.notify("Could not load the agents. Try again."),
     );
