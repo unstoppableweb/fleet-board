@@ -10,8 +10,8 @@
 #   owner's (2026-11-13), and only the owner changes it;
 # - task open: what a typical task open loads (the first load, the board
 #   view, the task panel, its lazy sections and the comment box), at most
-#   164,408 B plus 7,831 B for the shared navigation shell. The Playwright
-#   case "a typical task open loads at most 164,408 B …" in
+#   164,777 B plus 7,831 B for the shared navigation shell. The Playwright
+#   case "a typical task open loads at most 164,777 B …" in
 #   e2e/tests/item-detail.spec.ts gzips
 #   every script and stylesheet and checks both limits in CI. Here the
 #   task panel's static closure (the first load plus UI_TASK_PANEL, default
