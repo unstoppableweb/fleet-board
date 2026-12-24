@@ -1,6 +1,6 @@
 //! Recipient-private subscribe-before-replay streaming.
 use board_core::{AgentId, Cursor, InboxEvent, InboxEventBody};
-use board_store::{FeedError, InboxFeed, Store, StoreError};
+use board_store::{FeedError, InboxFeed, Store, StoreError, replay_read};
 use futures::{Stream, stream};
 use std::{collections::VecDeque, sync::Arc};
 
@@ -29,6 +29,7 @@ pub(crate) fn subscribe(
         cursor: resume,
         initialized: false,
         replay: VecDeque::new(),
+        recovery_deadline: None,
         generation: 0,
         done: false,
     };
@@ -46,6 +47,7 @@ struct Subscription {
     cursor: Option<Cursor>,
     initialized: bool,
     replay: VecDeque<Arc<InboxEvent>>,
+    recovery_deadline: Option<tokio::time::Instant>,
     /// The store's finished redaction generation, noted before the last
     /// replay read.
     generation: u64,
@@ -66,6 +68,8 @@ impl Subscription {
                         return None;
                     }
                 };
+            } else {
+                self.recovery_deadline = self.feed.recovery_deadline();
             }
         }
         loop {
@@ -92,7 +96,12 @@ impl Subscription {
             }
             let cursor = self.cursor?;
             self.generation = self.store.redaction_generation().finished;
-            match self.store.inbox_after(self.agent, &cursor, 500).await {
+            match replay_read(
+                self.recovery_deadline,
+                self.store.inbox_after(self.agent, &cursor, 500),
+            )
+            .await
+            {
                 Ok(events) if !events.is_empty() => {
                     self.replay.extend(events);
                     continue;
@@ -100,7 +109,12 @@ impl Subscription {
                 Ok(_) => {}
                 Err(StoreError::SnapshotRequired) => {
                     self.done = true;
-                    return match self.store.inbox_head(self.agent).await {
+                    return match replay_read(
+                        self.recovery_deadline,
+                        self.store.inbox_head(self.agent),
+                    )
+                    .await
+                    {
                         Ok(c) => Some(InboxHubItem::Reset(c)),
                         Err(e) => {
                             self.fail(&e);
@@ -115,12 +129,14 @@ impl Subscription {
             }
             // The feed was subscribed before replay. A buffered commit causes
             // another durable read, deduped against the last delivered cursor.
+            self.recovery_deadline = None;
             loop {
                 match self.feed.recv().await {
                     Ok(event) if event.recipient == self.agent && event.seq > cursor.seq => break,
                     Ok(_) => {}
                     Err(FeedError::Lagged(_)) => {
                         self.feed = self.store.inbox_feed();
+                        self.recovery_deadline = self.feed.recovery_deadline();
                         break;
                     }
                     Err(FeedError::Closed) => {
@@ -286,6 +302,7 @@ mod tests {
             cursor: Some(cursor),
             initialized: false,
             replay: VecDeque::new(),
+            recovery_deadline: None,
             generation: 0,
             done: false,
         };

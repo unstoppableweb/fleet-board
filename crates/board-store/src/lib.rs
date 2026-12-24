@@ -1112,6 +1112,12 @@ impl<T: Clone> Feed<T> {
         Self(FeedReceiver::Messages(receiver))
     }
 
+    /// The deadline for recovery on a feed that accepts replay requests.
+    pub fn recovery_deadline(&self) -> Option<tokio::time::Instant> {
+        matches!(self.0, FeedReceiver::Messages(_))
+            .then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(5))
+    }
+
     /// Receives the next committed event.
     pub async fn recv(&mut self) -> Result<Arc<T>, FeedError> {
         let message = match &mut self.0 {
@@ -1148,6 +1154,33 @@ impl<T: Clone> Feed<T> {
             }
         }
         DrainStatus::Overflow
+    }
+}
+
+tokio::task_local! {
+    static REPLAY_DEADLINE: tokio::time::Instant;
+}
+
+/// The deadline to apply to the permits and session of a replay read.
+pub fn replay_deadline() -> Option<std::time::Instant> {
+    REPLAY_DEADLINE.try_with(|at| at.into_std()).ok()
+}
+
+/// Read within the recovery deadline. An expired read ends the stream.
+pub async fn replay_read<T>(
+    deadline: Option<tokio::time::Instant>,
+    read: impl std::future::Future<Output = Result<T, StoreError>>,
+) -> Result<T, StoreError> {
+    let Some(at) = deadline else {
+        return read.await;
+    };
+    let expired = || StoreError::Unavailable("event replay deadline expired".into());
+    if tokio::time::Instant::now() >= at {
+        return Err(expired());
+    }
+    match tokio::time::timeout_at(at, REPLAY_DEADLINE.scope(at, read)).await {
+        Ok(result) if tokio::time::Instant::now() < at => result,
+        _ => Err(expired()),
     }
 }
 
