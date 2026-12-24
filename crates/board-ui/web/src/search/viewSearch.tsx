@@ -12,7 +12,7 @@ import { replaceAddress } from "../egress";
 /** A modal dialog (an attachment preview, a confirmation) is open: quick open waits, so Esc stays the dialog's. */
 export const modalOpen = (): boolean => document.querySelector('[aria-modal="true"]') !== null;
 
-/** Replaces the address's hash in place (no history entry), keeping App's history state. */
+/** Updates the current hash and keeps the entry's history state. */
 const replaceHash = (hash: string): void => {
   if (location.hash !== hash) replaceAddress(history.state, location.search + hash);
 };
@@ -27,7 +27,7 @@ export interface ViewSearch {
 }
 
 /**
- * The view's search, kept in the address as `?q=`: typing rewrites it in
+ * In local mode, typing in the view's search rewrites `?q=` in
  * place (an over-long one is respelled capped on opening). An address that
  * names a search (Back, Forward, one edited by hand) brings it; one without
  * (a link to another item, `?q=` deleted by hand) gets the current search

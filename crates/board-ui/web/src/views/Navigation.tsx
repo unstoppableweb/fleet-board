@@ -3,7 +3,7 @@ import type { ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
 import type { Identity } from "../session";
 import { allowsBoardSelfJoin, hasFavorites, hasFavoritesView, hasFindItems } from "../features";
-import { readPreference, writePreference } from "../settings";
+import { readPreference } from "../settings";
 import { IconButton } from "../ui/Button";
 import { AllTasksIcon, BoardsIcon, CloseIcon, MyTasksIcon, StarIcon } from "../ui/icons";
 import { wrapTab } from "../ui/layers";
@@ -62,14 +62,6 @@ export function Shell(props: {
   const [searchScope, setSearchScope] = createSignal(1);
   const { client, inbox, identity, waiting, onUnauthorized } = props;
   const { agent, manifest } = client;
-  if (inbox) onCleanup(inbox.onReset((board) => {
-    if (!board) return;
-    const saved = readPreference(SECTIONS);
-    if (Array.isArray(saved.expandedIds)) {
-      saved.expandedIds = saved.expandedIds.filter((id) => id !== board);
-      writePreference(SECTIONS, saved);
-    }
-  }));
   const searchKey = () => {
     inbox?.tick();
     return searchScope() + (inbox?.controller.accessEpoch ?? 0);

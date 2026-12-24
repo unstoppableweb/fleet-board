@@ -138,6 +138,11 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await choices.getByLabel("SQLite").check();
   await choices.getByTestId("question-form-submit").click();
   await expect.poll(() => answers[1]?.params?.wait).toBe(target.wait);
+  await expect(choices).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("item-panel")).toHaveAttribute("data-loaded", "true");
+  await expect(choices).toHaveCount(0);
+  expect(answers).toHaveLength(2);
   expect(errors).toEqual([]);
 });
 

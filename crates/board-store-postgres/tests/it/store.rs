@@ -123,7 +123,7 @@ mod items {
     // The cases that these item methods carry end to end. The others need
     // methods that this backend does not have yet.
     contracts! {
-        board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
+        board_delete_favorites_contract, board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
         expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
         heartbeat_steal_race_contract, hosted_existing_key_replay_contract,
@@ -2744,6 +2744,71 @@ mod graph {
         })??;
         assert_eq!(received, committed[0]);
         Ok(())
+    }
+
+    #[test]
+    fn favorite_delete_event_failure_rolls_back_item_and_board() -> TestResult {
+        let workspace = workspace()?;
+        let schema = &workspace.schema;
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let runtime = runtime()?;
+        let (owner, source, item) = runtime.block_on(async {
+            let owner = agent(&store, "reader", 31).await?;
+            let source = board(&store, &owner, "delete-favorites").await?;
+            let item = task(&store, &owner, source, "Task").await?;
+            store.favorite(&owner, ItemRef::Id(item)).await?;
+            Ok::<_, Box<dyn Error>>((owner, source, item))
+        })?;
+        // Reject at commit so both DELETE paths already ran inside the transaction.
+        workspace
+            .migrator()?
+            .batch_execute(&format!(
+                "CREATE FUNCTION {schema}.reject_favorite() RETURNS trigger LANGUAGE plpgsql AS
+                 $$ BEGIN RAISE SQLSTATE '23P98'; END $$;
+                 CREATE CONSTRAINT TRIGGER reject_favorite AFTER INSERT ON {schema}.inbox_events
+                 DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                 WHEN (NEW.kind = 'favorites_changed')
+                 EXECUTE FUNCTION {schema}.reject_favorite()"
+            ))
+            .map_err(crate::harness::safe("set the deferred event constraint"))?;
+        runtime.block_on(async {
+            let recipient = id(&owner)?;
+            let before = store
+                .list_favorites(&owner.actor, false, None, None)
+                .await?;
+            assert_eq!(before.items, [item]);
+            let board_before = store.get_board(source).await?.value;
+            let item_before = store.get_item(item).await?.value;
+            let head = store.head().await?;
+            let mut shared = store.feed();
+            let mut private = store.inbox_feed();
+            for delete_board in [false, true] {
+                let result = if delete_board {
+                    store.delete_board(&owner, source).await
+                } else {
+                    store.delete_item(&owner, item, false, false, NONE).await
+                };
+                assert!(
+                    matches!(result, Err(StoreError::Internal(text)) if text.contains("23P98")),
+                    "expected the event constraint to reject delete (board={delete_board})"
+                );
+                assert_eq!(store.get_board(source).await?.value, board_before);
+                assert_eq!(store.get_item(item).await?.value, item_before);
+                assert_eq!(store.head().await?, head);
+                let after = store
+                    .list_favorites(&owner.actor, false, None, None)
+                    .await?;
+                assert_eq!(after.items, before.items);
+                assert_eq!(after.inbox_cursor, before.inbox_cursor);
+                let events = store
+                    .inbox_after(recipient, &before.inbox_cursor, 1)
+                    .await?;
+                assert_eq!(events.len(), 0);
+                assert_eq!(shared.drain_ready(1), board_store::DrainStatus::Idle);
+                assert_eq!(private.drain_ready(1), board_store::DrainStatus::Idle);
+            }
+            Ok(())
+        })
     }
 
     #[test]

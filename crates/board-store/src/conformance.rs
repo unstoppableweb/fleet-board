@@ -87,7 +87,7 @@ pub use item_redaction::{
     item_delete_quote_contract, item_delete_quote_subject_contract, item_delete_redaction_contract,
 };
 mod favorites;
-pub use favorites::favorites_contract;
+pub use favorites::{board_delete_favorites_contract, favorites_contract};
 mod inbox;
 pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
@@ -3642,6 +3642,7 @@ where
     Fut: Future<Output = Arc<dyn Store>>,
 {
     favorites_contract(factory().await).await?;
+    board_delete_favorites_contract(factory().await).await?;
     attachment_crud_contract(factory().await).await?;
     attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
@@ -3855,6 +3856,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::favorites_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn board_delete_favorites_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::board_delete_favorites_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_crud_contract() -> Result<(), $crate::StoreError> {
