@@ -8,6 +8,7 @@ import { redactText } from "../safeLinks";
 import type { InboxUi } from "./Inbox";
 import type { Identity } from "../session";
 import { EntityIcon } from "../ui/EntityIcon";
+import { AllTasksIcon } from "../ui/icons";
 import { Topbar } from "./Topbar";
 
 const MAX_PAGES = 20;
@@ -148,7 +149,10 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
               <ul class="picker-list">
                 <li>
                   <a class="board-item" href="#/unified" data-testid="unified-entry">
-                    <span class="board-item-name">Unified</span>
+                    <span class="entity-label">
+                      <AllTasksIcon />
+                      <span class="board-item-name">Unified</span>
+                    </span>
                     <span class="board-item-desc">Every board's tasks in one view</span>
                   </a>
                 </li>
