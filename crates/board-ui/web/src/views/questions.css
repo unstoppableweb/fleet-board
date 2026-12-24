@@ -8,6 +8,10 @@
   background: var(--bg-warning-subtle);
 }
 
+.waiting-block + .waiting-block {
+  margin-top: var(--space-tight);
+}
+
 .waiting-who {
   margin: 0 0 var(--space-tight);
   font-size: var(--text-xs);

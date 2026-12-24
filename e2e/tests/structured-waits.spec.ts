@@ -3,7 +3,7 @@
 // shows the form in place of the quick reply; one Submit answers them all
 // (`answer_wait`, keyed); the wait clears, the feed shows the answer compactly,
 // and a second tab with the form open says who answered.
-import { type Page } from "@playwright/test";
+import { type Page, type Route } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, readState, rpc, type E2EState } from "../helpers";
 
@@ -32,15 +32,45 @@ test("a structured wait: the panel's form answers every question at once, and a 
   await joinBoard(state, board, asker);
   const created = await createTask(state, board, "Ship the release");
   const ref = `${board}#${created.item.number}`;
+  const sibling = await rpc(state, "set_waiting", { item: ref, agent: asker.agent.name, question: "Ready?" });
+  await openItem(page, state, board, created.item.number);
+  const panel = itemPanel(page);
+  await panel.getByTestId("waiting-ask").click();
+  const draft = panel.getByTestId("waiting-question-input");
+  await draft.fill("Keep this draft");
+  const release = Promise.withResolvers<void>();
+  let finish: () => Promise<void>;
+  const failRead = async (route: Route) => {
+    if (route.request().postDataJSON().method !== "get_item") return route.continue();
+    if (finish) return release.promise.then(() => route.abort());
+    const response = await route.fetch();
+    finish = () => route.fulfill({ response });
+  };
+  await page.route("**/api/v1/rpc", failRead);
+  await rpc(state, "update_item", { item: ref, description: "Earlier read" });
+  await expect.poll(() => typeof finish).toBe("function");
   await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Three questions", questions: QUESTIONS }, asker);
+  const retry = panel.getByTestId("waiting-block").getByRole("button", { name: "Try again" });
+  await expect(panel.getByTestId("waiting-block")).toHaveCount(2);
+  await expect(retry).toHaveCount(0);
+  await expect(panel.getByTestId("waiting-text")).toContainText(["3 questions"]);
+  release.resolve();
+  await expect(retry).toBeVisible();
+  await finish!();
+  await expect(panel.getByTestId("item-description")).toHaveText("Earlier read");
+  await expect(retry).toBeVisible();
+  await page.unroute("**/api/v1/rpc", failRead);
+  await retry.click();
+  await expect(panel.getByTestId("waiting-questions-form")).toBeVisible();
+  await expect(draft).toHaveValue("Keep this draft");
+  await panel.getByTestId("waiting-cancel").click();
+  await rpc(state, "clear_waiting", { item: ref, wait: sibling.item.wait_id });
 
   // A second tab with the same form open, to see the first tab's answer arrive.
   const other = await browser.newPage();
   await openItem(other, state, board, created.item.number);
   await expect(other.locator('[data-testid="waiting-questions-form"] [data-testid="question"]')).toHaveCount(3);
 
-  await openItem(page, state, board, created.item.number);
-  const panel = itemPanel(page);
   const form = panel.locator('[data-testid="waiting-questions-form"]');
   await expect(form.locator('[data-testid="question"]')).toHaveCount(3);
   // No quick reply for a structured wait; nothing is preselected (the recommended option is

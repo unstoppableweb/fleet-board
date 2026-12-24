@@ -283,6 +283,8 @@ export interface ItemCard {
    */
   wait_id?: WaitId;
   waiting_questions?: WaitQuestion[];
+  waits?: WaitEntry[];
+  question_count?: number;
   /**
    * Free-form `key → value` fields, ordered by key (at most 32); absent when
    * empty. Agent-written: rendered as text, never markdown or HTML.
@@ -586,6 +588,7 @@ export interface Subscription {
 
 /** `get_item`'s item: the card fields plus the description, links and dependencies. */
 export interface ItemDetail extends ItemCard {
+  active_waits?: { wait_id: WaitId; question: string; questions?: WaitQuestion[] }[];
   /** Markdown; absent or empty when there is none. */
   description?: string;
   /** Absent when empty. */
@@ -1401,6 +1404,16 @@ export interface FieldValueChange {
 }
 
 /** A wait as it was when the event was written. */
+export type ReplacedWait = { wait_id: WaitId; question_preview: string };
+export type WaitEntry = ReplacedWait & { agent: AgentRef; asker?: AgentRef; since: Timestamp; question_count?: number; question_truncated?: boolean };
+export const waitText = (card?: ItemCard, wait?: WaitEntry) =>
+  !wait || wait.wait_id === card?.wait_id ? card?.waiting_question : wait.question_truncated ? undefined : wait.question_preview;
+
+export const recipients = (card?: ItemCard | null): AgentRef[] =>
+  Array.isArray(card?.waits) && card.waits.length ? card.waits.map((wait) => wait?.agent) : card?.waiting_on ? [card.waiting_on] : [];
+
+export const recipientIds = (card?: ItemCard | null): string[] => recipients(card).map((agent) => agent?.id);
+
 export interface WaitingSnapshot {
   agent: AgentRef;
   question: string;
@@ -1518,7 +1531,7 @@ export interface Methods {
    * item: changing the recipient of your own wait requires `replace`.
    * A comment by that agent clears it.
    */
-  set_waiting: { params: { item: string; agent: string; question: string; replace?: boolean; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
+  set_waiting: { params: { item: string; agent: string; question: string; replace?: boolean; if_version?: number; if_owner?: IfOwner }; result: ItemWritten & { replaced_wait?: ReplacedWait } };
   /**
    * Answers a structured wait in one write: every question answered, one
    * structured comment, the wait cleared. `wait` guards against a replaced
@@ -1539,7 +1552,7 @@ export interface Methods {
   /** Comments in creation order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */
   list_comments: { params: { item: string; limit?: number; after?: PageToken; newest_first?: boolean }; result: Paged<Comment> };
   /** `reply_to` (manifest feature `comment.threads`) names a root comment of the same item; a reply to a reply is `invalid_request`. */
-  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string; if_version?: number }; result: CommentWritten };
+  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string; if_version?: number; clear_wait?: WaitId }; result: CommentWritten };
   /** One thread's replies in creation order, paged forward (`comment.threads`). */
   list_thread: { params: { root: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
   /** Resolves a thread, optionally with a reply of it as the answer; a resolved thread stays as it is (`comment.threads`). */

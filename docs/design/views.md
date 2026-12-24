@@ -164,7 +164,8 @@ on me" opens it; its chevron opens the quick view (the dropdown) as
 before.
 
 - **Rows** show the title (one line, with an ellipsis), the ID in mono, who
-  asked, the age of the wait and, for a structured wait, "N questions". The
+  asked, the age and the viewer's question preview. Structured waits show
+  "N questions" and the headers when loaded, not the Markdown source. The
   newest wait is first across all boards, up to the newest 500 waits
   ("Showing the first 500." past the cap). A new wait comes in at the top.
   The view hides sensitive text in the list and item panel.

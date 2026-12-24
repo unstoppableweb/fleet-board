@@ -49,7 +49,7 @@ export interface QuestionGroupFormProps {
   closed: Accessor<string | null>;
   compactClosed?: boolean;
   directory?: MentionDirectory;
-  waitingOn?: Accessor<string | undefined>;
+  waitingOn?: Accessor<string[] | undefined>;
   /** Where the draft is kept while the form is closed (`draftKey(item, wait)`): it outlives the form. */
   storeKey?: string;
   /** Opens an attachment named as a question's context (the panel's preview); false when it isn't found. */
@@ -339,7 +339,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
       <div class="qg-actions">
         {"\n\n"}
         <span class="qg-status" role="status" data-testid="question-form-status">
-          {redactText(closed() ?? (unpinned() ? NO_WAIT_ID : sent() ? "Sent. The wait clears when the update arrives." : "Answers all at once · Ctrl+Enter or ⌘+Enter"))}
+          {redactText(closed() ?? (unpinned() ? NO_WAIT_ID : sent() ? "Sent. These questions clear when the update arrives." : "Answers all at once · Ctrl+Enter or ⌘+Enter"))}
         </span>
         <Show when={showFields()}>
           <Button type="submit" variant="primary" size="sm" busy={busy()} disabled={sent() || closed() !== null || unpinned()} testid="question-form-submit">
