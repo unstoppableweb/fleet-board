@@ -67,6 +67,8 @@ chunk on demand. The built UI serves the
 [Lucide and Feather licenses](../../crates/board-ui/web/public/LICENSE-LUCIDE.txt).
 An unknown name uses `kanban`. A missing color uses one of nine presets
 chosen from the board ID, so renaming the board keeps its color.
+The default drawing uses the same space and color while a drawing loads.
+It stays visible if the chunk fails to load.
 
 The glyph uses a display shade that reaches 3:1 on the normal, hover and
 selected backgrounds in either theme. The shade applies only to the
