@@ -1249,7 +1249,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const answerSteal = (yes: boolean): void => {
     const open = steal();
     setSteal(null);
-    open?.resolve(yes && !writeBlocked());
+    open?.resolve(yes && !frozen());
   };
   let disposed = false;
   let releaseWait!: () => void;
@@ -1266,18 +1266,20 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const confirmSteal =
     (to: string | null) =>
     async (ask: StealAsk): Promise<boolean> => {
-      if (disposed || writeBlocked()) return false;
+      if (disposed || frozen()) return false;
       try {
         await Promise.race([loadConfirmDialog(), gone]);
       } catch (error) {
         if (!disposed && !writeBlocked()) p.report(PANEL_WHAT.owner, error);
         return false;
       }
-      if (disposed || writeBlocked()) return false;
+      if (disposed || frozen()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   const scale = (): EstimateScale | undefined => props.estimateScale?.();
   const setEstimate = (points: number | null): void => {
+    const choices = scalePoints(scale());
+    if (choices.length === 0 || (points !== null && !choices.includes(points))) return;
     if (points === (card().estimate ?? null) || busy() || frozen()) return;
     void p.write("set the estimate", setBusy, () => controller.setEstimate(points, newIdempotencyKey(), card().version))
       .then(() => restoreItemFocus(buttons.estimate));
@@ -1355,11 +1357,12 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule } | null>(null);
   let fields: HTMLElement | undefined;
   type RowKind = PropertyKind | "estimate";
+  const menuBlocked = (kind?: RowKind): boolean => frozen() || (kind === "estimate" && !estimatesOn(scale()));
   const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
   const openMenu = (kind: RowKind, from?: HTMLElement): void => {
     const anchor = from ?? buttons[kind];
-    if (!anchor || frozen()) return;
+    if (!anchor || menuBlocked(kind)) return;
     const active = document.activeElement;
     const back = active instanceof HTMLElement && fields?.closest("aside")?.contains(active) ? active : anchor;
     const ticket = (opening += 1);
@@ -1372,7 +1375,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         stop();
         const now = document.activeElement;
         const stayed = now === active || now === null || now === document.body;
-        if (ticket === opening && stayed && anchor.isConnected && !frozen()) setMenu({ kind, anchor, back, mod });
+        if (ticket === opening && stayed && anchor.isConnected && !menuBlocked(kind)) setMenu({ kind, anchor, back, mod });
       },
       () => {
         stop();
@@ -1385,7 +1388,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   });
   /** A queued write, with the busy flag (the selects wait while it is in flight). */
   const busyWhile = async <T,>(run: () => Promise<T>): Promise<T> => {
-    if (writeBlocked()) throw new Error("This item is unavailable.");
+    if (frozen()) throw new Error("This item is unavailable.");
     setBusy(true);
     try {
       return await run();
@@ -1425,7 +1428,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
-    unavailable: writeBlocked,
+    unavailable: frozen,
     // Through the item's notice (`itemNotice`): a "moved to another board" one shows in the panel that follows the task.
     notify: (text) => itemNotice(card().id, redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
@@ -1445,16 +1448,19 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  keepFocusOnChange(writeBlocked, (element) => {
+  const overlayBlocked = (): boolean => menuBlocked(menu()?.kind);
+  keepFocusOnChange(overlayBlocked, (element) => {
     const kind = menu()?.kind;
     return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
       || (steal() !== null && element.closest('[data-testid="steal-confirm"]') !== null)
       || (dueOpen() && element.closest('[data-testid="due-popover"]') !== null);
   }, () => p.blocked() ? undefined : fields?.closest("aside") ?? undefined);
-  createEffect(on(writeBlocked, (blocked) => {
+  createEffect(on(overlayBlocked, (blocked) => {
     if (blocked) {
       opening += 1;
       setMenu(null);
+    }
+    if (frozen()) {
       setDueOpen(false);
       answerSteal(false);
     }

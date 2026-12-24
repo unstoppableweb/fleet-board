@@ -1952,11 +1952,18 @@ test("estimates: the settings scale, the panel row, the card text and history; a
   await rpc(state, "update_board", { board, estimate_scale: "exponential" });
   await expect(cardText).toHaveText("Estimate 3");
   await expect(picker).toHaveText("3 (off the scale)");
-  // Off: no row, no card text; the value stays stored.
+  // Turning the scale off also closes an open picker while keeping the saved estimate.
+  await picker.click();
+  const menu = page.getByTestId("estimate-menu");
+  await expect(menu.getByRole("menuitemradio", { name: "No estimate" })).toBeVisible();
   await rpc(state, "update_board", { board, estimate_scale: "off" });
-  await expect(panel.getByTestId("item-estimate")).toHaveCount(0);
+  await expect(picker).toHaveCount(0);
+  await expect(menu).toHaveCount(0);
   await expect(cardText).toHaveCount(0);
   expect((await rpc(state, "get_item", { item: ref })).item.estimate).toBe(3);
+  await rpc(state, "update_board", { board, estimate_scale: "tshirt" });
+  await expect(picker).toHaveText("M");
+  await expect(menu).toHaveCount(0);
 });
 
 test("a deleted item closes its panel with a notice", async ({ page }) => {
@@ -2242,10 +2249,14 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   await expect(more).toHaveText("Load older");
   expect((await more.boundingBox())!.y).toBeLessThan((await panel.locator('[data-testid="feed"]').boundingBox())!.y);
   await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
+  await panel.getByTestId("labels-edit").click();
+  const labelsMenu = page.getByTestId("labels-menu");
+  await expect(labelsMenu).toBeVisible();
 
   reload.arm();
   gap.end();
   await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
+  await expect(labelsMenu).toHaveCount(0);
   await expect(panel.locator('[data-testid="item-reloading"]')).toHaveText("Refreshing…");
   await expect(more).toBeDisabled();
   await expect(panel.locator('[data-testid="history-error-retry"], [data-testid="comments-error-retry"]')).toHaveCount(0);
