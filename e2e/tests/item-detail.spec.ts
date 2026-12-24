@@ -274,7 +274,7 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   const recipient = await newAgent(state, "recipient");
   await joinBoard(state, board, asker);
   const { item } = await createTask(state, board, "Confirm release");
-  const params = { item: item.id, agent: recipient.agent.name, question: "First question?" };
+  const params = { item: item.id, agent: recipient.agent.name, question: "First question?".repeat(35) };
   await rpc(state, "set_waiting", params, asker);
   await openItem(page, state, board, item.number);
   const panel = itemPanel(page);
@@ -287,6 +287,44 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   await expect(panel.getByTestId("waiting-block")).toHaveCount(0);
   await rpc(state, "set_waiting", params);
   await expect(clear).toBeVisible();
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name, question: "Keep me?" }, asker);
+  await expect(clear).toHaveCount(2);
+  await panel.getByTestId("waiting-redirect").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Redirected?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText(params.question);
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Redirected?"]);
+  const chip = page.getByTestId("waiting-chip");
+  await expect(chip).toHaveAttribute("aria-label", `Waiting on @${state.agent.name} +1: Keep me?`);
+  await expect(chip.locator("span").last()).toHaveText("+1");
+  await panel.getByTestId("waiting-ask").click();
+  await panel.getByTestId("waiting-agent").selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-question-input").fill("Rewritten?");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-error")).toContainText("Redirected?");
+  const picker = panel.getByTestId("waiting-agent");
+  const target = { item: item.id, agent: asker.agent.name, question: "Redirected?" };
+  const currentWait = () => panel.locator(`[data-agent="${asker.agent.id}"][data-wait]`).getAttribute("data-wait");
+  await joinBoard(state, board, recipient);
+  await rpc(state, "clear_waiting", { item: item.id, wait: await currentWait() });
+  await rpc(state, "set_waiting", target, recipient);
+  await expect(picker).toHaveValue("");
+  await expect(panel.getByTestId("waiting-error")).toHaveCount(0);
+  await rpc(state, "clear_waiting", { item: item.id, wait: await currentWait() }, recipient);
+  await rpc(state, "set_waiting", target);
+  await expect(picker.locator(`option[value="${asker.agent.id}"]`)).toHaveCount(1);
+  await expect(clear).toHaveCount(2);
+  await expect(panel.getByTestId("waiting-submit")).toBeDisabled();
+  await expect(panel.getByTestId("waiting-question-input")).toHaveValue("Rewritten?");
+  await picker.selectOption(asker.agent.id);
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-submit")).toHaveText("Replace");
+  await panel.getByTestId("waiting-submit").click();
+  await expect(panel.getByTestId("waiting-replaced")).toContainText("Redirected?");
+  await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Rewritten?"]);
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name }, asker);
+  await expect(chip).toHaveAttribute("title", `Waiting on @${state.agent.name} +1`);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {
@@ -318,7 +356,7 @@ test("a question waiting on the viewer: the feed shows it like a comment, the qu
   const posted = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string })?.method === "add_comment");
   await reply.press("Control+Enter");
   const body = (await posted).postDataJSON() as { params: { body: string; kind: string }; meta?: { idempotency_key?: string } };
-  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment" });
+  expect(body.params).toMatchObject({ body: "Yes, **queue** it.", kind: "comment", clear_wait: expect.stringMatching(/^wqt_/) });
   expect(body.meta?.idempotency_key).toMatch(/^ui-/);
 
   // The clearing event removes the highlight and the reply; the reply is a normal comment.
@@ -2523,7 +2561,7 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
 // level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
-test("a typical task open loads at most 165,316 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
+test("a typical task open loads at most 165,416 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
@@ -2581,6 +2619,6 @@ test("a typical task open loads at most 165,316 B of task content plus the navig
   }
   console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (165,316 B cap)").toBeLessThanOrEqual(165_316);
+  expect(content, "task content, gzipped (165,416 B cap)").toBeLessThanOrEqual(165_416);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
 });

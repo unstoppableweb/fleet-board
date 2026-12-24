@@ -533,25 +533,38 @@ test("access loss before the tree loads reloads the page and stops Find PR pagin
   await expect(result).toHaveCount(0);
 });
 
-test("access loss during a Waiting read reloads the page and removes the list and count", async ({ page }) => {
+test("access end during a Waiting read reloads the page and removes the list, count and draft", async ({ page }) => {
   const { state, board, viewer, url } = await hostedBoard(page);
   const { item } = await createTask(state, board, "Waiting result");
-  await rpc(state, "set_waiting", { item: `${board}#${item.number}`, agent: viewer.agent.name, question: "Ready?" });
+  await rpc(state, "set_waiting", {
+    item: `${board}#${item.number}`, agent: viewer.agent.name, question: "Ready?",
+    questions: [{ id: "ready", header: "Readiness", question: "Ready?" }],
+  });
   await page.goto(url);
   await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
   const toggle = page.getByTestId("waiting-toggle");
   await expect(toggle).toHaveAttribute("data-count", "1");
+  await page.getByTestId("waiting-link").click();
+  const pane = page.getByTestId("waiting-pane");
+  const draft = pane.getByTestId("question-freeform-text");
+  await draft.fill("Draft waiting answer");
+  let answers = 0;
+  page.on("request", (request) => {
+    if (request.url().endsWith("/api/v1/rpc") && request.postDataJSON()?.method === "answer_wait") answers++;
+  });
   const { pending } = await holdAccessRead(page, "waiting_on", viewer.agent.id);
   await toggle.click();
   const request = await pending;
   expect(request.failure()).toBeNull();
   const row = page.getByTestId("waiting-entry");
   await expect(row).toContainText("Waiting result");
-  await expectAccessReload(page, () => rpc(state, "remove_member", { board, agent: viewer.agent.id }), ["Waiting result", "Ready?"]);
+  await expectAccessReload(page, () => rpc(state, "remove_member", { board, agent: viewer.agent.id }), ["Waiting result", "Ready?", "Draft waiting answer"]);
   await expect.poll(() => request.failure()).not.toBeNull();
   await expect(toggle).toHaveCount(0);
   await expect(page.getByTestId("waiting-count")).toHaveCount(0);
   await expect(row).toHaveCount(0);
+  await expect(pane).toHaveCount(0);
+  expect(answers).toBe(0);
 });
 
 test("access loss reloads an open task and removes old Find PR results and navigation data", async ({ page }) => {
