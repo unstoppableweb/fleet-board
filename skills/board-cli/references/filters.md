@@ -159,7 +159,7 @@ board task list [flags...] --filter FILTER
   (priority, urgent first, then board, then status position, then rank). The
   item id breaks every tie. `completed` puts items that are not complete last, `estimate` puts
   items with no estimate last, and `due` puts items with no due date last, in both directions.
-- **`waiting` order:** when the current wait started. `waiting-desc` puts
+- **`waiting` order:** when the oldest matching wait started. `waiting-desc` puts
   the newest wait first. It needs a `waiting:` term that names agents
   (`waiting:@me`), else the command exits 64 with `invalid_request`. A daemon
   without the feature `query.waiting_order` also refuses it.

@@ -5,6 +5,8 @@
 // Rows have a fixed height, so a drop slot is arithmetic on the scroll
 // offset and works for cards outside the rendered window too.
 
+import { CARD_CONTROL, isTouch, MOUSE_SLOP, TOUCH_HOLD_MS } from "./targets";
+
 export interface DndOptions {
   root: HTMLElement;
   /** Height of one card row in px (card + gap). */
@@ -55,9 +57,7 @@ interface Pending {
   timer: ReturnType<typeof setTimeout> | null;
 }
 
-const MOUSE_SLOP = 4;
 const TOUCH_SLOP = 8;
-const TOUCH_HOLD_MS = 250;
 const EDGE = 48;
 
 export function attachDnd(opts: DndOptions): () => void {
@@ -186,6 +186,7 @@ export function attachDnd(opts: DndOptions): () => void {
   /** Puts the focus back on the card; a card that is not shown (held below the loaded range) leaves it on the column that received it. */
   function refocus(task: string, status: string): void {
     requestAnimationFrame(() => {
+      if (document.activeElement?.closest('[aria-modal="true"]')) return;
       const card = root.querySelector<HTMLElement>(`[data-task="${CSS.escape(task)}"]`);
       if (card) {
         card.focus();
@@ -242,11 +243,11 @@ export function attachDnd(opts: DndOptions): () => void {
 
   function onPointerDown(e: PointerEvent): void {
     if (drag || e.button !== 0 || !(e.target instanceof Element)) return;
-    if (e.target.closest("a, button, input, textarea, select")) return;
+    if (e.target.closest(CARD_CONTROL)) return;
     const card = e.target.closest<HTMLElement>("[data-task]");
     const task = card?.dataset.task;
     if (!card || !task || !root.contains(card)) return;
-    const touch = e.pointerType === "touch";
+    const touch = isTouch(e);
     pending = { task, card, pointerId: e.pointerId, x: e.clientX, y: e.clientY, touch, timer: null };
     if (touch) {
       // Touch drags start with a short hold so a swipe still scrolls the column.
@@ -380,7 +381,9 @@ export function attachDnd(opts: DndOptions): () => void {
   window.addEventListener("touchmove", onTouchMove, nonPassive);
   root.addEventListener("keydown", onKeyDown, { signal });
   root.addEventListener("scroll", onScroll, { signal, capture: true, passive: true });
+  root.dataset.dndReady = "true";
   return () => {
+    delete root.dataset.dndReady;
     listeners.abort();
     finish(false);
     clearPending();

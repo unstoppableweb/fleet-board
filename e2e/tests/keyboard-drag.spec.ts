@@ -1,6 +1,6 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { column, createBoard, createTask, getItem, openBoard, readState, rpc } from "../helpers";
+import { column, createBoard, createTask, getItem, openBoard, readState, rpc, waitForDrag } from "../helpers";
 
 test.use({ viewport: { width: 1400, height: 700 } });
 
@@ -30,6 +30,7 @@ test("a keyboard drag survives its card scrolling out of the window: Escape canc
   const backlogId = await column(page, "Backlog").getAttribute("data-status");
 
   // Lift, scroll the column so the card leaves the window, lose focus, cancel.
+  await waitForDrag(source);
   await source.focus();
   await page.keyboard.press("Shift+Space");
   await expect(source).toHaveClass(/lifted/);
@@ -44,6 +45,7 @@ test("a keyboard drag survives its card scrolling out of the window: Escape canc
 
   // Lift again, scroll it away, then move right and drop with Space.
   await scrollColumn(page, "Backlog", "top");
+  await waitForDrag(source);
   await source.focus();
   await page.keyboard.press("Shift+Space");
   await expect(source).toHaveClass(/lifted/);
@@ -81,6 +83,7 @@ test("a keyboard drop below the loaded range of a column leaves the focus on tha
   const card = page.locator(`article.card[data-ref="${reference}"]`);
 
   // Lift, move to the Queued column, go to the end of its loaded cards, and drop.
+  await waitForDrag(card);
   await card.focus();
   await page.keyboard.press("Shift+Space");
   await expect(card).toHaveClass(/lifted/);

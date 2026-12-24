@@ -116,7 +116,7 @@ fn tools_list_golden() {
     let manifest = Manifest::current();
     let listed: Vec<Value> = tools::listed(Toolsets::ALL, &manifest)
         .map(|spec| {
-            let mut tool = serde_json::to_value(spec.tool()).unwrap();
+            let mut tool = serde_json::to_value(spec.tool_for(&manifest)).unwrap();
             tool.as_object_mut()
                 .unwrap()
                 .insert("x-toolset".to_owned(), json!(spec.toolset.name()));
@@ -285,6 +285,7 @@ fn answer_wait_requires_wait() {
 fn wait_guard_arguments_explain_how_to_refresh_the_manifest() {
     let mut older = Manifest::current();
     older.features.retain(|feature| feature != "wait.guard");
+    assert!(!tools::tool_names(Toolsets::ALL, &older).contains(&"board_item_set_waiting"));
     for (name, argument) in [
         ("board_item_clear_waiting", "force"),
         ("board_item_set_waiting", "replace"),

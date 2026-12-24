@@ -640,7 +640,7 @@ impl SetWaiting {
 /// A structured submission for the current wait.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerWait {
-    /// Expected active wait id from the task card; required by the store.
+    /// ID of the recipient's active or eligible ended wait; required by the store.
     /// Optional in the serialized shape for protocol compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::WaitId>,

@@ -735,8 +735,9 @@ impl Client {
             .await?;
             validate_handshake(&self.daemon, &welcome)?;
             let encoded = encode(&welcome.manifest)?;
-            if let Some(feature) = wait_feature(method, &encoded)?
-                && !welcome.manifest.has_feature(feature)
+            if let Some(feature) = wait_features(method, &encoded)?
+                .iter()
+                .find(|feature| !welcome.manifest.has_feature(feature))
             {
                 return Err(ClientError::Unsupported(format!(
                     "Daemon lacks `{feature}`. Upgrade the daemon. Run `board daemon status`."
@@ -823,7 +824,7 @@ impl Client {
         method: &'static str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, ClientError> {
-        if wait_feature(method, &body)?.is_some() {
+        if !wait_features(method, &body)?.is_empty() {
             return self.rpc_checked(method, |_| Ok(body)).await;
         }
         let body = Bytes::from(body);
@@ -2011,28 +2012,40 @@ fn encode_body(
         .map_err(|error| ClientError::Protocol(format!("could not encode RPC request: {error}")))
 }
 
-fn wait_feature(method: &str, encoded: &[u8]) -> Result<Option<&'static str>, ClientError> {
-    use board_protocol::feature::{WAIT_GUARD, WAIT_MULTI};
-    if !matches!(method, "set_waiting" | "clear_waiting" | "add_comment") {
-        return Ok(None);
+fn wait_features(method: &str, encoded: &[u8]) -> Result<&'static [&'static str], ClientError> {
+    use board_protocol::feature::{WAIT_GUARD, WAIT_IDENTITY, WAIT_MULTI};
+    if !matches!(
+        method,
+        "set_waiting" | "clear_waiting" | "add_comment" | "get_wait" | "find_items"
+    ) {
+        return Ok(&[]);
     }
     let body = serde_json::from_slice::<RequestBody>(encoded)
         .map_err(|_| ClientError::Protocol("invalid wait request".to_owned()))?;
-    let multi = match body {
-        RequestBody::SetWaiting(params) if params.replace => return Ok(Some(WAIT_GUARD)),
-        RequestBody::SetWaiting(params) => params.replace_wait.is_some(),
-        RequestBody::ClearWaiting(params) => {
-            let targeted =
-                params.agent.is_some() || params.asker.is_some() || params.reason.is_some();
-            if params.force && params.wait.is_some() && !targeted {
-                return Ok(Some(WAIT_GUARD));
-            }
-            targeted || params.force
+    let reserved = || ClientError::Unsupported("unsupported wait selector or reason".into());
+    Ok(match body {
+        RequestBody::SetWaiting(params) if params.replace_wait.is_some() => return Err(reserved()),
+        RequestBody::SetWaiting(_) => &[WAIT_GUARD],
+        RequestBody::ClearWaiting(params)
+            if params.agent.is_some()
+                || params.asker.is_some()
+                || params.reason.is_some()
+                || (params.force && params.wait.is_none()) =>
+        {
+            return Err(reserved());
         }
-        RequestBody::AddComment(params) => params.clear_wait.is_some(),
-        _ => false,
-    };
-    Ok(multi.then_some(WAIT_MULTI))
+        RequestBody::ClearWaiting(params) if params.force => &[WAIT_GUARD, WAIT_IDENTITY],
+        RequestBody::ClearWaiting(params) if params.wait.is_some() => &[WAIT_IDENTITY],
+        RequestBody::GetWait(params) if params.agent.is_some() || params.asker.is_some() => {
+            return Err(reserved());
+        }
+        RequestBody::GetWait(params) if params.wait.is_some() => &[WAIT_MULTI],
+        RequestBody::FindItems(params) if params.sort == board_core::ItemSort::Waiting => {
+            &[WAIT_MULTI]
+        }
+        RequestBody::AddComment(params) if params.clear_wait.is_some() => &[WAIT_MULTI],
+        _ => &[],
+    })
 }
 
 fn rpc_request() -> OutgoingRequest<'static> {
@@ -2890,6 +2903,15 @@ mod tests {
                 ),
             ] {
                 let request = json!({"method":method,"params":params});
+                if params.get("replace_wait").is_some()
+                    || (method == "clear_waiting" && params.get("wait").is_none())
+                {
+                    assert!(matches!(
+                        super::wait_features(method, &serde_json::to_vec(&request).unwrap()),
+                        Err(ClientError::Unsupported(_))
+                    ));
+                    continue;
+                }
                 let body: RequestBody = serde_json::from_value(request).unwrap();
                 for checked in [false, true] {
                     let send = async {

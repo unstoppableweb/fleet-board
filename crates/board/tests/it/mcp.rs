@@ -1661,6 +1661,7 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
 
     // A guarded clear (`wait`) checks `wait.identity` on the connection that
     // carries it: the older daemon would ignore `wait` and clear any wait.
+    older.pass_next(usize::MAX);
     home.ok(
         Some("alice"),
         &["-b", "web", "task", "create", "Guarded wait"],
@@ -1674,6 +1675,7 @@ fn mcp_urgent_send_checks_the_daemon_that_runs_it() -> Result<()> {
         .and_then(|rest| rest.split('"').next())
         .context("a wait_id on the plain wait")?
         .to_owned();
+    older.pass_next(0);
     let replace = mcp.request(
         "tools/call",
         json!({"name":"board_item_set_waiting", "arguments":{
@@ -2426,6 +2428,7 @@ fn relay(client: UnixStream, upstream: &Path, relayed: &Relayed) -> Result<()> {
                         "comment.if_version",
                         "wait.identity",
                         "wait.guard",
+                        "wait.multi",
                         "delivery.lanes",
                         "board.appearance",
                     ]

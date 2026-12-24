@@ -205,7 +205,7 @@ mod items {
         delivery_wait_accounting_contract,
         hosted_delivery_scope_contract, hosted_delivery_watch_contract,
         hosted_notice_scope_contract, hosted_duplicate_summary_contract,
-        wait_delivery_source_deletion_contract,
+        hosted_delivery_notice_text_contract, wait_delivery_source_deletion_contract,
         hosted_delivery_retry_scope_contract,
         hosted_wait_delivery_retry_contract,
         attachment_usage_contract, attachment_quota_contract, delete_blob_erasure_contract,
@@ -3661,6 +3661,8 @@ mod graph {
             let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
             let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
             assert!([&late, &back].iter().all(|r| matches!(r, Err(StoreError::Conflict(ConflictReason::WaitCleared)))), "{late:?} {back:?}");
+            let restored = store.reactivate_wait(&local, waited, Some(wait_id), NONE).await;
+            assert!(matches!(restored, Err(StoreError::Conflict(ConflictReason::WaitCleared))));
             // An agent's parent is an agent, not an item.
             let new = input(json!({ "name": "r1-delegate", "kind": "agent", "parent": oid }))?;
             let delegate = store.register_agent(&local, new, board_core::TokenDigest::new([144; 32])).await?.value.id;
@@ -4216,10 +4218,12 @@ mod statements {
     use std::{future::Future, sync::Arc, time::Duration};
 
     use board_core::{
-        ItemId, PageRequest, RepointReason, Timestamp,
-        input::{MarkDuplicate, Precondition, SetOwner},
+        ActorRef, AgentPatch, CommentBody, CommentKind, DeliveryChannelRegistration,
+        DeliveryContent, DeliveryMessage, ItemId, ItemKind, PageRequest, Position, RepointReason,
+        SubscriptionLevel, Timestamp, Topic,
+        input::{MarkDuplicate, MoveTo, Precondition, SetOwner},
     };
-    use board_store::{Store, WriteCtx};
+    use board_store::{ChannelExclusion, DeliveryOutcome, Store, WriteCtx};
     use board_store_postgres::store_tests::{Capture, capturing_store};
     use serde_json::json;
 
@@ -4268,6 +4272,98 @@ mod statements {
                 let lookups = recording.take()?;
                 assert_eq!(lookups.len(), 2, "{rows} rows: {lookups:?}");
                 assert!(scoped == page, "{rows} rows: the reader holds the grant");
+            }
+            Ok(())
+        }))
+    }
+
+    /// One scoping pass of a delivery runs the same two statements, the
+    /// workspace check and one lookup, for 2 and for 40 comment and status
+    /// notices, and gives each its author or status names.
+    #[test]
+    fn delivery_scoping_statements_do_not_grow_with_the_notices() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let owner = agent(&store, "batch-owner", 92).await?;
+            let reader = agent(&store, "batch-reader", 93).await?;
+            let reader_id = reader.actor.id().ok_or("agent")?;
+            let board = board(&store, &owner, "batch-page").await?;
+            let item = input(json!({
+                "board": board, "kind": "task", "title": "Item",
+                "creator_level": "none", "subscribers": [reader_id],
+            }))?;
+            let item = store.create_item(&owner, item, None).await?.value.item.id;
+            let pre = Precondition::default;
+            let level = SubscriptionLevel::All;
+            store
+                .set_subscription_level(&reader, item, reader_id, level, pre())
+                .await?;
+            let channel = DeliveryChannelRegistration::Exec {
+                argv: vec!["/unused/test-relay".to_owned()],
+                cwd: None,
+                timeout_secs: 30,
+                env: vec![],
+                content: DeliveryContent::Notice,
+                escalate_to: None,
+            };
+            let patch = AgentPatch {
+                delivery_channels: Some(vec![channel]),
+                ..AgentPatch::default()
+            };
+            let admin = WriteCtx {
+                actor: ActorRef::LocalAdmin,
+                ..owner.clone()
+            };
+            store.update_agent(&admin, reader_id, patch).await?;
+            let statuses = store.list_statuses(board, ItemKind::Task).await?.value;
+            let [first, second, ..] = statuses.as_slice() else {
+                return Err("two statuses expected".into());
+            };
+            let (mut now, mut moves) = (owner.now.0, 0);
+            for rounds in [1, 20] {
+                for _ in 0..rounds {
+                    let body = CommentBody::parse("Note")?;
+                    let kind = CommentKind::Comment;
+                    store
+                        .add_comment(&owner, item, body, kind, None, pre())
+                        .await?;
+                    // Each move changes the status, over both rounds.
+                    let status = if moves % 2 == 0 { second.id } else { first.id };
+                    moves += 1;
+                    let position = Position::default();
+                    let to = MoveTo { status, position };
+                    store.move_item(&owner, item, to, None, pre()).await?;
+                }
+                now += 1_000;
+                let batch = store
+                    .claim_delivery(Timestamp(now), &ChannelExclusion::new())
+                    .await?
+                    .ok_or("batch")?;
+                let notices = batch.payload.messages.len();
+                assert!(notices >= 2 * rounds, "{notices} notices");
+                let recording = capture.start("");
+                let content = DeliveryContent::Notice;
+                let payload = batch.payload.clone();
+                let scoped = store
+                    .scope_delivery_items(reader_id, payload, content)
+                    .await?;
+                let statements = recording.take()?.len();
+                assert_eq!(statements, 2, "statements for {notices} notices");
+                let authored = |m: &&DeliveryMessage| {
+                    m.topic == Some(Topic::Comment)
+                        && m.sender_name.as_deref() == Some("@batch-owner")
+                };
+                let authors = scoped.messages.iter().filter(authored).count();
+                assert_eq!(authors, rounds, "comment authors");
+                let moved =
+                    |m: &&DeliveryMessage| m.topic == Some(Topic::Status) && m.status_to.is_some();
+                let statuses_named = scoped.messages.iter().filter(moved).count();
+                assert_eq!(statuses_named, rounds, "status names");
+                let outcome = DeliveryOutcome::Delivered;
+                store
+                    .finish_delivery(&batch, outcome, Timestamp(now + 1))
+                    .await?;
             }
             Ok(())
         }))

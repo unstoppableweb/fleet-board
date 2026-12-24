@@ -429,6 +429,7 @@ pub(super) fn settle(
 pub(super) struct ProcessOutput {
     pub code: Option<i32>,
     pub stdout: Vec<u8>,
+    pub stdout_complete: bool,
     pub stderr: Vec<u8>,
     /// The check stopped the input.
     pub cut: bool,
@@ -610,7 +611,7 @@ async fn capture(
     mut pipe: impl AsyncRead + Unpin,
     cap: usize,
     require_complete: bool,
-) -> std::io::Result<Vec<u8>> {
+) -> std::io::Result<Option<Vec<u8>>> {
     let mut retained = Vec::new();
     let mut truncated = false;
     // Keep the two capture buffers out of the async state machine (clippy
@@ -627,10 +628,7 @@ async fn capture(
         // Continue draining after the cap: a verbose child cannot deadlock on
         // a full pipe, and retained memory remains bounded.
     }
-    if require_complete && truncated {
-        retained.clear();
-    }
-    Ok(retained)
+    Ok((!require_complete || !truncated).then_some(retained))
 }
 
 /// The delivery child, ours from its spawn to its reap.
@@ -947,13 +945,14 @@ pub(super) async fn run_with_pipes(
                     exit_code = status.code(),
                     "delivery.output_dropped: the pipes stayed open past the attempt's deadline"
                 );
-                (Vec::new(), Vec::new())
+                (None, None)
             };
             tracing::debug!(exit_code = status.code(), "delivery.exec.finished");
             Ok(ProcessOutput {
                 code: status.code(),
-                stdout,
-                stderr,
+                stdout_complete: stdout.is_some(),
+                stdout: stdout.unwrap_or_default(),
+                stderr: stderr.unwrap_or_default(),
                 cut: false,
             })
         }

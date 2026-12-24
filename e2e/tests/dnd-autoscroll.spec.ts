@@ -1,6 +1,6 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { column, createBoard, createTask, getItem, openBoard, readState } from "../helpers";
+import { column, createBoard, createTask, getItem, openBoard, readState, waitForDrag } from "../helpers";
 
 // Narrow enough that the six columns overflow the board sideways.
 test.use({ viewport: { width: 900, height: 700 } });
@@ -31,6 +31,7 @@ test("drops into the column under the pointer after the board auto-scrolls sidew
   expect(await boardArea.evaluate((el) => el.scrollLeft)).toBe(0);
 
   const card = page.locator(`article.card[data-ref="${reference}"]`);
+  await waitForDrag(card);
   const source = await card.boundingBox();
   const area = await boardArea.boundingBox();
   if (!source || !area) throw new Error("could not measure the card or the board");
