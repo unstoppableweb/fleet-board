@@ -30,11 +30,7 @@ import "../styles/waiting-list.css";
  * no module with the item panel's: a shared chunk would be another name in the entry's
  * preload map.
  */
-let dropDraft: ((key: string) => void) | undefined;
-const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionGroupForm").then((module) => {
-  dropDraft = module.dropDraft;
-  return module.default;
-}), "the questions");
+const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionGroupForm").then((module) => module.default), "the questions");
 
 /** An open answer form: its group as it was when opened, and its item's last card (to keep the row when the wait goes). */
 interface OpenForm {
@@ -190,15 +186,6 @@ export default function WaitingList(props: { waiting: WaitingUi; close: () => vo
   // typed draft (nothing to keep otherwise: an untouched form just goes) and the list is
   // complete (an item past the page shown may still be waiting).
   const self = (): string => props.waiting.feed.self;
-  const owner = self();
-  props.waiting.feed.forgetBoard = (board) => {
-    for (const [key, form] of openForms()) {
-      if (form.card.board_id !== board || key !== formKey(owner, form.card.id)) continue;
-      keepForm(key, null);
-      markTyped(key, false);
-      dropDraft?.(`${owner}\nlist\n${form.card.id}\n${form.waitId ?? ""}`);
-    }
-  };
   const live = createMemo(() => new Map(feed().items.map((item) => forRecipient(item, self()))
     .sort((left, right) => (right.waiting_since ?? 0) - (left.waiting_since ?? 0)).map((item) => [item.id, item])));
   const kept = createMemo(() => {

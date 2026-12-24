@@ -53,7 +53,7 @@ export default function LeftNav(props: {
     return board ? boardHash(board.slug, "task") : props.view;
   });
   const enabled = createMemo(() => hosted || open());
-  const { boards, reload: read, searchScope, resetSearch, invalidate } = boardResource(props, enabled);
+  const { boards, reload: read, searchScope, resetSearch } = boardResource(props, enabled);
   createEffect(() => props.setSearchScope(searchScope()));
   const { list, byId, ids } = boardRows(boards);
   const current = createMemo(() => props.route.board?.id ?? list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
@@ -74,13 +74,11 @@ export default function LeftNav(props: {
   client.onBoardsChanged = (event) => {
     const kind = event?.kind;
     if (kind && kind !== "board_updated" && kind !== "board_deleted" && !kind.startsWith("member_")) return;
-    clearTimeout(refresh);
-    if (kind === "board_deleted" || (hosted && kind === "member_left" &&
-      (event?.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
-      invalidate(event?.board);
-      return;
+    if (!event || kind === "board_deleted" || (hosted && kind === "member_left" &&
+      (event.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
+      resetSearch();
     }
-    if (!event) resetSearch();
+    clearTimeout(refresh);
     refresh = setTimeout(reload, 100);
   };
   onCleanup(() => {

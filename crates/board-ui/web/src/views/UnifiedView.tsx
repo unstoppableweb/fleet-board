@@ -192,13 +192,11 @@ export interface UnifiedViewProps {
 }
 
 const viewTitle = (props: UnifiedViewProps) => props.source ? "Favorites" : props.scope === "mine" ? "My tasks" : "Unified";
-type BoardAddress = Pick<BoardSummary, "id" | "slug" | "name">;
 
 /** Loads the board list, then shows the view over it. */
 export function UnifiedView(props: UnifiedViewProps): JSX.Element {
   const { boards, reload } = boardResource(props);
-  const initial = createMemo((list: BoardAddress[] | undefined) =>
-    list ?? (boards.error ? undefined : boards()?.map(({ id, slug, name }) => ({ id, slug, name }))));
+  const initial = createMemo((list: BoardSummary[] | undefined) => list ?? (boards.error ? undefined : boards()));
   return (
     <Show when={initial() || !boards.error} fallback={
       <div class="app">
@@ -233,7 +231,7 @@ export interface Entry extends UnifiedBoard {
   ctx: BoardCtx;
 }
 
-function Unified(props: UnifiedViewProps, boards: readonly BoardAddress[]): JSX.Element {
+function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.Element {
   const scope = props.scope;
   const mine = scope === "mine";
   const favorites = !!props.source;
@@ -290,7 +288,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardAddress[]): JSX.
   const [prText, setPrText] = createSignal("");
   const [staleMs, setStaleMs] = createSignal(0);
   const prFilter = createMemo(() => (prFeature ? parsePrFilter(prText()) : null));
-  /** The omni-search's text: filters every column in place, kept in the address as `?q=`. */
+  /** The omni-search filters every column in place. Local mode keeps `?q=` in the address. */
   const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch();
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;
@@ -307,11 +305,11 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardAddress[]): JSX.
   const byId = new Entries<Entry>(getOwner());
   const boardSlug = (id: string): string | undefined => byId.get(id)?.slug;
   const [entries, setEntries] = createSignal<Entry[]>([]);
-  const makeEntry = ({ id, slug: initialSlug, name }: BoardAddress, order: number): Entry => {
-    const controller = new BoardController(props.client.rpc, id, {
+  const makeEntry = (summary: BoardSummary, order: number): Entry => {
+    const controller = new BoardController(props.client.rpc, summary.id, {
       kind, self: props.client.agent?.id ?? null, roles,
-      onUnavailable: selfJoinAllowed ? undefined : (id) => {
-        props.client.onBoardUnavailable?.(id);
+      onUnavailable: selfJoinAllowed ? undefined : () => {
+        props.client.onBoardsChanged?.();
         stream.queueRestart();
         if (!favorites) queueServerReset();
         queuePrune();
@@ -320,16 +318,16 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardAddress[]): JSX.
     onCleanup(() => controller.dispose());
     const view = bridge(controller.store);
     const entry: Entry = {
-      id,
-      slug: initialSlug,
-      name,
+      id: summary.id,
+      slug: summary.slug,
+      name: summary.name,
       order,
       store: controller.store,
       controller,
       view,
       ctx: undefined as unknown as BoardCtx,
     };
-    let lastSlug = initialSlug;
+    let lastSlug = summary.slug;
     const slug = createMemo(() => {
       view.board();
       return (lastSlug = controller.store.board()?.slug ?? lastSlug);
@@ -356,7 +354,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardAddress[]): JSX.
         slug,
         name: () => {
           view.board();
-          return controller.store.board()?.name ?? name;
+          return controller.store.board()?.name ?? summary.name;
         },
       },
       statusNote: (card) => {
@@ -596,13 +594,12 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardAddress[]): JSX.
       props.waiting?.applyBoardEvent(envelope);
     },
   });
-  if (!selfJoinAllowed && props.inbox) onCleanup(props.inbox.onReset(stream.resetGrants));
   // Each board's load (and later reload: a reset, an overflow) restarts the
   // stream from the oldest loaded cursor, so live updates start with the
   // first board loaded and a slow or failing board holds up no other; a board
   // that loads later, from an older cursor, gets its events replayed.
   const boardsReady = (): boolean => pagingReady(selfJoinAllowed, loading);
-  const addBoards = (boards: readonly BoardAddress[]): void => {
+  const addBoards = (boards: readonly BoardSummary[]): void => {
     const added: Entry[] = [];
     for (const summary of boards) {
       if (byId.get(summary.id) !== undefined) continue;

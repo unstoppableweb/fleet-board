@@ -1,4 +1,5 @@
 // The UI's hash routes. Framework-agnostic so they are unit-tested.
+import { hostedRpc } from "./accessEnd";
 import type { ItemKind } from "./api/types";
 import { redactText } from "./safeLinks";
 
@@ -45,12 +46,12 @@ export const QUERY_MAX = 256;
 
 /**
  * The search a hash carries (`…?q=login`): the omni-search's
- * free-text criterion, kept in the address so a filtered view is linkable.
+ * free-text criterion in local mode, where a filtered view is linkable.
  * One criterion today; the filter text can carry it later.
  */
 export function hashQuery(hash: string): string {
   const at = hash.indexOf("?");
-  if (at < 0) return "";
+  if (hostedRpc || at < 0) return "";
   try {
     // Capped like the search field: a crafted link's query never gets longer
     // than one a human can type, so the filter's cost stays bounded.
@@ -68,14 +69,14 @@ export function hashQuery(hash: string): string {
 /** `hash` with its search replaced by `query` (none when blank). */
 export function withQuery(hash: string, query: string): string {
   const path = pathOf(hash);
-  return query.trim() === "" ? path : `${path}?${new URLSearchParams({ q: query }).toString()}`;
+  return hostedRpc || !query.trim() ? path : `${path}?${new URLSearchParams({ q: query })}`;
 }
 
 /** The hash without its search, for the route patterns. */
-const pathOf = (hash: string): string => {
+function pathOf(hash: string): string {
   const at = hash.indexOf("?");
   return at < 0 ? hash : hash.slice(0, at);
-};
+}
 
 /** The board view a hash names (with an open item), or null for the board picker. */
 export function parseRoute(rawHash: string): BoardRoute | null {

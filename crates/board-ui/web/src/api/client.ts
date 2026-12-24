@@ -269,7 +269,6 @@ export class ApiClient {
   /** Called whenever one of this token's event streams connects (the first time and on each reconnect). */
   onStreamConnected: (() => void) | null = null;
   onBoardsChanged?: (event?: EventEnvelope) => void;
-  onBoardUnavailable?: (board: string) => void;
   /** What the daemon offers, once `hello` has answered. */
   manifest: Manifest | null = null;
   /**

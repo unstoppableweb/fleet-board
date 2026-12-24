@@ -342,15 +342,6 @@ export class MultiBoardStream<E extends BoardEntry> {
     void this.load(entry, true, supersede).catch(() => undefined);
   }
 
-  /** An inbox reset either names a removed grant or requires fresh snapshots. */
-  resetGrants = (id?: string): void => {
-    if (!id) return this.refreshGrants(undefined, false);
-    this.discovering.get(id)?.();
-    this.discovering.delete(id);
-    const entry = this.opts.entries.get(id);
-    if (entry) this.refreshGrants(entry, false, []);
-  };
-
   private refreshGrants(changed?: E, readable = true, entries = this.opts.entries.values()): void {
     if (this.disposed) return;
     if (changed !== undefined) {

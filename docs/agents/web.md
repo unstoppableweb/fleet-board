@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,469 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,631 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 166,469 B
-  content cap (166,369 B measured with board identity, plus 100 B of room).
+  Count all other files against the 166,631 B
+  content cap (166,531 B measured with board identity, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,15 +195,15 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 376,931 B** (about 368.1 KB) covers all JS and CSS in
+- **Total at most 376,702 B** (about 367.9 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with board identity (376,831 B), plus
-  100 B of room. Main measured 371,782 B before board identity.
+  The cap uses the measured total with board identity (376,602 B), plus
+  100 B of room. Main measured 371,865 B before board identity.
   The prior cap (370,495 B) used 370,395 B with deferred drag and the
   move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
@@ -3026,10 +3026,11 @@ follows Linear's in-view filter and `⌘K`:
   prefix, substring, subsequence (3+ letters, not spread out), one typo (4+
   letters; two from 8), each word scored and averaged; it returns the
   matched spans for highlighting. `src/search/cards.ts` applies it to a card.
-- **The address:** the query is `?q=` on the view's hash (`#/b/web?q=login`,
+- **The address:** in local mode, the query is `?q=` on the view's hash (`#/b/web?q=login`,
   `#/unified?q=login`, kept when an item opens or closes), one free-text
   criterion that the filter text can carry later (the free-text
-  chip). `route.ts` strips it before matching a route.
+  chip). `route.ts` strips it before matching a route. Hosted mode keeps
+  the query in page memory.
 - **Quick open:** `⌘K` / `Ctrl+K` (from anywhere in the view, a field too)
   opens the palette (`src/search/Palette.tsx`, a lazy chunk): a modal
   combobox over providers (`src/search/providers.ts`). The board view's are
@@ -3381,8 +3382,17 @@ whose manifest lacks the `inbox` feature gets no inbox button.
   first). After a burst of events it is confirmed with `inbox_counts`;
   that answer, and `X-Board-Unread` on any RPC response, are dropped when an
   event was applied after their request was sent.
-- **Reset**: a stream `reset`, a 410 or an event from another store re-lists
-  and restreams from the new list's cursor.
+- **Reset**: when the server resets the inbox stream (no replay from the cursor), the hosted page
+  reloads through the same access-end path as a removal notice, with the
+  same one-minute reload limit. In local mode the inbox re-lists and
+  restarts from the new list's cursor. Replaying events after a reconnect
+  does not itself reload the page. An overflow digest keeps the page open.
+- **Board access**: after a hosted grant ends, the server refuses every
+  read and write for that board in all cases. The tab stores its reload time
+  and pending notice in session storage. The session check consumes the
+  pending notice and keeps the reload time. The navigation list reads
+  again on focus, certain view changes, board changes and stream recovery.
+  The hosted unified view also checks every 15 seconds.
 - Opening a message calls `read_messages`; its body (and, for
   `board_joined`/`instructions_changed`, the referenced instructions) is
   shown as plain text. Its `ref` links to the item's detail panel on its

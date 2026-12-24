@@ -44,7 +44,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
   if (inbox) {
     onCleanup(inbox.onEvent((event) => feed.applyInboxEvent(event)));
     onCleanup(inbox.controller.onReloaded(() => void feed.load()));
-    onCleanup(inbox.onReset((board) => feed.reset(board)));
+    onCleanup(inbox.onReset(() => feed.reset()));
   }
   void feed.load();
   onCleanup(() => feed.dispose());

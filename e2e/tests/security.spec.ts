@@ -105,12 +105,12 @@ test("board appearance uses only local drawings and validated hex colors", async
   expect(requests).toEqual([]);
 });
 
-async function appearanceBoard(page: Page) {
+test("confirmed board access loss reloads and removes the board identity", async ({ page }) => {
   const state = readState();
-  const board = await createBoard(state, "appearance-access");
+  const name = "Board before access ends";
+  const board = await createBoard(state, "appearance-access", { name });
   const viewer = await newAgent(state, "appearance-reader", "human");
   await joinBoard(state, board, viewer);
-  const { item } = await createTask(state, board, "Read the board");
   await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
   await page.route("**/api/v1/hello", async (route) => {
     const response = await route.fetch();
@@ -118,97 +118,26 @@ async function appearanceBoard(page: Page) {
     json.manifest.features.push("board.join_requires_grant");
     await route.fulfill({ response, json });
   });
-  await authorize(page, state, viewer);
-  return { state, board, viewer, item };
-}
+  await openBoard(page, state, board, viewer);
+  const glyph = page.locator("h1 .entity-icon");
+  const rowGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await expect(glyph).toHaveAttribute("style", /#12ab34/);
+  await expect(glyph.locator("path")).toHaveCount(4);
+  await expect(rowGlyph).toHaveAttribute("style", /#12ab34/);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
 
-const boardUnavailable = {
-  status: 404,
-  json: { ok: false, error: { code: "not_found", message: "Board unavailable", retryable: false } },
-};
-
-test("board appearance waits for a fresh snapshot after a grant reset", async ({ page }) => {
-  const { state, board, viewer, item } = await appearanceBoard(page);
-  let release!: () => void;
-  let captured!: () => void;
-  const held = new Promise<void>((resolve) => { release = resolve; });
-  const ready = new Promise<void>((resolve) => { captured = resolve; });
-  let first = true;
-  let removed = false;
-  await page.route("**/api/v1/rpc", async (route) => {
-    const body = route.request().postDataJSON();
-    if (body?.method === "get_board_view" && [board, item.board_id].includes(body.params.board)) {
-      if (!first) return removed ? route.fulfill(boardUnavailable) : route.fallback();
-      first = false;
-      const response = await route.fetch();
-      captured();
-      await held;
-      return route.fulfill({ response });
-    }
-    if (body?.method !== "list_boards" || !removed) return route.fallback();
-    const response = await route.fetch();
-    const json = await response.json();
-    json.result.items = json.result.items.filter((entry: { id: string }) => entry.id !== item.board_id);
-    await route.fulfill({ response, json });
-  });
-  try {
-    await page.goto(boardUrl(state, board));
-    await ready;
-    const row = page.getByTestId("nav-board").and(page.locator(`[data-slug="${board}"]`));
-    await expect(row.locator(".entity-icon")).toHaveAttribute("style", /#12ab34/);
-    await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
-    removed = true;
-    await rpc(state, "remove_member", { board, agent: viewer.agent.id });
-    await expect(row).toHaveCount(0);
-    const received = page.waitForResponse((response) => response.ok() &&
-      response.request().postDataJSON()?.method === "get_board_view");
-    release();
-    await (await received).finished();
-    await frames(page);
-    await expect(page.locator("h1 .entity-icon")).toHaveCount(0);
-    await expect(page.getByTestId("board-unavailable")).toBeVisible();
-  } finally {
-    release();
-  }
+  const reload = page.waitForRequest((request) => request.isNavigationRequest() &&
+    request.frame() === page.mainFrame());
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  expect(await page.evaluate(() => performance.getEntriesByType("navigation")
+    .map((entry) => (entry as PerformanceNavigationTiming).type))).toEqual(["reload"]);
+  await expect(page.getByText(name, { exact: true })).toHaveCount(0);
+  await expect(page.locator(".entity-icon")).toHaveCount(0);
+  await expect(page.locator('[style*="#12ab34"]')).toHaveCount(0);
 });
-
-for (const view of ["unified", "waiting"] as const) {
-  test(`the ${view} view removes a board's appearance when a scoped read is unavailable`, async ({ page }) => {
-    const { state, board, viewer, item } = await appearanceBoard(page);
-    if (view === "waiting") {
-      await rpc(state, "set_waiting", { item: `${board}#${item.number}`, agent: viewer.agent.id, question: "Ready?" });
-    }
-    let deny!: () => void;
-    let resume!: () => void;
-    const heldRead = new Promise<void>((resolve) => { deny = resolve; });
-    const heldList = new Promise<void>((resolve) => { resume = resolve; });
-    let denied = false;
-    await page.route("**/api/v1/rpc", async (route) => {
-      const body = route.request().postDataJSON();
-      if (body?.method === "get_board_view" && body.params.board === item.board_id) {
-        await heldRead;
-        return route.fulfill(boardUnavailable);
-      }
-      if (body?.method === "list_boards" && denied) await heldList;
-      return route.fallback();
-    });
-    try {
-      await page.goto(`${state.httpUrl}/#/${view}`);
-      const row = page.getByTestId("nav-board").and(page.locator(`[data-slug="${board}"]`));
-      await expect(row.locator(".entity-icon")).toHaveAttribute("style", /#12ab34/);
-      if (view === "waiting") await page.getByTestId("waiting-row").filter({ hasText: "Read the board" }).click();
-      denied = true;
-      const unavailable = page.waitForResponse((response) => response.status() === 404 &&
-        response.request().postDataJSON()?.method === "get_board_view");
-      deny();
-      await unavailable;
-      await expect(row).toHaveCount(0);
-    } finally {
-      deny();
-      resume();
-    }
-  });
-}
 
 test("boardd serves the drawing license notices", async ({ request }) => {
   const { httpUrl } = readState();

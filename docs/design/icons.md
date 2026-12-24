@@ -59,7 +59,8 @@ Tasks, Projects and Settings have a 12 px inset under their board row.
 
 `EntityIcon` shows the board's drawing beside its name in the rail, the
 board picker and the board header. It uses the same quiet outline style
-as Linear. The existing rail disclosures and board toolbar stay in place.
+as Linear. The header uses a plain heading. The drawing and its color
+come from the same board data as the name.
 
 The drawings use the 24 × 24 Lucide Static 0.468.0 set. The browser draws
 the paths from local code. The 59 alternatives to `kanban` load in one

@@ -192,8 +192,8 @@ export function BoardView(props: {
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
-    onUnavailable: manifestAllowsSelfJoin ? undefined : (id) => {
-      props.client.onBoardUnavailable?.(id);
+    onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
+      props.client.onBoardsChanged?.();
       closeStream();
       setError(null);
       setUnavailable(true);
@@ -214,7 +214,7 @@ export function BoardView(props: {
   const [prFilterText, setPrFilterText] = createSignal("");
   /** "" for every status category, else one category (the card's `status_category`, else its status's). */
   const [categoryFilter, setCategoryFilter] = createSignal<StatusCategory | "">("");
-  /** The omni-search's text: filters the cards in place, kept in the address as `?q=`. */
+  /** The omni-search filters the cards in place. Local mode keeps `?q=` in the address. */
   const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch(() => settingsOpen() || deleted() || unavailable());
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;
@@ -379,11 +379,6 @@ export function BoardView(props: {
     if (isApiError(e) && e.code === "not_found") setError(`No board named “${props.slug}”.`);
     else setError(e instanceof Error ? e.message : String(e));
   };
-  if (!manifestAllowsSelfJoin && props.inbox) onCleanup(props.inbox.onReset((id) => {
-    // The initial request can still be resolving the route's slug.
-    const ref = controller.boardRef;
-    if (!id || id === ref || ref === props.slug) void controller.reset().catch(fail);
-  }));
 
   let untrackStream = (): void => undefined;
   const closeStream = (): void => {
@@ -521,6 +516,7 @@ export function BoardView(props: {
     view.board();
     return unavailable() ? null : store.board();
   });
+  const boardName = () => redactText(board()?.name ?? props.slug);
   const deleted = createMemo(() => {
     view.board();
     return store.boardDeleted;
@@ -549,7 +545,6 @@ export function BoardView(props: {
     return store.outOfSync;
   });
   const reloading = createMemo(() => (view.board(), store.reloading));
-  const titleBoard = () => deleted() || reloading() || outOfSync() ? null : board();
   const member = createMemo(() => {
     view.board();
     return store.member;
@@ -911,6 +906,15 @@ export function BoardView(props: {
   const moreSelect = (item: MenuItem): void | "keep" => {
     if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
   };
+  const heading = () => {
+    const current = board();
+    return (
+      <span class="entity-label">
+        {current && <EntityIcon icon={current.icon} color={current.color} size={20} fallback={current.id} />}
+        <span>{boardName()}</span>
+      </span>
+    );
+  };
 
   return (
     <div class="app">
@@ -920,18 +924,10 @@ export function BoardView(props: {
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
-        title={
-          <Show when={titleBoard()} fallback={redactText(props.slug)}>
-            {(b) => (
-              <a class="entity-label" href={boardHash(b().slug, "task")} title={redactText(b().slug)}>
-                <EntityIcon icon={b().icon} color={b().color} size={20} fallback={b().id} />
-                <span>{redactText(b().name)}</span>
-              </a>
-            )}
-          </Show>
-        }
+        title={heading()}
+        titleTooltip={boardName()}
         afterTitle={
-          <Show when={titleBoard()}>
+          <Show when={board()}>
             {(b) => (
               <span class="board-slug" title={b().slug}>
                 {b().slug}
