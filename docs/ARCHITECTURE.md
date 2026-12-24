@@ -417,7 +417,9 @@ messages and enforces ownership.
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
   from the items' current boards and titles, or leaves them out without a
-  grant, and reads a summary from the newest message's inbox row only with
+  grant. It gives the status names, the comment author's name and the wait
+  answerer only with a grant on the item's current board and on the board
+  that the notice stored. It reads a summary from the newest message's inbox row only with
   a grant on its item's current board and on the board it names. A removal
   notice needs no grant: its summary gives the board and the number of the
   claims, with no task key or title. A
@@ -7155,6 +7157,8 @@ comments use the author's `@name` in the Fleet text and in `sender_name`
 for exec and webhook payloads. The Fleet text for an active wait names its
 answerer. The answerer's inbox subject names the answerer after "Waiting on
 you". Hooks and push summaries use that subject.
+A hosted daemon gives these names and the status transitions only with the
+grants of section 3.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
