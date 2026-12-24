@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 166,275 B**: what a typical task open loads (the first load,
+- **Task content ≤ 166,658 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -3140,8 +3140,9 @@ and parent. No server change: `move_item`, `update_item` (`priority`,
 - **Writes**: card pickers use the existing per-item queue
   (`properties/queue.ts`). Task and project panels use one in-flight
   property write. Their rows disable during a write or refresh and while
-  card choices are pending for the item. An open picker shows “Saving…”
-  for pending writes. An ordinary refresh dismisses an idle picker.
+  card choices are pending for the item. An open picker keeps its filter
+  and shows “Saving…” while its choices wait. A refresh updates the
+  current choice and item version before it enables picks again.
   A pick uses the displayed item version at the time of selection. A
   refusal shows by the property. The panel applies successful answers
   before their events arrive.

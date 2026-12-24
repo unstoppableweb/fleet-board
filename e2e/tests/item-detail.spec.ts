@@ -2311,33 +2311,42 @@ async function holdReload(page: Page, itemId: string, restored: { description?: 
   return { arm: () => (armed = true), release: () => release(), hit };
 }
 
-test("an ordinary refresh disables property picks and makes them available again", async ({ page }) => {
+test("a refresh keeps the filter and updates the choices before the next pick", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "picker-refresh");
   const { label } = await rpc(state, "create_label", { board, name: "Refresh label" });
   const { item } = await createTask(state, board, "Refresh before a pick");
   const ref = `${board}#${item.number}`;
-  const stream = await holdBoardStream(page);
   const refresh = await holdReload(page, item.id, { title: item.title });
+  const stream = await holdBoardStream(page);
   await openItemQuiet(page, state, board, item.number);
   const panel = itemPanel(page);
   const row = panel.getByTestId("labels-edit");
   await row.click();
-  await expect(page.getByTestId("labels-menu")).toBeVisible();
+  const menu = page.getByTestId("labels-menu");
+  const search = menu.getByRole("searchbox");
+  const choice = menu.getByTestId("label-option");
+  await search.fill("Refresh");
+  await expect(choice).toHaveAttribute("aria-checked", "false");
   try {
+    await rpc(state, "update_item", { item: ref, add_labels: [label.id] });
     refresh.arm();
     stream.end();
     await refresh.hit;
     await expect(row).toBeDisabled();
-    await expect(page.getByTestId("labels-menu")).toHaveCount(0);
-    await row.dispatchEvent("click");
-    await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+    await expect(menu).toContainText("Saving");
+    await expect(search).toHaveValue("Refresh");
+    await expect(search).toBeFocused();
+    await expect(choice).toBeDisabled();
+    await choice.dispatchEvent("click");
   } finally {
     refresh.release();
   }
-  await row.click();
-  await page.getByTestId("labels-menu").getByTestId("label-option").click();
-  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.labels).toEqual([label.id]);
+  await expect(search).toHaveValue("Refresh");
+  await expect(search).toBeFocused();
+  await expect(choice).toHaveAttribute("aria-checked", "true");
+  await choice.click();
+  await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.labels ?? []).toEqual([]);
 });
 
 test("while a reload's read is in flight, paging, Retry and writes are disabled; the first page shows after", async ({ page }) => {
@@ -2373,7 +2382,7 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   reload.arm();
   gap.end();
   await expect(panel).toHaveAttribute("data-reloading", "true", { timeout: 15_000 });
-  await expect(labelsMenu).toHaveCount(0);
+  await expect(labelsMenu).toContainText("Saving");
   await expect(panel.locator('[data-testid="item-reloading"]')).toHaveText("Refreshing…");
   await expect(more).toBeDisabled();
   await expect(panel.locator('[data-testid="history-error-retry"], [data-testid="comments-error-retry"]')).toHaveCount(0);
@@ -2400,6 +2409,8 @@ test("while a reload's read is in flight, paging, Retry and writes are disabled;
   reload.release();
   await expect(panel.locator('[data-testid="item-title"]')).toHaveText("Many comments (restored)", { timeout: 15_000 });
   await expect(panel).toHaveAttribute("data-reloading", "false");
+  await expect(labelsMenu).toBeVisible();
+  await labelsMenu.getByRole("searchbox").press("Escape");
   // The fresh first page again.
   await expect(panel.locator('[data-testid="comment-body"]')).toHaveText(firstPage);
   await expect(more).toBeEnabled();

@@ -1187,8 +1187,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   };
   type WriteRow = PropertyKind | "estimate" | "due" | "subscribers";
   const queued = (): boolean => Array.from(queues().get(card().id)?.picks().values() ?? []).some((pick) => pick.version === undefined);
-  const waiting = (): boolean => busy() || queued();
-  const disabled = (): boolean => waiting() || frozen();
+  const disabled = (): boolean => busy() || queued() || frozen();
   const [failure, setFailure] = createSignal<{ row: WriteRow; text: string }>();
   const save = (row: WriteRow, what: string, send: (version: number) => Promise<unknown>): Promise<boolean> => {
     if (disabled()) return Promise.resolve(false);
@@ -1424,7 +1423,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  const overlayBlocked = (): boolean => writeBlocked() || (!busy() && frozen()) || (menu()?.kind === "estimate" && !estimatesOn(scale()));
+  const overlayBlocked = (): boolean => writeBlocked() || (menu()?.kind === "estimate" && !estimatesOn(scale()));
   keepFocusOnChange(overlayBlocked, (element) => {
     const kind = menu()?.kind;
     return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
@@ -1548,7 +1547,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 <PropertyValue icon={CalendarIcon} text={dueText()} />
               </button>
               <Show when={dueOpen()}>
-                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={waiting()} notice={failure()?.row === "due" ? failure()?.text : undefined} />
+                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={disabled()} notice={failure()?.row === "due" ? failure()?.text : undefined} />
               </Show>
             </Show>
             <RowError row="due" />
@@ -1668,7 +1667,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={closePicker}
-              saving={waiting()}
+              saving={disabled()}
               notice={failure()?.row === was.kind ? failure()?.text : undefined}
               save={(prop: PropertyKind, send: (version: number) => Promise<unknown>) => save(prop, PANEL_WHAT[prop], send)}
               agents={props.agents}
