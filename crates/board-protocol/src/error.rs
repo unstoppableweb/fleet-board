@@ -98,7 +98,7 @@ pub struct ApiError {
 impl ApiError {
     /// Builds an error with no additional details; rate-limit and timeout errors are retryable.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self::with_details(code, message, None, code == ErrorCode::RateLimited)
+        Self::with_details(code, message, None, code == ErrorCode::Timeout)
     }
 
     /// Builds an error with explicit details and retry guidance.
@@ -112,7 +112,7 @@ impl ApiError {
             code,
             message: message.into(),
             details,
-            retryable: retryable || matches!(code, ErrorCode::RateLimited | ErrorCode::Timeout),
+            retryable: retryable || code == ErrorCode::RateLimited,
         }
     }
 

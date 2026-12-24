@@ -1992,6 +1992,96 @@ fn sends(older: &OlderDaemon) -> usize {
         .count()
 }
 
+#[test]
+fn cli_unconfirmed_replies_report_retry_by_key_and_method() -> Result<()> {
+    check_cli_unconfirmed_requests(Cut::Close, "unavailable")
+}
+
+#[test]
+fn cli_unconfirmed_timeouts_report_retry_by_key_and_method() -> Result<()> {
+    check_cli_unconfirmed_requests(Cut::Stall, "timeout")
+}
+
+fn check_cli_unconfirmed_requests(cut: Cut, code: &str) -> Result<()> {
+    let home = setup()?;
+    let proxy = OlderDaemon::replace(home.path())?;
+    for (method, args, key, retryable) in [
+        ("list_inbox", &["inbox", "list"][..], None, true),
+        (
+            "send_message",
+            &["inbox", "send", "bob", "test"][..],
+            Some(code),
+            true,
+        ),
+        (
+            "send_message",
+            &["inbox", "send", "bob", "test"][..],
+            None,
+            false,
+        ),
+    ] {
+        let sends_before = sends(&proxy);
+        proxy.cut_reply(method, cut);
+        let mut command = home.command(Some("alice"));
+        if let Some(key) = key {
+            command.args(["--idempotency-key", key]);
+        }
+        let out = command
+            .env("BOARD_REQUEST_TIMEOUT", "1s")
+            .arg("--json")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_eq!(out.status.code(), Some(9), "{method}");
+        let reply: Value = serde_json::from_slice(&out.stderr)?;
+        let error = &reply["error"];
+        assert_eq!(error["code"], code);
+        assert_eq!(error["details"]["outcome"], "unknown");
+        assert_eq!(error["details"]["method"], method);
+        assert_eq!(error["retryable"], retryable, "{method}: {code}");
+        assert_eq!(
+            sends(&proxy) - sends_before,
+            usize::from(method == "send_message")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cli_unconfirmed_wiki_writes_report_retry_by_key() -> Result<()> {
+    let home = setup()?;
+    let input = home.path().join("note.md");
+    let marker = "wiki test content";
+    std::fs::write(&input, marker)?;
+    let proxy = OlderDaemon::replace(home.path())?;
+    for (cut, code, page, key) in [
+        (Cut::Close, "unavailable", "A.md", Some("wiki-a")),
+        (Cut::Stall, "timeout", "B.md", Some("wiki-b")),
+        (Cut::Close, "unavailable", "C.md", None),
+        (Cut::Stall, "timeout", "D.md", None),
+    ] {
+        proxy.cut_reply(marker, cut);
+        let mut command = home.command(Some("alice"));
+        if let Some(key) = key {
+            command.args(["--idempotency-key", key]);
+        }
+        let out = command
+            .env("BOARD_REQUEST_TIMEOUT", "1s")
+            .args(["--json", "-b", "web", "wiki", "create", page, "--file"])
+            .arg(&input)
+            .stdin(Stdio::null())
+            .output()?;
+        assert_eq!(out.status.code(), Some(9), "wiki.create");
+        let reply: Value = serde_json::from_slice(&out.stderr)?;
+        let error = &reply["error"];
+        assert_eq!(error["code"], code);
+        assert_eq!(error["details"]["outcome"], "unknown");
+        assert_eq!(error["details"]["method"], "wiki.create");
+        assert_eq!(error["retryable"], key.is_some(), "wiki.create: {code}");
+    }
+    Ok(())
+}
+
 /// The same check on the CLI (review R3-D01): `inbox send --urgent` and
 /// `settings set delivery.urgent-senders` read `delivery.urgency`, and
 /// `agent update` with delivery preferences reads `delivery.lanes`

@@ -257,6 +257,8 @@ pub enum ClientError {
     ResponseLost {
         /// RPC method whose response did not arrive.
         method: &'static str,
+        /// Whether the request is a read or has an idempotency key.
+        retryable: bool,
         /// The transport failure.
         source: io::Error,
     },
@@ -271,11 +273,22 @@ pub enum ClientError {
     Timeout {
         /// Hello or RPC method whose request did not finish.
         method: &'static str,
+        /// Whether the request is a read or has an idempotency key.
+        retryable: bool,
         /// Configured request deadline.
         timeout: Duration,
         /// Daemon log to inspect for the stalled request.
         log: PathBuf,
     },
+}
+
+impl ClientError {
+    fn with_retryable(mut self, value: bool) -> Self {
+        if let Self::Timeout { retryable, .. } | Self::ResponseLost { retryable, .. } = &mut self {
+            *retryable = value;
+        }
+        self
+    }
 }
 
 /// Metadata sent with a streaming attachment upload.
@@ -779,9 +792,9 @@ impl Client {
     ) -> Result<serde_json::Value, ClientError> {
         // A write that was sent and has a reply over the limit has an unknown
         // outcome, as a lost reply has.
-        let mutates = serde_json::from_slice::<board_protocol::Request>(&body)
-            .ok()
-            .is_none_or(|request| request.body.mutates());
+        let decoded = serde_json::from_slice::<board_protocol::Request>(&body).ok();
+        let mutates = decoded.as_ref().is_none_or(|rpc| rpc.body.mutates());
+        let retryable = !mutates || decoded.is_some_and(|rpc| rpc.meta.idempotency_key.is_some());
         let (status, body) = request_until(&self.options, method, deadline, async {
             let request = self.http_request(
                 rpc_request(),
@@ -807,8 +820,12 @@ impl Client {
         })
         .await
         .map_err(|error| match error {
-            ClientError::Io(source) => ClientError::ResponseLost { method, source },
-            error => error,
+            ClientError::Io(source) => ClientError::ResponseLost {
+                method,
+                source,
+                retryable,
+            },
+            error => error.with_retryable(retryable),
         })?;
         rpc_result(status, &body)
     }
@@ -957,6 +974,7 @@ impl Client {
             }
         })
         .await
+        .map_err(|error| error.with_retryable(meta.idempotency_key.is_some()))
     }
 
     /// Opens attachment content while retaining its HTTP connection in `reader`.
@@ -1043,6 +1061,7 @@ impl Client {
     fn unknown_upload_outcome(&self) -> ClientError {
         ClientError::Timeout {
             method: "upload_attachment",
+            retryable: true,
             timeout: self.options.request_timeout,
             log: self.options.home.join("logs/boardd.log"),
         }
@@ -1797,6 +1816,7 @@ async fn request_until<T>(
         .await
         .map_err(|_| ClientError::Timeout {
             method,
+            retryable: true,
             timeout: options.request_timeout,
             log: options.home.join("logs/boardd.log"),
         })?
@@ -1944,7 +1964,11 @@ async fn post(
             if unwritten {
                 ClientError::NotSent(source)
             } else {
-                ClientError::ResponseLost { method, source }
+                ClientError::ResponseLost {
+                    method,
+                    source,
+                    retryable: true,
+                }
             }
         })
 }
@@ -2988,6 +3012,7 @@ mod tests {
             method: actual,
             timeout,
             log,
+            ..
         } = error
         else {
             panic!("expected request timeout, got {error}");
