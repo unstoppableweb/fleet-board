@@ -375,7 +375,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
         <Show when={offered && mayEdit()}>
           <div class="settings-form">
             <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={busy() || !mayEdit()}
-              onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget)}>
+              onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget as HTMLButtonElement)}>
               Icon and color
             </Button>
           </div>
