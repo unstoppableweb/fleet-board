@@ -1583,6 +1583,40 @@ test("a held picker write cannot affect a task after a board move", async ({ pag
   await expect(page.getByText("Could not change the labels.")).toBeVisible();
 });
 
+test("a property refusal stays visible after the task follows a board move", async ({ page }) => {
+  const state = readState();
+  const intake = await createBoard(state, "refusal-intake");
+  const web = await createBoard(state, "refusal-web");
+  const mover = await newAgent(state, "refusal-mover");
+  await joinBoard(state, intake, mover);
+  await joinBoard(state, web, mover);
+  await rpc(state, "create_label", { board: intake, name: "Check" });
+  const { item } = await createTask(state, intake, "Follow the task", {}, mover);
+  const { holdNext } = await pickerRoutes(page);
+  const stream = await holdBoardStream(page);
+  await openItemQuiet(page, state, intake, item.number);
+  const panel = itemPanel(page);
+  const releaseRead = holdNext((method, params) => method === "get_item" && params.item === item.id);
+  const notice = "Change not saved. The item changed meanwhile.";
+  try {
+    await rpc(state, "update_item", { item: item.id, priority: "high" }, mover);
+    await panel.getByTestId("labels-edit").click();
+    await page.getByTestId("labels-menu").getByTestId("label-option").click();
+    await expect(panel.getByTestId("property-error")).toHaveText(notice);
+    await expect(page).toHaveURL(new RegExp(`#/b/${intake}/i/`));
+
+    await rpc(state, "move_item_board", { item: item.id, to_board: web }, mover);
+    releaseRead();
+    await expect(page).toHaveURL(new RegExp(`#/b/${web}/i/`));
+    await expect(panel.getByTestId("item-title")).toHaveText(item.title);
+    await expect(panel.getByTestId("property-error")).toHaveCount(0);
+    await expect(page.getByRole("alert").filter({ hasText: notice })).toBeVisible();
+  } finally {
+    releaseRead();
+    stream.end();
+  }
+});
+
 test("property shortcuts: S, L and Shift P on the focused card, I on the hovered one; ignored while typing; a card never takes another's item", async ({ page }) => {
   const state = readState();
   const errors = watchErrors(page);

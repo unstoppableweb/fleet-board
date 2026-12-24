@@ -1239,6 +1239,9 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const gone = new Promise<void>((resolve) => (releaseWait = resolve));
   onCleanup(() => {
     disposed = true;
+    const pending = failure();
+    const current = controller.store.card;
+    if (pending && current && movedRoute(current, props.boardId, props.number)) navigation?.notify(pending.text);
     releaseWait();
     answerSteal(false);
   });
