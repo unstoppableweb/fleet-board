@@ -913,7 +913,8 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
     }
     if let Command::Watch { item, after } = cli.command {
         let item = app.optional_item(item.as_deref())?;
-        let stream = client.events(app.boards.clone(), item, after);
+        let report = |status| eprintln!("board: watch: connection {status}");
+        let stream = client.events_with_presence(app.boards.clone(), item, after, false, report);
         futures::pin_mut!(stream);
         loop {
             tokio::select! {

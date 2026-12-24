@@ -1050,7 +1050,7 @@ impl Client {
 
     /// Opens a resumable SSE stream filtered by boards and an optional item.
     ///
-    /// SSE transport interruptions reconnect with exponential backoff. API and
+    /// The client uses exponential backoff for retryable errors. Other API and
     /// protocol errors terminate the stream after yielding the error. Board
     /// slugs and item numbers or keys are resolved once before opening
     /// SSE; reconnects retain those ids even if names are reused or resources
@@ -1062,7 +1062,7 @@ impl Client {
         item: Option<ItemRef>,
         after: Option<Cursor>,
     ) -> impl Stream<Item = Result<ClientEvent, ClientError>> + Send + 'static {
-        self.events_with_presence(boards, item, after, false)
+        self.events_with_presence(boards, item, after, false, |_| {})
     }
 
     /// Opens a resumable event stream with optional ephemeral presence frames.
@@ -1078,6 +1078,7 @@ impl Client {
         item: Option<ItemRef>,
         after: Option<Cursor>,
         include_presence: bool,
+        report_connection: fn(&'static str),
     ) -> impl Stream<Item = Result<ClientEvent, ClientError>> + Send + 'static {
         let startup_error = if !self.welcome.manifest.has_feature(EVENTS_SSE) {
             Some(ClientError::Unsupported(format!(
@@ -1096,6 +1097,7 @@ impl Client {
             filters: EventFilters::default(),
             after: after.unwrap_or(self.welcome.cursor),
             include_presence,
+            report_connection,
             body: None,
             parser: SseParser::new(),
             pending_messages: VecDeque::new(),
@@ -2240,6 +2242,7 @@ struct EventsState {
     filters: EventFilters,
     after: Cursor,
     include_presence: bool,
+    report_connection: fn(&'static str),
     body: Option<SseBody>,
     parser: SseParser,
     pending_messages: VecDeque<SseMessage>,
@@ -2319,6 +2322,9 @@ async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent,
         }
 
         if state.wait_before_reconnect {
+            if state.retry_delay == INITIAL_RECONNECT_DELAY {
+                (state.report_connection)("interrupted");
+            }
             sleep(state.retry_delay).await;
             state.retry_delay = (state.retry_delay * 2).min(MAX_RECONNECT_DELAY);
             state.wait_before_reconnect = false;
@@ -2332,13 +2338,16 @@ async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent,
             Ok(body) => {
                 state.body = Some(body);
                 state.parser = SseParser::new();
+                if state.retry_delay != INITIAL_RECONNECT_DELAY {
+                    (state.report_connection)("resumed");
+                }
                 state.retry_delay = INITIAL_RECONNECT_DELAY;
                 if state.include_presence {
                     return Some(Ok(ClientEvent::PresenceResync));
                 }
             }
             Err(error) => {
-                if matches!(&error, ClientError::Io(_)) {
+                if inbox::is_transient(&error) {
                     state.wait_before_reconnect = true;
                     continue;
                 }
@@ -2685,7 +2694,7 @@ mod tests {
             .to_vec();
         let item = Some("work/release-42".parse::<ItemRef>().unwrap());
         let mut events =
-            std::pin::pin!(client.events_with_presence(boards, item, Some(cursor), true));
+            std::pin::pin!(client.events_with_presence(boards, item, Some(cursor), true, |_| {}));
         let first = timeout(Duration::from_secs(3), events.next())
             .await
             .unwrap()
