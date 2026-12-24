@@ -159,12 +159,14 @@
   text-align: left;
 }
 
+.assignee-row:not(:has(> .presence-dot))::before {
+  content: "";
+  flex: 0 0 14px;
+}
+
 .assignee-name {
-  flex: 1 1 auto;
+  flex: 1;
   min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 
 .assignee-count {
