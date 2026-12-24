@@ -193,7 +193,7 @@ export function BoardView(props: {
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
     onUnavailable: manifestAllowsSelfJoin ? undefined : (id) => {
-      props.client.onBoardsChanged?.(undefined, id);
+      props.client.onBoardUnavailable?.(id);
       closeStream();
       setError(null);
       setUnavailable(true);
@@ -380,8 +380,9 @@ export function BoardView(props: {
     else setError(e instanceof Error ? e.message : String(e));
   };
   if (!manifestAllowsSelfJoin && props.inbox) onCleanup(props.inbox.onReset((id) => {
-    const current = store.board();
-    if (current && (!id || id === current.id)) void controller.reset().catch(fail);
+    // The initial request can still be resolving the route's slug.
+    const ref = controller.boardRef;
+    if (!id || id === ref || ref === props.slug) void controller.reset().catch(fail);
   }));
 
   let untrackStream = (): void => undefined;

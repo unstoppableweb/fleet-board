@@ -62,6 +62,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
     resetSearch();
     refresh();
   };
+  client.onBoardUnavailable = invalidate;
   const hostedInbox = allowsBoardSelfJoin(client.manifest?.features) ? null : inbox;
   const offReset = hostedInbox?.onReset(invalidate);
   let hasCursor = !!hostedInbox?.controller.store.cursor;
@@ -86,6 +87,7 @@ function inventory(client: ApiClient, inbox: InboxUi | null) {
       if (--readers) return;
       offReset?.();
       offReload?.();
+      client.onBoardUnavailable = undefined;
       active?.abort();
       inventories.delete(client);
     });

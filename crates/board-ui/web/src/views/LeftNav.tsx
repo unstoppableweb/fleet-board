@@ -71,13 +71,13 @@ export default function LeftNav(props: {
     clearTimeout(refresh);
     read();
   };
-  client.onBoardsChanged = (event, unreadable) => {
+  client.onBoardsChanged = (event) => {
     const kind = event?.kind;
     if (kind && kind !== "board_updated" && kind !== "board_deleted" && !kind.startsWith("member_")) return;
     clearTimeout(refresh);
-    if (unreadable || kind === "board_deleted" || (hosted && kind === "member_left" &&
+    if (kind === "board_deleted" || (hosted && kind === "member_left" &&
       (event?.data as { agent?: { id?: string } } | null)?.agent?.id === client.agent?.id)) {
-      invalidate(unreadable ?? event?.board);
+      invalidate(event?.board);
       return;
     }
     if (!event) resetSearch();

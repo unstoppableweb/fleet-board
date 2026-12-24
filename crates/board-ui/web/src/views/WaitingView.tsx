@@ -174,7 +174,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   }, () => untrack(waitingState).latest, feed.self);
   if (props.inbox !== null) {
     onCleanup(
-      props.inbox.onReset(() => {
+      props.inbox.onReset((id) => {
+        if (!selfJoinAllowed) stream.resetGrants(id);
         // Drop the unguarded feed fallback on an inbox reset so pre-reset feed reads never publish.
         feedFallback = false;
         resetEnds();
@@ -639,8 +640,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     entries.open(id, () => {
       const controller = new BoardController(props.client.rpc, id, {
         kind: "task", self: props.client.agent?.id ?? null, roles,
-        onUnavailable: selfJoinAllowed ? undefined : () => {
-          props.client.onBoardsChanged?.();
+        onUnavailable: selfJoinAllowed ? undefined : (id) => {
+          props.client.onBoardUnavailable?.(id);
           stream.queueRestart();
           rereadAll();
         },
