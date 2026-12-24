@@ -136,7 +136,7 @@ export interface ThreadEnv {
   mayWrite: () => boolean;
   presence: PresenceUi | null;
   directory: MentionDirectory | undefined;
-  waitingOn: () => string | undefined;
+  waitingOn: () => string[] | undefined;
   attach: AttachmentsEnv | undefined;
   /** The signed-in agent, as a pending reply's author. */
   self: () => AgentRef;

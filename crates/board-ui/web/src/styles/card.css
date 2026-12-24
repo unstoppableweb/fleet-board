@@ -200,7 +200,7 @@
 }
 
 .card-meta .blocked-badge,
-.card-meta .waiting-chip {
+.waiting-chip > :first-child {
   flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
@@ -299,11 +299,15 @@
   }
 }
 
+.waiting-chip > :last-child { flex: none; }
+
 .waiting-chip {
+  display: inline-flex;
+  gap: var(--space-tight);
   /* Shrinks after the labels and the activity text, never below "waiting on …". */
   flex: 0 1 auto;
   min-width: 82px;
-  max-width: 130px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

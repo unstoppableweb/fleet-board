@@ -163,10 +163,10 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 165,157 B**: what a typical task open loads (the first load,
+- **Task content ≤ 165,305 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
-  at most 165,157 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  at most 165,305 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
   and asset requests stop for two frames. It reports content, shell and sum.
@@ -174,8 +174,8 @@ everywhere; it fails above a checked limit:
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 165,157 B
-  content cap (165,057 B measured, plus 100 B of room). This includes
+  build hash in each name. Count all other files against the 165,305 B
+  content cap (165,205 B measured, plus 100 B of room). This includes
   the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -190,14 +190,15 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 370,495 B** (about 361.8 KB) covers all JS and CSS in
+- **Total at most 371,967 B** (about 363.2 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (370,395 B) with deferred drag
+  The cap uses the measured total (371,867 B) with multiple waits, plus
+  100 B of room. The prior cap (370,495 B) used 370,395 B with deferred drag
   and the move-message dialog in the entry bundle, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
@@ -2413,23 +2414,32 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   open board's events that
   change a wait on the agent or touch a listed item (cleared, re-asked,
   renamed, deleted).
-  Who asked comes from the card (`waiting_by`), so nothing else is read.
+  With `wait.multi`, select the viewer's `waits` entry before sorting or
+  reconciling rows. Use its asker, age, preview and question count, not
+  the oldest wait's. With choices, answer in the list. With only a count,
+  the row says “2 questions: open the task” (or project) and links to the
+  item panel. Only the panel loads choices. Keep an old draft read-only.
   A wait on the agent that changes on a board it does not have open
   reaches the view only through that notice (one is sent when someone else
   clears or re-asks it; an answer by the agent's own comment happens in an
   open board, whose event refreshes the view).
-- **Card**: "waiting on @x" (`waiting-chip`) in the meta row; the question
-  only in its tooltip and accessible label; the card's own label names the
-  wait too.
+- **Card**: one `waiting-chip` for the viewer's question or the oldest,
+  with `+N` for other recipients, also in the accessible name. Local
+  filters and board move previews include every recipient.
 - **Panel** ("Waiting on" section, `waiting-section`, `data-waiting`, both
-  kinds): who is waited on, who asked (`waiting_by`), when, the question;
+  kinds): show each open question by ID, who asked whom and when.
   Clear appears only for the asker and recipient
   (`clear_waiting` with the shown wait's id under `wait.identity` and the item
   version at the press; the button belongs to the shown question, so a press
   begun before a replacement clears nothing); "Ask…" (an agent picker
-  without the signed-in human, a question, `set_waiting`). Only the asker
-  can replace the displayed wait with "Ask someone else…". If the question
-  changed, the panel asks for confirmation before replacement. A question
+  without the signed-in human, a question, `set_waiting`). With `wait.multi`,
+  Ask adds a recipient. Confirm rewriting your question for the same
+  recipient. Only Redirect sends `replace`, for your sole question.
+  Check the ID and start time for both: a restored question keeps its ID.
+  Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
+  Show the count while loading choices. Offer Try again only when the latest
+  read for that activation ends without choices. Keep the panel and drafts.
+  Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
   failures as the panel's notice; the panel's write rules apply. Answering
@@ -2443,7 +2453,8 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   posts a text-only comment through the lazy `store/quickReply.ts`. Use
   the normal comment box to reply with files. Quick reply requires the
   daemon's `comment.if_version` feature and sends the exact version of
-  the item read that verified the draft's wait. If the panel already
+  the item read that verified the draft's wait, plus that question's ID
+  in `clear_wait` with `wait.multi`. If the panel already
   holds a newer version, it reads the item again first. A changed question
   or confirmed version conflict keeps the draft and settles its key;
   the panel applies the full item read and returns focus to the editor.
