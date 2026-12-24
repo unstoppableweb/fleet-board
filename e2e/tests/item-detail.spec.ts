@@ -1525,6 +1525,33 @@ test("a held picker write can finish after the panel closes", async ({ page }) =
   await expect.poll(async () => (await rpc(state, "get_item", { item: item.id })).item.labels).toEqual([label.id]);
 });
 
+test("a grouped label applies after the property panel closes", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "grouped-label-after-close");
+  const { item } = await createTask(state, board, "Finish creating the label");
+  await openItem(page, state, board, item.number);
+  const panel = itemPanel(page);
+  const menu = page.getByTestId("labels-menu");
+  const { holdNext, requested } = await pickerRoutes(page);
+  const release = holdNext((method, params) => method === "create_label" && params.name === "Area");
+  try {
+    await panel.getByTestId("labels-edit").click();
+    await menu.getByRole("searchbox").fill("Area/Review");
+    await menu.getByRole("menuitem", { name: "Create “Area/Review” (group/label)" }).click();
+    await expect.poll(() => requested("create_label")).toBe(1);
+    await panel.getByTestId("item-close").click();
+    await expect(panel).toHaveCount(0);
+  } finally {
+    release();
+  }
+  await expect.poll(async () => {
+    const current = (await rpc(state, "get_item", { item: item.id })).item;
+    const { items } = await rpc(state, "list_labels", { board, limit: 500 });
+    const catalog = items as Array<{ id: string; name: string }>;
+    return catalog.filter((label) => current.labels?.includes(label.id)).map((label) => label.name);
+  }).toEqual(["Review"]);
+});
+
 test("a held picker write cannot affect a task after a board move", async ({ page }) => {
   const state = readState();
   const intake = await createBoard(state, "pick-intake");

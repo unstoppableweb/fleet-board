@@ -1071,9 +1071,10 @@ export class ItemController {
   }
 
   /** Applies a property write's answer even before its event arrives. */
-  async updateProperties(params: Omit<ParamsOf<"update_item">, "item">, key: string, send = this.call): Promise<ItemCard> {
+  async updateProperties(params: Omit<ParamsOf<"update_item">, "item">, key: string, boardItem?: string): Promise<ItemCard> {
     const timeline = this.timelineCount;
-    const result = await send("update_item", { ...params, item: this.requireId() }, undefined, { idempotency_key: key });
+    const send = boardItem === undefined ? this.call : this.rpc;
+    const result = await send("update_item", { ...params, item: boardItem ?? this.requireId() }, undefined, { idempotency_key: key });
     this.written(result.item, timeline);
     return result.item;
   }

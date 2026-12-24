@@ -1173,6 +1173,7 @@ type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
 
 function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; pickerReset: Accessor<number>; project: Accessor<Related | undefined>; projectFallback: () => string; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
+  const boardItem = p.card.id;
   const navigation = useContext(Navigation);
   const [busy, setBusy] = createSignal(false);
   const writeBlocked = (): boolean => p.blocked() || props.member() === false;
@@ -1386,7 +1387,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     opening += 1;
   });
   const update = (params: Omit<UpdateItemParams, "item">, version: number): Promise<ItemCard> =>
-    controller.updateProperties({ ...params, if_version: version }, newIdempotencyKey(), props.rpc);
+    controller.updateProperties({ ...params, if_version: version }, newIdempotencyKey(), boardItem);
   const assignMe = (self: string): void => {
     if (card().owner?.id !== self) void save("owner", PANEL_WHAT.owner, (version) => target.write.owner(self, version));
   };
@@ -1411,7 +1412,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     slugOf: (board) => (board === props.boardId ? props.slug() : props.boardSlug?.(board)),
     rpc: props.rpc,
     self: props.self,
-    unavailable: () => disposed || frozen(),
+    unavailable: writeBlocked,
     notify: (text) => p.notify(redactText(text)),
     report: (error, prop) => p.report(PANEL_WHAT[prop], error),
     write: {
