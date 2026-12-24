@@ -382,7 +382,6 @@ export class ItemController {
   private depTick = 0;
   /** Re-reads (`repull`) in flight. Load reads hold their events and replay them on the adopted rows. */
   private detailReads = 0;
-  detailReadFailed = false;
   /** Unlisted items with an event while a read was in flight: id → tick of the latest. */
   private depEvents = new Map<string, number>();
   /** The tick at which `depEvents` was full and an event was not remembered (-1: never). */
@@ -1547,7 +1546,6 @@ export class ItemController {
     try {
       const result = await this.call("get_item", { item: id });
       if (epoch !== this.epoch || !this.sameStore(result.cursor)) return false;
-      this.detailReadFailed = false;
       this.store.applyDetail(result.item, result.cursor);
       adopted = true;
       return result.item;
@@ -1559,10 +1557,6 @@ export class ItemController {
           this.store.markDeleted();
           this.dispose();
         }
-      }
-      if (epoch === this.epoch && !this.unavailable) {
-        this.detailReadFailed = true;
-        this.store.touch();
       }
       if (rethrow) throw error;
       return false;

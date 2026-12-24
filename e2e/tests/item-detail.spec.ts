@@ -274,7 +274,7 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   const recipient = await newAgent(state, "recipient");
   await joinBoard(state, board, asker);
   const { item } = await createTask(state, board, "Confirm release");
-  const params = { item: item.id, agent: recipient.agent.name, question: "First question?" };
+  const params = { item: item.id, agent: recipient.agent.name, question: "First question?".repeat(35) };
   await rpc(state, "set_waiting", params, asker);
   await openItem(page, state, board, item.number);
   const panel = itemPanel(page);
@@ -307,6 +307,8 @@ test("only the asker and recipient see Clear as the wait changes", async ({ page
   await panel.getByTestId("waiting-submit").click();
   await expect(panel.getByTestId("waiting-replaced")).toContainText("Redirected?");
   await expect(panel.getByTestId("waiting-text")).toHaveText(["Keep me?", "Rewritten?"]);
+  await rpc(state, "set_waiting", { ...params, agent: state.agent.name }, asker);
+  await expect(chip).toHaveAttribute("title", `Waiting on @${state.agent.name} +1`);
 });
 
 test("a question waiting on the viewer: the feed shows it like a comment, the quick reply answers it and the highlight clears", async ({ page }) => {

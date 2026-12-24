@@ -134,16 +134,18 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
       try {
         const expected = replaceWait();
         const before = rows();
-        const previous = (id: string) => before.find((row) => row.wait_id === id || waitIdentity(row) === id);
         resetConfirmation();
         const changed = await askQuestion(p.controller, agent(), text, expected, multi && p.self ? { self: p.self, redirect: redirect() } : undefined);
+        const previous = (id: string) => {
+          const old = before.find((row) => row.wait_id === id || waitIdentity(row) === id);
+          return [`@${old?.waiting_on?.name}`, old?.waiting_question].filter(Boolean).join(": ");
+        };
         if (typeof changed === "string") {
           setReplaceWait(changed);
-          const old = previous(changed);
-          setRefused(`This replaces your question to @${old?.waiting_on?.name}: ${old?.waiting_question ?? ""}`);
+          setRefused(`This replaces your question to ${previous(changed)}`);
           return;
         }
-        if (changed) setReceipt({ id: changed.wait_id, text: `Replaced the question to @${previous(changed.wait_id)?.waiting_on?.name}: ${changed.question_preview}` });
+        if (changed) setReceipt({ id: changed.wait_id, text: `Replaced the question to ${previous(changed.wait_id)}` });
       } catch (error) {
         if (multi && errorCode(error) === "conflict") await p.controller.repull();
         const why = askRefusal(error);
@@ -277,7 +279,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
               when={questions()}
               fallback={
                 <p class="waiting-text" data-testid="waiting-text">
-                  {count() ? (p.track(), p.controller.detailReadFailed) && <>
+                  {count() ? <>
                     The question could not be loaded. <Button size="sm" onClick={() => void p.controller.repull()}>Try again</Button>
                   </> : redactText(row()?.waiting_question ?? "")}
                 </p>

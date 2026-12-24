@@ -1406,6 +1406,8 @@ export interface FieldValueChange {
 /** A wait as it was when the event was written. */
 export type ReplacedWait = { wait_id: WaitId; question_preview: string };
 export type WaitEntry = ReplacedWait & { agent: AgentRef; asker?: AgentRef; since: Timestamp; question_count?: number; question_truncated?: boolean };
+export const waitText = (card?: ItemCard, wait?: WaitEntry) =>
+  !wait || wait.wait_id === card?.wait_id ? card?.waiting_question : wait.question_truncated ? undefined : wait.question_preview;
 
 export const recipients = (card?: ItemCard | null): AgentRef[] =>
   Array.isArray(card?.waits) && card.waits.length ? card.waits.map((wait) => wait?.agent) : card?.waiting_on ? [card.waiting_on] : [];

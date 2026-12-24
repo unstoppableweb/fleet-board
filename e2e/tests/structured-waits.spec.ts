@@ -38,10 +38,23 @@ test("a structured wait: the panel's form answers every question at once, and a 
   await panel.getByTestId("waiting-ask").click();
   const draft = panel.getByTestId("waiting-question-input");
   await draft.fill("Keep this draft");
-  const failRead = (route: Route) => route.request().postDataJSON().method === "get_item" ? route.abort() : route.continue();
+  let finish: () => Promise<void>;
+  const failRead = async (route: Route) => {
+    if (route.request().postDataJSON().method !== "get_item") return route.continue();
+    if (finish) return route.abort();
+    const response = await route.fetch();
+    finish = () => route.fulfill({ response });
+  };
   await page.route("**/api/v1/rpc", failRead);
+  await rpc(state, "update_item", { item: ref, description: "Earlier read" });
+  await expect.poll(() => typeof finish).toBe("function");
+  const failed = page.waitForEvent("requestfailed", (request) => request.url().endsWith("/rpc") && request.postDataJSON().method === "get_item");
   await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Three questions", questions: QUESTIONS }, asker);
   const retry = panel.getByTestId("waiting-block").getByRole("button", { name: "Try again" });
+  await failed;
+  await expect(retry).toBeVisible();
+  await finish!();
+  await expect(panel.getByTestId("item-description")).toHaveText("Earlier read");
   await expect(retry).toBeVisible();
   await page.unroute("**/api/v1/rpc", failRead);
   await retry.click();

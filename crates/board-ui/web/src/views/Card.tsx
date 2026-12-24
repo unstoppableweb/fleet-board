@@ -1,5 +1,5 @@
 import { For, Show, type JSX } from "solid-js";
-import type { ItemCard, Label } from "../api/types";
+import { waitText, type ItemCard, type Label } from "../api/types";
 import { absoluteTime, activeAgo, minuteNow } from "./clock";
 import { HEX, type BoardCtx } from "./context";
 import { itemHash } from "../route";
@@ -136,12 +136,9 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
   };
   const mine = () => card()?.waits?.find((wait) => wait.agent.id === props.ctx.store.self);
   const recipient = () => mine()?.agent ?? card()?.waiting_on;
-  const extra = () => {
-    const count = card()?.waits?.length ?? 1;
-    return count > 1 ? ` +${count - 1}` : "";
-  };
+  const extra = (count = card()?.waits?.length ?? 1) => count > 1 ? ` +${count - 1}` : "";
   const waiting = () => `Waiting on @${recipient()?.name}${extra()}`;
-  const tooltip = () => redactText(`${waiting()}: ${mine()?.question_preview ?? card()?.waiting_question ?? ""}`);
+  const tooltip = () => redactText([waiting(), waitText(card(), mine())].filter(Boolean).join(": "));
   const blocked = (c: ItemCard): string =>
     (c.duplicate_of ? `, duplicate of #${c.duplicate_of.number}` : "") +
     ((c.open_deps ?? 0) > 0 ? `, blocked by ${c.open_deps} open ${c.open_deps === 1 ? "dependency" : "dependencies"}` : "") +
