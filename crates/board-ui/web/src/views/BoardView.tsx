@@ -461,6 +461,7 @@ export function BoardView(props: {
     return store.outOfSync;
   });
   const reloading = createMemo(() => (view.board(), store.reloading));
+  const appearance = props.client.manifest?.features.includes("board.appearance_guard");
   const titleBoard = () => deleted() || reloading() || outOfSync() ? null : board();
   const member = createMemo(() => {
     view.board();
@@ -835,10 +836,15 @@ export function BoardView(props: {
         title={
           <Show when={titleBoard()} fallback={redactText(props.slug)}>
             {(b) => (
-              <a class="entity-label" href={boardHash(b().slug, "task")} title={redactText(b().slug)}>
-                <EntityIcon icon={b().icon} color={b().color} size={20} fallback={b().id} />
-                <span>{redactText(b().name)}</span>
-              </a>
+              <span class="entity-label">
+                <a class="entity-label" href={appearance && admin() ? settingsHash(b().slug, "appearance") : undefined}
+                  aria-label={appearance && admin() ? "Change board icon and color" : undefined}>
+                  <EntityIcon icon={b().icon} color={b().color} size={20} fallback={b().id} />
+                </a>
+                <a class="entity-label" href={boardHash(b().slug, "task")} title={redactText(b().slug)}>
+                  <span>{redactText(b().name)}</span>
+                </a>
+              </span>
             )}
           </Show>
         }

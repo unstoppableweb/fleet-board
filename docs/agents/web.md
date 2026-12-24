@@ -163,10 +163,10 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 165,800 B**: what a typical task open loads (the first load,
+- **Task content ≤ 165,932 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
-  at most 165,800 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
+  at most 165,932 B …" (`e2e/tests/item-detail.spec.ts`) opens a task with a
   description, a comment, an attachment and a relation, gzips every script
   and stylesheet through the point when the sections and rail appear
   and asset requests stop for two frames. It reports content, shell and sum.
@@ -174,8 +174,8 @@ everywhere; it fails above a checked limit:
   opened from a list reuses it. Give only `LeftNav.js`, `LeftNav.css`,
   `BoardPicker.js`, `BoardPicker.css` and `Divider.js` a separate combined
   cap of 7,831 B (7,731 B measured plus 100 B of room). Ignore only the
-  build hash in each name. Count all other files against the 165,800 B
-  content cap (165,700 B measured with board identity, plus 100 B of room).
+  build hash in each name. Count all other files against the 165,932 B
+  content cap (165,832 B measured with the header link, plus 100 B of room).
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
   stylesheet it imports statically, from Vite's module graph:
@@ -189,14 +189,14 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 379,580 B** (about 370.7 KB) covers all JS and CSS in
+- **Total at most 379,860 B** (about 371.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total with the board picker (379,480 B), plus
+  The cap uses the measured total with the board picker (379,760 B), plus
   100 B of room. The cap before it (370,760 B) used 370,660 B with the
   early drag guard and move-message loading shell, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
@@ -2529,7 +2529,8 @@ left and one section at a time, each with its own address.
   form there.
 - **Icon and color.** General offers the picker to confirmed admins when
   the daemon announces `board.appearance` and `board.appearance_guard`.
-  The picker and its CSS load when the person opens it. Apply adds the
+  The board icon in the header links to General and opens the picker
+  for an admin. The picker and its CSS load when it opens. Apply adds the
   choice to the General draft. Save checks the current connection's
   manifest and sends the changed fields with `if_appearance` through
   `update_board`. A conflicting appearance keeps the draft and offers

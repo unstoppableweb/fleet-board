@@ -14,7 +14,7 @@ import { errorCode, errorReason, newIdempotencyKey, type ApiClient, type ApiErro
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasDeleteBoard } from "../features";
 import { ADMIN_REQUIRED, cursorSeq, cursorStoreId, ITEM_ESTIMATE_FEATURE, type Agent, type Board, type BoardRole, type EventEnvelope, type Member, type ParamsOf } from "../api/types";
 import { scaleOf } from "../estimate";
-import { countEdits, navigateAnyway, navigationBlocked, registerDraft } from "../navGuard";
+import { countEdits, navigateAnyway, navigationBlocked, registerDraft, relocate } from "../navGuard";
 import { boardHash, parseRoute, settingsHash } from "../route";
 import type { BoardController } from "../store/controller";
 import { agentLabel, listAgents } from "../store/agents";
@@ -170,7 +170,7 @@ const sameAppearance = (a: Appearance, b: Appearance) => a.icon === b.icon && a.
 const canSetAppearance = (features?: readonly string[]) =>
   features?.includes("board.appearance") && features.includes("board.appearance_guard");
 
-function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiClient; estimates: boolean }): JSX.Element {
+function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiClient; estimates: boolean; openAppearance: boolean }): JSX.Element {
   const ctx = props.ctx;
   // A field left untouched follows the board (a rename by someone else shows at once).
   const [name, setName] = createSignal<string | null>(null);
@@ -185,6 +185,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
   const [draft, setDraft] = createSignal<{ base: Appearance; value: Appearance }>();
   const [refused, setRefused] = createSignal<CurrentAppearance & { timeline: number }>();
   const [anchor, setAnchor] = createSignal<HTMLButtonElement>();
+  let appearanceTrigger: HTMLButtonElement;
   const offered = canSetAppearance(props.client.manifest?.features);
   const { store } = ctx;
   const mayEdit = () => {
@@ -198,6 +199,13 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
       setAnchor(undefined);
       setDraft(undefined);
       setRefused(undefined);
+    }
+  });
+  createEffect(() => {
+    if (props.openAppearance && offered && mayEdit()) {
+      appearanceTrigger.focus();
+      setAnchor(appearanceTrigger);
+      relocate(settingsHash(props.board().slug, "general"));
     }
   });
   onCleanup(() => setDraft(undefined));
@@ -365,7 +373,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; client: ApiC
         </Show>
         <Show when={offered && (mayEdit() || anchor())}>
           <div class="settings-form">
-            <Button size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={busy() || !mayEdit()}
+            <Button ref={(element) => { appearanceTrigger = element; }} size="sm" aria-haspopup="dialog" aria-expanded={!!anchor()} disabled={busy() || !mayEdit()}
               onClick={(event) => setAnchor(anchor() ? undefined : event.currentTarget as HTMLButtonElement)}>
               Icon and color
             </Button>
@@ -1271,7 +1279,8 @@ function BoardSettings(props: BoardSettingsProps): JSX.Element {
             >
               <Switch>
                 <Match when={section() === "general"}>
-                  <General ctx={ctx} board={b} client={props.client} estimates={features.includes(ITEM_ESTIMATE_FEATURE)} />
+                  <General ctx={ctx} board={b} client={props.client} estimates={features.includes(ITEM_ESTIMATE_FEATURE)}
+                    openAppearance={props.section() === "appearance"} />
                   <Show when={formerSlugs}>
                     {(list) => <FormerSlugs ctx={ctx} list={list()} tick={aliasTick} changed={() => setAliasTick(0)} reread={readSets} failed={setsFailed} />}
                   </Show>

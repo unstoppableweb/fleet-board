@@ -6780,16 +6780,16 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   80 KB. Playwright measures a typical task open in CI. All views share
   the navigation shell, so only its named files have a separate limit
   (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
-  stylesheets, including the first load, stay within 165,800 B together
-  (165,700 B measured with board identity, plus 100 B of room).
+  stylesheets, including the first load, stay within 165,932 B together
+  (165,832 B measured with the header link, plus 100 B of room).
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 379,580 B (about 370.7 KB)
+  and the total JS and CSS stays at or below 379,860 B (about 371.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The cap uses the measured total with the board picker (379,480 B), plus
+  The cap uses the measured total with the board picker (379,760 B), plus
   100 B of room. The cap before it (370,760 B) used 370,660 B with the
   early drag guard and move-message loading shell, plus 100 B of room.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the

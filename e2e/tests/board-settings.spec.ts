@@ -398,6 +398,8 @@ test("a member who is not an admin sees the settings read-only, and a promotion 
   const settings = page.locator('[data-testid="board-settings"]');
   await expect(settings).toHaveAttribute("data-editable", "false");
   await expect(page.locator('[data-testid="settings-readonly"]')).toHaveText("Only board admins can change settings.");
+  const appearanceLink = page.getByRole("link", { name: "Change board icon and color" });
+  await expect(appearanceLink).toHaveCount(0);
   await expect(page.locator('[data-testid="general-name"]')).toBeDisabled();
   await expect(page.locator('[data-testid="general-save"]')).toHaveCount(0);
   await expect(page.locator('[data-testid="slug-input"]')).toHaveCount(0);
@@ -423,6 +425,12 @@ test("a member who is not an admin sees the settings read-only, and a promotion 
   await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
   await expect(settings).toHaveAttribute("data-editable", "true");
   await expect(page.locator('[data-testid="settings-instructions-edit"]')).toBeVisible();
+  await appearanceLink.press("Enter");
+  await expect(settings).toHaveAttribute("data-section", "general");
+  const picker = page.getByRole("dialog", { name: "Board icon and color" });
+  await expect(picker.getByRole("searchbox")).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("button", { name: "Icon and color", exact: true })).toBeFocused();
 });
 
 // An unknown role never leaves the page
