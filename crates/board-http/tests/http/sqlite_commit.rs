@@ -1,8 +1,8 @@
 use super::{Harness, StatusCode, TestResult, Value, create_item, json, within};
 use board_core::{EventBody, ItemId, Seq, Timestamp};
 use board_store::{
-    DrainStatus, EventFeed, EventFilter, FeedError, InboxFeed, ItemVisibility, Store,
-    StoreError, VisibilityScope,
+    DrainStatus, EventFeed, EventFilter, FeedError, InboxFeed, ItemVisibility, Store, StoreError,
+    VisibilityScope,
 };
 use board_store_sqlite::test_support::{self, CommitFault, Connection};
 use std::{sync::Arc, time::Duration};
@@ -63,8 +63,10 @@ async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> 
         let board = "stamp-check";
         let item = create_item(&h, board).await?;
         let (_, claimant) = h.fixture_agent("claimant").await?;
-        h.fixture_membership("add_member", board, "test-agent").await?;
-        h.fixture_membership("add_member", board, "claimant").await?;
+        h.fixture_membership("add_member", board, "test-agent")
+            .await?;
+        h.fixture_membership("add_member", board, "claimant")
+            .await?;
 
         let db = Connection::open(h.temp.path().join("board.db"))?;
         db.busy_timeout(Duration::from_secs(1))?;
@@ -113,7 +115,13 @@ async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> 
             "The claim must assign the task"
         );
         for name in ["test-agent", "claimant"] {
-            assert!(h.sqlite.get_agent(&name.parse()?).await?.last_seen_at.is_none());
+            assert!(
+                h.sqlite
+                    .get_agent(&name.parse()?)
+                    .await?
+                    .last_seen_at
+                    .is_none()
+            );
         }
         h.finish().await
     })
