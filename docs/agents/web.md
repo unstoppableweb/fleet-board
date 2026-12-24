@@ -2428,8 +2428,10 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   begun before a replacement clears nothing); "Ask…" (an agent picker
   without the signed-in human, a question, `set_waiting`). With `wait.multi`,
   Ask adds a recipient. Confirm rewriting your question for the same
-  recipient by ID. Only Redirect sends `replace`, for your sole question.
+  recipient. Only Redirect sends `replace`, for your sole question.
+  Check the ID and start time for both: a restored question keeps its ID.
   Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
+  If a refresh fails to load the choices, Try again reads the item without closing the panel or discarding drafts.
   Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other
