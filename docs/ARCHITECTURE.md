@@ -6807,23 +6807,26 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `NoMatches.tsx` also loads lazily. The Members list is lazy while the
   presence dots and cache stay in the entry. The first load stays within
   80 KB. Playwright measures a typical task open in CI. All views share
-  the navigation shell, so only its named files have a separate limit
-  (7,831 B: 7,731 B measured plus 100 B of room). All other scripts and
-  stylesheets, including the first load, stay within 165,469 B together.
-  Main measures 165,369 B. The task open includes the drag code that the
-  board requests on mount.
+  the navigation shell. Its named files have a separate 7,831 B limit
+  (7,731 B measured plus 100 B of room). A configured board icon loads
+  `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
+  plus 100 B of room, at most 4,000 B). It counts toward the total.
+  Playwright checks that a default board does not request it. Other scripts and
+  stylesheets, including the first load, stay within 166,275 B together
+  (166,175 B measured for the shared right column, plus 100 B of room). The task
+  open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 374,939 B (about 366.2 KB)
+  and the total JS and CSS stays at or below 379,526 B (about 370.6 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The shared right column build measures 374,839 B, with 100 B of room in
-  the cap. Main measures 371,832 B and uses a cap of 371,932 B.
-  Earlier caps used 371,867 B with multiple waits
-  and 370,395 B with deferred drag and the move-message dialog in the entry
-  bundle, with 100 B of room in each.
+  The shared right column measures 379,426 B, with 100 B of room in the
+  cap. Main measures 376,698 B with board identity and used a cap of
+  376,798 B. Before board identity, main measured 371,832 B.
+  Earlier caps used 371,867 B with multiple waits and 370,395 B with
+  deferred drag and the move-message dialog, with 100 B of room in each.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,

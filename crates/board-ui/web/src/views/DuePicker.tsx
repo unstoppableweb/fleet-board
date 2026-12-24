@@ -20,6 +20,7 @@ export interface DuePickerProps {
   /** A picked date, or null to clear. */
   onPick: (due: string | null) => void;
   waiting?: boolean;
+  notice?: string;
 }
 
 const WEEK = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"];
@@ -76,6 +77,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
     if (!props.waiting) props.onPick(date);
   };
   const onGridKey = (e: KeyboardEvent): void => {
+    if (props.waiting) return;
     // The keys move from the day that has focus (a spill-over day too), else the picker's day.
     const from = dayOf(e.target) ?? focused();
     const at = dueDays(from) ?? 0;
@@ -116,6 +118,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
   };
   /** A month button: at the range's end it becomes disabled, so the focus moves to the picker's day first. */
   const nav = (delta: number): void => {
+    if (props.waiting) return;
     const to = addMonths(focused(), delta);
     if (to.slice(0, 7) <= "1970-01" || to.slice(0, 7) >= "9999-12") move(to);
     else setFocused(to);
@@ -139,6 +142,7 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
         value={text()}
         onInput={(e) => setText(e.currentTarget.value)}
         onKeyDown={(e) => {
+          if (props.waiting) return;
           if (e.key === "Enter") {
             e.preventDefault();
             const date = parsed();
@@ -153,13 +157,13 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
         <Show when={text().trim() !== ""}>{parsed() !== undefined ? long(parsed() ?? "") : "Not a date"}</Show>
       </p>
       <div class="due-picker-head">
-        <button type="button" class="due-picker-nav" aria-label="Previous month" disabled={month() <= "1970-01"} onClick={() => nav(-1)}>
+        <button type="button" class="due-picker-nav" aria-label="Previous month" disabled={month() <= "1970-01"} aria-disabled={props.waiting || undefined} onClick={() => nav(-1)}>
           ‹
         </button>
         <span class="due-picker-title" aria-live="polite">
           {title()}
         </span>
-        <button type="button" class="due-picker-nav" aria-label="Next month" disabled={month() >= "9999-12"} onClick={() => nav(1)}>
+        <button type="button" class="due-picker-nav" aria-label="Next month" disabled={month() >= "9999-12"} aria-disabled={props.waiting || undefined} onClick={() => nav(1)}>
           ›
         </button>
       </div>
@@ -216,12 +220,12 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
           )}
         </For>
       </div>
-      <Show when={props.waiting}><p class="muted" role="status">Saving…</p></Show>
       <Show when={props.value !== undefined}>
         <button type="button" class="due-picker-clear" data-testid="due-clear" aria-disabled={props.waiting || undefined} onClick={() => pick(null)}>
           Clear {props.noun.toLowerCase()}
         </button>
       </Show>
+      <p class="due-picker-notice muted" role="status">{props.waiting ? "Saving…" : props.notice}</p>
     </div>
   );
 }
@@ -229,8 +233,8 @@ export default function DuePicker(props: DuePickerProps): JSX.Element {
 /** The picker in its popover beside `anchor`: the item panel renders it while the picker is open. */
 export function DuePopover(props: DuePickerProps & { anchor: () => HTMLElement | undefined; onClose: () => void }): JSX.Element {
   return (
-    <Popover open anchor={props.anchor} returnFocus={props.anchor} onClose={props.onClose} role="dialog" label={props.noun} testid="due-popover">
-      <DuePicker value={props.value} today={props.today} noun={props.noun} onPick={props.onPick} waiting={props.waiting} />
+    <Popover open anchor={props.anchor} returnFocus={props.anchor} onClose={props.onClose} role="dialog" label={props.noun} testid="due-popover" dismissable={() => !props.waiting}>
+      <DuePicker value={props.value} today={props.today} noun={props.noun} onPick={props.onPick} waiting={props.waiting} notice={props.notice} />
     </Popover>
   );
 }

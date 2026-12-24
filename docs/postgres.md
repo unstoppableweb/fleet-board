@@ -152,6 +152,7 @@ delivery, connect as the owner. Apply these changes to enable favorites,
 board, item and comment deletes, and revision purges:
 
 ```sql
+BEGIN;
 GRANT SELECT, INSERT, DELETE ON SCHEMA.favorites TO RUNTIME;
 GRANT DELETE ON SCHEMA.boards, SCHEMA.instruction_revisions TO RUNTIME;
 GRANT UPDATE (data, redacted) ON SCHEMA.events TO RUNTIME;
@@ -161,6 +162,7 @@ REVOKE UPDATE ON SCHEMA.deliveries FROM RUNTIME;
 GRANT UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
     started_at, finished_at, failing_ms, interval_at, waits, lane)
     ON SCHEMA.deliveries TO RUNTIME;
+COMMIT;
 ```
 
 ## Run `boardd migrate`

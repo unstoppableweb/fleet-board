@@ -112,6 +112,7 @@ export interface MenuListProps {
   onClose: (reason: CloseReason) => void;
   waiting?: boolean;
   stayOpen?: boolean;
+  notice?: string;
   create?: MenuCreate;
   /** Shown after the rows; gets what was shown and the total. */
   footer?: (info: { shown: number; total: number; query: string }) => JSX.Element;
@@ -391,6 +392,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const [submenu, setSubmenu] = createSignal<string | null>(null);
   let hoverTimer = 0;
   const [submenuFocus, setSubmenuFocus] = createSignal(false);
+  createEffect(() => { if (props.waiting) clearTimeout(hoverTimer); });
   /** The open submenu's list, so → or Enter on its row moves focus into a submenu hover opened. */
   let submenuApi: MenuListApi | undefined;
   const openSubmenu = (item: MenuItem, focus: boolean): void => {
@@ -454,9 +456,10 @@ export function MenuList(props: MenuListProps): JSX.Element {
    * can see picks that row (`activate`).
    */
   const pickCurrent = (first: boolean): boolean => {
+    if (props.waiting) return false;
     const item = current() ?? (first ? enabled()[0] : undefined);
     if (stale() && item?.id !== RETRY_ID) {
-      if (state() === "error") return false;
+      if (props.stayOpen || state() === "error") return false;
       pendingPick = query();
       return true;
     }
@@ -504,6 +507,10 @@ export function MenuList(props: MenuListProps): JSX.Element {
     // Only keys that start in this list: a submenu's popover renders inside its row, so a key
     // the submenu leaves alone would otherwise reach this list too (Solid follows the portal).
     if (!(e.target instanceof Node) || listEl?.contains(e.target) !== true) return;
+    if (props.waiting) {
+      if (e.key !== "Tab") e.preventDefault();
+      return;
+    }
     // The focused row, when focus is on one (its element tells which).
     const focusedId = e.target instanceof HTMLElement ? e.target.dataset.rowId : undefined;
     if (focusedId !== undefined && focusedId !== active()) setActive(focusedId);
@@ -736,13 +743,14 @@ export function MenuList(props: MenuListProps): JSX.Element {
     >
       <Show when={props.searchLabel}>
         {(label) => <div onKeyDown={(e) => {
-          if (e.isComposing) return;
+          if (e.isComposing || props.waiting) return;
           if (e.key === "Tab" && e.shiftKey && e.target === search) return props.onClose("tab");
           if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && (e.key !== "Tab" || e.shiftKey)) return;
           toEnd(e.key === "ArrowUp");
           e.preventDefault();
         }}>
           <SearchField label={label()} placeholder={label()} ref={(input) => (search = input)}
+            readOnly={props.waiting}
             accept={props.create && ((value) => safeQuery(value, true) !== undefined)}
             value={redactText(typed())} onEnter={() => {
               if (typed().trim() && state() !== "error") pickCurrent(true);
@@ -764,7 +772,6 @@ export function MenuList(props: MenuListProps): JSX.Element {
           Could not load the options.
         </p>
       </Show>
-      <Show when={props.waiting && !props.nested}><p class="ui-menu-state" role="status">Saving…</p></Show>
       <div
         ref={listEl}
         id={listId}
@@ -795,6 +802,9 @@ export function MenuList(props: MenuListProps): JSX.Element {
           </Show>
         </div>
       </Show>
+      <Show when={props.stayOpen && !props.nested}>
+        <p class="ui-menu-state ui-menu-notice" role="status">{props.waiting ? "Saving…" : props.notice}</p>
+      </Show>
     </div>
   );
 }
@@ -816,7 +826,7 @@ function Submenu(p: {
   // Opened from the keyboard (→, Enter): its first row takes focus. Opened by hover: focus
   // stays on the parent row (WAI-ARIA, Linear), so ↓ still moves in the parent menu.
   return (
-    <Popover open anchor={p.anchor} placement="right-start" parent={p.parent} layer={layer} onClose={p.onClose}>
+    <Popover open anchor={p.anchor} placement="right-start" parent={p.parent} layer={layer} onClose={p.onClose} dismissable={() => !p.waiting}>
       <MenuList items={p.item.submenu as MenuSource} label={p.item.label} layer={layer} nested autoFocus={p.focus ? "first" : "none"} returnFocus={p.returnFocus} api={p.api} onSelect={p.onSelect} onClose={p.onClose} waiting={p.waiting} stayOpen={p.stayOpen} />
     </Popover>
   );
@@ -847,7 +857,7 @@ export function Menu(props: MenuProps): JSX.Element {
     if (reason === "escape" || reason === "select" || reason === "back") props.returnFocus?.()?.focus();
   };
   return (
-    <Popover open={props.open} anchor={props.anchor} placement={props.placement} layer={layer} onClose={close} testid={props.layerTestid}>
+    <Popover open={props.open} anchor={props.anchor} placement={props.placement} layer={layer} onClose={close} testid={props.layerTestid} dismissable={() => !props.waiting}>
       <MenuList {...props} layer={layer} mode="menu" onClose={close} returnFocus={props.returnFocus} />
     </Popover>
   );

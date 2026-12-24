@@ -685,6 +685,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const moveEnabled = () => props.features?.includes(MOVE_BOARD_FEATURE) === true;
   const [pickerReset, resetPicker] = createSignal(0, { equals: false });
   const actions = {
+    disabled: () => !readOnly() && writing() > 0,
     beforeOpen: () => { resetPicker(0); },
     available(id: ItemAction): boolean {
       if (writeFrozen() || writing() || moving() || !card()) return false;
@@ -738,7 +739,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
           {favoriteButton()}
-          <Show when={!writeFrozen() && card()}><ItemActionsTrigger available={actions.available} act={actions.act} failed={actions.failed} beforeOpen={actions.beforeOpen} /></Show>
+          <Show when={!writeFrozen() && card()}><ItemActionsTrigger {...actions} /></Show>
           <Show when={props.expand}>
             {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
           </Show>
@@ -1264,7 +1265,10 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   const dueNoun = (): string => (props.kind === "project" ? "Target date" : "Due date");
   const pickDue = (due: string | null): void => {
     if (disabled()) return;
-    if ((card().due ?? null) === due) return setDueOpen(false);
+    if ((card().due ?? null) === due) {
+      setDueOpen(false);
+      return;
+    }
     void save("due", "set the date", (version) => controller.setDue(due, newIdempotencyKey(), version)).then((ok) => {
       if (ok) setDueOpen(false);
     });
@@ -1409,7 +1413,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
       parent: (ref, version) => update({ parent: ref }, version),
     },
   };
-  const overlayBlocked = (): boolean => menuBlocked(menu()?.kind);
+  const overlayBlocked = (): boolean => writeBlocked() || (!busy() && frozen()) || (menu()?.kind === "estimate" && !estimatesOn(scale()));
   keepFocusOnChange(overlayBlocked, (element) => {
     const kind = menu()?.kind;
     return (kind !== undefined && layerContains(`[data-testid="${kind}-menu"]`, element))
@@ -1418,8 +1422,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
   }, () => p.blocked() ? undefined : fields?.closest("aside") ?? undefined);
   createEffect(on(overlayBlocked, (blocked) => {
     if (blocked) closePickers();
-    if (frozen()) answerSteal(false);
   }));
+  createEffect(on(frozen, (blocked) => { if (blocked) answerSteal(false); }));
   // A focused read-only panel still owns its shortcuts.
   onCleanup(setPanelSurface({
     open: openMenu,
@@ -1511,7 +1515,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <PropButton kind="estimate" label={`Estimate: ${estimateText()}`} testid="item-estimate" unset={card().estimate === undefined}>
             <PropertyValue icon={EstimateIcon} text={estimateText()} />
           </PropButton>
-        <RowError row="estimate" />
+          <RowError row="estimate" />
         </Show>
         <Show when={props.due}>
           <div class="due-property">
@@ -1525,7 +1529,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                 <PropertyValue icon={CalendarIcon} text={dueText()} />
               </button>
               <Show when={dueOpen()}>
-                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={busy()} />
+                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} waiting={busy()} notice={failure()?.row === "due" ? failure()?.text : undefined} />
               </Show>
             </Show>
             <RowError row="due" />
@@ -1551,7 +1555,6 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
             <PropButton kind="project" label={card().project_id ? "Change project" : "Set project"} testid="project-edit" unset={!card().project_id}>
               <PropertyValue icon={ProjectIcon} text={redactText(project()?.title ?? (card().project_id ? p.projectFallback() : "Set project"))} />
             </PropButton>
-        <RowError row="project" />
             <Show when={card().project_id ? project() : null} fallback={
               <Show when={writeBlocked()}><span class="prop-row"><ProjectIcon />{p.projectFallback()}</span></Show>
             }>
@@ -1563,6 +1566,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               </a>}
             </Show>
           </div>
+          <RowError row="project" />
         </section>
         <Show when={card().parent_id}>
           <section class="item-section"><h3>Parent</h3>
@@ -1646,6 +1650,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={closePicker}
               saving={busy()}
+              notice={failure()?.row === was.kind ? failure()?.text : undefined}
               save={(prop: PropertyKind, send: (version: number) => Promise<unknown>) => save(prop, PANEL_WHAT[prop], send)}
               agents={props.agents}
               titleSearch={props.titleSearch === true}

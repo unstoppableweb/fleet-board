@@ -52,8 +52,11 @@ item-reference scoping are served on PostgreSQL (with daemon hosted mode
 off). Read-message and 30-day inbox-event retention pruning are served.
 Push delivery (outbox, channels, probes, health, reports, hosted
 payload scoping, and fleet repoint) is served. The runtime role needs
-`INSERT`, `UPDATE`, and `DELETE` on `delivery_channels` and
-`deliveries` (see `docs/postgres.md`).
+`INSERT`, `UPDATE`, and `DELETE` on `delivery_channels`. It needs
+`INSERT`, `DELETE`, and column-level
+`UPDATE (state, created_at, next_at, batch_key, batch_data, attempt,
+started_at, finished_at, failing_ms, interval_at, waits, lane)` on `deliveries`.
+See `docs/postgres.md`.
 
 Wait writes and recipient searches are store operations. The store
 serves `find_items` (also by title and for one member), `resolve_items`,

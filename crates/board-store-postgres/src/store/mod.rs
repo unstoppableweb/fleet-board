@@ -267,6 +267,13 @@ impl PgStore {
         self.redaction.arm_probe(watches::PROBE_FAIL_READERS);
     }
 
+    /// Makes PostgreSQL reject the next watch reader savepoint rollback (tests only).
+    #[cfg(feature = "pg-tests")]
+    pub fn fail_next_watch_reader_rollback(&self) {
+        self.redaction
+            .arm_probe(watches::PROBE_WATCH_READER_ROLLBACK);
+    }
+
     /// Forces the next write COMMIT to roll back definitively (tests only).
     #[cfg(feature = "pg-tests")]
     pub fn fail_next_commit_as_rollback(&self) {

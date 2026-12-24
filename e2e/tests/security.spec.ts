@@ -63,6 +63,98 @@ test("serves security and cache headers and loads without CSP violations", async
   expect(pageErrors).toEqual([]);
 });
 
+test("board appearance uses only local drawings and validated hex colors", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "appearance-validation");
+  let appearance: { icon?: string; color?: string } = {};
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (method !== "get_board_view" && method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    if (method === "list_boards") {
+      json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug === board);
+      Object.assign(json.result.items[0], appearance);
+    } else Object.assign(json.result.board, appearance);
+    await route.fulfill({ response, json });
+  });
+  const requests: string[] = [];
+  page.on("request", (request) => {
+    if (/entityDrawings|appearance-probe/.test(request.url())) requests.push(request.url());
+  });
+  await openBoard(page, state, board);
+  const glyph = page.locator("h1 .entity-icon");
+  const navGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  const path = glyph.locator("path");
+  await expect(path).toBeAttached();
+  const fallback = await path.getAttribute("d");
+  const preset = await glyph.getAttribute("style");
+  for (const invalid of [
+    { icon: "constructor", color: "url(/appearance-probe)" },
+    { icon: '<path d="appearance-probe"/>', color: "#12345600" },
+    { icon: "future-icon", color: "#fff; fill: url(/appearance-probe)" },
+  ]) {
+    appearance = invalid;
+    await page.reload();
+    await expect(path).toHaveAttribute("d", fallback!);
+    await expect(glyph).toHaveAttribute("style", preset!);
+    await expect(glyph.locator("*")).toHaveCount(1);
+    await expect(navGlyph.locator("path")).toHaveAttribute("d", fallback!);
+    await expect(navGlyph).toHaveAttribute("style", preset!);
+  }
+  expect(requests).toEqual([]);
+});
+
+test("confirmed board access loss reloads and removes the board identity", async ({ page }) => {
+  const state = readState();
+  const name = "Board before access ends";
+  const board = await createBoard(state, "appearance-access", { name });
+  const viewer = await newAgent(state, "appearance-reader", "human");
+  await joinBoard(state, board, viewer);
+  const { item } = await createTask(state, board, "Item before access ends");
+  await rpc(state, "update_board", { board, icon: "rocket", color: "#12ab34" });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await openBoard(page, state, board, viewer);
+  const glyph = page.locator("h1 .entity-icon");
+  const rowGlyph = page.locator(`[data-testid="nav-board"][data-slug="${board}"] .entity-icon`);
+  await expect(page.getByRole("heading", { name, exact: true })).toBeVisible();
+  await expect(glyph).toHaveAttribute("style", /#12ab34/);
+  await expect(glyph.locator("path")).toHaveCount(4);
+  await expect(rowGlyph).toHaveAttribute("style", /#12ab34/);
+  await expect(page.getByTestId("inbox-toggle")).toHaveAttribute("data-stream", "live");
+  await page.locator(`article.card[data-ref="${board}#${item.number}"]`).click();
+  await page.getByTestId("item-panel").getByTestId("labels-edit").click();
+  await expect(page.getByTestId("labels-menu")).toBeVisible();
+
+  const reload = page.waitForRequest((request) => request.isNavigationRequest() &&
+    request.frame() === page.mainFrame());
+  await rpc(state, "remove_member", { board, agent: viewer.agent.id });
+  await reload;
+  await expect(page.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+  expect(await page.evaluate(() => performance.getEntriesByType("navigation")
+    .map((entry) => (entry as PerformanceNavigationTiming).type))).toEqual(["reload"]);
+  await expect(page.getByText(name, { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("labels-menu")).toHaveCount(0);
+  await expect(page.locator(".entity-icon")).toHaveCount(0);
+  await expect(page.locator('[style*="#12ab34"]')).toHaveCount(0);
+});
+
+test("boardd serves the drawing license notices", async ({ request }) => {
+  const { httpUrl } = readState();
+  const notice = await request.get(`${httpUrl}/LICENSE-LUCIDE.txt`);
+  expect(notice.ok()).toBe(true);
+  expect(notice.headers()["content-type"]).toContain("text/plain");
+  const text = await notice.text();
+  expect(text).toContain("Lucide Static 0.468.0");
+  expect(text).toContain("ISC License");
+  expect(text).toContain("The MIT License (MIT)");
+});
+
 // An access link to this daemon (its origin, or a host
 // it answers for on its port: `127.0.0.1`, `localhost`, `[::1]`; `token=` in
 // the fragment or the query) in anything an agent writes would sign whoever
@@ -1975,7 +2067,7 @@ test("the task page copies a clean link after a token link, and a hostile title 
 // The property pickers show names, titles and the typed filter that
 // agents and the user wrote: an access link or a board-format token in any of
 // them is redacted in the menu's text and in its markup (`data-*` included).
-test("the property pickers show no token: label, group, agent and item names, the typed filter and the creation row", async ({ page }) => {
+test("the property pickers show no token in label, group, agent and item names or the filter", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "token-pickers");
   const link = `${state.httpUrl}/#token=${SECRET}`;
@@ -2017,13 +2109,12 @@ test("the property pickers show no token: label, group, agent and item names, th
   expect(await inMenus(), "labels menu and group submenu").toEqual(clean);
   await page.keyboard.press("Escape");
   await expect(page.locator('[role="menu"]')).toHaveCount(1);
-  // The typed filter and the creation row it offers.
-  await page.keyboard.type(`new ${link}`);
-  await expect(labels.getByRole("menuitem", { name: /^Create/ })).toBeVisible();
   const filter = labels.getByRole("searchbox");
-  expect((await filter.inputValue()).includes("token=…"), "the filter shows the typed text redacted").toBe(true);
+  await filter.fill(`new ${link}`);
+  await expect(labels.getByRole("menuitem", { name: /^Create/ })).toHaveCount(0);
+  expect((await filter.inputValue()).includes(SECRET), "the filter's value").toBe(false);
   expect(await filter.evaluate((el, secret) => el.outerHTML.includes(secret), SECRET), "the filter's markup").toBe(false);
-  expect(await inMenus(), "typed filter and creation row").toEqual(clean);
+  expect(await inMenus(), "typed filter").toEqual(clean);
   for (let i = 0; i < 3 && (await page.locator('[role="menu"]').count()) > 0; i += 1) await page.keyboard.press("Escape");
   await expect(page.locator('[role="menu"]')).toHaveCount(0);
 
@@ -2091,7 +2182,11 @@ test("label creation rejects pasted input that fails the query check", async ({ 
   await page.getByTestId("labels-edit").click();
   const menu = page.getByTestId("labels-menu");
   const search = menu.getByRole("searchbox");
-  await search.fill(input);
+  await search.evaluate((node: HTMLInputElement, text) => {
+    node.focus();
+    node.setRangeText(text);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+  }, input);
   await expect(menu.getByRole("menuitem", { name: /^Create/ })).toHaveCount(0);
   await search.press("Enter");
   await frames(page);

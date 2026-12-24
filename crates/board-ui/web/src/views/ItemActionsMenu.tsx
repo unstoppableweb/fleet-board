@@ -21,7 +21,6 @@ const actions: (MenuItem & { id: ItemAction | CopyAction })[] = [
 export default function ItemActionsMenu(p: {
   anchor: () => HTMLElement;
   close: () => void;
-  failed: () => void;
   available: (id: ItemAction) => boolean;
   act: (id: ItemAction) => void;
   copy?: (id: CopyAction) => void;

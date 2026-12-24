@@ -5,10 +5,8 @@
 // nested submenu whose labels swap; inline creation, `Group/Name` too),
 // project and parent (#27's title search). Type to filter, the arrows,
 // Enter, Esc; a check marks the current value(s); focus returns to the
-// opener. What a pick writes is the target's (`target.ts`), sent through the
-// item's write queue (`queue.ts`). Every text an agent or the user wrote
-// (names, titles, the typed filter) is shown redacted (`redactText`), in
-// attributes too: an access link or a token in it never reaches the page.
+// opener. The target (`target.ts`) defines what a pick writes.
+// Names, titles and typed filters are displayed through `redactText`.
 import { createEffect, createSignal, onCleanup, untrack, type Accessor, type JSX, type Setter } from "solid-js";
 import type { Agent, AgentRef, EstimateScale, ItemCard, Label, Rpc } from "../../api/types";
 import { estimateLabel, scalePoints } from "../../estimate";
@@ -39,6 +37,7 @@ export interface PropertyMenuProps {
   estimateScale?: () => EstimateScale | undefined;
   setEstimate?: (points: number | null) => void;
   saving?: boolean;
+  notice?: string;
   save?: (prop: PropertyKind, send: (version: number) => Promise<unknown>) => Promise<boolean>;
 }
 
@@ -185,7 +184,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     if (p.save) return save(prop, (version) => send(value, version), true);
     void pick(p.target, prop, (version, fresh) => send(value, version, fresh), value);
   };
-  /** Inline creation: one write in the item's queue from the pick, its catalog writes included. */
+  /** Inline creation includes any catalog writes in the same pick. */
   const create = (query: string): void => {
     const parsed = parseNewLabel(query);
     if (parsed === null) return p.target.notify("A label name is 1 to 64 characters, without commas: Name, or Group/Name.");
@@ -303,9 +302,8 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
   const itemRows =
     (which: "project" | "parent"): MenuSource =>
     async (query) => {
-      const current = selected(which);
       const text = query.trim();
-      if (text === "") return [{ id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", checked: current === null, testid: `${which}-none` }];
+      if (text === "") return [{ id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", get checked() { return selected(which) === null; }, testid: `${which}-none` }];
       if (!p.titleSearch) return [];
       const self = card();
       const found = await searchItems(p.target.rpc, text, {
@@ -321,7 +319,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         id: item.id,
         label: redactText(`#${item.number} ${item.title}`),
         kind: "radio",
-        checked: item.id === current,
+        get checked() { return item.id === selected(which); },
         icon: () => <StatusGlyph category={item.status_category ?? "unknown"} />,
         data: { ref: item.id },
         testid: `${which}-option`,
@@ -380,6 +378,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     <Menu
       open
       waiting={p.saving}
+      notice={p.notice}
       stayOpen={p.save !== undefined}
       onOpenChange={(open) => {
         if (!open) p.closed();

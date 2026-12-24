@@ -2,9 +2,8 @@
 // card adapter writes through the board's RPC and lets the board's events
 // update the card (the status move stays the board's optimistic move); the
 // item panel builds its own target on its write paths (ItemPanel.tsx).
-// The pickers send every write through the item's queue (`queue.ts`), which
-// gives each one its `if_version`. Every write carries a fresh idempotency
-// key. Lazy (the pickers' chunk).
+// The panel captures the version at the pick. Cards send picks through
+// `queue.ts`. Lazy (the pickers' chunk).
 import { isApiError, newIdempotencyKey } from "../../api/client";
 import type { ItemCard, ItemKind, Label, LabelId, Priority, Rpc, Status, StatusId, UpdateItemParams } from "../../api/types";
 import { boardMembershipGuidance } from "../../features";
@@ -66,8 +65,7 @@ export function refusalText(error: unknown, what: string, ref: string, selfJoinA
  * plain name in one write (`create_missing`), `Group/Name` as the group (found
  * or created), then the label in it, then applied. A name another session
  * took meanwhile is read back and used. Not atomic: a failure part-way leaves
- * at most an unused label. The menu runs it as one write in the item's queue,
- * the catalog writes included, so a later pick never overtakes it.
+ * at most an unused label. The catalog writes are part of the same pick.
  */
 export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVersion: number, fresh?: ItemCard): Promise<ItemCard | void> {
   const send = target.write.labels;

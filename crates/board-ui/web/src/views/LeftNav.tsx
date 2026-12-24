@@ -5,6 +5,7 @@ import { boardHash, settingsHash, type BoardRoute } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
+import { EntityIcon } from "../ui/EntityIcon";
 import { ChevronDownIcon, navIcon, svg } from "../ui/icons";
 import { boardResource, boardRows } from "./BoardPicker";
 import { Divider } from "./Divider";
@@ -26,6 +27,7 @@ export default function LeftNav(props: {
   route: { board?: { id?: string }; settings: string | null; item: number | null; unifiedItem: { slug: string } | null };
   pageOpen?: boolean;
   wide: boolean;
+  visible: boolean;
   connection?: string;
   setSearchScope(scope: number): void;
   onUnauthorized: () => void;
@@ -133,6 +135,9 @@ export default function LeftNav(props: {
                       <button type="button" class="nav-row" aria-expanded={active(id)} aria-controls={`nav-${id}`}
                         data-current={current() === id && (props.pageOpen || !active(id)) ? "" : undefined} aria-label={label()}
                         data-testid="nav-board" data-slug={slug()} onClick={() => toggle(id)}>
+                        {open() && props.visible && (
+                          <EntityIcon icon={board()?.icon} color={board()?.color} size={16} fallback={id} />
+                        )}
                         <span title={label()}>{name()}</span><ChevronDownIcon />
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>

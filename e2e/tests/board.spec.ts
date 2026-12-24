@@ -912,7 +912,7 @@ test("label creation stays disabled when a write is held and membership ends", a
   const writes: string[] = [];
   await page.route("**/api/v1/rpc", async (route) => {
     const request = route.request().postDataJSON();
-    if (request?.method === "create_label") writes.push(request.method);
+    if (request?.method === "create_label" || (request?.method === "update_item" && request.params?.create_missing)) writes.push(request.method);
     if (request?.method !== "update_item" || !request.params?.add_labels?.includes(label.id)) return route.continue();
     const response = await route.fetch();
     await held;
@@ -923,10 +923,13 @@ test("label creation stays disabled when a write is held and membership ends", a
     await card(page, ref).click();
     const panel = page.getByTestId("item-panel");
     await panel.getByTestId("labels-edit").click();
-    await page.getByTestId("labels-menu").getByTestId("label-option").filter({ hasText: "bug" }).click();
+    const menu = page.getByTestId("labels-menu");
+    await menu.getByRole("searchbox").fill("bu");
+    await menu.getByTestId("label-option").filter({ hasText: "bug" }).click();
     await expect.poll(async () => (await getItem(state, ref)).item.labels).toEqual([label.id]);
-    await page.keyboard.type("Type/Regression");
-    await expect(page.getByRole("menuitem", { name: "Create “Type/Regression” (group/label)" })).toBeDisabled();
+    const create = menu.getByRole("menuitem", { name: "Create label “bu”" });
+    await expect(create).toBeDisabled();
+    await create.dispatchEvent("click");
     await rpc(state, "leave_board", { board }, visitor);
     await expect(panel.getByTestId("item-join")).toBeVisible();
   } finally {

@@ -159,6 +159,8 @@ export interface BoardSummary {
   id: BoardId;
   slug: string;
   name: string;
+  icon?: string;
+  color?: string;
   description?: string;
   instructions_version: number;
   /** Absent from an older daemon: `any`. */

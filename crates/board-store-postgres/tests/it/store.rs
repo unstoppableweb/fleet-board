@@ -45,6 +45,7 @@ cases! {
     lost_sessions_reconnect_and_revalidate, budgeted_event_reads_stop_at_the_budget,
     first_read_waits_for_the_workspace_lock,
     recovery_reads_events_after_commit, recovery_reads_no_events_after_rollback,
+    fatal_commit_conflict_has_no_retry_hint, localized_fatal_commit_conflict_has_no_retry_hint,
     recovery_publishes_only_durable_rows, recovery_snapshot_follows_the_workspace_lock,
     member_event_filter_fails_closed,
     driver_debug_logs_hold_no_bind_values, sessions_refuse_parameter_logging,
@@ -2483,12 +2484,14 @@ mod graph {
     use std::{error::Error, future::Future, sync::Arc, time::Duration};
 
     use board_core::{
-        ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
-        Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
+        ActivityScope, ActorRef, AgentLookup, AgentPatch, AnswerWait, BoardId, BoardRef,
+        CommentKind, ConflictReason, DeliveryChannelRegistration, DeliveryContent, Event,
+        EventBody, EventKind, ItemId, ItemRef, MessageBody, MessageRef, PageRequest, SetWaiting,
+        Timestamp, WaitState,
         input::{ItemPatch, MarkDuplicate, Precondition},
     };
     use board_store::{
-        Store, StoreError, WriteCtx,
+        ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
         write_scope::{Target, run},
     };
     use board_store_postgres::{conformance_store, store_tests::capturing_store};
@@ -2526,11 +2529,32 @@ mod graph {
     }
 
     #[test]
-    fn delete_redacts_all_history_and_keyed_result_batches() -> TestResult {
+    fn delete_redacts_history_with_batched_scans() -> TestResult {
         let workspace = workspace()?;
         let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
         runtime()?.block_on(async {
             let owner = agent(&store, "history-owner", 41).await?;
+            let recipient = id(&owner)?;
+            store
+                .update_agent(
+                    &WriteCtx {
+                        actor: ActorRef::LocalAdmin,
+                        ..owner.clone()
+                    },
+                    recipient,
+                    AgentPatch {
+                        delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                            argv: vec!["relay".to_owned()],
+                            cwd: None,
+                            timeout_secs: 30,
+                            env: vec![],
+                            content: DeliveryContent::Notice,
+                            escalate_to: None,
+                        }]),
+                        ..AgentPatch::default()
+                    },
+                )
+                .await?;
             let board = board(&store, &owner, "history-batches").await?;
             let item = task(&store, &owner, board, "original").await?;
             let before = store.get_item(item).await?.cursor;
@@ -2542,12 +2566,53 @@ mod graph {
                     .update_item(&ctx, item, patch.clone(), Precondition::default())
                     .await?;
                 writes.push((ctx, patch));
+                store
+                    .send_message(
+                        &owner,
+                        SendMessage {
+                            recipients: vec![recipient],
+                            subject: None,
+                            body: MessageBody::parse("Check this item")?,
+                            reference: Some(MessageRef {
+                                board: Some(board),
+                                item: Some(item),
+                                ..MessageRef::default()
+                            }),
+                            urgent: false,
+                        },
+                    )
+                    .await?;
+                let now = Timestamp(owner.now.0 + 60_000 + i64::from(index) * 1_000);
+                let batch = store
+                    .claim_delivery(now, &ChannelExclusion::default())
+                    .await?
+                    .ok_or("expected a frozen delivery batch")?;
+                store
+                    .finish_delivery(&batch, DeliveryOutcome::Delivered, now)
+                    .await?;
             }
-            let recording = capture.start("SELECT agent,key,result FROM");
+            let recording = capture.start("");
             store
                 .delete_item(&owner, item, false, false, Precondition::default())
                 .await?;
-            assert!(recording.take()?.len() > 1);
+            let statements = recording.take()?;
+            let count = |prefix: &str| {
+                statements
+                    .iter()
+                    .filter(|sql| sql.starts_with(prefix))
+                    .count()
+            };
+            // Four rows per page. A full page needs a final read to find the end.
+            assert_eq!(
+                [
+                    count("SELECT seq,item_id,data,board_id FROM"),
+                    count("SELECT recipient,seq,data FROM"),
+                    count("SELECT seq,batch_data FROM"),
+                    count("SELECT agent,key,result FROM"),
+                ],
+                [7, 4, 3, 3],
+                "scan counts for events, inbox events, deliveries, and keyed results"
+            );
             let events = store
                 .events_after(&before, &board_store::EventFilter::default(), 32)
                 .await?;
@@ -2555,7 +2620,7 @@ mod graph {
             for event in events {
                 if let EventBody::ItemUpdated { item, .. } = &event.body {
                     assert!(event.redacted);
-                    assert_eq!(item.title.as_str(), "(deleted item)");
+                    assert!(matches!(item.title.as_str(), "(deleted item)"));
                     count += 1;
                 }
             }
@@ -2565,7 +2630,7 @@ mod graph {
                     .update_item(&ctx, item, patch, Precondition::default())
                     .await?;
                 assert!(replay.replayed);
-                assert_eq!(replay.value.item.title.as_str(), "(deleted item)");
+                assert!(matches!(replay.value.item.title.as_str(), "(deleted item)"));
             }
             Ok(())
         })
@@ -5870,6 +5935,49 @@ mod query_groups_sub_pair_cap {
                 && att_watch.is_open()
         );
 
+        // An item delete takes the reader savepoint before it marks watches or redaction.
+        let move_watch = rt.block_on(store.watch_visibility(VisibilityScope::hosted(
+            bob.id,
+            vec![],
+            ItemVisibility::AllItemMoves,
+        )))?;
+        let bob_ctx = WriteCtx {
+            actor: board_core::ActorRef::Agent {
+                agent: bob.clone(),
+                token_digest: board_core::TokenDigest::new([22; 32]),
+            },
+            ..admin_ctx
+        };
+        rt.block_on(store.favorite(&bob_ctx, board_core::ItemRef::Id(item)))?;
+        let head = rt.block_on(store.head())?;
+        let inbox_head = rt.block_on(store.inbox_head(bob.id))?;
+        let mut events = store.feed();
+        let mut inbox = store.inbox_feed();
+        let generation = store.redaction_generation();
+        store.fail_next_watch_reader_rollback();
+        let deletion = rt.block_on(store.delete_item(
+            &alice_ctx,
+            item,
+            false,
+            false,
+            board_core::input::Precondition::default(),
+        ));
+        assert!(
+            matches!(deletion, Err(board_store::StoreError::Internal(text))
+                if text == "PostgreSQL error (SQLSTATE 3B001)"),
+            "the write must return the savepoint rollback error"
+        );
+        assert!(rt.block_on(store.get_item(item)).is_ok());
+        assert_eq!(rt.block_on(store.head())?, head);
+        assert_eq!(rt.block_on(store.inbox_head(bob.id))?, inbox_head);
+        assert_eq!(events.drain_ready(1), board_store::DrainStatus::Idle);
+        assert_eq!(inbox.drain_ready(1), board_store::DrainStatus::Idle);
+        assert!(item_watch.is_open() && att_watch.is_open() && move_watch.is_open());
+        assert!(item_dep.is_open() && outsider_item_dep.is_open());
+        let after = store.redaction_generation();
+        assert!(after.settled());
+        assert_eq!(after, generation);
+
         // Deleting c1 deletes its attachment and ends the attachment watch,
         // without ending the item-move watches.
         rt.block_on(store.delete_comment(&alice_ctx, c1))?;
@@ -5912,9 +6020,11 @@ mod query_groups_sub_pair_cap {
 /// superseded overflow-digest cancellation, malformed channel JSON during
 /// maintenance, and NULLS FIRST probe ordering.
 mod delivery_r2 {
+    use std::sync::Arc;
+
     use board_core::{
-        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent,
-        MessageBody, Timestamp, TokenDigest,
+        ActorRef, AgentLookup, AgentPatch, DeliveryChannelRegistration, DeliveryContent, EventBody,
+        MessageBody, Timestamp, TokenDigest, input::Precondition,
     };
     use board_store::{
         ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
@@ -5922,8 +6032,15 @@ mod delivery_r2 {
     use board_store_postgres::{PgStore, migrate};
     use postgres::NoTls;
 
-    use super::items::runtime;
-    use crate::{fixture::Workspace, harness::TestResult};
+    use super::{
+        fixtures::{agent, input},
+        graph::{board, task},
+        items::{runtime, workspace},
+    };
+    use crate::{
+        fixture::Workspace,
+        harness::{TestResult, safe},
+    };
 
     fn exec_channel(tag: &str) -> DeliveryChannelRegistration {
         DeliveryChannelRegistration::Exec {
@@ -5944,6 +6061,84 @@ mod delivery_r2 {
             surface: None,
             client_session: None,
         }
+    }
+
+    #[test]
+    fn fresh_claim_serves_the_next_due_channel_after_an_unreadable_event() -> TestResult {
+        let workspace = workspace()?;
+        let store: Arc<dyn Store> = Arc::new(PgStore::open(
+            &workspace.runtime_config(),
+            NoTls,
+            &workspace.schema,
+            None,
+        )?);
+        let rt = runtime()?;
+        let (seq, healthy, now) = rt.block_on(async {
+            let sender = agent(&store, "wait-sender", 71).await?;
+            let target = agent(&store, "wait-recipient", 72).await?;
+            let target_id = target.actor.id().ok_or("wait recipient ID required")?;
+            let healthy = agent(&store, "next-recipient", 73)
+                .await?
+                .actor
+                .id()
+                .ok_or("next recipient ID required")?;
+            let board = board(&store, &sender, "wait-board").await?;
+            store.join_board(&target, board).await?;
+            let item = task(&store, &sender, board, "Task").await?;
+            for (recipient, channel) in [(target_id, "wait"), (healthy, "next")] {
+                store
+                    .update_agent(
+                        &admin_ctx(sender.now.0),
+                        recipient,
+                        AgentPatch {
+                            delivery_channels: Some(vec![exec_channel(channel)]),
+                            ..AgentPatch::default()
+                        },
+                    )
+                    .await?;
+            }
+            let wait = input(serde_json::json!({"agent": target_id, "question": "Ready?"}))?;
+            let change = store
+                .set_waiting(&sender, item, wait, Precondition::default())
+                .await?;
+            let seq = change
+                .events
+                .iter()
+                .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+                .ok_or("wait event required")?
+                .seq;
+            store
+                .send_message(
+                    &sender,
+                    SendMessage {
+                        recipients: vec![healthy],
+                        subject: None,
+                        body: MessageBody::parse("Ready for review")?,
+                        reference: None,
+                        urgent: false,
+                    },
+                )
+                .await?;
+            Ok::<_, Box<dyn std::error::Error>>((i64::try_from(seq.0)?, healthy, sender.now))
+        })?;
+        let count = workspace
+            .admin()?
+            .execute(
+                &format!(
+                    "UPDATE {}.events SET data=$2 WHERE seq=$1",
+                    workspace.schema
+                ),
+                &[&seq, &"{"],
+            )
+            .map_err(safe("set event data"))?;
+        assert_eq!(count, 1);
+
+        let batch = rt
+            .block_on(store.claim_delivery(now, &ChannelExclusion::default()))?
+            .ok_or("a due batch is required")?;
+        assert_eq!(batch.agent.id, healthy);
+        assert_eq!(batch.attempt, 1);
+        Ok(())
     }
 
     #[test]

@@ -160,3 +160,7 @@
   display: inline-flex;
   color: var(--fg-tertiary);
 }
+
+.ui-menu-notice {
+  min-height: var(--text-xs--line-height);
+}

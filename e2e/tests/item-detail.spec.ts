@@ -1647,6 +1647,7 @@ test("a held estimate write keeps its menu open and disables every property", as
     for (const row of ["status-edit", "item-priority", "owner-picker", "labels-edit", "project-edit", "item-due", "subscriber-picker"]) {
       await expect(panel.getByTestId(row)).toBeDisabled();
     }
+    await expect(panel.getByTestId("item-actions")).toBeDisabled();
     await page.keyboard.press("Enter");
     await frames(page);
     expect(requested("update_item")).toBe(1);
@@ -2592,10 +2593,19 @@ test("the dependency picker finds a task by part of its title, this board's firs
 // task with a description, a comment, an attachment and a relation is opened from its address;
 // every script and stylesheet the page fetches until the panel has mounted its sections (the
 // first load, the board view, the panel and its lazy sections, the comment box) is gzipped at
-// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files have a separate cap.
-test("a typical task open loads at most 165,469 B of task content plus the navigation shell (gzip level 9)", async ({ page }) => {
+// level 9, as scripts/check-ui-budget.sh measures. Only the named navigation files and drawing chunk
+// have separate caps. Run with both a default and a configured board icon.
+for (const icon of [undefined, "rocket"]) test(`a typical task open with ${icon ? "a configured" : "the default"} icon meets the gzip budgets`, async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "budget-open");
+  if (icon) await rpc(state, "update_board", { board, icon });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "list_boards") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = json.result.items.filter((entry: { slug: string }) => entry.slug === board);
+    await route.fulfill({ response, json });
+  });
   const task = await createTask(state, board, "Open me", { description: "Some **notes**, with a [link](https://example.com) and `code`." });
   const peer = await createTask(state, board, "Related task");
   const ref = `${board}#${task.item.number}`;
@@ -2604,9 +2614,12 @@ test("a typical task open loads at most 165,469 B of task content plus the navig
   await rpc(state, "relate_items", { a: ref, b: `${board}#${peer.item.number}` });
   const sizes: Array<Promise<[string, number]>> = [];
   let pending = 0;
+  let drawingRequests = 0;
+  const isDrawing = (path: string) => /^\/assets\/entityDrawings-[\w-]{7}\.js$/.test(path);
   const isAsset = (url: string): boolean => /\.(js|css)$/.test(new URL(url).pathname);
   page.on("request", (request) => {
     if (isAsset(request.url())) pending += 1;
+    if (isDrawing(new URL(request.url()).pathname)) drawingRequests += 1;
   });
   const ended = (request: Request): void => {
     if (isAsset(request.url())) pending -= 1;
@@ -2642,15 +2655,21 @@ test("a typical task open loads at most 165,469 B of task content plus the navig
     "Divider.js",
   ]);
   const shellCap = 7831;
+  const drawingCap = 3393;
   let content = 0;
   let shell = 0;
+  let drawing = 0;
   for (const [path, size] of files) {
     const name = path.replace(/^\/assets\/([\w-]+)-[\w-]{7}\.(js|css)$/, "$1.$2");
     if (shellFiles.delete(name)) shell += size;
+    else if (isDrawing(path)) drawing += size;
     else content += size;
   }
-  console.log(`UI typical task open: task content ${content} B, shell ${shell} B, sum ${content + shell} B gzipped, ${files.size} files`);
+  console.log(`UI typical task open (${icon ?? "default"}): task content ${content} B, shell ${shell} B, drawings ${drawing} B, sum ${content + shell + drawing} B gzipped, ${files.size} files`);
   expect([...shellFiles], "missing navigation files").toEqual([]);
-  expect(content, "task content, gzipped (165,469 B cap)").toBeLessThanOrEqual(165_469);
+  expect(content, "task content, gzipped (166,275 B cap)").toBeLessThanOrEqual(166_275);
   expect(shell, "navigation shell, gzipped").toBeLessThanOrEqual(shellCap);
+  expect(drawingRequests, "drawing chunk requests").toBe(icon ? 1 : 0);
+  if (icon) expect(drawing, "drawing chunk must be measured").toBeGreaterThan(0);
+  expect(drawing, "entityDrawings.js, gzipped").toBeLessThanOrEqual(drawingCap);
 });
