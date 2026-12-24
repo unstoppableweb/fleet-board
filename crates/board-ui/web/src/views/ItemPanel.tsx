@@ -1167,7 +1167,7 @@ const EstimateIcon = (): JSX.Element => navIcon("M8 2 14 13H2ZM8 6v3m0 2v.25");
 const CalendarIcon = (): JSX.Element => navIcon("M3 4h10v9H3zM3 7h10M5.5 2.5v3m5-3v3");
 const TagIcon = (): JSX.Element => navIcon("M2.5 2.5h5l6 6-5 5-6-6ZM5 5h.1");
 const ProjectIcon = (): JSX.Element => navIcon("m8 2 5.5 3v6L8 14l-5.5-3V5ZM2.5 5 8 8l5.5-3M8 8v6");
-const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Element => <>{p.icon()}<span>{p.text}</span></>;
+const PropertyValue = (p: { icon: () => JSX.Element; text: string }): JSX.Element => <>{p.icon()}<span title={p.text}>{p.text}</span></>;
 
 type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
 
@@ -1462,6 +1462,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
     const owner = card().owner;
     return owner && agentLabel(agentsById().get(owner.id) ?? owner);
   };
+  const ownerText = createMemo(() => redactText(agentsById().get(card().owner?.id ?? "")?.display_name || ownerName() || `${writeBlocked() ? "No" : "Set"} ${ownerNoun().toLowerCase()}`));
   const dueText = (): string => dueLabel(card().due ?? "", today()) || (writeBlocked() ? "No date" : `Set ${dueNoun().toLowerCase()}`);
   const dueState = () => dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done");
   const priorityText = (): string => card().priority === "unknown" ? "Unknown" : priorityName(card().priority);
@@ -1514,7 +1515,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
           <Show when={card().owner} fallback={<OwnerIcon />}>
             {(owner) => <PresenceDot ui={props.presence ?? null} agent={owner()} />}
           </Show>
-          <span>{redactText(agentsById().get(card().owner?.id ?? "")?.display_name || ownerName() || `${writeBlocked() ? "No" : "Set"} ${ownerNoun().toLowerCase()}`)}</span>
+          <span title={ownerText()}>{ownerText()}</span>
           <Show when={card().owner ? card().owner_active_at : undefined}>
             {(at) => (
               <span class="owner-active" data-testid="item-owner-active" data-active-at={at()} title={absoluteTime(at())}>
@@ -1589,7 +1590,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
         <Show when={card().parent_id}>
           <section class="item-section"><h3>Parent</h3>
             <Show when={p.parent()} fallback={<span class="muted">…</span>}>
-              {(item) => <a href={itemHash(props.addressBoard ?? props.slug(), "task", item().number)} data-testid="item-parent">
+              {(item) => <a class="parent-link" href={itemHash(props.addressBoard ?? props.slug(), "task", item().number)} data-testid="item-parent" title={redactText(item().title)}>
                 {redactText(`#${item().number} ${item().title}`)}
               </a>}
             </Show>

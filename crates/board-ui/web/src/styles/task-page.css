@@ -58,10 +58,14 @@
 }
 
 .page-crumbs > a:first-child > span,
-.prop-row > span {
+.prop-row > span,
+.parent-link {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
+.parent-link { display: block; white-space: nowrap; }
 
 .item-page .page-head .page-crumbs .item-ref {
   flex: none;
