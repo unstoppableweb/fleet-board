@@ -1289,6 +1289,7 @@ test("panel picks serialize group creation, label changes, projects and parents"
   await expect.poll(async () => (await held()).labels).toEqual([small.id]);
   await page.getByRole("menuitemradio", { name: "Small", exact: true }).click();
   await expect.poll(async () => (await held()).labels ?? []).toEqual([]);
+  await expect(page.getByRole("menuitemradio", { name: "Small", exact: true })).toBeEnabled();
   await closeMenus(page);
 
   const pickProject = async (title?: string): Promise<void> => {
