@@ -27,29 +27,51 @@
 }
 
 .appearance-choices > button {
-  --swatch-color: var(--bg-muted);
-
-  position: relative;
   width: 100%;
 }
 
-.appearance-choices > button[aria-pressed="true"] {
+.appearance-choices:not(.appearance-colors) > [aria-pressed="true"] {
   background-color: var(--overlay-selected);
 }
 
-.appearance-picker .appearance-choices > button.ui-button[style] {
-  background-image: radial-gradient(circle, var(--swatch-color) 10px, var(--fg-primary) 0 11.5px, transparent 12px);
+.appearance-colors {
+  grid-template-columns: repeat(10, minmax(0, 1fr));
 }
 
-.appearance-choices > button[aria-pressed="true"]::after {
-  content: "\2713";
-  position: absolute;
-  inset: auto 0 0 auto;
+.appearance-colors > .ui-button[data-variant] {
+  background-image: radial-gradient(circle, var(--swatch-color, var(--bg-muted)) 9px,
+    var(--swatch-edge, transparent) 9px 10px, transparent 10px 11px,
+    var(--swatch-ring, transparent) 11px 12px, transparent 12px);
+}
+
+.appearance-colors > [aria-pressed="true"] {
+  --swatch-ring: var(--swatch-color);
+}
+
+.appearance-colors > :nth-child(4) {
+  --swatch-edge: light-dark(var(--fg-secondary), transparent);
+}
+
+.appearance-colors > :nth-child(8) {
+  --swatch-edge: light-dark(transparent, var(--fg-secondary));
+}
+
+.appearance-colors + .muted,
+.appearance-custom + .muted {
+  margin-top: var(--space-inline);
 }
 
 .appearance-custom {
   display: grid;
   gap: var(--space-tight);
+}
+
+.appearance-custom > label {
+  display: grid;
+  grid-template-columns: 3ch minmax(0, 1fr);
+  align-items: center;
+  gap: var(--space-inline);
+  font-size: var(--text-2xs);
 }
 
 .appearance-plane {
@@ -71,10 +93,6 @@
 .appearance-plane:focus-visible {
   outline: none;
   box-shadow: var(--effect-ring-focus);
-}
-
-.appearance-picker input[type="range"] {
-  flex: 1;
 }
 
 @media (width < 540px) {

@@ -96,7 +96,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
 
   const choices = (group: string, values: readonly string[], swatches = false) => {
     const selected = swatches ? color : () => icon() ?? "kanban";
-    return <div class="appearance-choices" role="group" aria-label={group} onFocusIn={(event) => {
+    return <div class="appearance-choices" classList={{ "appearance-colors": swatches }} role="group" aria-label={group} onFocusIn={(event) => {
       const previous = event.currentTarget.querySelector<HTMLElement>('[tabindex="0"]');
       if (previous) previous.tabIndex = -1;
       (event.target as HTMLElement).tabIndex = 0;
@@ -121,6 +121,9 @@ export default function IconColorPicker(props: Props): JSX.Element {
           {!swatches && <EntityIcon icon={value} color={color()} size={20} fallback={props.fallback} />}
         </button>;
       }}</For>
+      {swatches && <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
+        ref={customToggle} title="Custom color" aria-label="Custom color" aria-expanded={custom()}
+        tabIndex={-1} onClick={() => setCustom(!custom())}>+</button>}
     </div>;
   };
 
@@ -138,12 +141,10 @@ export default function IconColorPicker(props: Props): JSX.Element {
   >
     <div class="appearance-scroll">
       <fieldset>
-        <label>Search icons…
-          <input class="editor" type="search" onInput={(event) => setSearch(event.currentTarget.value)} />
+        <label><span class="sr-only">Search icons</span>
+          <input class="editor" type="search" placeholder="Search icons…" onInput={(event) => setSearch(event.currentTarget.value)} />
         </label>
         {choices("Preset colors", presets, true)}
-        <Button ref={(button) => { customToggle = button; }} size="sm" variant="ghost" aria-expanded={custom()}
-          onClick={() => setCustom(!custom())}>Custom color</Button>
         <Show when={custom()}>
           <div class="appearance-custom">
             <button
@@ -164,7 +165,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
                 selectHSV([h, clamp(s + delta[0] / 100), clamp(v - delta[1] / 100)]);
               }}
             />
-            <label class="editor-actions">Hue <input type="range" min="0" max="359" value={hsv()[0]}
+            <label>Hue <input type="range" min="0" max="359" value={hsv()[0]}
               onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
             <label>Hex
               <input class="editor" value={hex() ?? fallbackColor} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
