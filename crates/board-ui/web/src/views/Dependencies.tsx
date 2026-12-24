@@ -165,9 +165,10 @@ export function DependenciesSection(p: {
       <span class="sr-only">{dep.done ? "(done)" : "(open)"}</span>
     </>
   );
+  const visible = (): boolean => deps().length > 0 || dependents().length > 0 || adder.open();
   return (
-    <section class="item-section" aria-label="Dependencies" data-testid="deps-section" hidden={deps().length === 0 && dependents().length === 0 && !adder.open()}>
-      <Show when={deps().length || adder.open()}>
+    <section class="item-section" aria-label="Dependencies" data-testid="deps-section" hidden={!visible()}>
+      <Show when={visible()}>
       <div class="section-head">
         <h3 id="item-deps-head">
           Dependencies <span class="muted" data-testid="deps-count">{deps().length}</span>
@@ -178,7 +179,7 @@ export function DependenciesSection(p: {
           </span>
         </Show>
         <span class="spacer" />
-        <Show when={!frozen() && (deps().length || adder.open())}>
+        <Show when={!frozen()}>
           <SectionAdd label="Add dependency" testid="dep-open" adder={adder} />
         </Show>
       </div>
