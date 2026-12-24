@@ -18,6 +18,7 @@ import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
+import { recipients } from "../api/types";
 import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import { allMembers, allProjects, hasMemberBoards, isMember, moveBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
 import { formatBytes } from "../store/attachments";
@@ -232,7 +233,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
     const refs: AgentRef[] = [];
     if (card.owner) refs.push(card.owner);
     for (const id of card.subscriber_ids ?? []) refs.push({ id, name: agentById().get(id)?.name ?? id });
-    if (card.waiting_on) refs.push(card.waiting_on);
+    refs.push(...recipients(card));
     return refs.map(person);
   };
   const joins = createMemo(() => {

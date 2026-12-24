@@ -19,7 +19,7 @@ import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../s
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
 import { FeedGroup } from "./FeedGroup";
 import { ActorTag } from "./ActorTag";
-import type { Attachment, WaitQuestion } from "../api/types";
+import { recipientIds, type Attachment, type WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
@@ -824,7 +824,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </Show>
           }>
             You haven't joined this board.{" "}
-            {boardMembershipGuidance(card()?.waiting_on?.id === props.self ? "Join this board to answer." : "Join to edit, comment on or subscribe to this item.", selfJoinAllowed())}
+            {boardMembershipGuidance(recipientIds(card()).includes(props.self ?? "") ? "Join this board to answer." : "Join to edit, comment on or subscribe to this item.", selfJoinAllowed())}
           </Notice>
         </Show>
         <Show when={!boardBlocked() && props.membershipFailed}>
@@ -1940,9 +1940,9 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
   const [body, setBody] = createSignal("");
   let form: HTMLFormElement | undefined;
   /** Who the item waits on: their chips are flagged. */
-  const waitingOn = (): string | undefined => {
+  const waitingOn = (): string[] => {
     p.track();
-    return store.card?.waiting_on?.id;
+    return recipientIds(store.card);
   };
   const [busy, setBusy] = createSignal(false);
   const [notes, setNotes] = createSignal<string[]>([]);

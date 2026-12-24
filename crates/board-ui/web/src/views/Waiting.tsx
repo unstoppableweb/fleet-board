@@ -10,8 +10,8 @@ import { isApiError, type ApiClient } from "../api/client";
 import { WAITING_FEATURE, type EventEnvelope, type Manifest } from "../api/types";
 import { waitingEntry, type Identity } from "../session";
 import { hasFindItems } from "../features";
-import { connectInbox, countText, WaitingFeed } from "../store/waiting";
-import { ago, type InboxUi } from "./Inbox";
+import { countText, WaitingFeed } from "../store/waiting";
+import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import { navigationMenu } from "../ui/dismiss";
 import { ChevronDownIcon, WaitingIcon } from "../ui/icons";
@@ -35,23 +35,21 @@ export interface WaitingUi {
 export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauthorized: () => void): WaitingUi | null {
   const self = client.agent?.id;
   if (!hasWaiting(client.manifest) || !hasFindItems(client.manifest) || self === undefined) return null;
-  const feed = new WaitingFeed(client.rpc, self);
   const [tick, setTick] = createSignal(0, { equals: false });
-  const offFeed = feed.subscribe(() => {
+  const feed = new WaitingFeed(client.rpc, self, () => {
     if (isApiError(feed.error) && feed.error.code === "unauthorized") onUnauthorized();
     setTick(0);
   });
   // Notices, and snapshot recoveries (which replay no notices).
-  const offInbox = inbox ? connectInbox(feed, { onEvent: inbox.onEvent, onReloaded: (fn) => inbox.controller.onReloaded(() => fn()) }) : undefined;
-  if (inbox) onCleanup(inbox.onReset((board) => feed.reset(board)));
+  if (inbox) {
+    onCleanup(inbox.onEvent((event) => feed.applyInboxEvent(event)));
+    onCleanup(inbox.controller.onReloaded(() => void feed.load()));
+    onCleanup(inbox.onReset((board) => feed.reset(board)));
+  }
   void feed.load();
-  onCleanup(() => {
-    offFeed();
-    offInbox?.();
-    feed.dispose();
-  });
+  onCleanup(() => feed.dispose());
   const ordered = waitingEntry("signed-in", client.manifest?.features ?? null, true) === "live";
-  return { feed, ordered, tick: () => void tick(), applyBoardEvent: (event) => feed.applyBoardEvent(event) };
+  return { feed, ordered, tick, applyBoardEvent: (event) => feed.applyBoardEvent(event) };
 }
 
 /** The dropdown's list (`WaitingList.tsx`), loaded the first time it opens; the count stays here. */
@@ -62,37 +60,18 @@ const WaitingList = lazyPanel(() => import("./WaitingList").then((m) => m.defaul
  * disabled one saying why (`waitingEntry`); nothing without `item.waiting`.
  */
 export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | null | undefined; identity: Identity; manifest: Manifest | null }): JSX.Element {
-  const why = (): string => (props.identity === "reconnecting" ? "Reconnecting: what waits on you shows once the daemon answers." : "Sign in to see what waits on you.");
-  return (
-    <Show
-      when={props.waiting}
-      fallback={
-        <Show when={waitingEntry(props.identity, props.manifest?.features ?? null) === "disabled"}>
-          <button type="button" class="nav-row waiting-toggle" data-testid="waiting-toggle" aria-disabled="true" title={why()} aria-label={`Waiting on me. ${why()}`}>
-            <WaitingIcon />Waiting on me
-          </button>
-        </Show>
-      }
-    >
-      {(waiting) => <WaitingButton waiting={waiting()} current={props.current} />}
-    </Show>
-  );
-}
-
-/**
- * The navigation entry, a split control: "Waiting on me N" opens the view
- * (`#/waiting`), and the chevron beside it (`waiting-toggle`) the quick view,
- * a dropdown with the list.
- */
-export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }): JSX.Element {
-  const [now, setNow] = createSignal(Date.now());
-  const menu = navigationMenu(() => {
-    setNow(Date.now());
-    props.waiting.feed.panelOpened();
-  });
+  const { waiting, identity, manifest } = props;
+  if (!waiting) {
+    if (waitingEntry(identity, manifest?.features ?? null) !== "disabled") return null;
+    const why = identity === "reconnecting" ? "Reconnecting…" : "Sign in to see what waits on you.";
+    return <button type="button" class="nav-row waiting-toggle" data-testid="waiting-toggle" aria-disabled="true" title={why} aria-label={`Waiting on me. ${why}`}>
+      <WaitingIcon />Waiting on me
+    </button>;
+  }
+  const menu = navigationMenu(() => void waiting.feed.load());
   const feed = (): WaitingFeed => {
-    props.waiting.tick();
-    return props.waiting.feed;
+    waiting.tick();
+    return waiting.feed;
   };
   const count = (): string => countText(feed());
   const name = (): string => (count() === "" ? "Waiting on me" : `Waiting on me, ${count()}`);
@@ -106,11 +85,11 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
   );
   return (
     <div class="waiting" ref={menu.ref} onKeyDown={menu.keydown}>
-      <Show when={props.waiting.ordered}>
+      {waiting.ordered && (
         <a class="nav-row waiting-link" href="#/waiting" aria-current={props.current ? "page" : undefined} data-testid="waiting-link" aria-label={name()} title={name()}>
           {label()}
         </a>
-      </Show>
+      )}
       <button
         type="button"
         class="nav-row waiting-toggle"
@@ -122,7 +101,7 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
         title={`Quick view: ${name()}`}
         onClick={menu.toggle}
       >
-        <Show when={!props.waiting.ordered}>{label()}</Show>
+        {!waiting.ordered && label()}
         <ChevronDownIcon />
       </button>
       <Show when={menu.open()}>
@@ -133,7 +112,7 @@ export function WaitingButton(props: { waiting: WaitingUi; current?: boolean }):
           aria-label="Waiting on me"
           data-testid="waiting-panel"
         >
-          <WaitingList waiting={props.waiting} now={now} close={menu.close} />
+          <WaitingList waiting={waiting} close={menu.close} />
         </div>
       </Show>
     </div>

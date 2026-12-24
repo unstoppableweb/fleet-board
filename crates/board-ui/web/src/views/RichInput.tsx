@@ -36,8 +36,7 @@ export interface RichInputProps {
   onInput: (value: string) => void;
   /** Without one there is no typeahead and pasted names stay text. */
   directory?: MentionDirectory;
-  /** The agent the item waits on, if any: its chips are flagged. */
-  waitingOn?: Accessor<string | undefined>;
+  waitingOn?: Accessor<string[] | undefined>;
   label: string;
   placeholder: string;
   testid: string;
@@ -822,7 +821,7 @@ export function RichInput(props: RichInputProps): JSX.Element {
       const id = chip.dataset.agent ?? "";
       const agent = byId.get(id);
       const presence = d?.presenceOf?.({ id, presence: agent?.presence });
-      const status = chipStatus(agent, presence, roles?.get(id), waiting !== undefined && waiting === id, now);
+      const status = chipStatus(agent, presence, roles?.get(id), waiting?.includes(id) ?? false, now);
       // The push-reach mark from the agent's `list_agents` row, once its module
       // has loaded; none without a summary.
       const reach = marks?.deliveryText(agent?.delivery, now);

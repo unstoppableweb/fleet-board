@@ -8,7 +8,7 @@ import { inlineText, parseMarkdown } from "../markdown";
 import { taskRefPass } from "../taskRefPass";
 import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
-import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
+import { askQuestion, blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
 import { replyDrafts } from "../views/waitingState";
 import type { ThreadEnv } from "../views/threadRoot";
 import { BoardController } from "./controller";
@@ -1264,16 +1264,84 @@ describe("ItemController", () => {
     const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await controller.load();
     controller.store.applyWritten(card(8, { ...asked, wait_id: "wqt_current" }));
-    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
+    await askQuestion(controller, "agt_other", "Ready?", "wqt_current");
     expect(fake.calls.find((call) => call.method === "set_waiting")?.params).toEqual({
       item: itemId, agent: "agt_other", question: "Ready?", replace: true, if_version: 8,
     });
     controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_new" }));
-    expect(await controller.setWaiting("agt_other", "Ready?", "wqt_current")).toBe("wqt_new");
+    expect(await askQuestion(controller, "agt_other", "Ready?", "wqt_current")).toBe("wqt_new");
     expect(fake.calls.filter((call) => call.method === "set_waiting")).toHaveLength(1);
     controller.store.applyWritten(card(10));
-    await controller.setWaiting("agt_other", "Ready?", "wqt_current");
+    await askQuestion(controller, "agt_other", "Ready?", "wqt_current");
     expect(fake.calls.filter((call) => call.method === "set_waiting")[1]?.params).toMatchObject({ replace: false, if_version: 10 });
+  });
+
+  const first = { wait_id: "w1", agent: asked.waiting_by, since: 20, question_preview: "Theirs?" };
+  const second = { wait_id: "w2", agent: asked.waiting_on, asker: asked.waiting_by, since: 100, question_preview: "Ship it?" };
+  const two = { waiting_on: first.agent, wait_id: first.wait_id, waiting_question: first.question_preview, waits: [first, second] };
+
+  it("coalesces changes to waits without making the description stale", async () => {
+    const fake = fakeRpc({ ...waitReads, get_item: () => ({ item: detail(7, "Text"), cursor: cursor(5) }) });
+    const controller = new ItemController(fake.rpc, itemId, boardId);
+    await controller.load();
+    for (const version of [8, 9]) controller.applyEvent(event(version, "item_updated", { item: card(version, two), fields: ["waiting_on"] }));
+    expect(controller.store.textStale).toBe(false);
+    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(2);
+  });
+
+  it.each([false, true])("pins a non-first reply and refreshes after a clear (during write: %s)", async (duringWrite) => {
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: (_, read) => ({ item: detail(7 + read, "", read < 3 ? two : { ...two, waits: [first] }), cursor: cursor(5 + read) }),
+      add_comment: () => {
+        if (duringWrite) throw conflict("wait_cleared");
+        return { comment: comment("cmt_r", 2), comment_count: 1, cursor: cursor(9), replayed: false };
+      },
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const draft = { text: "Yes.", wait: waitIdentity(card(8, { ...two, ...asked, wait_id: "w2" })), key: new DraftKey(() => "reply-key") };
+    const send = () => sendQuickReply(controller, draft, "agt_me", [...features, "wait.multi"]);
+    if (!duringWrite) await send();
+    await expect(send()).rejects.toThrow("The question changed");
+    expect(fake.calls.find((call) => call.method === "add_comment")?.params).toMatchObject({ clear_wait: "w2", if_version: 9 });
+    expect(controller.store.card?.waits).toEqual([first]);
+    expect(draft.key.sent(draft.text, 12).params).toBe(12);
+    expect(waitIdentity(card(11, { ...asked, wait_id: "w2", waiting_since: 200 }))).not.toBe(draft.wait);
+    expect(draft.text).toBe("Yes.");
+    expect(fake.calls.filter((call) => call.method === "add_comment")).toHaveLength(1);
+  });
+
+  it("adds without replace, confirms rewrites by recipient, and redirects only the observed sole own wait", async () => {
+    const fake = fakeRpc({
+      ...waitReads,
+      get_item: () => ({ item: detail(7, "", two), cursor: cursor(5) }),
+      set_waiting: () => ({ item: card(8, two), cursor: cursor(6), replayed: false }),
+    });
+    const controller = new ItemController(fake.rpc, `${boardId}#4`, boardId);
+    await controller.load();
+    const multi = { self: asked.waiting_by.id };
+    await askQuestion(controller, "third", "New?", undefined, multi);
+    const rewrite = (expected?: string) => askQuestion(controller, "agt_me", "Again?", expected, multi);
+    const confirmation = waitIdentity(second);
+    expect(await rewrite()).toBe(confirmation);
+    const restored = { ...second, since: 200 };
+    controller.store.applyWritten(card(9, { ...two, waits: [first] }));
+    controller.store.applyWritten(card(10, { ...two, waits: [first, restored] }));
+    const fresh = waitIdentity(restored);
+    expect(fresh).not.toBe(confirmation);
+    expect(await rewrite(confirmation)).toBe(fresh);
+    await rewrite(fresh);
+    const redirect = (key = fresh) => askQuestion(controller, "third", "Move?", undefined, { ...multi, redirect: key });
+    await expect(redirect(confirmation)).rejects.toThrow();
+    await redirect();
+    controller.store.applyWritten(card(11, { ...two, waits: [first, { ...second, wait_id: "w3" }] }));
+    await expect(redirect()).rejects.toThrow();
+    controller.store.applyWritten(card(12));
+    await expect(rewrite(fresh)).rejects.toThrow("changed");
+    const writes = fake.calls.filter((call) => call.method === "set_waiting");
+    expect(writes.map((call) => call.params.replace)).toEqual([undefined, undefined, true]);
+    expect(writes[1]?.params.if_version).toBe(10);
   });
 
   it("guards Clear with the loaded version", async () => {
@@ -1287,7 +1355,7 @@ describe("ItemController", () => {
     await controller.clearWaiting();
     expect(fake.calls.find((call) => call.method === "clear_waiting")?.params).toEqual({ item: itemId, if_version: 7 });
     // Bound to the rendered wait: its id and the version taken at the press, not what the panel holds at send.
-    controller.store.applyWritten(card(9, { ...asked, wait_id: "wqt_replacement" }));
+    controller.store.applyWritten(card(9, { ...two, wait_id: "wqt_replacement" }));
     await controller.clearWaiting({ wait: "wqt_rendered", version: 7 });
     expect(fake.calls.filter((call) => call.method === "clear_waiting").at(-1)?.params).toEqual({ item: itemId, wait: "wqt_rendered", if_version: 7 });
   });
