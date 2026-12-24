@@ -7,11 +7,12 @@
 // a value starts from its projection (`tokenProjection.ts`): a token shows as
 // a marker, and a save puts each marker left back as its token.
 //
-// A lazy chunk (the ItemPanel headroom): the panel shows a
-// light heading (`ItemFieldsShell.tsx`) until the item has a field or the
-// viewer chooses "Add field" (`startAdding`: the form opens).
+// The panel loads this section when the item has a field or the viewer
+// chooses "Add field".
 import { createSignal, For, Show, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
+import { onItemAction, type ItemActionRequest } from "./itemActions";
+import { addForm, SectionAdd } from "./addForm";
 import { uid } from "../ui/ids";
 import { fieldEntries, fieldKeyError, fieldSetError, fieldValueError, MAX_FIELD_KEY_LEN, MAX_FIELD_VALUE_CHARS } from "../itemFields";
 import { errorCode, FieldChangedError, type ItemController } from "../store/itemController";
@@ -38,11 +39,11 @@ export function ItemFieldsSection(p: {
   track: () => void;
   write: Write;
   frozen: () => boolean;
-  /** The shell's "Add field" was chosen: open the form. */
-  startAdding?: boolean;
+  action: ItemActionRequest;
 }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
-  const [adding, setAdding] = createSignal(p.startAdding ?? false);
+  const adder = addForm();
+  const adding = adder.open;
   const [newKey, setNewKey] = createSignal("");
   const [newValue, setNewValue] = createSignal("");
   /** The field being edited, with the value the edit started from and that value as the editor shows it. */
@@ -55,6 +56,14 @@ export function ItemFieldsSection(p: {
     p.track();
     return p.controller.store.card?.fields;
   };
+  const prepareAdd = (): void => {
+    setInvalid(null);
+    setEditing(null);
+  };
+  onItemAction(p.action, "fields", frozen, (trigger) => {
+    prepareAdd();
+    adder.openPolitely(trigger);
+  });
   const entries = (): Array<[string, string]> => fieldEntries(fields());
   // Rows are keyed by field key (a string, compared by value), so an
   // unrelated card update does not rebuild them and interrupt an edit.
@@ -98,13 +107,13 @@ export function ItemFieldsSection(p: {
     send("add the field", () => p.controller.setField(key, value, expected), () => {
       setNewKey("");
       setNewValue("");
-      setAdding(false);
+      adder.close();
     });
   };
 
   const startEdit = (key: string, value: string): void => {
     setInvalid(null);
-    setAdding(false);
+    adder.close(false);
     const shown = projectTokens(value);
     setEditing({ key, base: value, shown });
     setDraft(shown.text);
@@ -130,20 +139,14 @@ export function ItemFieldsSection(p: {
   };
 
   return (
-    <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section">
+    <section class="item-section" aria-labelledby="item-fields-head" data-testid="fields-section" hidden={entries().length === 0 && !adding()}>
       <div class="section-head">
         <h3 id="item-fields-head">
           Fields <span class="muted" data-testid="fields-count">{entries().length}</span>
         </h3>
         <span class="spacer" />
-        <Show when={!adding()}>
-          <Button variant="secondary" size="sm" testid="field-add" disabled={frozen()} onClick={() => {
-              setInvalid(null);
-              setEditing(null);
-              setAdding(true);
-            }}>
-            Add field
-          </Button>
+        <Show when={!frozen() && entries().length > 0}>
+          <SectionAdd label="Add field" testid="field-add" adder={adder} click={() => { prepareAdd(); adder.toggle(); }} />
         </Show>
       </div>
       <Show when={entries().length > 0}>
@@ -209,7 +212,7 @@ export function ItemFieldsSection(p: {
         </ul>
       </Show>
       <Show when={adding()}>
-        <form class="link-form field-form" data-testid="field-form" onSubmit={add}>
+        <form class="link-form field-form" data-testid="field-form" data-draft ref={adder.form} onSubmit={add} onKeyDown={(e) => adder.onKeyDown(e)}>
           <input
             type="text"
             class="field-key-input"
@@ -243,7 +246,7 @@ export function ItemFieldsSection(p: {
             {busy() ? "Saving…" : "Add"}
           </Button>
           <Button variant="secondary" size="sm" onClick={() => {
-              setAdding(false);
+              adder.close();
               setInvalid(null);
             }}>
             Cancel

@@ -184,9 +184,8 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# The cap (370,760 B) is the measured total (370,660 B) with the early drag
-# guard and the move-message loading shell, plus 100 B of room.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 370760))
+# The cap is the measured total with the shared right column (372,647 B) plus 100 B.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 372747))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"

@@ -1,7 +1,7 @@
 import { type Locator, type Page, type Request } from "@playwright/test";
 import { test, expect } from "../backstop";
 import { gzipSync } from "node:zlib";
-import { authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
+import { pickItemAction, authorize, boardUrl, column, createBoard, createProjectItem, createTask, dragCard, frames, holdBoardStream, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, uniqueSlug, upload, type E2EState } from "../helpers";
 import { adminRpc, registerAgent, SEED, unixAgentRpc, type Credential } from "../rpc";
 
 /** The seeded board (read only): e2e#4 is the queued task with an owner, a subscriber, labels and a project. */
@@ -50,10 +50,10 @@ test("clicking a card opens its detail panel at an addressable route; Close and 
   await expect(itemPanel(page).locator('[data-testid="item-title"]')).toHaveText("Queued UI task");
   await expect(itemPanel(page).locator('[data-testid="item-ref"]')).toHaveText(SEED_REF.queued);
   await expect(itemPanel(page).locator('[data-testid="item-status"]')).toHaveText("Queued");
-  await expect(itemPanel(page).locator('[data-testid="item-priority"]')).toHaveValue("high");
+  await expect(itemPanel(page).getByTestId("item-priority")).toHaveAccessibleName("Priority: High");
   await expect(itemPanel(page).locator('[data-testid="item-labels"] .label')).toHaveText(["bug", "ui"]);
-  await expect(itemPanel(page).locator('[data-testid="item-project"]')).toHaveText("#1 Release 1.0");
-  await expect(itemPanel(page).locator('[data-testid="owner-picker"] option:checked')).toHaveText(`@${SEED_REF.builder}`);
+  await expect(itemPanel(page).getByTestId("project-edit")).toHaveText("Release 1.0");
+  await expect(itemPanel(page).getByTestId("owner-picker")).toHaveAccessibleName(`Owner: @${SEED_REF.builder}`);
   await expect(itemPanel(page).locator('[data-testid="subscriber-chip"]')).toHaveCount(1);
   await expect(itemPanel(page).locator('[data-testid="subscriber-chip"]')).toContainText(SEED_REF.reviewer);
   await expect(itemPanel(page).locator('[data-testid="history-entry"]').first()).toHaveAttribute("data-kind", "item_created");
@@ -903,11 +903,11 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
     if (body?.method === "update_item" && body.params?.priority === "high") prioritySent = true;
   });
   const ownerBefore = ((await rpc(state, "get_item", { item: ref })).item as { version: number }).version;
-  await expect(panel.locator(`[data-testid="owner-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(1);
-  await panel.locator('[data-testid="owner-picker"]').selectOption(owner.agent.id);
+  await panel.getByTestId("owner-picker").click();
+  await page.getByTestId("owner-menu").locator(`[data-testid="owner-option"][data-agent="${owner.agent.id}"]`).click();
   await expect.poll(async () => (await item()).owner?.name).toBe(owner.agent.name);
   expect(ownerWrites.at(-1)?.if_version).toBe(ownerBefore);
-  await expect(panel.locator('[data-testid="owner-picker"] option:checked')).toHaveText(`@${owner.agent.name}`);
+  await expect(panel.getByTestId("owner-picker")).toHaveAccessibleName(`Owner: @${owner.agent.name}`);
 
   await panel.locator('[data-testid="subscriber-picker"]').selectOption(subscriber.agent.id);
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
@@ -939,22 +939,24 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
     const before = ownerWrites.length;
     const requested = page.waitForRequest(chunk);
     try {
-      await picker.selectOption(closePanel ? state.agent.id : "");
+      await picker.click();
+      await page.getByTestId(closePanel ? "owner-me" : "owner-none").click();
       await requested;
       await expect(page.getByRole("alertdialog"), "Owner confirmation must wait for its chunk").toHaveCount(0);
       await expect(panel).toBeVisible();
       await expect(picker).toBeDisabled();
-      await expect(picker).toHaveValue(owner.agent.id);
+      await expect(picker).toHaveAccessibleName(`Owner: @${owner.agent.name}`);
       expect((await item()).owner?.name).toBe(owner.agent.name);
       if (closePanel) {
         await panel.getByTestId("item-close").click();
         await expect(panel).toHaveCount(0);
         await page.locator(`article.card[data-ref="${ref}"]`).click();
         const priority = panel.getByTestId("item-priority");
-        await priority.selectOption("high");
+        await priority.click();
+        await page.getByTestId("priority-high").click();
         await expect.poll(() => prioritySent, { message: "The priority request must not wait for the owner dialog", timeout: 5000 }).toBe(true);
         await expect(priority).toBeEnabled();
-        await expect(priority).toHaveValue("high");
+        await expect(priority).toHaveAccessibleName("Priority: High");
         await expect(picker).toBeEnabled();
       }
     } finally {
@@ -984,7 +986,8 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   await expect(panel).toBeVisible();
   await expect(panel.locator('[data-testid="owner-picker"]')).toBeFocused();
   expect((await item()).owner?.name).toBe(owner.agent.name);
-  await panel.locator('[data-testid="owner-picker"]').selectOption("");
+  await panel.getByTestId("owner-picker").click();
+  await page.getByTestId("owner-none").click();
   await expect(confirm).toHaveAttribute("data-release", "true");
   await page.locator('[data-testid="steal-confirm-yes"]').click();
   await expect.poll(async () => (await item()).owner).toBeUndefined();
@@ -1011,10 +1014,11 @@ test("priority: set in the panel, and from a card's quick picker by click and by
   });
   const version = async () => (await rpc(state, "get_item", { item: ref })).item.version as number;
 
-  // The panel: a select, saved with update_item; another agent's change shows live.
-  await expect(select).toHaveValue("none");
+  // The panel menu saves with update_item; another agent's change shows live.
+  await expect(select.getByText("Set priority", { exact: true })).toBeVisible();
   const before = await version();
-  await select.selectOption("high");
+  await select.click();
+  await page.getByTestId("priority-high").click();
   await expect.poll(priority).toBe("high");
   expect(writes.at(-1)?.if_version).toBe(before);
   await expect(icon).toHaveAttribute("data-priority", "high");
@@ -1024,7 +1028,7 @@ test("priority: set in the panel, and from a card's quick picker by click and by
   const other = await newAgent(state, "prio-other");
   await joinBoard(state, board, other);
   await rpc(state, "update_item", { item: ref, priority: "low" }, other);
-  await expect(select).toHaveValue("low");
+  await expect(select).toHaveAccessibleName("Priority: Low");
   await panel.locator('[data-testid="item-close"]').click();
   await expect(panel).toHaveCount(0);
 
@@ -1298,7 +1302,7 @@ test("picker writes keep pick order: a held Group/Name creation, a failed supers
   const first = await createTask(state, board, "First parent");
   const second = await createTask(state, board, "Second parent");
   const pickParent = async (title: string | null): Promise<void> => {
-    await itemPanel(page).getByTestId("parent-edit").click();
+    await pickItemAction(page, "action-parent");
     await expect(page.getByTestId("parent-menu")).toBeVisible();
     if (title === null) await page.getByTestId("parent-none").click();
     else {
@@ -1345,13 +1349,13 @@ test("a parent pick undone before its event arrives is still sent", async ({ pag
   const stream = await holdBoardStream(page);
   await openItemQuiet(page, state, board, created.item.number);
   const parent = async (): Promise<string | null> => (await rpc(state, "get_item", { item: ref })).item.parent_id ?? null;
-  await itemPanel(page).getByTestId("parent-edit").click();
+  await pickItemAction(page, "action-parent");
   await expect(page.getByTestId("parent-menu")).toBeVisible();
   await page.keyboard.type("Parent");
   await page.getByTestId("parent-option").filter({ hasText: "Parent Alpha" }).click();
   await expect.poll(parent).not.toBeNull();
   // The item does not show the parent yet; the menu does (the pick), and "No parent" undoes it.
-  await itemPanel(page).getByTestId("parent-edit").click();
+  await pickItemAction(page, "action-parent");
   await expect(page.getByTestId("parent-none")).toHaveAttribute("aria-checked", "false");
   await page.getByTestId("parent-none").click();
   await expect.poll(parent, { timeout: 10_000 }).toBeNull();
@@ -1688,7 +1692,7 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
   const button = panel.getByTestId("item-due");
-  await expect(button).toContainText("No date");
+  await expect(button).toContainText("Set due date");
 
   // Focusing the due button loads the picker, so Enter opens it with no loading line.
   await button.focus();
@@ -1704,7 +1708,7 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
       "keydown",
       () =>
         requestAnimationFrame(() => {
-          const row = document.querySelector('[data-testid="item-due"]')?.closest("dd");
+          const row = document.querySelector('[data-testid="item-due"]')?.closest(".due-property");
           const shown = row?.querySelector('[data-testid="lazy-loading"]') ? "loading" : document.querySelector('[data-testid="due-picker"]') ? "picker" : "nothing";
           document.body.dataset.dueFirstFrame = shown;
         }),
@@ -1752,7 +1756,7 @@ test("due dates: Shift D, typed and grid picks, the card date and its marks, his
   await page.getByTestId("due-clear").click();
   await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.due).toBeUndefined();
   await expect(cardDate).toHaveCount(0);
-  await expect(button).toContainText("No date");
+  await expect(button).toContainText("Set due date");
 });
 
 // Escape, an outside press or focus leaving the due row cancels a pending open.
@@ -1771,7 +1775,7 @@ test("due dates: Escape, a press outside, a blur or a Tab out cancels a picker t
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
   const due = panel.getByTestId("item-due");
-  const loading = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-loading"]');
+  const loading = panel.locator('.due-property [data-testid="lazy-loading"]');
   // Lets the open settle for one frame before a focus change.
   const settle = (): Promise<unknown> => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => setTimeout(done))));
 
@@ -1826,7 +1830,7 @@ test("due dates: Escape, a press outside, a blur or a Tab out cancels a picker t
   const tabbed = await page.evaluate(() => {
     const at = document.activeElement;
     at?.setAttribute("data-tabbed", "");
-    return at !== null && at !== document.body && at.closest('dd:has([data-testid="item-due"])') === null;
+    return at !== null && at !== document.body && at.closest('.due-property') === null;
   });
   expect(tabbed, "Tab put the focus outside the due row").toBe(true);
 
@@ -1851,7 +1855,7 @@ test("due dates: after a failed picker load, the focus goes back to the due-date
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
   const due = panel.getByTestId("item-due");
-  const retry = panel.locator('dd:has([data-testid="item-due"]) [data-testid="lazy-retry"]');
+  const retry = panel.locator('.due-property [data-testid="lazy-retry"]');
 
   // Escape on Retry: the open is cancelled, the item panel stays and the due-date button has the focus.
   await panel.click({ position: { x: 5, y: 5 } });
@@ -1892,11 +1896,13 @@ test("estimates: the settings scale, the panel row, the card text and history; a
   await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
   const picker = panel.getByTestId("item-estimate");
-  await expect(picker).toHaveValue("");
-  await picker.focus();
-  await page.keyboard.press("m");
+  await expect(picker).toHaveText("Set estimate");
+  await picker.press("Enter");
+  await expect(page.getByTestId("estimate-menu")).toBeVisible();
+  for (let i = 0; i < 3; i += 1) await page.keyboard.press("ArrowDown");
+  await page.keyboard.press("Enter");
   await expect.poll(async () => (await rpc(state, "get_item", { item: ref })).item.estimate).toBe(3);
-  await expect(picker).toHaveValue("3");
+  await expect(picker).toHaveText("M");
   // The select was disabled for the write; focus comes back to it.
   await expect(picker).toBeFocused();
   const cardText = page.locator(`article.card[data-ref="${ref}"] [data-testid="card-estimate"]`);
@@ -1907,7 +1913,7 @@ test("estimates: the settings scale, the panel row, the card text and history; a
   // Another scale keeps the value: 3 is off the exponential scale, so it shows its points.
   await rpc(state, "update_board", { board, estimate_scale: "exponential" });
   await expect(cardText).toHaveText("Estimate 3");
-  await expect(picker.locator("option:checked")).toHaveText("3 (off the scale)");
+  await expect(picker).toHaveText("3 (off the scale)");
   // Off: no row, no card text; the value stays stored.
   await rpc(state, "update_board", { board, estimate_scale: "off" });
   await expect(panel.getByTestId("item-estimate")).toHaveCount(0);
@@ -2288,8 +2294,8 @@ test("task relations: mark a duplicate from the panel, the chip and both panels'
   // The Duplicate status does not exist yet: no hidden column to show.
   await expect(page.locator("section.column[data-status-name='Duplicate']")).toHaveCount(0);
   const section = itemPanel(page).locator('[data-testid="relations-section"]');
-  await expect(section).toBeVisible();
-  await section.locator('[data-testid="mark-duplicate"]').click();
+  await expect(section).toBeHidden();
+  await pickItemAction(page, "action-duplicate");
   await section.locator('[data-testid="mark-input"]').fill("#1");
   await section.locator('[data-testid="mark-submit"]').click();
   await expect(section.locator('[data-testid="mark-done"]')).toContainText("Marked as a duplicate of #1.");
@@ -2341,7 +2347,7 @@ test("cross-board dependencies: depend on another board's task, complete it ther
   await openItem(page, state, board, 1);
   const section = itemPanel(page).locator('[data-testid="deps-section"]');
   // Another board's task is typed as ops#1 (or found by title).
-  await section.locator('[data-testid="dep-open"]').click();
+  await pickItemAction(page, "action-deps");
   await section.locator('[data-testid="dep-input"]').fill(`${ops}#1`);
   await section.locator('[data-testid="dep-add"]').click();
   const entry = section.locator('[data-testid="dep-entry"]');
@@ -2428,7 +2434,7 @@ test("Move to board: the panel follows the task to its new board, and its old UR
   await createTask(state, intake, "Route me to web", { status: "Queued" });
 
   await openItem(page, state, intake, 1);
-  await itemPanel(page).locator('[data-testid="item-move-board"]').click();
+  await itemPanel(page).locator('[data-testid="item-board"]').click();
   const dialog = page.locator('[data-testid="move-board"]');
   // The kit's Select: its trigger opens a menu whose rows carry the board id.
   // The picker displays up to 200 rows. Type the target slug to find its row.
@@ -2467,7 +2473,7 @@ test("the dependency picker finds a task by part of its title, this board's firs
   await page.goto(`${boardUrl(state, here)}/i/2`);
   const panel = page.locator('[data-testid="item-panel"]');
   await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  await panel.locator('[data-testid="dep-open"]').click();
+  await pickItemAction(page, "action-deps");
   const field = panel.locator('[data-testid="dep-input"]');
   await field.click();
   await field.pressSequentially(word.toLowerCase());

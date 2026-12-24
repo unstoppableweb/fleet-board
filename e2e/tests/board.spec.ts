@@ -548,7 +548,7 @@ test("an open move dialog rejoins the source board in place", async ({ page }) =
   const submit = dialog.getByTestId("move-board-submit");
   const join = dialog.getByRole("button", { name: "Join board", exact: true });
   const openMove = async () => {
-    await panel.getByTestId("item-move-board").click();
+    await panel.getByTestId("item-board").click();
     await dialog.getByTestId("move-board-target").click();
     await page.keyboard.type(target);
     await page.locator(`.ui-menu-row[data-row-id="${targetId}"]`).click();
@@ -951,10 +951,16 @@ test("a pending owner confirmation does not open after the viewer leaves the boa
   try {
     await openBoard(page, state, board, visitor);
     await card(page, `${board}#${item.number}`).click();
-    await panel.getByTestId("owner-picker").selectOption(visitor.agent.id);
+    await panel.getByTestId("owner-picker").click();
+    await page.getByTestId("owner-me").click();
     await requested;
     await rpc(state, "leave_board", { board }, visitor);
     await expect(panel.getByTestId("item-join")).toBeVisible();
+    await expect(panel.getByTestId("item-board")).not.toHaveAttribute("aria-haspopup", "dialog");
+    await panel.getByTestId("item-actions").press("Enter");
+    await expect(page.getByTestId("item-actions-menu").getByRole("menuitem")).toHaveText([
+      /Copy ID/, /Copy branch name/, /Copy link/,
+    ]);
   } finally {
     release();
   }

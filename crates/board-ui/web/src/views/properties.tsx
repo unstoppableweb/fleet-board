@@ -18,16 +18,8 @@ import type { PropertyKind } from "./properties/model";
 import type { PickerController } from "./properties/picker";
 
 type MenuModule = typeof import("./properties/lazy");
-let menuModule: Promise<MenuModule> | undefined;
 /** The pickers' chunk (the item panel loads it too). */
-export const loadPropertyMenu = (): Promise<MenuModule> => {
-  menuModule ??= import("./properties/lazy").catch((error: unknown) => {
-    // Forget the failure: the next pick imports again.
-    menuModule = undefined;
-    throw error;
-  });
-  return menuModule;
-};
+export const loadPropertyMenu = (): Promise<MenuModule> => import("./properties/lazy");
 
 export interface PropertyPicker {
   /** Opens `kind`'s menu for a card at `anchor` (its priority icon, or the card itself). */
@@ -37,8 +29,6 @@ export interface PropertyPicker {
   /** The open menu, if any (rendered by the view; the menu portals itself). */
   menu(): JSX.Element;
 }
-
-const cardEl = (id: string): HTMLElement | null => document.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`);
 
 /**
  * One view's pickers: one menu at a time. `ids` gives a column's shown ids in
@@ -81,7 +71,8 @@ export function propertyPicker(notify: (text: string) => void, unauthorized: () 
         stop();
         // Another pick came since, it was dismissed, or focus moved on while the chunk loaded: nothing.
         const active = document.activeElement;
-        const stillHere = active === start || active === null || active === document.body || cardEl(id)?.contains(active) === true || active === anchor;
+        const stillHere = !active || active === start || active === document.body || active === anchor ||
+          active?.closest<HTMLElement>("[data-task]")?.dataset.task === id;
         if (ticket !== wanted || !stillHere || (anchor !== undefined && !anchor.isConnected)) return;
         let c = controller();
         if (c === undefined) {
@@ -123,7 +114,6 @@ export function setPanelSurface(surface: PanelSurface): () => void {
 
 // The card under the pointer (a hovered card is a shortcut's target, as in Linear).
 let hovered: HTMLElement | null = null;
-let tracking = false;
 const track = (e: MouseEvent): void => {
   hovered = e.target instanceof Element ? e.target.closest<HTMLElement>("[data-task]") : null;
 };
@@ -133,10 +123,7 @@ const track = (e: MouseEvent): void => {
  * context (one per board in the unified view). Returns the unregister function.
  */
 export function propertyShortcuts(picker: PropertyPicker, ctxOf: (id: ItemId) => BoardCtx | undefined): () => void {
-  if (!tracking) {
-    document.addEventListener("mouseover", track);
-    tracking = true;
-  }
+  document.addEventListener("mouseover", track);
   type Target = { card: HTMLElement; ctx: BoardCtx; id: ItemId } | { panel: PanelSurface } | null;
   const cardTarget = (card: HTMLElement | null): Target => {
     const id = card?.dataset.task as ItemId | undefined;

@@ -1,0 +1,43 @@
+import type { JSX } from "solid-js";
+import { Menu, type MenuItem } from "../ui/Menu";
+import { BranchIcon, ChevronRightIcon, HashIcon, LinkIcon, navIcon } from "../ui/icons";
+import type { ItemAction } from "./itemActions";
+import type { CopyAction } from "./TaskPage";
+
+const actions: (MenuItem & { id: ItemAction })[] = [
+  { id: "parent", label: "Set parent", group: "task", icon: () => navIcon("M6 3v6a2 2 0 0 0 2 2h5M3 6l3-3 3 3") },
+  { id: "prs", label: "Add pull request", group: "task", icon: BranchIcon },
+  { id: "deps", label: "Add dependency (blocked by)", group: "relations", icon: () => navIcon("M3 3v4a2 2 0 0 0 2 2h8m-3-3 3 3-3 3") },
+  { id: "relate", label: "Relate", group: "relations", icon: () => navIcon("M2 5h11l-3-3m4 9H3l3 3") },
+  { id: "duplicate", label: "Mark as duplicate", group: "relations", icon: () => navIcon("M5 5h8v8H5ZM3 10H2V2h8v1") },
+  { id: "fields", label: "Add field", group: "metadata", icon: () => navIcon("M2 3h12v10H2ZM2 7h12m-8-4v10") },
+  { id: "links", label: "Add link", group: "metadata", icon: LinkIcon },
+  { id: "move", label: "Move to board…", group: "move", icon: () => navIcon("M2 8h11m-4-4 4 4-4 4") },
+];
+
+const copies: (MenuItem & { id: CopyAction })[] = [
+  { id: "copy-ref", label: "Copy ID", group: "copy", icon: HashIcon, shortcut: "Mod+." },
+  { id: "copy-branch", label: "Copy branch name", group: "copy", icon: BranchIcon, shortcut: "Mod+Shift+." },
+  { id: "copy-link", label: "Copy link", group: "copy", icon: LinkIcon, shortcut: "Mod+Shift+," },
+];
+
+export default function ItemActionsMenu(p: {
+  anchor: () => HTMLElement;
+  close: () => void;
+  failed: () => void;
+  available: (id: ItemAction) => boolean;
+  act: (id: ItemAction) => void;
+  copy?: (id: CopyAction) => void;
+}): JSX.Element {
+  const items = (): MenuItem[] => [
+    ...actions.filter((row) => p.available(row.id)).map((row) => ({
+      ...row, testid: `action-${row.id}`, count: row.group === "relations" || row.id === "parent" ? <ChevronRightIcon /> : undefined,
+    })),
+    ...(p.copy ? copies.map((row) => ({ ...row, testid: `page-${row.id}` })) : []),
+  ];
+  return <Menu open anchor={p.anchor} returnFocus={p.anchor} label="More actions" testid="item-actions-menu"
+    autoFocus="first" filter="none" items={items()} onOpenChange={p.close} onSelect={(row) => {
+      if (row.group === "copy") p.copy?.(row.id as CopyAction);
+      else queueMicrotask(() => p.act(row.id as ItemAction));
+    }} />;
+}

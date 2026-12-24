@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { extname, join } from "node:path";
 import { test, expect, type Page } from "@playwright/test";
-import { authorize, column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
+import { authorize, pickItemAction, column, createBoard, createTask, dragCard, joinBoard, moveItem, newAgent, openBoard, openFeedGroups, readState, rpc, seedProject, uniqueSlug, upload } from "../helpers";
 import { E2E_HUMAN, registerAgent } from "../rpc";
 
 /** How long the dependency picker's list is given to answer before its screenshot. */
@@ -355,7 +355,8 @@ test("captures the item detail panel, pickers, drop message, instructions editor
   await panel.locator('[data-testid="item-fields"]').screenshot({ path: join(output, "item-pickers.png"), animations: "disabled" });
 
   // Reassigning the writer's item asks first (the owner guard); cancelled, nothing changes.
-  await panel.locator('[data-testid="owner-picker"]').selectOption(lead.agent.id);
+  await panel.getByTestId("owner-picker").click();
+  await page.getByTestId("owner-menu").locator(`[data-testid="owner-option"][data-agent="${lead.agent.id}"]`).click();
   await expect(page.locator('[data-testid="steal-confirm"]')).toBeVisible();
   await page.screenshot({ path: join(output, "item-steal-confirm.png"), animations: "disabled" });
   await page.locator('[data-testid="steal-confirm-cancel"]').click();
@@ -1034,7 +1035,7 @@ test("captures the Move to board dialog with its preview, light and dark", async
     await target.locator(`article.card[data-ref="${intake}#${number}"] .card-title`).click();
     const panel = target.locator('[data-testid="item-panel"]');
     await expect(panel).toHaveAttribute("data-loaded", "true");
-    await panel.locator('[data-testid="item-move-board"]').click();
+    await panel.locator('[data-testid="item-board"]').click();
     const dialog = target.locator('[data-testid="move-board"]');
     await dialog.locator('[data-testid="move-board-target"]').click();
     await target.locator(`.ui-menu-row[data-row-id="${webId}"]`).click();
@@ -1344,7 +1345,7 @@ test("captures the overlays and pickers at 360, 390, 768 and 1280 px, light and 
         await page.goto(`${state.httpUrl}/#/b/${board}/i/${n}`);
         const panel = page.locator('[data-testid="item-panel"]');
         await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-        await panel.locator('[data-testid="dep-open"]').click();
+        await pickItemAction(page, "action-deps");
         const field = panel.locator('[data-testid="dep-input"]');
         await field.scrollIntoViewIfNeeded();
         await field.click();
@@ -1354,13 +1355,11 @@ test("captures the overlays and pickers at 360, 390, 768 and 1280 px, light and 
         await page.screenshot({ path: join(output, `overlay-dep-picker-${width}${suffix}.png`), animations: "disabled" });
         await page.keyboard.press("Escape");
         // Mark as duplicate of….
-        const mark = panel.locator('[data-testid="mark-duplicate"]');
-        await mark.scrollIntoViewIfNeeded();
-        await mark.click();
+        await pickItemAction(page, "action-duplicate");
         await expect(panel.locator('[data-testid="mark-form"]')).toBeVisible();
         await page.screenshot({ path: join(output, `overlay-mark-duplicate-${width}${suffix}.png`), animations: "disabled" });
         // Move to board.
-        await panel.locator('[data-testid="item-move-board"]').click();
+        await panel.locator('[data-testid="item-board"]').click();
         await expect(page.locator('[data-testid="move-board"]')).toBeVisible();
         await page.screenshot({ path: join(output, `overlay-move-board-${width}${suffix}.png`), animations: "disabled" });
       } finally {

@@ -23,6 +23,7 @@
 // Agent-written labels are text only.
 import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { CheckIcon, ChevronDownIcon, ChevronRightIcon, PlusIcon } from "./icons";
+import { SearchField } from "./SearchField";
 import { uid } from "./ids";
 import type { Placement, Rect } from "./place";
 import { Popover, type CloseReason } from "./Popover";
@@ -94,6 +95,8 @@ export interface MenuListProps {
   mode?: "menu" | "listbox";
   /** `type` (menu mode): typing filters. `none`: no filter. In listbox mode the caller passes `query`. */
   filter?: "type" | "none";
+  /** An editable filter in the menu, including on touch devices. */
+  searchLabel?: string;
   /** The filter text from the caller's field (listbox mode). */
   query?: () => string;
   /** Several choices (listbox mode: `aria-multiselectable`). */
@@ -137,6 +140,8 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const listId = uid("menu");
   const mode = (): "menu" | "listbox" => props.mode ?? "menu";
   const [typed, setTyped] = createSignal("");
+  let search: HTMLInputElement | undefined;
+  const searching = (): boolean => search !== undefined && document.activeElement === search;
   const query = (): string => (mode() === "listbox" ? (props.query?.() ?? "") : typed());
 
   /** An end asked for before an async source's rows arrived (true: the last row): it takes the current row when they do. */
@@ -303,7 +308,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
     // yet keeps focus on its list (the initial list, below).
     if (answered && (mode() !== "menu" || id !== null)) {
       const first = enabled()[0]?.id ?? null;
-      if (mode() !== "menu") {
+      if (mode() !== "menu" || searching()) {
         setActive(first);
         return;
       }
@@ -314,7 +319,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
       return;
     }
     if (filtered) {
-      if (mode() !== "menu") {
+      if (mode() !== "menu" || searching()) {
         if (!kept) setActive(enabled()[0]?.id ?? null);
         return;
       }
@@ -549,6 +554,10 @@ export function MenuList(props: MenuListProps): JSX.Element {
         setTyped(typed().slice(0, -1));
         break;
       case "Tab":
+        if (e.shiftKey && search) {
+          search.focus();
+          break;
+        }
         props.onClose("tab");
         return;
       default:
@@ -711,7 +720,22 @@ export function MenuList(props: MenuListProps): JSX.Element {
       // takes it (a pick by pointer leaves the field focused).
       onPointerDown={(e) => mode() === "listbox" && e.preventDefault()}
     >
-      <Show when={mode() === "menu" && typed() !== ""}>
+      <Show when={props.searchLabel}>
+        {(label) => <div onKeyDown={(e) => {
+          if (e.isComposing) return;
+          if (e.key === "Tab" && e.shiftKey && e.target === search) return props.onClose("tab");
+          if (e.key !== "ArrowDown" && e.key !== "ArrowUp" && (e.key !== "Tab" || e.shiftKey)) return;
+          toEnd(e.key === "ArrowUp");
+          e.preventDefault();
+        }}>
+          <SearchField label={label()} placeholder={label()} ref={(input) => (search = input)}
+            value={redactText(typed())} onEnter={() => { pickCurrent(true); }} onInput={(value) => {
+              if (search) search.value = redactText(value);
+              setTyped(value);
+            }} />
+        </div>}
+      </Show>
+      <Show when={!props.searchLabel && mode() === "menu" && typed() !== ""}>
         <div class="ui-menu-filter" aria-live="polite">
           <span class="ui-menu-filter-label">Filter</span> {redactText(typed())}
         </div>

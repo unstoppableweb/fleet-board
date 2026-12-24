@@ -35,7 +35,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/lint/` | the design lint, a dev-only package (stylelint, ESLint with typescript-eslint on TypeScript 6, the ratchet `baseline.json`, the disable allowlist); `build-ui.sh` runs it; see docs/design/lint.md |
 | `crates/board-ui/web/src/ui/` | the shared primitives (DESIGN.md, `docs/design/primitives.md`): `Button`, `Menu` (`MenuList`, `Menu`, `MenuButton`), `Combobox`, `Select`, `Popover` with `place.ts`, `Chip`, `StatusGlyph` and `PriorityIcon`, `Badge`, `Count` and `Dot`, `TextField` and `TextArea`, `Notice`, `ConfirmDialog`, `Tooltip`, `Tabs`, and the shortcut registry (`shortcuts.ts`); each file imports its own CSS (token roles only), so only what the app uses is bundled; `catalogue/` is the headless catalogue page, built on its own (`vite.catalogue.config.ts`, never shipped) |
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
-| `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
+| `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's lazy dependency section), `ItemFields` (the panel's lazy free-form fields), `ItemActionsMenu` (the lazy More actions menu shared by item pages), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
 | `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups and searches files by `path ?? name` with `attachment.paths`. Tab labels use the leaf `name`. Blob downloads use the daemon's `Content-Disposition` filename. |
 | `crates/board-ui/web/src/store/attachmentPreview.ts` | Only the lazy preview loads the JSON formatter, content type checks, size limits and tab navigation helper. |
@@ -190,15 +190,14 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 370,760 B** (about 362.1 KB) covers all JS and CSS in
+- **Total at most 372,747 B** (about 364.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (370,660 B) with the early drag guard
-  and the move-message loading shell, plus 100 B of room.
+  The cap uses 372,647 B with the shared right column, plus 100 B.
   The cap before it (369,202 B) used 368,528 B, plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
@@ -298,12 +297,9 @@ longer serves). Today: **the item panel** (`ItemPanel.tsx` with
 `store/itemController.ts`, `store/item.ts`, `store/feed.ts`, its fields,
 the light "Waiting on" section (`WaitingShell.tsx`; the
 full `WaitingSection.tsx` is a chunk of its own, loaded when the task waits
-or on "Ask…": the ItemPanel split, so a typical open loads
-less), the light "Dependencies" and "Fields" sections (`DependenciesShell.tsx`
-and `ItemFieldsShell.tsx`, with `lazySection.ts`; the full `Dependencies.tsx`
-and `ItemFields.tsx` are chunks of their own, loaded when the task has a
-dependency or a dependent, or the item a field, or on Add or "Add field";
-pointing at or focusing the button starts the load: the ItemPanel headroom)
+or on "Ask…"), the right column's lazy sections for dependencies, relations,
+pull requests, fields and links (loaded for populated sections or when the
+viewer opens an add form through More actions), the lazy `ItemActionsMenu`
 and attachment controls; loaded the first time a card or an
 item link opens, so first paint is the board alone: its cards, counts,
 pull-request chips, attachment counts, presence dots and the "Waiting on
@@ -1792,9 +1788,8 @@ UI ships with its daemon).
   `aria-label="Blocked by N open dependencies"`; the card's own label names
   the block too), nothing when it is 0 or absent. Cards follow
   `item_updated { fields: [open_deps] }` by version like any card change.
-- **Panel** (`DependenciesSection`, below the PR section; a lazy chunk behind
-  the light `DependenciesShell.tsx`, loaded when the task has a dependency or
-  a dependent, or on Add): `detail.dependencies`
+- **Panel** (`DependenciesSection`, in the right column, loaded when the task
+  has a dependency or a dependent, or on Add dependency): `detail.dependencies`
   from `get_item` (`dep-entry`, `data-dep`, `data-done`: ✓ or ○, `#n Title`
   linking to that task's panel, its status chip). The list is detail-only
   (`store/item.ts`): an `item_updated` naming `dependencies`, `open_deps` or
@@ -2827,8 +2822,8 @@ reclassified) carries no version bump, so the board and panel stores accept
 it at an equal version and change only the category.
 
 **Item fields** (`views/ItemFields.tsx`, `itemFields.ts`; shown when the
-manifest has `item.fields`; a lazy chunk behind the light `ItemFieldsShell.tsx`,
-loaded when the item has a field or on "Add field"): the panel lists the item's fields as plain text
+manifest has `item.fields`; a lazy chunk loaded when the item has a field or
+on "Add field"): the panel lists the item's fields as plain text
 and adds, edits and removes them with `update_item { set_fields |
 unset_fields }` and the card's `if_version`, retrying once after a version
 conflict only while the field still holds the value the edit started from

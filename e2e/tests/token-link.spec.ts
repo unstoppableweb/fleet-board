@@ -1,6 +1,6 @@
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openBoard, readState, rpc, upload } from "../helpers";
+import { pickItemAction, authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openBoard, readState, rpc, upload } from "../helpers";
 
 // `board web` prints `<url>/#token=…`. Pasted into a tab already on that
 // origin, it is only a fragment change: no reload, so the UI must notice it.
@@ -1320,7 +1320,7 @@ test("kept structured answers warn on a reload; the link form and the pull-reque
   // The link form: a target typed asks before a link switches identity.
   await page.evaluate(([b, n]) => (location.hash = `#/b/${b}/i/${n}`), [board, String(created.item.number)]);
   await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  await panel.locator('[data-testid="link-add"]').click();
+  await pickItemAction(page, "action-links");
   await panel.locator('[data-testid="link-target"]').fill("https://example.com/spec");
   await pasteLink(page, other.token);
   await expect(page.locator('[data-testid="unsaved-sections"]')).toContainText("a link");
@@ -1328,7 +1328,7 @@ test("kept structured answers warn on a reload; the link form and the pull-reque
   await expect(panel.locator('[data-testid="link-target"]')).toHaveValue("https://example.com/spec");
   await panel.locator('[data-testid="link-target"]').fill("");
   // The pull-request input (behind "Add PR"): the same.
-  await panel.locator('[data-testid="pr-open"]').click();
+  await pickItemAction(page, "action-prs");
   await panel.locator('[data-testid="pr-input"]').fill("acme/api#12");
   await pasteLink(page, other.token);
   await expect(page.locator('[data-testid="unsaved-sections"]')).toContainText("a pull request");

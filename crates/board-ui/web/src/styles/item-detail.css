@@ -58,28 +58,6 @@
   cursor: text;
 }
 
-.item-fields {
-  display: grid;
-  grid-template-columns: 92px minmax(0, 1fr);
-  gap: var(--space-inline) var(--space-item);
-  margin: 0;
-  align-items: center;
-}
-
-.item-fields dt {
-  font-size: var(--text-xs);
-  color: var(--fg-secondary);
-}
-
-.item-fields dd {
-  margin: 0;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-tight);
-  min-width: 0;
-}
-
 .picker-select,
 .link-form select,
 .link-form input:not(.ui-input) {
@@ -277,13 +255,6 @@ textarea.editor[data-testid="description-editor"] {
   font-size: var(--text-xs);
 }
 
-/* A picker beside its icon (the owner's presence dot, the priority icon) leaves
-   room for it, so the icon never wraps onto a line of its own. */
-.item-fields dd > .picker-select {
-  max-width: min(260px, calc(100% - var(--space-block)));
-}
-
-
 .picker-select:focus-visible,
 .link-form input:not(.ui-input):focus-visible {
   outline: none;
@@ -304,22 +275,9 @@ textarea.editor[data-testid="description-editor"] {
   flex: none;
 }
 
-/* The due date button: the date, colored like the card's (overdue
-   in the destructive ink, due soon in the warning ink), and its shortcut. */
-.due-button {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-inline);
-  cursor: pointer;
-  text-align: left;
-}
 .due-button[data-mark="overdue"] {
   color: var(--fg-destructive);
 }
 .due-button[data-mark="soon"] {
   color: var(--fg-warning);
-}
-.due-key {
-  font-size: var(--text-2xs);
-  color: var(--fg-quaternary);
 }

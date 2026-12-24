@@ -3,7 +3,7 @@ import { expectQuiet, flagsArrived, installBackstop, quietRoutes, test, expect }
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { createServer, request as forward, type Server } from "node:http";
-import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
+import { pickItemAction, authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
 import { Shown } from "../inject";
 import { PROTOCOL, adminRpc, registerAgent } from "../rpc";
 
@@ -1230,7 +1230,7 @@ test("sign-in tokens in titles, subjects, file names, fields and display names s
   await expect(panel.locator('[data-testid="field-entry"]')).toHaveCount(1);
   await expect(panel.locator('[data-testid="attachment"]')).toHaveCount(1);
   await expect(panel.locator('[data-testid="comment-body"] .mention')).toHaveCount(1);
-  await expect(panel.locator('[data-testid="owner-picker"] option')).not.toHaveCount(1);
+  await expect(panel.getByTestId("owner-picker")).toBeVisible();
   await showsText(panel.locator('[data-testid="item-title"]'), "Deploy with bat_…", "contains", "title redacted");
   await showsText(panel.locator('[data-testid="comment-body"] .mention'), `Robo bat_… (@${named.agent.name})`, "equals", "mention label redacted");
   expect(await tokenOnPage(page, PLAIN_ALL), "item panel").toEqual({ text: false, html: false, values: false, copied: false });
@@ -1314,14 +1314,18 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   await page.goto(`${boardUrl(state, board)}/i/${created.item.number}`);
   const panel = page.locator('[data-testid="item-panel"]');
   await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  await showsText(panel.locator('[data-testid="item-project"]'), `#${project.item.number} Roll out bat_…`, "equals", "the related title redacted");
+  await showsText(panel.getByTestId("project-edit"), "Roll out bat_…", "equals", "the related title redacted");
   const description = panel.getByTestId("item-description");
   const chip = description.getByRole("link");
   await showsText(chip, `${target} Check <img src=x> bat_\u2026`, "equals", "the reference title redacted");
   expect(await chip.getAttribute("href") === `#/b/${board}/i/${peer.item.number}`).toBe(true);
   expect(await chip.getAttribute("target") === null).toBe(true);
   expect(await description.locator("img, code a, a a").count()).toBe(0);
-  await expect(panel.locator(`[data-testid="owner-picker"] option[value="${shaped.agent.id}"]`), "the unlisted owner's own option").toHaveCount(1);
+  await panel.getByTestId("owner-picker").click();
+  await expect(page.getByTestId("owner-menu").locator(`[data-testid="owner-option"][data-agent="${shaped.agent.id}"]`), "the unlisted owner's own option")
+    .toHaveAttribute("aria-checked", "true");
+  expect(await tokenOnPage(page, secrets), "the unlisted owner in the picker").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.keyboard.press("Escape");
   expect(await tokenOnPage(page, secrets), "item panel: the related title, the owner picker, the labels").toEqual({ text: false, html: false, values: false, copied: false });
   await page.route("**/api/v1/rpc", async (route) => {
     if (route.request().postDataJSON()?.method !== "resolve_items") return route.fallback();
@@ -1887,7 +1891,7 @@ test("G2-3: a token in the address path shows in no address, history entry, copi
   const [href, entry] = await page.evaluate(() => [location.href, `${location.pathname}${location.search}${location.hash}`]);
   expect.soft(href.includes(part), "G2-3 address").toBe(false);
   expect.soft(entry.includes(part), "G2-3 history entry").toBe(false);
-  await page.getByTestId("page-copy-link").click();
+  await pickItemAction(page, "page-copy-link");
   const copied = await page.evaluate(() => navigator.clipboard.readText());
   expect.soft(copied.length > 0 && !copied.includes(part), "G2-3 copied link").toBe(true);
   expect.soft((await page.title()).includes(part), "G2-3 tab title").toBe(false);
@@ -1957,12 +1961,12 @@ test("the task page copies a clean link after a token link, and a hostile title 
   await expect(page.locator(".app")).toBeVisible();
   await page.goto(`${boardUrl(state, board)}/i/${task.item.number}`);
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
-  await page.getByTestId("page-copy-link").click();
+  await pickItemAction(page, "page-copy-link");
   const link = await page.evaluate(() => navigator.clipboard.readText());
   // Booleans only: a failing assertion must never print the token.
   expect(link.includes(state.token), "the copied link carries no token").toBe(false);
   expect(link === `${boardUrl(state, board)}/i/${task.item.number}`, "the copied link is the page's own address").toBe(true);
-  await page.getByTestId("page-copy-branch").click();
+  await pickItemAction(page, "page-copy-branch");
   expect(await page.evaluate(() => navigator.clipboard.readText())).toMatch(/^[a-z0-9]+(-[a-z0-9]+)*$/);
   await expect(page.locator('[data-testid="item-panel"] img, [data-testid="item-panel"] a[href^="javascript"]')).toHaveCount(0);
   expect(errors).toEqual([]);
@@ -2016,9 +2020,9 @@ test("the property pickers show no token: label, group, agent and item names, th
   // The typed filter and the creation row it offers.
   await page.keyboard.type(`new ${link}`);
   await expect(labels.getByRole("menuitem", { name: /^Create/ })).toBeVisible();
-  const banner = labels.locator(".ui-menu-filter");
-  await showsText(banner, "token=…", "contains", "labels menu: the filter banner shows the typed text redacted");
-  expect(await banner.evaluate((el, secret) => el.outerHTML.includes(secret), SECRET), "the filter banner's markup").toBe(false);
+  const filter = labels.getByRole("searchbox");
+  expect((await filter.inputValue()).includes("token=…"), "the filter shows the typed text redacted").toBe(true);
+  expect(await filter.evaluate((el, secret) => el.outerHTML.includes(secret), SECRET), "the filter's markup").toBe(false);
   expect(await inMenus(), "typed filter and creation row").toEqual(clean);
   for (let i = 0; i < 3 && (await page.locator('[role="menu"]').count()) > 0; i += 1) await page.keyboard.press("Escape");
   await expect(page.locator('[role="menu"]')).toHaveCount(0);
@@ -2193,7 +2197,7 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await check("cut preview");
   await page.keyboard.press("Escape");
   await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
-  await panel.getByTestId("item-move-board").click();
+  await panel.getByTestId("item-board").click();
   const move = page.getByTestId("move-board");
   await move.getByTestId("move-board-target").click();
   await expect(page.locator(".ui-menu-row").first()).toBeVisible();

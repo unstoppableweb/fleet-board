@@ -9,11 +9,11 @@
 import { createEffect, createMemo, createResource, createSignal, For, Match, on, onCleanup, onMount, Show, Switch, useContext, type Accessor, type JSX } from "solid-js";
 import { Button, IconButton } from "../ui/Button";
 import { Notice } from "../ui/Notice";
-import { CloseIcon } from "../ui/icons";
+import { BoardsIcon, ChevronRightIcon, CloseIcon, navIcon, PlusIcon } from "../ui/icons";
 import { Portal } from "solid-js/web";
 import { isApiError, newIdempotencyKey } from "../api/client";
 import type { ConnectionState } from "../api/sse";
-import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Priority, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
+import { type Agent, type AgentRef, type Comment, type EstimateScale, type EventEnvelope, type ItemCard, type ItemWritten, type Label, MOVE_BOARD_FEATURE, type Rpc, type StatusCategory, SUBSCRIPTION_LEVELS, type SubscriptionLevel, type UpdateItemParams } from "../api/types";
 import { type DescribeContext, type Described, describeEvent, readChanges } from "../history";
 import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../store/feed";
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
@@ -33,22 +33,22 @@ import { LabelChip } from "./Card";
 import { absoluteTime, activeAgo } from "./clock";
 import { ago } from "./Inbox";
 import { Markdown, MentionText, type MentionNamer } from "./Markdown";
-import { DependenciesShell } from "./DependenciesShell";
 import { PresenceDot, presenceTitle, type PresenceUi } from "./Presence";
-import { ItemFieldsShell, LinksShell, PullRequestsShell } from "./ItemFieldsShell";
 import { WaitingShell } from "./WaitingShell";
 import { CommentSize, commentBytes, MAX_COMMENT_BYTES } from "./commentLimit";
 import { LazyRichInput } from "./richInputLazy";
 import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
+import { dismissPending, onItemAction, restoreItemFocus, showSection, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
 import { addForm } from "./addForm";
 import { panelItemRefs } from "../relations";
 import { Navigation } from "./Navigation";
-import { PageHeader, pageSiblings } from "./TaskPage";
+import { ItemActionsTrigger, PageHeader, pageSiblings } from "./TaskPage";
+import { createToast } from "./Topbar";
 import type { PageWalk } from "./itemOpener";
 import { loadPropertyMenu, setPanelSurface } from "./properties";
-import { PRIORITY_ORDER as PRIORITY_LEVELS, type PropertyKind } from "./properties/model";
+import type { PropertyKind } from "./properties/model";
 import type { PropertyTarget } from "./properties/target";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { PriorityIcon, priorityName } from "../ui/Glyph";
@@ -57,7 +57,7 @@ import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGu
 import "./panelStyles";
 import "../styles/properties.css";
 import { HiddenDialog, keepFocusOnChange, layerContains } from "../ui/layers";
-import { keyLabel, registerShortcut } from "../ui/shortcuts";
+import { registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, sendOwedFiles, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
@@ -86,6 +86,7 @@ export interface ItemPanelProps {
   routeSlug?: string;
   waitingSlug?: string;
   slug: () => string;
+  boardName: () => string | undefined;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
   rpc: Rpc;
@@ -485,36 +486,23 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const page = (): boolean => props.layout === "page" || props.layout === "pane";
   /** Previous and next in the view the page came from (only while it is the page). */
   const siblings = props.walk === undefined ? undefined : pageSiblings({ ...props.walk, key: () => (page() ? (props.walk?.key() ?? null) : null) });
-  /** The page's last copy, said for a moment ("Copied plat#12"). */
-  const [copied, setCopied] = createSignal<string | null>(null);
-  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
-  createEffect(() => {
-    if (copied() === null) return;
-    clearTimeout(copiedTimer);
-    copiedTimer = setTimeout(() => setCopied(null), 2500);
-  });
-  onCleanup(() => clearTimeout(copiedTimer));
-  /** The breadcrumb between the board and the ref: the task's parent, else its project. */
-  // Keyed by a string, so a store tick that leaves it as it was reads nothing again.
-  const crumbKey = createMemo((): string | null => {
-    const c = card();
-    if (!page() || c === null) return null;
-    if (c.parent_id) return `task ${c.parent_id}`;
-    return c.project_id ? `project ${c.project_id}` : null;
-  });
-  const [crumbItem] = createResource(crumbKey, (key) => {
-    const [kind, id] = key.split(" ") as ["task" | "project", string];
-    return controller.relatedItem(id).then((found) => ({ found, kind, key }));
-  });
+  const copyToast = createToast("status");
+  onCleanup(copyToast.dispose);
+  const related = (id: () => string | undefined): Accessor<Related | undefined> => {
+    const [found] = createResource(() => id() ?? false, async (key) => ({ key, item: await controller.relatedItem(key) }));
+    return () => found()?.key === id() ? found()?.item : undefined;
+  };
+  const parentItem = related(() => card()?.parent_id);
+  const projectItem = related(() => card()?.project_id);
   const crumb = (): { text: string; href?: string } | undefined => {
-    const key = crumbKey();
-    const resolved = key === null ? undefined : crumbItem();
     const c = card();
-    if (resolved === undefined || resolved.key !== key || c === null) return undefined;
-    if (resolved.found !== null && resolved.found.board_id === c.board_id && resolved.found.board_id === props.boardId) {
-      return { text: `#${resolved.found.number} ${resolved.found.title}`, href: itemHash(addressBoard(), resolved.kind, resolved.found.number) };
+    if (!c) return;
+    const kind = c.parent_id ? "task" : "project";
+    const item = c.parent_id ? parentItem() : c.project_id ? projectItem() : undefined;
+    if (item?.board_id === c.board_id && item.board_id === props.boardId) {
+      return { text: `#${item.number} ${item.title}`, href: itemHash(addressBoard(), kind, item.number) };
     }
-    return resolved.kind === "task" ? { text: "Parent task" } : undefined;
+    return c.parent_id ? { text: "Parent task" } : undefined;
   };
   const timeline = (): number => {
     track();
@@ -674,7 +662,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
 
   let panel: HTMLElement | undefined;
-  keepFocusOnChange(readOnly, (element) => panel?.contains(element) === true, () => blocked() ? undefined : panel);
+  keepFocusOnChange(readOnly, (element) => panel?.contains(element) === true || layerContains('[data-testid="item-actions-menu"]', element),
+    () => blocked() ? undefined : panel);
   // Focus moves into the panel, so Escape and Tab work from there.
   onMount(() => {
     props.shown?.(true);
@@ -726,22 +715,29 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         disabled={reloading() || moving() || writing() > 0} notify={setNotice} />}
     </Show>
   );
-  const moveButton = (): JSX.Element => (
-    <Show when={!blocked() && !readOnly() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
-      <Button
-        size="sm"
-        testid="item-move-board"
-        aria-haspopup="dialog"
-        disabled={reloading() || moving()}
-        onClick={() => {
-          props.labelsTick();
-          setMoving(true);
-        }}
-      >
-        Move to board…
-      </Button>
-    </Show>
-  );
+  const [action, setAction] = createSignal<ItemActionCommand>();
+  createEffect(on(writeFrozen, (frozen) => { if (frozen) setAction(undefined); }));
+  let moveOpener: HTMLElement | undefined;
+  const actions = {
+    available(id: ItemAction): boolean {
+      if (writeFrozen() || moving() || !card()) return false;
+      if (id === "links") return true;
+      if (id === "fields") return props.fields === true;
+      if (card()?.kind !== "task") return false;
+      if (id === "move") return props.features?.includes(MOVE_BOARD_FEATURE) === true;
+      if (id === "prs") return props.pullRequests === true;
+      if (id === "deps") return props.dependencies === true;
+      return id === "parent" || props.relations === true;
+    },
+    act(id: ItemAction, trigger: HTMLElement): void {
+      if (!trigger.isConnected || !actions.available(id)) return;
+      if (id !== "move") return void setAction({ id, trigger });
+      moveOpener = trigger;
+      props.labelsTick();
+      setMoving(true);
+    },
+    failed: () => setNotice("Could not load the menu. Try again."),
+  };
   return (
     <aside
       class="panel item-panel"
@@ -774,7 +770,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
           {favoriteButton()}
-          {moveButton()}
+          <Show when={!writeFrozen() && card()}><ItemActionsTrigger available={actions.available} act={actions.act} failed={actions.failed} /></Show>
           <Show when={props.expand}>
             {(expand) => <IconButton size="sm" label="Open as full page" shortcut="Enter" icon={ExpandIcon} testid="item-expand" onClick={() => expand()()} />}
           </Show>
@@ -784,27 +780,22 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       >
         <PageHeader
           slug={props.slug()}
+          boardName={redactText(props.boardName() ?? props.slug())}
           addressBoard={props.addressBoard}
           boardHref={boardHash(addressBoard(), props.kind)}
           blocked={blocked()}
-          middle={blocked() ? undefined : crumb()}
+          middle={blocked() || !card() ? undefined : props.kind === "project"
+            ? { text: "Projects", href: boardHash(addressBoard(), "project") } : crumb() ?? { text: "No project" }}
           title={blocked() ? "" : card()?.title ?? ""}
           kind={props.kind}
           number={props.number}
           siblings={blocked() ? null : siblings?.() ?? null}
           close={() => props.close()}
-          notify={(text, ok) => (ok ? setCopied(text) : setNotice(text))}
+          actions={actions}
+          notify={(text, ok) => (ok ? copyToast.notify(text) : setNotice(text))}
         >
           {refreshing()}
-          <Show when={!blocked() && copied()}>
-            {(text) => (
-              <span class="muted page-copied" role="status" data-testid="page-copied">
-                {text()}
-              </span>
-            )}
-          </Show>
           {favoriteButton()}
-          {moveButton()}
         </PageHeader>
       </Show>
       <div class="panel-body item-body">
@@ -857,7 +848,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const title = <Title card={c()} controller={controller} track={track} write={write} frozen={writeFrozen} directory={directory} namer={namer} />;
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
-              const fields = <Fields lead={projectPage} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
+              const fields = <Fields action={action} project={projectItem} parent={parentItem} canMove={() => !readOnly() && props.features?.includes(MOVE_BOARD_FEATURE) === true}
+                move={(trigger) => actions.act("move", trigger)} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
                   <WaitingShell
@@ -882,35 +874,34 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 </Show>
               );
               const top = [title, waiting];
-              const prs = (
-                <Show when={props.pullRequests && c().kind === "task"}>
-                  <PullRequestsShell controller={controller} track={track} write={write} frozen={writeFrozen} />
-                </Show>
-              );
+              const show = (ids: readonly ItemAction[], needed: () => boolean): Accessor<boolean> =>
+                showSection(() => {
+                  track();
+                  const request = action();
+                  return (request !== undefined && ids.includes(request.id)) || needed();
+                });
+              const showPrs = show(["prs"], () => !!c().pull_requests?.length);
+              const showDeps = show(["deps"], () => !!(store.dependencies.length || store.dependents.length));
+              const showRelations = show(["relate", "duplicate"], () => {
+                const lists = store.relations;
+                return !!(lists.duplicateOf ?? c().duplicate_of) || !!(lists.duplicates.length || lists.related.length);
+              });
+              const showFields = show(["fields"], () => Object.keys(c().fields ?? {}).length > 0);
+              const showLinks = show(["links"], () => store.links.length > 0);
               const titleSearch = props.titleSearch === true;
               const deps = (
-                <Show when={props.dependencies && c().kind === "task"}>
-                  <DependenciesShell
-                    controller={controller}
-                    track={track}
-                    write={write}
-                    frozen={writeFrozen}
-                    slug={props.slug}
-                    addressBoard={props.addressBoard}
-                    boardId={props.boardId}
-                    number={props.number}
-                    crossBoard={props.crossBoardDependencies ?? false}
-                    titleSearch={titleSearch}
-                    rpc={props.rpc}
+                <Show when={props.dependencies && c().kind === "task" && showDeps()}>
+                  <Dependencies
+                    action={action} controller={controller} track={track} write={write} frozen={writeFrozen}
+                    slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} number={props.number}
+                    crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc}
                     cap={page() ? GUTTER_LIST_CAP : undefined}
                   />
                 </Show>
               );
-              // Made here, not in the relations chunk: an import there would tie that chunk to this one.
-              const relateAdder = addForm();
               const relations = (
-                <Show when={props.relations && c().kind === "task"}>
-                  <RelationsSection controller={controller} track={track} write={write} frozen={writeFrozen} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
+                <Show when={props.relations && c().kind === "task" && showRelations()}>
+                  <RelationsSection adder={addForm()} action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -956,12 +947,6 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   </Show>
                 </Show>
               );
-              const links = <LinksShell controller={controller} track={track} write={write} frozen={writeFrozen} />;
-              const itemFields = (
-                <Show when={props.fields}>
-                  <ItemFieldsShell controller={controller} track={track} write={write} frozen={writeFrozen} />
-                </Show>
-              );
               const attachments = (
                 <Show when={controller.attachmentsEnabled}>
                   <AttachmentsSection env={attachEnv} frozen={reloading} readOnly={readOnly()} />
@@ -978,12 +963,18 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
-                    {prs}
+                    <Show when={props.pullRequests && c().kind === "task" && showPrs()}>
+                      <PullRequests action={action} controller={controller} track={track} write={write} frozen={writeFrozen} />
+                    </Show>
                     {fields}
                     {deps}
                     {relations}
-                    {itemFields}
-                    {links}
+                    <Show when={props.fields && showFields()}>
+                      <ItemFields action={action} controller={controller} track={track} write={write} frozen={writeFrozen} />
+                    </Show>
+                    <Show when={showLinks()}>
+                      <ItemLinks action={action} controller={controller} track={track} write={write} frozen={writeFrozen} />
+                    </Show>
                     {extra}
                   </section>
                   <div class="page-lane" data-testid="page-lane">
@@ -1055,7 +1046,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               onCancel={() => setMoving(false)}
               restoreFocus={() => {
                 if (!panel?.isConnected || blocked()) return;
-                (panel.querySelector<HTMLElement>('[data-testid="item-move-board"]') ?? panel).focus();
+                (moveOpener?.isConnected && !moveOpener.matches(":disabled") ? moveOpener : panel).focus();
               }}
               onUnauthorized={props.onUnauthorized}
             />
@@ -1065,6 +1056,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       <Show when={controller.attachmentsEnabled && !!request()}>
         <AttachmentPreview env={attachEnv} clicks={clicks} request={request} opener={() => opener} blocked={blocked} address={address} close={closePreview} />
       </Show>
+      {copyToast.view()}
     </aside>
   );
 }
@@ -1105,6 +1097,10 @@ function MentionNotes(p: { notes: readonly string[] }): JSX.Element {
  * the newer title and keeps the draft (saving again replaces it).
  */
 /** The Relations section (phase 16), its own chunk: loaded when a task's panel first shows it. */
+const Dependencies = lazyPanel(() => import("./Dependencies").then((m) => m.default), "the dependencies");
+const ItemFields = lazyPanel(() => Promise.all([import("./ItemFields"), tokenTableSettled()]).then(([m]) => m.default), "the fields");
+const ItemLinks = lazyPanel(() => import("./ItemLinks").then((m) => m.default), "the links");
+const PullRequests = lazyPanel(() => import("./ItemLinks").then((m) => m.PullRequestsSection), "the pull requests");
 const RelationsSection = lazyPanel(() => import("./Relations").then((m) => m.default), "the relations");
 // A structured wait's questions and a structured answer render only on the tasks that have
 // them, so their code and stylesheet load then, not with every task open.
@@ -1196,7 +1192,15 @@ const PANEL_WHAT: Record<PropertyKind, string> = {
   parent: "set the parent",
 };
 
-function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
+const OwnerIcon = (): JSX.Element => navIcon("M10.5 5a2.5 2.5 0 1 1-5 0 2.5 2.5 0 0 1 5 0ZM3 13v-1a5 5 0 0 1 10 0v1");
+const EstimateIcon = (): JSX.Element => navIcon("M8 2 14 13H2ZM8 6v3m0 2v.25");
+const CalendarIcon = (): JSX.Element => navIcon("M3 4h10v9H3zM3 7h10M5.5 2.5v3m5-3v3");
+const TagIcon = (): JSX.Element => navIcon("M2.5 2.5h5l6 6-5 5-6-6ZM5 5h.1");
+const ProjectIcon = (): JSX.Element => navIcon("m8 2 5.5 3v6L8 14l-5.5-3V5ZM2.5 5 8 8l5.5-3M8 8v6");
+
+type Related = Awaited<ReturnType<ItemController["relatedItem"]>>;
+
+function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolean; action: ItemActionRequest; project: Accessor<Related | undefined>; parent: Accessor<Related | undefined>; card: ItemCard; props: ItemPanelProps; controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; notify: (text: string) => void; report: (what: string, error: unknown) => void }): JSX.Element {
   const { props, controller } = p;
   const [busy, setBusy] = createSignal(false);
   const writeBlocked = (): boolean => p.blocked() || props.member() === false;
@@ -1247,7 +1251,6 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     releaseWait();
     answerSteal(false);
   });
-  let picker: HTMLSelectElement | undefined;
   /**
    * Asks before taking the item to `to` (an agent id; null: no owner). The Owner field
    * shows the current owner meanwhile: the question names the new one.
@@ -1256,7 +1259,6 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     (to: string | null) =>
     async (ask: StealAsk): Promise<boolean> => {
       if (disposed || writeBlocked()) return false;
-      if (picker) picker.value = card().owner?.id ?? "";
       try {
         await Promise.race([loadConfirmDialog(), gone]);
       } catch (error) {
@@ -1266,31 +1268,11 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       if (disposed || writeBlocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
-  // The selects, `I` and the menus all pick through the pickers' write queue (`queuePick`, below).
-  const setOwner = (value: string): void => queuePick("owner", value === "" ? null : value);
-  /** The owner select shows the item's owner again (the new one, or the old one after a cancel or a failure). */
-  const syncOwner = (): void => {
-    if (picker) picker.value = card().owner?.id ?? "";
-    // The picker was disabled for the write (the take-over question included), which
-    // dropped its focus to the panel: give it back, unless the user has moved on.
-    const at = document.activeElement;
-    if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") picker?.focus();
-  };
-  let priorityPicker: HTMLSelectElement | undefined;
-  const setPriority = (level: Priority): void => queuePick("priority", level);
-  // The estimate: the select shows the item's value again after the write, or after a refusal.
-  let estimatePicker: HTMLSelectElement | undefined;
-  const scale = (): EstimateScale | undefined => p.props.estimateScale?.();
-  const syncEstimate = (): void => {
-    if (estimatePicker) estimatePicker.value = card().estimate === undefined ? "" : String(card().estimate);
-    // The select was disabled for the write, which dropped its focus to the
-    // panel: give it back, unless the user has moved on (as the owner select does).
-    const at = document.activeElement;
-    if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") estimatePicker?.focus();
-  };
-  const setEstimate = (raw: string): void => {
-    const points = raw === "" ? null : Number(raw);
-    void p.write("set the estimate", setBusy, () => controller.setEstimate(points, newIdempotencyKey(), card().version)).then(syncEstimate);
+  const scale = (): EstimateScale | undefined => props.estimateScale?.();
+  const setEstimate = (points: number | null): void => {
+    if (points === (card().estimate ?? null) || busy() || frozen()) return;
+    void p.write("set the estimate", setBusy, () => controller.setEstimate(points, newIdempotencyKey(), card().version))
+      .then(() => restoreItemFocus(buttons.estimate));
   };
   // The due date: a button that opens the picker (Linear's `Shift D` too).
   let dueButton: HTMLButtonElement | undefined;
@@ -1300,11 +1282,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   const pickDue = (due: string | null): void => {
     setDueOpen(false);
     if (due === (card().due ?? null)) return;
-    void p.write("set the due date", setBusy, () => controller.setDue(due, newIdempotencyKey(), card().version)).then(() => {
-      // Give the focus back to the row, unless the user has moved on (as the estimate does).
-      const at = document.activeElement;
-      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
-    });
+    void p.write("set the due date", setBusy, () => controller.setDue(due, newIdempotencyKey(), card().version)).then(() => restoreItemFocus(dueButton));
   };
   onCleanup(
     registerShortcut({
@@ -1324,49 +1302,10 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   // Focus returns to the due-date button unless it moved to another control.
   createEffect(() => {
     if (!dueOpen()) return;
-    const pending = (): boolean => document.querySelector('[data-testid="due-popover"]') === null;
-    const inRow = (target: EventTarget | null): boolean => target instanceof Node && dueButton?.closest("dd")?.contains(target) === true;
-    const restoreFocus = (): void => {
-      const at = document.activeElement;
-      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") dueButton?.focus();
-    };
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key !== "Escape" || !pending()) return;
-      e.preventDefault();
-      setDueOpen(false);
-      restoreFocus();
-    };
-    const onPress = (e: PointerEvent): void => {
-      if (!pending() || inRow(e.target)) return;
-      setDueOpen(false);
-      setTimeout(restoreFocus, 0);
-    };
-    let blurTimer = 0;
-    const onFocusOut = (e: FocusEvent): void => {
-      if (!pending()) return;
-      if (e.relatedTarget instanceof Node && !inRow(e.relatedTarget)) setDueOpen(false);
-      if (e.relatedTarget !== null || !inRow(e.target)) return;
-      clearTimeout(blurTimer);
-      blurTimer = window.setTimeout(() => {
-        if (!pending() || inRow(document.activeElement)) return;
-        setDueOpen(false);
-        restoreFocus();
-      }, 0);
-    };
-    document.addEventListener("keydown", onKey, true);
-    document.addEventListener("pointerdown", onPress, true);
-    document.addEventListener("focusout", onFocusOut, true);
-    onCleanup(() => {
-      clearTimeout(blurTimer);
-      document.removeEventListener("keydown", onKey, true);
-      document.removeEventListener("pointerdown", onPress, true);
-      document.removeEventListener("focusout", onFocusOut, true);
-    });
+    onCleanup(dismissPending(dueButton, () => setDueOpen(false),
+      (node) => dueButton?.parentElement?.contains(node) === true,
+      () => document.querySelector('[data-testid="due-popover"]') === null));
   });
-  /** The priority select shows the item's priority again (the new one, or the old one after a failure). */
-  const syncPriority = (): void => {
-    if (priorityPicker) priorityPicker.value = card().priority;
-  };
   const addSubscriber = (select: HTMLSelectElement): void => {
     const value = select.value;
     select.value = "";
@@ -1405,39 +1344,27 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
 
   // The property pickers: the same menus as a card's, writing through this panel's paths.
   type MenuModule = Awaited<ReturnType<typeof loadPropertyMenu>>;
-  const [menu, setMenu] = createSignal<{ kind: PropertyKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule } | null>(null);
-  let fields: HTMLDListElement | undefined;
-  const buttons: Partial<Record<PropertyKind, HTMLElement>> = {};
+  const [menu, setMenu] = createSignal<{ kind: RowKind; anchor: HTMLElement; back: HTMLElement; mod: MenuModule } | null>(null);
+  let fields: HTMLElement | undefined;
+  type RowKind = PropertyKind | "estimate";
+  const buttons: Partial<Record<RowKind, HTMLElement>> = {};
   let opening = 0;
-  const openMenu = (kind: PropertyKind): void => {
-    const anchor = kind === "priority" ? priorityPicker : kind === "owner" ? picker : buttons[kind];
-    // Not during a reload's read; a write in flight is fine (each pick is its own keyed write).
+  const openMenu = (kind: RowKind, from?: HTMLElement): void => {
+    const anchor = from ?? buttons[kind];
     if (!anchor || frozen()) return;
-    // Focus goes back where it was (a key pressed on the Status button stays there), else to the anchor.
-    // A native select never takes it back (its type-ahead would turn the next key into a write): the Status button does.
     const active = document.activeElement;
-    const inPanel = active instanceof HTMLElement && active !== document.body && fields?.closest("aside")?.contains(active) === true;
-    const back = inPanel ? active : anchor instanceof HTMLSelectElement ? (buttons.status ?? anchor) : anchor;
+    const back = active instanceof HTMLElement && fields?.closest("aside")?.contains(active) ? active : anchor;
     const ticket = (opening += 1);
     setMenu(null);
-    // While the chunk loads (the first time), Esc or a press dismisses the opening, and so does focus moving on.
-    const cancel = (e: Event): void => {
-      if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+    const stop = dismissPending(back, () => {
       if (ticket === opening) opening += 1;
-      stop();
-    };
-    const stop = (): void => {
-      document.removeEventListener("keydown", cancel, true);
-      document.removeEventListener("pointerdown", cancel, true);
-    };
-    document.addEventListener("keydown", cancel, true);
-    document.addEventListener("pointerdown", cancel, true);
+    });
     void loadPropertyMenu().then(
       (mod) => {
         stop();
         const now = document.activeElement;
         const stayed = now === active || now === null || now === document.body;
-        if (ticket === opening && stayed && anchor.isConnected) setMenu({ kind, anchor, back, mod });
+        if (ticket === opening && stayed && anchor.isConnected && !frozen()) setMenu({ kind, anchor, back, mod });
       },
       () => {
         stop();
@@ -1462,22 +1389,12 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   // the panel must not abort a write in flight. The item shows the change from its event.
   const update = (params: Omit<UpdateItemParams, "item">, version: number): Promise<ItemCard> =>
     busyWhile(() => props.rpc("update_item", { item: card().id, ...params, if_version: version }, undefined, { idempotency_key: newIdempotencyKey() })).then((result) => result.item);
-  /** A select's or `I`'s pick, through the pickers' queue (its chunk loads on first use). */
-  const queuePick = (prop: "priority" | "owner", value: string | null): void => {
-    if (writeBlocked()) return;
-    const sync = prop === "priority" ? syncPriority : syncOwner;
-    void loadPropertyMenu().then(
-      (mod) => {
-        if (writeBlocked()) return;
-        if (value === mod.shown(target, prop)) return sync();
-        const send = target.write[prop] as (value: string | null, version: number, fresh?: ItemCard) => Promise<ItemCard | void>;
-        void mod.pick(target, prop, (version, fresh) => send(value, version, fresh), value);
-      },
-      () => {
-        sync();
-        p.notify("Could not load the menu. Try again.");
-      },
-    );
+  const assignMe = (self: string): void => {
+    void loadPropertyMenu().then((mod) => {
+      if (!frozen() && self !== mod.shown(target, "owner")) {
+        void mod.pick(target, "owner", (version) => target.write.owner(self, version), self);
+      }
+    }, () => p.notify("Could not load the menu. Try again."));
   };
   const target: PropertyTarget = {
     get id() {
@@ -1509,11 +1426,12 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     // closing the panel aborts a write of these in flight, and one still queued then fails.
     write: {
       status: (status, version) => busyWhile(() => controller.setStatus(status, newIdempotencyKey(), version)),
-      priority: (level, version) => busyWhile(() => controller.setPriority(level, newIdempotencyKey(), version)).finally(syncPriority),
+      priority: (level, version) => busyWhile(() => controller.setPriority(level, newIdempotencyKey(), version))
+        .finally(() => restoreItemFocus(buttons.priority)),
       owner: (id, version) =>
         busyWhile(() => controller.setOwner(id, props.ownerGuard ? confirmSteal(id) : undefined, version))
           .then(() => undefined)
-          .finally(syncOwner),
+          .finally(() => restoreItemFocus(buttons.owner)),
       labels: (change, version) => update({ ...(change.add.length ? { add_labels: change.add } : {}), ...(change.remove.length ? { remove_labels: change.remove } : {}), ...(change.createMissing ? { create_missing: true } : {}) }, version),
       project: (ref, version) => update({ project: ref }, version),
       parent: (ref, version) => update({ parent: ref }, version),
@@ -1537,189 +1455,152 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
   onCleanup(setPanelSurface({
     open: openMenu,
     assignMe: () => {
-      if (props.self !== null && !frozen()) setOwner(props.self);
+      if (props.self !== null && !frozen()) assignMe(props.self);
     },
     contains: (node) => fields?.closest("aside")?.contains(node) === true,
     blocked: writeBlocked,
   }));
-  const statusInfo = (): { category: StatusCategory } | undefined => {
+  const statusInfo = (): { category: StatusCategory; color?: string } | undefined => {
     p.track();
     return controller.status(card().status_id);
   };
-  /** A field's picker button (the panel's `S`, `L`, `Shift P` keys open the same). */
-  const PropButton = (b: { kind: PropertyKind; label: string; testid: string; children: JSX.Element }): JSX.Element => (
-    <button
-      type="button"
-      class="prop-btn"
-      ref={(el) => (buttons[b.kind] = el)}
-      data-testid={b.testid}
-      aria-haspopup="menu"
-      aria-expanded={menu()?.kind === b.kind}
-      aria-label={b.label}
-      // A write in flight leaves the button focused.
-      disabled={frozen()}
-      onClick={() => openMenu(b.kind)}
-    >
-      {b.children}
-    </button>
+  onItemAction(p.action, "parent", frozen, (trigger) => openMenu("parent", trigger));
+  const project = p.project;
+  const ownerNoun = (): string => card().kind === "project" ? "Lead" : "Owner";
+  const ownerName = (): string | undefined => {
+    const owner = card().owner;
+    return owner && agentLabel(agentsById().get(owner.id) ?? owner);
+  };
+  const dueText = (): string => dueLabel(card().due ?? "", today()) || (writeBlocked() ? "No date" : `Set ${dueNoun().toLowerCase()}`);
+  const dueState = () => dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done");
+  const priorityText = (): string => card().priority === "unknown" ? "Unknown" : priorityName(card().priority);
+  const estimateText = (): string => {
+    const points = card().estimate;
+    if (points === undefined) return writeBlocked() ? "No estimate" : "Set estimate";
+    if (!scalePoints(scale()).includes(points)) return `${points} (off the scale)`;
+    return scale() === "tshirt" ? estimateLabel(scale(), points) : `${points} ${points === 1 ? "point" : "points"}`;
+  };
+  const boardName = (): string => redactText(props.boardName() ?? props.slug());
+  const PropButton = (b: { kind: RowKind; label: string; testid: string; unset?: boolean; children: JSX.Element }): JSX.Element => (
+    <Show when={!writeBlocked()} fallback={
+      <Show when={b.kind !== "labels" && b.kind !== "project"}>
+        <span class="prop-row" data-unset={b.unset || undefined} data-testid={b.testid} aria-label={b.label}>{b.children}</span>
+      </Show>
+    }>
+      <button type="button" class="prop-row prop-btn" data-unset={b.unset || undefined}
+        ref={(el) => (buttons[b.kind] = el)} data-testid={b.testid} aria-haspopup="menu"
+        aria-expanded={menu()?.kind === b.kind} aria-label={b.label}
+        disabled={frozen() || ((b.kind === "estimate" || b.kind === "owner" || b.kind === "priority") && busy())}
+        onClick={() => openMenu(b.kind)}>
+        {b.children}
+      </button>
+    </Show>
   );
 
   return (
     <>
-      <dl ref={fields} class="item-fields" data-testid="item-fields" data-version={card().version}>
-        <dt>Status</dt>
-        <dd>
-          <PropButton kind="status" label={redactText(`Status: ${statusName()}. Change status`)} testid="status-edit">
-            <StatusGlyph category={statusInfo()?.category ?? "unknown"} />
-            <span data-testid="item-status">{redactText(statusName())}</span>
-          </PropButton>
-        </dd>
-        <dt>
-          <label for="priority-picker">Priority</label>
-        </dt>
-        <dd>
-          <PriorityIcon priority={card().priority} />
-          <select
-            ref={priorityPicker}
-            id="priority-picker"
-            class="picker-select"
-            data-testid="item-priority"
-            disabled={busy() || frozen()}
-            onChange={(e) => setPriority(e.currentTarget.value as Priority)}
-          >
-            <Show when={card().priority === "unknown"}>
-              <option value="unknown" selected disabled>
-                Unknown
-              </option>
-            </Show>
-            <For each={PRIORITY_LEVELS}>
-              {(level) => (
-                <option value={level} selected={level === card().priority}>
-                  {priorityName(level)}
-                </option>
-              )}
-            </For>
-          </select>
-        </dd>
-        {/* The estimate: only while the board's scale is on. A value off the scale shows its points. */}
-        <Show when={estimatesOn(scale())}>
-          <dt>
-            <label for="estimate-picker">Estimate</label>
-          </dt>
-          <dd>
-            <select ref={estimatePicker} id="estimate-picker" class="picker-select" data-testid="item-estimate" disabled={busy() || frozen()} onChange={(e) => setEstimate(e.currentTarget.value)}>
-              <option value="" selected={card().estimate === undefined}>
-                No estimate
-              </option>
-              <Show when={card().estimate !== undefined && !scalePoints(scale()).includes(card().estimate ?? -1)}>
-                <option value={String(card().estimate)} selected disabled>
-                  {`${card().estimate} (off the scale)`}
-                </option>
-              </Show>
-              <For each={scalePoints(scale())}>
-                {(points) => (
-                  <option value={String(points)} selected={points === card().estimate}>
-                    {estimateLabel(scale(), points)}
-                  </option>
-                )}
-              </For>
-            </select>
-          </dd>
-        </Show>
-        {/* The due date: red when overdue, orange when due soon; no mark on a completed item. */}
-        <Show when={props.due}>
-          <dt id="due-label">{dueNoun()}</dt>
-          <dd>
-            <button
-              ref={dueButton}
-              type="button"
-              class="picker-select due-button"
-              onPointerEnter={LazyDuePopover.preload}
-              onFocus={LazyDuePopover.preload}
-              data-testid="item-due"
-              data-mark={dueMark(card().due, today(), card().completed_at !== undefined || card().status_category === "done")}
-              aria-haspopup="dialog"
-              aria-expanded={dueOpen()}
-              aria-describedby="due-label"
-              disabled={busy() || frozen()}
-              onClick={() => setDueOpen(!dueOpen())}
-            >
-              {dueLabel(card().due ?? "", today()) || "No date"}
-              <span class="due-key" aria-hidden="true">
-                {keyLabel(DUE_KEY)}
-              </span>
+      <section class="item-properties item-section" ref={fields} data-testid="item-fields" data-version={card().version}>
+        <h3>Properties</h3>
+        <PropButton kind="status" label={redactText(`Status: ${statusName()}. Change status`)} testid="status-edit">
+          <StatusGlyph category={statusInfo()?.category ?? "unknown"} color={statusInfo()?.color} />
+          <span data-testid="item-status">{redactText(statusName())}</span>
+        </PropButton>
+        <Show when={card().kind === "task"} fallback={
+          <a class="prop-row prop-btn" data-testid="item-board" href={boardHash(props.addressBoard ?? props.slug(), "project")}>
+            <BoardsIcon /><span>{boardName()}</span>
+          </a>
+        }>
+          <Show when={p.canMove()} fallback={<span class="prop-row" data-testid="item-board"><BoardsIcon /><span>{boardName()}</span></span>}>
+            <button type="button" class="prop-row prop-btn" data-testid="item-board" aria-haspopup="dialog"
+              aria-label={`${boardName()}. Move to board`} disabled={frozen()} onClick={(e) => p.move(e.currentTarget)}>
+              <BoardsIcon /><span>{boardName()}</span>
             </button>
-            <Show when={dueOpen()}>
-              <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
-            </Show>
-          </dd>
-        </Show>
-        <dt>Labels</dt>
-        <dd>
-          <Show when={labels().length > 0}>
-            <span class="labels" data-testid="item-labels">
-              <For each={labels()}>{(label) => <LabelChip label={label} />}</For>
-            </span>
           </Show>
-          <PropButton kind="labels" label={labels().length > 0 ? "Change labels" : "Add a label"} testid="labels-edit">
-            {labels().length > 0 ? "+" : "Add label"}
-          </PropButton>
-        </dd>
-        <Show when={card().kind === "task"}>
-          <dt>Project</dt>
-          <dd>
-            <Show when={card().project_id}>{(id) => <RelatedLink id={id()} controller={controller} props={props} kind="project" testid="item-project" />}</Show>
-            <PropButton kind="project" label={card().project_id ? "Change project" : "Set project"} testid="project-edit">
-              {card().project_id ? "Change" : "Set project"}
-            </PropButton>
-          </dd>
-          <dt>Parent</dt>
-          <dd>
-            <Show when={card().parent_id}>{(id) => <RelatedLink id={id()} controller={controller} props={props} kind="task" testid="item-parent" />}</Show>
-            <PropButton kind="parent" label={card().parent_id ? "Change parent" : "Set parent"} testid="parent-edit">
-              {card().parent_id ? "Change" : "Set parent"}
-            </PropButton>
-          </dd>
         </Show>
-        <dt>
-          <label for="owner-picker">{p.lead?.() ? "Lead" : "Owner"}</label>
-        </dt>
-        <dd>
-          <Show when={card().owner}>{(owner) => <PresenceDot ui={props.presence ?? null} agent={owner()} />}</Show>
-          <select
-            ref={picker}
-            id="owner-picker"
-            class="picker-select"
-            data-testid="owner-picker"
-            disabled={busy() || frozen() || props.agents() === undefined}
-            onChange={(e) => setOwner(e.currentTarget.value)}
-          >
-            <option value="" selected={card().owner === undefined}>
-              No owner
-            </option>
-            <Show when={card().owner && !active().some((agent) => agent.id === card().owner?.id)}>
-              <option value={card().owner?.id} selected title={card().owner ? presenceTitle(props.presence ?? null, card().owner!) : undefined}>
-                {redactText(`@${card().owner?.name}`)}
-              </option>
-            </Show>
-            <For each={active()}>
-              {(agent) => (
-                <option value={agent.id} selected={agent.id === card().owner?.id} title={presenceTitle(props.presence ?? null, agent)}>
-                  {agentLabel(agent)}
-                </option>
-              )}
-            </For>
-          </select>
-          <Show when={card().owner !== undefined ? card().owner_active_at : undefined}>
+        <PropButton kind="owner" label={`${ownerNoun()}: ${ownerName() ?? "Unassigned"}`}
+          testid="owner-picker" unset={card().owner === undefined}>
+          <Show when={card().owner} fallback={<OwnerIcon />}>
+            {(owner) => <PresenceDot ui={props.presence ?? null} agent={owner()} />}
+          </Show>
+          <span>{redactText(agentsById().get(card().owner?.id ?? "")?.display_name || ownerName() || `${writeBlocked() ? "No" : "Set"} ${ownerNoun().toLowerCase()}`)}</span>
+          <Show when={card().owner ? card().owner_active_at : undefined}>
             {(at) => (
               <span class="owner-active" data-testid="item-owner-active" data-active-at={at()} title={absoluteTime(at())}>
                 {activeAgo(at(), p.now())}
               </span>
             )}
           </Show>
-        </dd>
-        <dt>Subscribers</dt>
-        <dd class="subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
+        </PropButton>
+        <PropButton kind="priority" label={`Priority: ${priorityText()}`} testid="item-priority" unset={card().priority === "none"}>
+          <PriorityIcon priority={card().priority} />
+          <span>{card().priority === "none" && !writeBlocked() ? "Set priority" : priorityText()}</span>
+        </PropButton>
+        <Show when={estimatesOn(scale())}>
+          <PropButton kind="estimate" label={`Estimate: ${estimateText()}`} testid="item-estimate" unset={card().estimate === undefined}>
+            <EstimateIcon /><span>{estimateText()}</span>
+          </PropButton>
+        </Show>
+        <Show when={props.due}>
+          <div class="due-property">
+            <Show when={!writeBlocked()} fallback={<span class="prop-row due-button" data-testid="item-due" data-mark={dueState()} aria-label={`${dueNoun()}: ${dueText()}`}><CalendarIcon />{dueText()}</span>}>
+              <button ref={dueButton} type="button" class="prop-row prop-btn due-button"
+                onPointerEnter={LazyDuePopover.preload} onFocus={LazyDuePopover.preload}
+                data-testid="item-due" data-unset={card().due === undefined || undefined}
+                data-mark={dueState()}
+                aria-haspopup="dialog" aria-expanded={dueOpen()} aria-label={`${dueNoun()}: ${dueText()}`} aria-keyshortcuts={DUE_KEY}
+                disabled={busy() || frozen()} onClick={() => setDueOpen(!dueOpen())}>
+                <CalendarIcon /><span>{dueText()}</span>
+              </button>
+              <Show when={dueOpen()}>
+                <LazyDuePopover anchor={() => dueButton} onClose={() => setDueOpen(false)} value={card().due} today={today()} noun={dueNoun()} onPick={pickDue} />
+              </Show>
+            </Show>
+          </div>
+        </Show>
+      </section>
+      <section class="item-section property-label-section">
+        <h3>Labels <Show when={labels().length > 0}><span class="muted">{labels().length}</span></Show></h3>
+        <PropButton kind="labels" label={labels().length ? "Change labels" : "Add a label"} testid="labels-edit" unset={!labels().length}>
+          <Show when={labels().length} fallback={<><TagIcon /><span>Add label</span></>}><PlusIcon /></Show>
+        </PropButton>
+        <Show when={labels().length > 0}>
+          <div class="labels property-labels" data-testid="item-labels">
+            <For each={labels()}>{(label) => <LabelChip label={label} />}</For>
+          </div>
+        </Show>
+      </section>
+      <Show when={card().kind === "task"}>
+        <section class="item-section">
+          <h3>Project</h3>
+          <div class="project-property">
+            <PropButton kind="project" label={card().project_id ? "Change project" : "Set project"} testid="project-edit" unset={!card().project_id}>
+              <ProjectIcon /><span>{redactText(card().project_id ? project()?.title ?? "…" : "Set project")}</span>
+            </PropButton>
+            <Show when={card().project_id ? project() : null} fallback={
+              <Show when={writeBlocked()}><span class="prop-row"><ProjectIcon />No project</span></Show>
+            }>
+              {(item) => <a class="prop-row prop-btn project-open" href={itemHash(props.addressBoard ?? props.slug(), "project", item().number)}
+                data-testid="item-project" aria-label={redactText(`Open project: ${item().title}`)} title={redactText(item().title)}>
+                <Show when={!writeBlocked()} fallback={<><ProjectIcon /><span>{redactText(item().title)}</span></>}>
+                  <ChevronRightIcon />
+                </Show>
+              </a>}
+            </Show>
+          </div>
+        </section>
+        <Show when={card().parent_id}>
+          <section class="item-section"><h3>Parent</h3>
+            <Show when={p.parent()} fallback={<span class="muted">…</span>}>
+              {(item) => <a href={itemHash(props.addressBoard ?? props.slug(), "task", item().number)} data-testid="item-parent">
+                {redactText(`#${item().number} ${item().title}`)}
+              </a>}
+            </Show>
+          </section>
+        </Show>
+      </Show>
+      <section class="item-section">
+        <h3>Subscribers</h3>
+        <div class="subscribers" data-testid="item-subscribers" data-count={card().subscriber_count}>
           <For each={subscribers()}>
             {(id) => (
               <span class="subscriber" data-testid="subscriber-chip" data-agent={id} data-level={levels() ? (levelOf(id) ?? "") : undefined}>
@@ -1773,8 +1654,8 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
               </Button>
             </Show>
           </Show>
-        </dd>
-      </dl>
+        </div>
+      </section>
       <Show when={menu()}>
         {(open) => {
           const was = open();
@@ -1787,6 +1668,10 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={() => setMenu(null)}
               titleSearch={props.titleSearch === true}
+              searchable
+              estimateScale={scale}
+              setEstimate={setEstimate}
+              presence={(agent) => <PresenceDot ui={props.presence ?? null} agent={agent} />}
             />
           );
         }}
@@ -1827,19 +1712,6 @@ function StealConfirm(p: { ask: StealAsk & { to: string | null }; answer: (yes: 
         ? redactText(`@${p.ask.from.name} owns this item. Choosing No owner takes it from them and leaves it unowned.`)
         : redactText(`@${p.ask.from.name} owns this item. Reassigning takes it from them.`)}
     </ConfirmDialog>
-  );
-}
-
-function RelatedLink(p: { id: string; controller: ItemController; props: ItemPanelProps; kind: "task" | "project"; testid: string }): JSX.Element {
-  const [found] = createResource(() => p.id, (id) => p.controller.relatedItem(id));
-  return (
-    <Show when={found()} fallback={<span class="muted">…</span>}>
-      {(item) => (
-        <a href={itemHash(p.props.addressBoard ?? p.props.slug(), p.props.kind, item().number)} data-testid={p.testid}>
-          {redactText(`#${item().number} ${item().title}`)}
-        </a>
-      )}
-    </Show>
   );
 }
 
