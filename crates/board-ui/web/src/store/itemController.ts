@@ -382,6 +382,8 @@ export class ItemController {
   private depTick = 0;
   /** Re-reads (`repull`) in flight. Load reads hold their events and replay them on the adopted rows. */
   private detailReads = 0;
+  private latestRead = 0;
+  settledWaits?: ItemCard["waits"];
   /** Unlisted items with an event while a read was in flight: id → tick of the latest. */
   private depEvents = new Map<string, number>();
   /** The tick at which `depEvents` was full and an event was not remembered (-1: never). */
@@ -1542,6 +1544,10 @@ export class ItemController {
     const epoch = this.epoch;
     const start = this.depTick;
     this.detailReads += 1;
+    const read = ++this.latestRead;
+    const waits = this.store.card?.waits;
+    this.settledWaits = undefined;
+    if (waits?.length) this.store.touch();
     let adopted = false;
     try {
       const result = await this.call("get_item", { item: id });
@@ -1561,6 +1567,10 @@ export class ItemController {
       if (rethrow) throw error;
       return false;
     } finally {
+      if (epoch === this.epoch && read === this.latestRead && waits?.length) {
+        this.settledWaits = waits;
+        this.store.touch();
+      }
       this.settleDetailRead(start, adopted);
     }
   }

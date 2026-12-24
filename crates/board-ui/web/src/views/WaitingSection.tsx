@@ -121,7 +121,14 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
     const taken = new Set(multi ? rows().filter((row) => redirect() || row.waiting_by?.id !== p.self).map((row) => row.waiting_on?.id) : []);
     return (p.agents() ?? []).filter((entry) => entry.state === "active" && entry.id !== p.self && !taken.has(entry.id));
   });
-  const canAsk = () => !busy() && !frozen() && !!question().trim() && candidates().some((candidate) => candidate.id === agent());
+  const selected = () => candidates().some((candidate) => candidate.id === agent());
+  createEffect(() => {
+    if (agent() && !selected()) {
+      setAgent("");
+      resetConfirmation();
+    }
+  });
+  const canAsk = () => !busy() && !frozen() && !!question().trim() && selected();
   const ask = (e: SubmitEvent): void => {
     e.preventDefault();
     const text = question().trim();
@@ -279,9 +286,9 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
               when={questions()}
               fallback={
                 <p class="waiting-text" data-testid="waiting-text">
-                  {count() ? <>
+                  {!count() ? redactText(row()?.waiting_question ?? "") : p.controller.settledWaits?.some((wait) => waitIdentity(wait) === key) ? <>
                     The question could not be loaded. <Button size="sm" onClick={() => void p.controller.repull()}>Try again</Button>
-                  </> : redactText(row()?.waiting_question ?? "")}
+                  </> : questionCount(count())}
                 </p>
               }
             >

@@ -2412,7 +2412,9 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   renamed, deleted).
   With `wait.multi`, select the viewer's `waits` entry before sorting or
   reconciling rows. Use its asker, age, preview and question count, not
-  the oldest wait's. Load full questions on demand, not once per row.
+  the oldest wait's. With choices, answer in the list. With only a count,
+  the row says “2 questions: open the task” (or project) and links to the
+  item panel. Only the panel loads choices. Keep an old draft read-only.
   A wait on the agent that changes on a board it does not have open
   reaches the view only through that notice (one is sent when someone else
   clears or re-asks it; an answer by the agent's own comment happens in an
@@ -2431,7 +2433,8 @@ in the activity feeds' wait entries, built only by the sanitising renderer
   recipient. Only Redirect sends `replace`, for your sole question.
   Check the ID and start time for both: a restored question keeps its ID.
   Guard both with `if_version`. Show the former recipient and the `replaced_wait` preview; keep its ID in `data-wait`.
-  If a refresh fails to load the choices, Try again reads the item without closing the panel or discarding drafts.
+  Show the count while loading choices. Offer Try again only when the latest
+  read for that activation ends without choices. Keep the panel and drafts.
   Never send `force`. Older daemons keep the single-question flow. A question
   past 2 KiB (UTF-8) is refused before sending; the daemon's
   `invalid_request`/`not_found` show inline (`waiting-error`), other

@@ -1,7 +1,7 @@
 // The "Waiting on you" dropdown's list (loaded lazily, `lazy.tsx`): each item
 // waiting on the signed-in agent, linking to its panel on its board. The
 // feed and the header's count live in the main bundle (`Waiting.tsx`). A
-// structured wait also offers "Answer", which opens its
+// structured wait with choices also offers "Answer", which opens its
 // question form (a lazy chunk) under the row.
 //
 // A typed answer is never lost here: the open forms (and, in `draftStore`,
@@ -9,7 +9,7 @@
 // the row's link) and opening it again brings them back; a form whose wait
 // is replaced, answered elsewhere or cleared stays, closed and read-only,
 // with its draft and why, until dismissed.
-import { createMemo, createSignal, For, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { createMemo, createSignal, For, Show, type Accessor, type JSX } from "solid-js";
 import { recipientIds, type Agent, type ItemCard, type WaitQuestion } from "../api/types";
 import { listAgents } from "../store/agents";
 import { itemHash } from "../route";
@@ -73,31 +73,11 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
   const self = p.waiting.feed.self;
   const key = formKey(self, p.item.id);
   const answering = (): OpenForm | undefined => openForms().get(key);
-  const questions = () => p.item.waiting_questions ?? (answering()?.waitId === p.item.wait_id ? answering()?.questions : undefined);
-  const count = () => p.item.question_count ?? questions()?.length ?? 0;
-  const [loading, setLoading] = createSignal(false);
-  const [failed, setFailed] = createSignal(false);
-  let disposed = false;
-  onCleanup(() => { disposed = true; });
-  const open = async (): Promise<void> => {
-    const card = p.item;
-    const waitId = card.wait_id;
-    let group = questions();
-    if (!group) {
-      setFailed(false);
-      setLoading(true);
-      try {
-        const { item } = await p.waiting.feed.rpc("get_item", { item: card.id });
-        if (disposed || p.gone || waitId !== p.item.wait_id) return;
-        group = item.active_waits?.find((wait) => wait.wait_id === waitId)?.questions;
-        if (!group) void p.waiting.feed.load();
-      } catch {
-        setFailed(true);
-      } finally {
-        setLoading(false);
-      }
-    }
-    if (group) keepForm(key, { waitId, questions: group, card });
+  const questions = () => p.gone ? undefined : p.item.waiting_questions ?? (answering()?.waitId === p.item.wait_id ? answering()?.questions : undefined);
+  const count = () => p.item.question_count ?? p.item.waiting_questions?.length ?? 0;
+  const open = (): void => {
+    const q = questions();
+    if (q !== undefined) keepForm(key, { waitId: p.item.wait_id, questions: q, card: p.item });
   };
   const dismiss = (): void => {
     keepForm(key, null);
@@ -120,14 +100,13 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
         {"\n\n"}
         <span class="waiting-question" data-testid="waiting-question">
           {count() ? questionCount(count()) : redactText(p.item.waiting_question ?? "")}
-          {questions() && redactText(`: ${questions()?.map((entry) => entry.header).join(" · ")}`)}
+          {questions() ? redactText(`: ${questions()?.map((entry) => entry.header).join(" · ")}`) : !p.gone && count() > 0 && `: open the ${p.item.kind}`}
         </span>
       </a>
       {"\n\n"}
-      <Show when={failed()}><p role="alert">Could not load the questions. Try again.</p></Show>
-      <Show when={count() && answering() === undefined}>
-        <button type="button" class="tool" data-testid="waiting-answer" disabled={loading()} onClick={open}>
-          Answer {questionCount(count())}
+      <Show when={questions() !== undefined && answering() === undefined}>
+        <button type="button" class="tool" data-testid="waiting-answer" onClick={open}>
+          Answer {questionCount(questions()?.length ?? 0)}
         </button>
       </Show>
       {/* Keyed by the open group: a list refresh, or the dropdown closing and opening, keeps it. */}
@@ -165,14 +144,14 @@ function WaitingRow(p: { waiting: WaitingUi; item: ItemCard; gone: boolean; now:
               {"\n\n"}
               <Show when={why() !== null}>
                 <Show
-                  when={!p.gone && count()}
+                  when={questions() !== undefined}
                   fallback={
                     <button type="button" class="tool" data-testid="waiting-answer-dismiss" onClick={dismiss}>
                       Dismiss the old questions
                     </button>
                   }
                 >
-                  <button type="button" class="tool" data-testid="waiting-answer-new" disabled={loading()} onClick={open}>
+                  <button type="button" class="tool" data-testid="waiting-answer-new" onClick={open}>
                     Answer the new questions
                   </button>
                 </Show>

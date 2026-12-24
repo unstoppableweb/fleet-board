@@ -114,13 +114,12 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await expect(page.getByTestId("waiting-panel")).toBeVisible();
   expect(page.url()).toBe(before);
   const quick = page.getByTestId("waiting-panel").locator("li").filter({ hasText: "Choose the cache" });
-  await expect(quick.getByTestId("waiting-question")).toHaveText("1 question");
-  await quick.getByTestId("waiting-answer").click();
-  await expect(quick.getByLabel("SQLite")).toBeVisible();
-  await expect(quick.getByTestId("waiting-question")).toHaveText("1 question: Database");
+  await expect(quick.getByTestId("waiting-question")).toHaveText("1 question: open the project");
+  await expect(quick.getByTestId("waiting-answer")).toHaveCount(0);
   await page.getByTestId("waiting-toggle").click();
 
-  await rpc(state, "clear_waiting", { item: newest, wait: await waitId(newest) }, asker);
+  const target = { item: newest, wait: await waitId(newest) };
+  await rpc(state, "clear_waiting", target, asker);
   await expect(row(newest)).toHaveAttribute("data-mark", "Cleared");
   await expect(selected).toHaveAttribute("data-ref", oldest);
 
@@ -132,6 +131,13 @@ test("the Waiting on you view: newest first, keys, answering in the panel, and t
   await expect(row(oldest)).toHaveAttribute("data-mark", "Answered");
   await page.getByTestId("waiting-refresh").click();
   await expect(rows).toHaveCount(2);
+  await rpc(state, "reactivate_wait", target, asker);
+  await page.getByTestId("waiting-toggle").click();
+  await quick.getByTestId("waiting-entry").click();
+  const choices = page.getByTestId("waiting-questions-form");
+  await choices.getByLabel("SQLite").check();
+  await choices.getByTestId("question-form-submit").click();
+  await expect.poll(() => answers[1]?.params?.wait).toBe(target.wait);
   expect(errors).toEqual([]);
 });
 
