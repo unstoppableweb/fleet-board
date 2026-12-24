@@ -30,6 +30,7 @@ export interface PropertyMenuProps {
   /** Where focus returns (the card, the button). */
   returnFocus: () => HTMLElement | undefined;
   closed: () => void;
+  agents?: () => readonly Agent[] | undefined;
   /** A presence dot for an owner row, when the view has presence. */
   presence?: (agent: AgentRef) => JSX.Element;
   /** The daemon supports item title search (manifest feature `item.title_search`). */
@@ -56,10 +57,6 @@ const SEARCH: Partial<Record<PropertyMenuProps["kind"], string>> = {
   project: "Search projects",
   parent: "Search tasks",
 };
-
-// The board's agents, read once per page and shared by every owner menu.
-let agents: Promise<Agent[]> | undefined;
-let agentsRead: Agent[] | undefined;
 
 type Intent = { want: boolean; answered: boolean };
 /** Per item, shared by every opening of its labels menu: the label picks not yet seen on the item. */
@@ -188,22 +185,13 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       testid: `priority-${level}`,
     }));
 
-  // The owner menu opens at once with its quick rows; the agents join when read (once per page),
-  // as rows that follow the item live.
-  const [agentList, setAgentList] = createSignal<readonly Agent[] | undefined>(agentsRead);
-  if (p.kind === "owner" && agentsRead === undefined) {
+  const [agentList, setAgentList] = createSignal<readonly Agent[]>();
+  if (p.kind === "owner" && !p.agents) {
     let mounted = true;
     onCleanup(() => {
       mounted = false;
     });
-    agents ??= listAgents(p.target.rpc).then(
-      (list) => (agentsRead = list),
-      (error: unknown) => {
-        agents = undefined;
-        throw error;
-      },
-    );
-    agents.then(
+    void listAgents(p.target.rpc).then(
       (list) => mounted && setAgentList(list),
       () => mounted && p.target.notify("Could not load the agents. Try again."),
     );
@@ -213,7 +201,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     const rows: MenuItem[] = [];
     if (p.target.self !== null) rows.push({ id: ME, label: "Assign to me", shortcut: "I", group: "quick", testid: "owner-me" });
     rows.push({ id: NONE, label: "No owner", kind: "radio", checked: owner === undefined, group: "quick", testid: "owner-none" });
-    const choices: AgentRef[] = (agentList() ?? []).filter((agent) => agent.state === "active");
+    const choices: AgentRef[] = (p.agents?.() ?? agentList() ?? []).filter((agent) => agent.state === "active");
     const held = card()?.owner;
     if (held && held.id === owner && !choices.some((agent) => agent.id === owner)) choices.push(held);
     for (const agent of choices) {
@@ -281,9 +269,9 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
     (which: "project" | "parent"): MenuSource =>
     async (query) => {
       const current = shown(p.target, which);
-      const none: MenuItem = { id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", checked: current === null, group: "none", testid: `${which}-none` };
       const text = query.trim();
-      if (text === "" || !p.titleSearch) return [none];
+      if (text === "") return [{ id: NONE, label: which === "project" ? "No project" : "No parent", kind: "radio", checked: current === null, testid: `${which}-none` }];
+      if (!p.titleSearch) return [];
       const self = card();
       const found = await searchItems(p.target.rpc, text, {
         preferBoard: p.target.boardId,
@@ -293,24 +281,16 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
         maxPages: 5,
         slugOf: (id) => p.target.slugOf(id),
       });
-      return [
-        none,
-        // The daemon takes a project or a parent on the item's own board only.
-        ...found.items
-          .filter((item) => item.board_id === p.target.boardId)
-          .map(
-            (item): MenuItem => ({
-              id: item.id,
-              label: redactText(`#${item.number} ${item.title}`),
-              kind: "radio",
-              checked: item.id === current,
-              group: "items",
-              icon: () => <StatusGlyph category={item.status_category ?? "unknown"} />,
-              data: { ref: item.id },
-              testid: `${which}-option`,
-            }),
-          ),
-      ];
+      // The daemon takes a project or a parent on the item's own board only.
+      return found.items.filter((item) => item.board_id === p.target.boardId).map((item): MenuItem => ({
+        id: item.id,
+        label: redactText(`#${item.number} ${item.title}`),
+        kind: "radio",
+        checked: item.id === current,
+        icon: () => <StatusGlyph category={item.status_category ?? "unknown"} />,
+        data: { ref: item.id },
+        testid: `${which}-option`,
+      }));
     };
 
   const estimateRows = (): MenuItem[] => {
@@ -375,7 +355,6 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
-      // The "none" row is always there, so `emptyText` never shows for these two: the hint is the footer.
       footer={p.kind === "project" || p.kind === "parent" ? () => (p.titleSearch ? "Type part of a title." : "Title search is not supported by this store.") : undefined}
       emptyText={p.kind === "labels" ? "No labels yet: type a name to create one." : undefined}
       create={p.kind === "labels" ? { label: (query) => redactText(query.includes("/") ? `Create “${query.trim()}” (group/label)` : `Create label “${query.trim()}”`), run: create } : undefined}

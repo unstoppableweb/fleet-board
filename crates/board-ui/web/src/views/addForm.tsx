@@ -40,11 +40,13 @@ export function addForm(): AddForm {
     const back = opener ?? button;
     setOpen(on);
     queueMicrotask(() => {
+      if (open() !== on) return;
+      const at = document.activeElement;
       if (!on) {
+        if (at !== null && at !== document.body && !form?.contains(at)) return;
         const panel = form?.closest<HTMLElement>(".item-panel") ?? back?.closest<HTMLElement>(".item-panel");
         return (back?.isConnected && !back.matches(":disabled") ? back : panel?.querySelector<HTMLElement>('[data-testid="item-actions"]') ?? panel)?.focus();
       }
-      const at = document.activeElement;
       if (politely && at !== null && at !== document.body && at.isConnected && at !== trigger) return;
       form?.querySelector<HTMLInputElement>("input")?.focus();
     });

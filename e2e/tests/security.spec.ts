@@ -3,7 +3,7 @@ import { expectQuiet, flagsArrived, installBackstop, quietRoutes, test, expect }
 import { randomBytes } from "node:crypto";
 import { createSocket } from "node:dgram";
 import { createServer, request as forward, type Server } from "node:http";
-import { pickItemAction, authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
+import { pickItemAction, authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, holdBoardStream, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
 import { Shown } from "../inject";
 import { PROTOCOL, adminRpc, registerAgent } from "../rpc";
 
@@ -2047,6 +2047,61 @@ test("the property pickers show no token: label, group, agent and item names, th
   await page.keyboard.type("Plan");
   await expect(projects.getByTestId("project-option")).toHaveCount(1);
   expect(await inMenus(), "project menu").toEqual(clean);
+});
+
+test("property search sends a normalized query", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "property-query");
+  const { item } = await createTask(state, board, "Find a project");
+  const queries: boolean[] = [];
+  await page.route("**/api/v1/rpc", (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method !== "find_items" || params.kind !== "project" || !params.title) return route.fallback();
+    queries.push(params.title.includes("token=…") && !params.title.includes(SECRET));
+    return route.fulfill({ json: { ok: true, result: { items: [] } } });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  await page.getByTestId("project-edit").click();
+  const field = page.getByTestId("project-menu").getByRole("searchbox");
+  await field.evaluate((node: HTMLInputElement, text) => {
+    node.focus();
+    node.setRangeText(text);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+  }, `Plan ${state.httpUrl}/#token=${SECRET}`);
+  await expect.poll(() => queries).toEqual([true]);
+});
+
+test("item copy feedback follows the panel's access state", async ({ page, context }) => {
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  const state = readState();
+  const board = await createBoard(state, "copy-access");
+  const { item } = await createTask(state, board, "Draft release notes");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  const gap = await holdBoardStream(page);
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
+  const panel = page.getByTestId("item-panel");
+  const toast = panel.getByTestId("toast");
+  await expect(panel.getByTestId("item-title")).toHaveText(item.title);
+  await pickItemAction(page, "page-copy-branch");
+  await expect(toast).toContainText("Copied branch");
+  let denied = true;
+  await page.route("**/api/v1/rpc", (route) => denied && route.request().postDataJSON()?.method === "get_item"
+    ? route.fulfill({ status: 404, json: { ok: false, error: { code: "not_found", message: "Item unavailable", retryable: false } } })
+    : route.fallback());
+  gap.end();
+  await expect(panel.getByTestId("item-missing")).toContainText("This item is unavailable");
+  await expect(toast).toHaveCount(0, { timeout: 1_000 });
+  denied = false;
+  await panel.getByTestId("item-retry").click();
+  await expect(panel.getByTestId("item-title")).toHaveText(item.title);
+  await expect(toast).toHaveCount(0);
 });
 
 // PR #106 gate: every surface the gate named, visited with board-format fakes: board names (the

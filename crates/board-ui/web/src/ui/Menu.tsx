@@ -174,7 +174,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const fetchRows = (q: string, mine: number): void => {
     const source = props.items;
     if (typeof source !== "function" || mine !== asking) return;
-    source(q).then(
+    source(props.searchLabel ? redactText(q) : q).then(
       (items) => mine === asking && setAsked({ state: "ready", items, answeredFor: q }),
       () => mine === asking && setAsked((prev) => ({ ...prev, state: "error" })),
     );
@@ -729,7 +729,9 @@ export function MenuList(props: MenuListProps): JSX.Element {
           e.preventDefault();
         }}>
           <SearchField label={label()} placeholder={label()} ref={(input) => (search = input)}
-            value={redactText(typed())} onEnter={() => { pickCurrent(true); }} onInput={(value) => {
+            value={redactText(typed())} onEnter={() => {
+              if (typed().trim() && state() !== "error") pickCurrent(true);
+            }} onInput={(value) => {
               if (search) search.value = redactText(value);
               setTyped(value);
             }} />

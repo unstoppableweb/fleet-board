@@ -2,11 +2,13 @@ import { createEffect, on, type Accessor } from "solid-js";
 
 export type ItemAction = "parent" | "prs" | "deps" | "relate" | "duplicate" | "fields" | "links" | "move";
 export type ItemActionCommand = { id: ItemAction; trigger: HTMLElement };
-export type ItemActionRequest = Accessor<ItemActionCommand | undefined>;
+export type ItemActionRequest = { current: Accessor<ItemActionCommand | undefined>; clear(): void };
 
 export function onItemAction(action: ItemActionRequest, id: ItemAction, frozen: () => boolean, run: (trigger: HTMLElement) => void): void {
-  createEffect(on(action, (request) => {
-    if (request?.id === id && !frozen()) run(request.trigger);
+  createEffect(on(action.current, (request) => {
+    if (request?.id !== id) return;
+    action.clear();
+    if (request.trigger.isConnected && !frozen()) run(request.trigger);
   }));
 }
 

@@ -487,6 +487,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const siblings = props.walk === undefined ? undefined : pageSiblings({ ...props.walk, key: () => (page() ? (props.walk?.key() ?? null) : null) });
   const copyToast = createToast("status");
   onCleanup(copyToast.dispose);
+  createEffect(() => { if (blocked()) copyToast.dispose(); });
   const related = (id: () => string | undefined): Accessor<Related | undefined> => {
     const [found] = createResource(() => id() ?? false, async (key) => ({ key, item: await controller.relatedItem(key) }));
     return () => found()?.key === id() ? found()?.item : undefined;
@@ -694,6 +695,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     // title or description editor's Save or Cancel (`data-draft`): closing would lose its draft.
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input, select, [contenteditable], [data-draft]") !== null)) return;
     e.preventDefault();
+    if (requestedAction()) return action.clear();
     if (attachEnv.dismissPreview() || attachEnv.clearSearch?.()) return;
     props.close();
   };
@@ -714,16 +716,18 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         disabled={reloading() || moving() || writing() > 0} notify={setNotice} />}
     </Show>
   );
-  const [action, setAction] = createSignal<ItemActionCommand>();
-  createEffect(on(writeFrozen, (frozen) => { if (frozen) setAction(undefined); }));
+  const [requestedAction, setAction] = createSignal<ItemActionCommand>();
+  const action = { current: requestedAction, clear: () => { setAction(undefined); } };
+  createEffect(() => { if (writeFrozen()) action.clear(); });
   let moveOpener: HTMLElement | undefined;
+  const moveEnabled = () => props.features?.includes(MOVE_BOARD_FEATURE) === true;
   const actions = {
     available(id: ItemAction): boolean {
       if (writeFrozen() || moving() || !card()) return false;
       if (id === "links") return true;
       if (id === "fields") return props.fields === true;
       if (card()?.kind !== "task") return false;
-      if (id === "move") return props.features?.includes(MOVE_BOARD_FEATURE) === true;
+      if (id === "move") return moveEnabled();
       if (id === "prs") return props.pullRequests === true;
       if (id === "deps") return props.dependencies === true;
       return id === "parent" || props.relations === true;
@@ -731,6 +735,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     act(id: ItemAction, trigger: HTMLElement): void {
       if (!trigger.isConnected || !actions.available(id)) return;
       if (id !== "move") return void setAction({ id, trigger });
+      action.clear();
       moveOpener = trigger;
       props.labelsTick();
       setMoving(true);
@@ -791,7 +796,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           siblings={blocked() ? null : siblings?.() ?? null}
           close={() => props.close()}
           actions={actions}
-          notify={(text, ok) => (ok ? copyToast.notify(text) : setNotice(text))}
+          notify={(text, ok) => { if (!blocked()) (ok ? copyToast.notify : setNotice)(text); }}
         >
           {refreshing()}
           {favoriteButton()}
@@ -847,7 +852,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               const title = <Title card={c()} controller={controller} track={track} write={write} frozen={writeFrozen} directory={directory} namer={namer} />;
               /** A project's page: its own chunk adds tabs and gutter sections around this body. */
               const projectPage = (): boolean => page() && c().kind === "project";
-              const fields = <Fields action={action} project={projectItem} parent={parentItem} canMove={() => !readOnly() && props.features?.includes(MOVE_BOARD_FEATURE) === true}
+              const fields = <Fields action={action} project={projectItem} parent={parentItem} canMove={() => !readOnly() && moveEnabled()}
                 move={(trigger) => actions.act("move", trigger)} card={c()} props={props} controller={controller} track={track} blocked={blocked} write={write} now={now} notify={setNotice} report={(what, error) => fail(what, props.membershipMark())(error)} />;
               const waiting = (
                 <Show when={props.waiting}>
@@ -878,7 +883,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 createMemo((shown) => {
                   if (shown) return true;
                   track();
-                  const requested = action()?.id;
+                  const requested = requestedAction()?.id;
                   return (requested !== undefined && (requested === id || requested === other)) || needed();
                 }, false);
               const showPrs = show("prs", () => !!c().pull_requests?.length);
@@ -1057,7 +1062,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       <Show when={controller.attachmentsEnabled && !!request()}>
         <AttachmentPreview env={attachEnv} clicks={clicks} request={request} opener={() => opener} blocked={blocked} address={address} close={closePreview} />
       </Show>
-      {copyToast.view()}
+      {!blocked() && copyToast.view()}
     </aside>
   );
 }
@@ -1669,6 +1674,7 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
               anchor={() => (was.anchor.isConnected ? was.anchor : undefined)}
               returnFocus={() => (was.back.isConnected ? was.back : was.anchor.isConnected ? was.anchor : undefined)}
               closed={() => setMenu(null)}
+              agents={props.agents}
               titleSearch={props.titleSearch === true}
               searchable
               estimateScale={scale}
