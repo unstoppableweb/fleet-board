@@ -503,7 +503,7 @@ function Members(props: {
         props.list.applyLeft(id, result.cursor);
         if (id === props.self) props.ctx.store.applyMembership(false, cursorSeq(result.cursor));
       }
-      if (id === props.self) reloadOnAccessEnd(props.rpc, true);
+      if (id === props.self) reloadOnAccessEnd(props.rpc);
       if (removing()?.agent.id === id) setRemoving(null);
     });
   };

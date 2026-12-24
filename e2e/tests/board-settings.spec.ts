@@ -369,7 +369,9 @@ test("a successful hosted self-removal reloads after a board stream reset", asyn
     await route.continue();
   });
   await authorize(page, state, viewer);
-  await page.goto(`${boardUrl(state, board)}/settings/members`);
+  const settingsUrl = `${boardUrl(state, board)}/settings`;
+  await page.goto(settingsUrl);
+  await page.locator('[data-testid="settings-nav"][data-section="members"]').click();
   const self = page.locator(`[data-testid="settings-member"][data-name="${viewer.agent.name}"]`);
   const confirm = page.getByTestId("confirm");
   const call = (method: string) => (request: import("@playwright/test").Request) =>
@@ -388,46 +390,19 @@ test("a successful hosted self-removal reloads after a board stream reset", asyn
     held.resolve();
     expect((await request.response())?.ok()).toBe(true);
     await navigation;
-    await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
+    const notice = page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true });
+    await expect(notice).toBeVisible();
+    await expect(self).toHaveCount(0);
+    await page.goBack();
+    await expect(page).toHaveURL(settingsUrl);
+    await expect(notice).toBeVisible();
+    await page.goForward();
+    await expect(page).toHaveURL(`${settingsUrl}/members`);
+    await expect(notice).toBeVisible();
   } finally {
     held.resolve();
+    await rpc(state, "delete_board", { board });
   }
-});
-
-test("a hosted self-removal reloads a second tab one time", async ({ page, context }) => {
-  const state = readState();
-  const board = await createBoard(state, "set-self-removal");
-  const other = await createBoard(state, "set-other-board");
-  const viewer = await newAgent(state, "set-viewer", "human");
-  await rpc(state, "add_member", { board, agent: viewer.agent.id, role: "admin" });
-  await joinBoard(state, other, viewer);
-  await context.route("**/api/v1/hello", async (route) => {
-    const response = await route.fetch();
-    const json = await response.json();
-    json.manifest.features.push("board.join_requires_grant");
-    await route.fulfill({ response, json });
-  });
-  await authorize(page, state, viewer);
-  const second = await context.newPage();
-  await openBoard(second, state, other, viewer);
-  await openSettings(page, state, board, "members", viewer);
-  let sourceReloads = 0;
-  page.on("request", (request) => {
-    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) sourceReloads++;
-  });
-  let reloads = 0;
-  second.on("request", (request) => {
-    if (request.isNavigationRequest() && request.frame() === second.mainFrame()) reloads++;
-  });
-  const self = page.locator(`[data-testid="settings-member"][data-name="${viewer.agent.name}"]`);
-  await self.getByTestId("member-remove").click();
-  await page.getByTestId("confirm-ok").click();
-  const notice = "A board is no longer available to you. Reload the page to continue.";
-  await expect(page.getByText(notice, { exact: true })).toBeVisible();
-  await expect(second.getByText(notice, { exact: true })).toBeVisible();
-  expect(sourceReloads).toBe(1);
-  expect(reloads).toBe(1);
-  expect(await second.evaluate(() => localStorage.getItem("boardAccessEnd"))).toMatch(/^\d+$/);
 });
 
 test("danger zone: deleting the board needs its slug typed, then goes to the board picker", async ({ page }) => {

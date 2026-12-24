@@ -7,21 +7,13 @@ const clientRpc = (): Rpc => async () => { throw new Error("Unexpected RPC"); };
 describe("reload after access ends", () => {
   const reload = vi.fn();
   const closePage = vi.fn();
-  const writeMark = vi.fn();
   const rpc = clientRpc();
-  let browser: EventTarget;
   beforeEach(() => {
     reload.mockClear();
     closePage.mockClear();
-    writeMark.mockReset();
-    browser = new EventTarget();
     vi.stubGlobal("location", { reload, origin: "https://example.test", pathname: "/" });
-    const history = { state: null as unknown, replaceState(state: unknown) { this.state = state; } };
-    vi.stubGlobal("history", history);
-    vi.stubGlobal("sessionStorage", {});
-    vi.stubGlobal("localStorage", { setItem: writeMark });
-    vi.stubGlobal("addEventListener", browser.addEventListener.bind(browser));
-    vi.stubGlobal("removeEventListener", browser.removeEventListener.bind(browser));
+    vi.stubGlobal("history", { state: { i: 7 }, replaceState: vi.fn() });
+    vi.stubGlobal("sessionStorage", { removeItem(key: string) { Reflect.deleteProperty(this, key); } });
     setAccessEndView(() => closePage(ACCESS_END_NOTICE));
     setHostedRpc(rpc);
     vi.useFakeTimers();
@@ -39,43 +31,37 @@ describe("reload after access ends", () => {
     reloadOnAccessEnd(rpc);
     expect(closePage).not.toHaveBeenCalled();
     expect(reload).not.toHaveBeenCalled();
-    expect(sessionStorage).toEqual({});
+    expect(sessionStorage.boardAccessEnd).toBeUndefined();
+    expect(sessionStorage.boardAccessEndPending).toBeUndefined();
     setHostedRpc(rpc);
     reloadOnAccessEnd(rpc);
     expect(reload).toHaveBeenCalledOnce();
   });
 
-  it("clears the page when the history update fails", () => {
-    vi.spyOn(history, "replaceState").mockImplementation(() => { throw new Error("History unavailable"); });
+  it("clears the page before writing the reload mark", () => {
+    const write = vi.fn(() => { throw new Error("Storage unavailable"); });
+    Object.defineProperty(sessionStorage, "boardAccessEndPending", { set: write });
     expect(() => reloadOnAccessEnd(rpc)).not.toThrow();
     expect(closePage).toHaveBeenCalledOnce();
+    expect(closePage.mock.invocationCallOrder[0]).toBeLessThan(write.mock.invocationCallOrder[0]!);
     expect(reload).not.toHaveBeenCalled();
   });
 
-  it("writes a time for hosted self-removal and reloads if storage rejects the write", () => {
-    writeMark.mockImplementation(() => { throw new Error("Storage unavailable"); });
-    reloadOnAccessEnd(rpc, true);
-    expect(writeMark).toHaveBeenCalledExactlyOnceWith("boardAccessEnd", "100000");
-    expect(reload).toHaveBeenCalledOnce();
-  });
-
-  it("acts on the mark one time in hosted mode and sends no mark in reply", () => {
-    const mark = Object.assign(new Event("storage"), { key: "boardAccessEnd", newValue: "100000", storageArea: localStorage });
-    setHostedRpc(false);
-    browser.dispatchEvent(mark);
-    reloadOnAccessEnd(rpc, true);
-    expect(reload).not.toHaveBeenCalled();
-    setHostedRpc(rpc);
-    browser.dispatchEvent(mark);
-    browser.dispatchEvent(mark);
-    expect(reload).toHaveBeenCalledOnce();
-    expect(writeMark).not.toHaveBeenCalled();
+  it("clears the pending notice at signed-out startup", () => {
+    reloadOnAccessEnd(rpc);
+    expect(showAccessEndAfterHello(false)).toBe(false);
+    expect(showAccessEndAfterHello(true)).toBe(false);
+    expect(closePage).toHaveBeenCalledOnce();
+    expect(sessionStorage.boardAccessEnd).toBe("100000");
   });
 
   it("shows the notice and prevents a second reload for one minute", () => {
     reloadOnAccessEnd(rpc);
     expect(showAccessEndAfterHello(true)).toBe(true);
     expect(showAccessEndAfterHello(true)).toBe(false);
+    expect(sessionStorage.boardAccessEnd).toBe("100000");
+    expect(history.replaceState).not.toHaveBeenCalled();
+    expect(history.state).toEqual({ i: 7 });
     vi.setSystemTime(159_999);
     reloadOnAccessEnd(rpc);
     expect(reload).toHaveBeenCalledOnce();

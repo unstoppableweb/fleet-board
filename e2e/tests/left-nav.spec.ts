@@ -565,6 +565,14 @@ test("access end during a Waiting read reloads the page and removes the list, co
   await expect(row).toHaveCount(0);
   await expect(pane).toHaveCount(0);
   expect(answers).toBe(0);
+  const waitingUrl = page.url();
+  const notice = page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true });
+  await page.goBack();
+  await expect(page).toHaveURL(url);
+  await expect(notice).toBeVisible();
+  await page.goForward();
+  await expect(page).toHaveURL(waitingUrl);
+  await expect(notice).toBeVisible();
 });
 
 test("access loss reloads an open task and removes old Find PR results and navigation data", async ({ page }) => {
@@ -604,6 +612,7 @@ test("access loss reloads an open task and removes old Find PR results and navig
   const continueToBoards = async () => {
     now += 60_001;
     await page.clock.setFixedTime(now);
+    await page.evaluate(() => history.replaceState(history.state, "", "#/"));
     await page.reload();
     await expect(page.locator(".picker")).toBeVisible();
   };

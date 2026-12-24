@@ -73,7 +73,7 @@ export function withQuery(hash: string, query: string): string {
 }
 
 /** The hash without its search, for the route patterns. */
-export function pathOf(hash: string): string {
+function pathOf(hash: string): string {
   const at = hash.indexOf("?");
   return at < 0 ? hash : hash.slice(0, at);
 }

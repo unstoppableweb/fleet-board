@@ -35,11 +35,6 @@ export function replaceAddress(state: unknown, tail?: string): void {
   else history.replaceState(state, "", here(tail));
 }
 
-/** Updates the current hash and keeps the entry's history state. */
-export function replaceHash(hash: string): void {
-  if (location.hash !== hash) replaceAddress(history.state, location.search + hash);
-}
-
 /** Moves to `hash` (a new entry and a `hashchange`, as an assignment does), redacted. */
 export function setHash(hash: string): void {
   location.hash = egressText(hash);

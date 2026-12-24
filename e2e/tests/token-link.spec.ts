@@ -36,10 +36,15 @@ async function settled(page: Page): Promise<void> {
 test("startup without a token clears the old access notice before sign-in", async ({ page }) => {
   const state = readState();
   await page.addInitScript(() => {
-    if (!localStorage.getItem("board.token")) history.replaceState({ boardAccessEnd: true }, "");
+    if (!localStorage.getItem("board.token")) {
+      sessionStorage.setItem("boardAccessEnd", String(Date.now()));
+      sessionStorage.setItem("boardAccessEndPending", "1");
+    }
   });
   await page.goto(state.httpUrl);
   await expect(page.getByTestId("unauthorized")).toBeVisible();
+  expect(await page.evaluate(() => sessionStorage.getItem("boardAccessEndPending"))).toBeNull();
+  expect(await page.evaluate(() => sessionStorage.getItem("boardAccessEnd"))).toMatch(/^\d+$/);
   await page.evaluate((token) => localStorage.setItem("board.token", token), state.token);
   await page.reload();
   await expect(page.getByTestId("signed-in")).toBeVisible();
@@ -328,6 +333,10 @@ test("two tabs: a link for the agent another tab switched to still asks in a tab
   });
   await page.evaluate(() => (location.hash = "#/unified"));
   await expect(page.locator('[data-testid="unauthorized"]')).toBeVisible();
+  await page.goBack();
+  await expect(page.getByTestId("unauthorized")).toBeVisible();
+  await page.goForward();
+  await expect(page.getByTestId("unauthorized")).toBeVisible();
   expect(await storedIs(page, other.token), "a stale tab's 401 left the other tab's token stored").toBe(true);
   const third = await newAgent(state, "two-tabs-c", "human");
   await pasteLink(page, third.token);
@@ -925,6 +934,9 @@ test("a 401 while the switch question is open closes it, and nothing is stored",
   const stored = await page.evaluate((token) => ({ any: localStorage.getItem("board.token") !== null, pasted: localStorage.getItem("board.token") === token }), other.token);
   expect(stored.pasted, "the pasted token was not stored").toBe(false);
   expect(stored.any, "the rejected token was forgotten and nothing replaced it").toBe(false);
+  await page.reload();
+  await expect(page.getByTestId("unauthorized")).toBeVisible();
+  await expect(page.getByTestId("signed-in")).toHaveCount(0);
 });
 
 // The listener's origin with nothing stored. A link adopted without asking must sign in as a human agent, as

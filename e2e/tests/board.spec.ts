@@ -988,7 +988,7 @@ test("a board that requires an administrator grant does not offer self-join", as
   await expect(prompt.locator('[data-testid="join-board"]')).toHaveCount(0);
 });
 
-test("hosted search ignores queries from the address and from Back", async ({ page }) => {
+test("hosted search reads and writes its field in memory", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "legacy-search");
   await page.route("**/api/v1/hello", async (route) => {
@@ -1000,18 +1000,14 @@ test("hosted search ignores queries from the address and from Back", async ({ pa
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}?q=Old+task+title`);
   const search = page.getByTestId("board-search");
-  await expect.soft(search).toHaveValue("");
-  await page.evaluate(() => {
-    const path = location.hash.split("?")[0];
-    history.replaceState(history.state, "", `${path}?q=Earlier+task+title`);
-    history.pushState({ i: history.state.i + 1 }, "", path);
-  });
-  await page.goBack();
-  await expect(page).toHaveURL(boardUrl(state, board));
   await expect(search).toHaveValue("");
+  await page.waitForURL(boardUrl(state, board));
+  await search.fill("Typed task title");
+  await expect(search).toHaveValue("Typed task title");
+  await expect(page).toHaveURL(boardUrl(state, board));
 });
 
-test("an access-end reload clears search from Back and Forward entries", async ({ page }) => {
+test("an access-end reload keeps the history positions and shows the notice", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "access-end");
   const title = "Text from the open task";
@@ -1045,18 +1041,9 @@ test("an access-end reload clears search from Back and Forward entries", async (
   await expect(panel.getByTestId("item-title")).toHaveText(title);
   await draft.click();
   await draft.pressSequentially("A draft that quotes the open task");
-  const firstEntry = await page.evaluate(() => {
-    const hash = location.hash;
-    const board = hash.split("/i/")[0];
-    const i = history.state.i as number;
-    history.replaceState({ i }, "", `${board}?q=Task+one`);
-    for (let offset = 1; offset < 4; offset++) {
-      history.pushState({ i: i + offset }, "", `${board}?q=Task+${offset + 1}`);
-    }
-    history.pushState({ i: i + 4 }, "", hash);
-    return i;
-  });
-  const atEntry = (i: number) => expect.poll(() => page.evaluate(() => history.state?.i)).toBe(i);
+  const taskUrl = `${boardUrl(state, board)}/i/${item.number}`;
+  const taskEntry: number = await page.evaluate(() => history.state.i);
+  const atEntry = (i: number) => expect.poll(() => page.evaluate(() => history.state.i)).toBe(i);
   let reloads = 0;
   page.on("request", (request) => {
     if (request.isNavigationRequest() && request.frame() === page.mainFrame()) reloads++;
@@ -1073,25 +1060,28 @@ test("an access-end reload clears search from Back and Forward entries", async (
   await expect.poll(() => reloads, { timeout: 10_000 }).toBe(1);
   await expect(page.getByTestId("connecting")).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
-  await page.evaluate(() => history.go(-2));
-  await atEntry(firstEntry + 2);
-  await expect.soft(page).toHaveURL(boardUrl(state, board), { timeout: 2000 });
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
+  await page.goBack();
+  await expect(page).toHaveURL(boardUrl(state, board));
+  await atEntry(taskEntry - 1);
   await page.goForward();
-  await atEntry(firstEntry + 3);
-  await expect.soft(page).toHaveURL(boardUrl(state, board), { timeout: 2000 });
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
   await expect(page.getByTestId("connecting")).toBeVisible();
-  await page.goForward();
   releaseHello();
-  await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
+  const notice = page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true });
+  await expect(notice).toBeVisible();
   await expect(page.getByText(title, { exact: true })).toHaveCount(0);
   await expect(draft).toHaveCount(0);
-  await page.evaluate(() => history.go(-4));
-  await atEntry(firstEntry);
+  await page.goBack();
   await expect(page).toHaveURL(boardUrl(state, board));
+  await expect(notice).toBeVisible();
+  await atEntry(taskEntry - 1);
   await page.goForward();
-  await atEntry(firstEntry + 1);
-  await expect(page).toHaveURL(boardUrl(state, board));
-  await expect(page.getByText("A board is no longer available to you. Reload the page to continue.", { exact: true })).toBeVisible();
+  await expect(page).toHaveURL(taskUrl);
+  await atEntry(taskEntry);
+  await expect(notice).toBeVisible();
   expect(reloads).toBe(1);
 });
 
