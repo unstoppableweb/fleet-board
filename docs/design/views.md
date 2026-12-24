@@ -218,9 +218,13 @@ Back closes it and puts focus back on the card. Order, top to bottom:
    sub-task" that stays open for the next one. A new sub-task takes the
    parent's project and priority, never its labels; pasting several lines
    asks before it creates several. A card shows `done/total`.
-6. **Related work**: dependencies, relations, pull requests, attachments,
-   fields and links. More actions opens add forms and offers copy actions.
-   Populated sections have add buttons. Favorite and navigation stay in the header.
+6. **Right column**: pull requests first, then Properties, Labels, Project,
+   Parent, Subscribers, Blocked by, Blocks, Related, duplicate groups, Fields
+   and Links as applicable. Lists show five entries with Show more. Open
+   blockers come first. Rows use icons and plain text, with write controls
+   revealed on hover or focus and visible on touch. Task references preview
+   facts already loaded. More actions opens add forms and offers copy actions.
+   Project Progress and Assignees follow the shared sections.
 7. **Activity**: history and comments interleaved by time, the comment box
    last. With comment threads (`comment.threads`), each root
    comment is a card, as in Linear: its replies under it in creation

@@ -21,13 +21,6 @@
   text-decoration: underline;
 }
 
-.rel-group {
-  margin: var(--space-inline) 0 var(--space-tight);
-  font-size: var(--text-xs);
-  font-weight: var(--font-weight-bold);
-  color: var(--fg-secondary);
-}
-
 .rel-hint {
   margin: var(--space-tight) 0 0;
   font-size: var(--text-xs);

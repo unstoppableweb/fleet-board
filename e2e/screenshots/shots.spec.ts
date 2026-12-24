@@ -347,7 +347,8 @@ test("captures the item detail panel, pickers, drop message, instructions editor
   await panel.locator(".panel-body").evaluate((body) => body.scrollTo(0, 0));
 
   // The pickers, with an added subscriber and the signed-in human subscribed.
-  await panel.locator('[data-testid="subscriber-picker"]').selectOption(qa.agent.id);
+  await panel.getByTestId("subscriber-picker").click();
+  await page.getByTestId("subscriber-menu").locator(`[data-testid="subscriber-option"][data-agent="${qa.agent.id}"]`).click();
   await expect(panel.locator(`[data-testid="subscriber-chip"][data-agent="${qa.agent.id}"]`)).toBeVisible();
   await panel.locator('[data-testid="subscribe-toggle"]').click();
   await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Unsubscribe");
@@ -702,7 +703,10 @@ test("captures the panel's subscribers with their levels and the level history, 
     const panel = target.locator('[data-testid="item-panel"]');
     await expect(panel).toHaveAttribute("data-loaded", "true");
     await expect(panel.locator(`[data-testid="subscriber-chip"][data-agent="${reviewer.agent.id}"]`)).toHaveAttribute("data-level", "all");
-    await expect(panel.locator('[data-testid="subscribe-level"]')).toHaveValue("all");
+    await expect(panel.locator(`[data-testid="subscriber-chip"][data-agent="${state.agent.id}"]`)).toHaveAttribute("data-level", "all");
+    await panel.getByTestId("subscribe-level").focus();
+    await panel.getByTestId("subscribe-level").press("Enter");
+    await expect(target.getByTestId("subscription-level-menu").getByRole("menuitemradio", { name: "All activity" })).toHaveAttribute("aria-checked", "true");
     await target.screenshot({ path: join(output, `item-subscription-level${suffix}.png`), animations: "disabled" });
   };
 

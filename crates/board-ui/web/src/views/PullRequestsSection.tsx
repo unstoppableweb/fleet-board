@@ -4,21 +4,23 @@ import { countEdits, registerDraft } from "../navGuard";
 import type { ItemController } from "../store/itemController";
 import { redactText } from "../safeLinks";
 import { PrChip } from "./PullRequests";
-import { addForm, SectionAdd } from "./addForm";
+import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import { Button } from "../ui/Button";
-import { onItemAction, type ItemActionRequest } from "./itemActions";
-import { CloseIcon } from "../ui/icons";
+import { onItemAction, restoreItemFocus, type ItemActionRequest } from "./itemActions";
+import { BranchIcon } from "../ui/icons";
+
+import { capped, GUTTER_LIST_CAP } from "./capped";
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
 /**
- * The panel's "Pull requests" section (tasks only): chips with a remove button, and,
+ * The panel's "Pull requests" section (tasks only): plain links with a remove button, and,
  * behind "Add PR" (`addForm`), an input that takes either form, sent as
  * typed. The daemon canonicalizes and validates; its `invalid_request`
  * message shows inline. Writes follow the
  * panel's rules (`write`, disabled while a reload is pending).
  */
-export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; action: ItemActionRequest }): JSX.Element {
+export function PullRequestsSection(p: { controller: ItemController; track: () => void; write: Write; frozen: () => boolean; readOnly: () => boolean; action: ItemActionRequest }): JSX.Element {
   const [busy, setBusy] = createSignal(false);
   const [input, setInput] = createSignal("");
   // A pull request typed and not added asks before a move or a session switch drops it (`navGuard.ts`).
@@ -31,6 +33,8 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
     p.track();
     return p.controller.store.card?.pull_requests ?? [];
   };
+  let addButton: HTMLButtonElement | undefined;
+  const rows = capped(refs);
   const add = (e: SubmitEvent): void => {
     e.preventDefault();
     const value = input().trim();
@@ -54,40 +58,32 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
   };
   const remove = (ref: string): void => {
     setInvalid(null);
-    void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref));
+    void p.write("remove the pull request", setBusy, () => p.controller.removePullRequest(ref)).then(() => restoreItemFocus(addButton));
   };
   return (
-    <section class="item-section" aria-labelledby="item-prs-head" data-testid="pr-section" hidden={refs().length === 0 && !adder.open() && input().trim() === ""}>
-      <div class="section-head">
-        <h3 id="item-prs-head">
-          Pull requests <span class="muted" data-testid="pr-count">{refs().length}</span>
-        </h3>
-        <span class="spacer" />
+    <section class="item-section pr-section" data-single={refs().length === 1 && !adder.open() || undefined} aria-labelledby="item-prs-head" data-testid="pr-section" hidden={refs().length === 0 && !adder.open() && input().trim() === ""}>
+      <SectionHeading id="item-prs-head" action={
         <Show when={!frozen() && (refs().length || adder.open())}>
-          <SectionAdd label="Add pull request" testid="pr-open" adder={adder} />
+          <SectionAdd label="Add pull request" testid="pr-open" adder={adder} button={(el) => (addButton = el)} />
         </Show>
-      </div>
+      }>
+        Pull requests <span class="muted" classList={{ "sr-only": refs().length <= GUTTER_LIST_CAP }} data-testid="pr-count">{refs().length}</span>
+      </SectionHeading>
       <Show when={refs().length > 0}>
-        <ul class="item-prs" data-testid="item-prs">
-          <For each={refs()}>
+        <ul class="column-list" data-testid="item-prs">
+          <For each={rows.shown()}>
             {(ref) => (
-              <li class="pr-entry" data-testid="pr-entry" data-pr={redactText(ref)}>
+              <li class="column-row pr-entry" data-testid="pr-entry" data-pr={redactText(ref)}>
+                <BranchIcon />
                 <PrChip value={ref} />
-                <button
-                  type="button"
-                  class="chip-x"
-                  aria-label={redactText(`Remove pull request ${ref}`)}
-                  data-testid="pr-remove"
-                  disabled={busy() || frozen()}
-                  onClick={() => remove(ref)}
-                >
-                  <CloseIcon />
-                </button>
+                <SectionRemove label={redactText(`Remove pull request ${ref}`)} testid="pr-remove" readOnly={p.readOnly()}
+                  disabled={busy() || frozen()} onClick={() => remove(ref)} />
               </li>
             )}
           </For>
         </ul>
       </Show>
+      {rows.more()}
       {/* A typed reference is a draft (the guard asks before it is dropped): it stays in view while it holds text. */}
       <Show when={adder.open() || input().trim() !== ""}>
         <form
@@ -96,7 +92,7 @@ export function PullRequestsSection(p: { controller: ItemController; track: () =
             countEdits(el);
             adder.form(el);
           }}
-          class="link-form pr-form"
+          class="link-form pr-form" hidden={p.readOnly()}
           data-testid="pr-form"
           data-draft
           onSubmit={add}

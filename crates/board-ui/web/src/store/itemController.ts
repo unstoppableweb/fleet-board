@@ -306,11 +306,7 @@ export interface TitleBase {
   timeline: number;
 }
 
-export interface Related {
-  board_id: BoardId;
-  number: number;
-  title: string;
-}
+export type Related = Pick<ItemCard, "board_id" | "number" | "title" | "status_id" | "status_category">;
 
 export class ItemController {
   readonly store = new ItemStore();
@@ -1530,7 +1526,7 @@ export class ItemController {
     let found = this.related.get(id);
     if (!found) {
       found = this.call("get_item", { item: id }).then(
-        (result) => ({ board_id: result.item.board_id, number: result.item.number, title: result.item.title }),
+        ({ item: { board_id, number, title, status_id, status_category } }) => ({ board_id, number, title, status_id, status_category }),
         () => null,
       );
       this.related.set(id, found);

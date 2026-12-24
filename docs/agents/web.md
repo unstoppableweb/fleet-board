@@ -190,16 +190,17 @@ Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 371,151 B** (about 362.5 KB) covers all JS and CSS in
+- **Total at most 375,447 B** (about 366.6 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The cap uses the measured total (371,051 B) with the early drag guard
-  and the move-message loading shell, plus 100 B of room.
-  The cap before it (369,202 B) used 368,528 B, plus 574 B for the
+  The cap uses the measured total (375,347 B) with the finished right
+  column, plus 100 B of room.
+  The previous cap was 371,151 B. The 369,202 B cap used
+  368,528 B plus 574 B for the
   navigation icons, plus 100 B of room. The previous cap (368,615 B) used
   main's measured total (364,381 B), plus 4,134 B for the CSV preview,
   plus 100 B of room. The cap before it (365,460 B) was main's
@@ -1749,9 +1750,10 @@ card carries references.
   chip truncates from the start so `repo#number` stays visible, and `+N`'s
   title lists the rest). A chip click opens the PR, not the panel, and never
   starts a drag.
-- **Panel** (`PullRequestsSection`, tasks only, below the fields): every
-  reference with × (`remove_pull_requests` of the canonical string) and an
-  input taking either form, **sent as typed** (trimmed) in
+- **Panel** (`PullRequestsSection`, tasks only, above Properties): plain
+  reference links with a pull request icon and a contextual ×
+  (`remove_pull_requests` of the canonical string). The add form takes
+  either form, **sent as typed** (trimmed) in
   `add_pull_requests`. Both are `update_item` with `if_version` (the card's
   version: references are card fields); on `conflict/version_mismatch` the
   controller re-pulls and retries once (set semantics; a removal already
@@ -1791,8 +1793,9 @@ UI ships with its daemon).
   `item_updated { fields: [open_deps] }` by version like any card change.
 - **Panel** (`DependenciesSection`, in the right column, loaded when the task
   has a dependency or a dependent, or on Add dependency): `detail.dependencies`
-  from `get_item` (`dep-entry`, `data-dep`, `data-done`: ✓ or ○, `#n Title`
-  linking to that task's panel, its status chip). The list is detail-only
+  from `get_item` appear under Blocked by and Blocks. Each row links to the
+  task by title with a status glyph. The first five blockers show open
+  tasks first. The list is detail-only
   (`store/item.ts`): an `item_updated` naming `dependencies`, `open_deps` or
   `dep_count` marks it stale and the controller re-pulls `get_item` (a
   dependency reaching done changes only the counters). A dependency renamed
@@ -2164,9 +2167,11 @@ what the cards and statuses carry.
   not moved back." when its marks moved edges (`BoardController.onMoved`;
   the panel applies the answer too).
 - **Panel** (`Relations.tsx`, lazy, tasks only; `relations-section`):
-  "Duplicates", "Is duplicated by" and "Is related to" rows (`rel-entry`,
-  `data-kind`, `data-ref`; `rel-link` opens that task's panel, on its own
-  board when elsewhere: `#7` here, `ops#7` there), with × on related rows
+  "Duplicate of", "Duplicates" and "Related" share the task reference
+  rows used by Parent and dependencies. The title links to the task, with
+  a status glyph and cross-board identity when known. Hover or keyboard
+  focus loads a preview of the already loaded reference, title and status.
+  Related rows have a contextual ×
   (`rel-remove`, `unrelate_items`). "Relate…" (`relate-open` in the heading
   shows the form; `relate-input`, `relate-add`;
   the shared `ItemPicker`: a title search, or a typed reference; a pick
@@ -2357,16 +2362,12 @@ claims, releases, ownership, dependencies cleared; not comments) or
 nothing (`none`, "Muted", still subscribed). Shown only when the
 manifest has `item.subscription_levels`; the card is unchanged.
 
-- **Panel** (`Fields` in `ItemPanel.tsx`, `LevelSelect`): beside Subscribe,
-  a level picker (`subscribe-level`): before subscribing it picks the level
-  sent with `add_subscribers { level }` (default Status changes); once
-  subscribed it shows the signed-in human's level and changes it with
-  `set_subscription_level`. Every other subscriber's chip carries its own
-  picker (`subscriber-level`, `data-agent`; the chip's `data-level`); the
-  own chip has none. The add picker subscribes others at `status`. Writes
-  follow the panel's rules (disabled and refused while a reload is
-  pending, failures as the panel's notice, the picker back on the held
-  level); the owner guard is untouched.
+- **Panel**: subscriber names sit beside presence dots. Members use the Add
+  subscriber menu to add an active agent at the default level. The bell
+  beside Subscribe sets the initial level. The bell on a subscribed row
+  changes its level. The viewer's row has Unsubscribe and other rows have
+  Remove. Row actions appear on hover or focus, and stay visible on touch.
+  Read-only viewers see names and levels. Writes follow the panel's rules.
 - **Store** (`store/item.ts`): levels come from `get_item`'s `subscribers`
   and are versioned with the card: a read replaces them when newer, an
   `item_updated` patches them from its `subscription_level` changes when

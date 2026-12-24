@@ -11,6 +11,7 @@
 // open) carries only the loader and its two slots: the page body is built
 // by the panel (`grid`, with this chunk's sections at the end of its
 // gutter), and the panel's comment section is shown before the activity list.
+import { capped } from "./capped";
 import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Agent, EventEnvelope, ItemCard, Label, Status, StatusCategory } from "../api/types";
 import { replaceAddress, setHash } from "../egress";
@@ -113,7 +114,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   // ---- The project's tasks ---------------------------------------------
   const [tasks, setTasks] = createSignal<ItemCard[]>([]);
   const [loaded, setLoaded] = createSignal(false);
-  const [capped, setCapped] = createSignal(false);
+  const [progressCapped, setCapped] = createSignal(false);
   const [failed, setFailed] = createSignal(false);
   const abort = new AbortController();
   let reading = false;
@@ -227,6 +228,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const progressTasks = createMemo((): ProgressTask[] => tasks().map((card) => ({ category: category(card), created_at: card.created_at, completed_at: card.completed_at, owner: card.owner })));
   const counts = createMemo(() => progressCounts(progressTasks()));
   const owners = createMemo(() => ownerCounts(progressTasks()));
+  const assigneeRows = capped(owners);
   const series = createMemo((): DayPoint[] => {
     const project = p.project();
     const end = Math.max(minuteNow(), dateDay(project.due ?? "") ?? 0);
@@ -267,7 +269,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           </dl>
           <Burndown points={series()} />
         </Show>
-        <Show when={capped()}>
+        <Show when={progressCapped()}>
           <p class="muted progress-capped" data-testid="progress-capped">
             Progress counts the first {PROGRESS_CAP.toLocaleString()} tasks.
           </p>
@@ -285,7 +287,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         <Show when={loaded()} fallback={<p class="muted">Loading…</p>}>
           <Show when={owners().length > 0} fallback={<p class="muted">No tasks yet.</p>}>
             <ul class="assignee-list">
-              <For each={owners()}>
+              <For each={assigneeRows.shown()}>
                 {(row) => (
                   <li>
                     <button type="button" class="assignee-row" data-testid="assignee-row" data-agent={row.id ?? "none"} onClick={() => showOwner(row.id)}>
@@ -296,6 +298,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
                 )}
               </For>
             </ul>
+            {assigneeRows.more()}
           </Show>
         </Show>
       </Show>

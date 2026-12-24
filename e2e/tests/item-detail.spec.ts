@@ -136,13 +136,15 @@ test("fields: add, edit and remove in the panel with update_item, values as text
   await expect(section.locator('[data-testid="fields-count"]')).toHaveText("2");
 
   // Edit.
-  await entry("brief").locator('[data-testid="field-edit"]').click();
+  await entry("brief").getByTestId("field-edit").focus();
+  await entry("brief").getByTestId("field-edit").press("Enter");
   await entry("brief").locator('[data-testid="field-edit-value"]').fill("docs/brief-2.md");
   await entry("brief").locator('[data-testid="field-save"]').click();
   await expect(entry("brief").locator('[data-testid="field-value"]')).toHaveText("docs/brief-2.md");
 
   // Remove.
-  await entry("fleet.session").locator('[data-testid="field-remove"]').click();
+  await entry("fleet.session").hover();
+  await entry("fleet.session").getByTestId("field-remove").click();
   await expect(entry("fleet.session")).toHaveCount(0);
 
   // The writes reached the daemon, and the history says what changed, with values.
@@ -909,21 +911,31 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   expect(ownerWrites.at(-1)?.if_version).toBe(ownerBefore);
   await expect(panel.getByTestId("owner-picker")).toHaveAccessibleName(`Owner: @${owner.agent.name}`);
 
-  await panel.locator('[data-testid="subscriber-picker"]').selectOption(subscriber.agent.id);
+  const addSubscriber = panel.getByTestId("subscriber-picker");
+  const subscriberMenu = page.getByTestId("subscriber-menu");
+  const option = (id: string) => subscriberMenu.locator(`[data-testid="subscriber-option"][data-agent="${id}"]`);
+  const row = panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"]`);
+  await addSubscriber.click();
+  await option(subscriber.agent.id).click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
-  await expect(panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"]`)).toBeVisible();
+  await expect(row).toBeVisible();
   // The owner and current subscribers are not offered as subscribers.
-  await expect(panel.locator(`[data-testid="subscriber-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(0);
-  await expect(panel.locator(`[data-testid="subscriber-picker"] option[value="${subscriber.agent.id}"]`)).toHaveCount(0);
+  await addSubscriber.click();
+  await expect(subscriberMenu).toBeVisible();
+  await expect(option(owner.agent.id)).toHaveCount(0);
+  await expect(option(subscriber.agent.id)).toHaveCount(0);
+  await page.keyboard.press("Escape");
 
-  await panel.locator('[data-testid="subscribe-toggle"]').click();
+  await panel.getByTestId("subscribe-toggle").click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toContain(state.agent.id);
-  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Unsubscribe");
-  await panel.locator('[data-testid="subscribe-toggle"]').click();
+  await expect(panel.getByTestId("subscribe-toggle")).toHaveText("Unsubscribe");
+  await panel.getByTestId("subscribe-toggle").focus();
+  await panel.getByTestId("subscribe-toggle").press("Enter");
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([subscriber.agent.id]);
-  await expect(panel.locator('[data-testid="subscribe-toggle"]')).toHaveText("Subscribe");
+  await expect(panel.getByTestId("subscribe-toggle")).toHaveText("Subscribe");
 
-  await panel.locator(`[data-testid="subscriber-chip"][data-agent="${subscriber.agent.id}"] button`).click();
+  await row.hover();
+  await row.getByRole("button", { name: `Remove subscriber ${subscriber.agent.name}` }).click();
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([]);
   // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
   const confirm = page.locator('[data-testid="steal-confirm"]');
@@ -2312,13 +2324,15 @@ test("task relations: mark a duplicate from the panel, the chip and both panels'
   const canonical = itemPanel(page).locator('[data-testid="relations-section"]');
   await expect(canonical.locator('[data-testid="rel-entry"][data-kind="duplicated_by"]')).toHaveAttribute("data-ref", "#2");
 
-  // Relate and unrelate (organization only: no status change).
-  await canonical.locator('[data-testid="relate-open"]').click();
+  // Start Relate from the item menu on the canonical task.
+  await pickItemAction(page, "action-relate");
   await canonical.locator('[data-testid="relate-input"]').fill("#3");
   await canonical.locator('[data-testid="relate-add"]').click();
   await expect(canonical.locator('[data-testid="rel-entry"][data-kind="related"]')).toHaveAttribute("data-ref", "#3");
   expect((await rpc(state, "get_item", { item: `${board}#3` })).item.relations?.related?.map((r: { number: number }) => r.number)).toEqual([1]);
-  await canonical.locator('[data-testid="rel-entry"][data-kind="related"] [data-testid="rel-remove"]').click();
+  const related = canonical.locator('[data-testid="rel-entry"][data-kind="related"]');
+  await related.hover();
+  await related.getByTestId("rel-remove").click();
   await expect(canonical.locator('[data-testid="rel-entry"][data-kind="related"]')).toHaveCount(0);
 
   // Undo: moving the duplicate out of the done statuses clears the relation; the empty column hides again.

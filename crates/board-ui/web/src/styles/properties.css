@@ -65,7 +65,9 @@
   justify-items: start;
 }
 
-.item-section > h3 {
+.item-section > h3,
+.page-gutter .section-head h3,
+.reference-group > h3 {
   margin: 0;
   color: var(--fg-secondary);
   font-size: var(--text-xs);
@@ -89,19 +91,6 @@
   content: "· ";
 }
 
-.property-label-section {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  align-items: center;
-}
-
-.property-label-section > [data-unset],
-.property-labels {
-  grid-column: 1 / -1;
-  grid-row: 2;
-  justify-self: start;
-}
-
 .project-property {
   display: flex;
   align-items: center;
@@ -119,7 +108,25 @@
 
 .property-labels {
   flex-wrap: wrap;
-  overflow: visible;
+  box-sizing: border-box;
+}
+
+.column-label,
+.column-label .label {
+  max-width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+.column-label .label {
+  font-size: var(--text-xs);
+}
+
+.subscriber-controls {
+  display: flex;
+  align-items: center;
+  padding-inline: var(--space-inline);
+  font-size: var(--text-xs);
 }
 
 /* A label's color in a menu row (a checked hex color, or the quiet default). */
