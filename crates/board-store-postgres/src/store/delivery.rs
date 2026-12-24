@@ -320,7 +320,7 @@ pub(super) fn claim(
         };
         let channel: String = col(&row, 0)
             .map_err(|_| StoreError::Internal("unreadable channel_id in due head".into()))?;
-        let seq: i64 =
+        let mut seq: i64 =
             col(&row, 7).map_err(|_| StoreError::Internal("unreadable seq in due head".into()))?;
         let head = (|| -> std::result::Result<Head, HeadFailure> {
             Ok(Head {
@@ -335,7 +335,7 @@ pub(super) fn claim(
             })
         })();
         let outcome = match head {
-            Ok(head) => claim_head(m, &exclusion, &head),
+            Ok(head) => claim_head(m, &exclusion, &head, &mut seq),
             Err(e) => Err(e),
         };
         match outcome {
@@ -1726,8 +1726,11 @@ fn enrich_payload(
     c: &mut Conn<'_, '_>,
     payload: &mut DeliveryPayload,
     notices: &[Message],
+    seqs: &[i64],
+    failed_seq: &mut i64,
 ) -> std::result::Result<(), HeadFailure> {
-    for (message, notice) in payload.messages.iter_mut().zip(notices) {
+    for ((message, notice), &seq) in payload.messages.iter_mut().zip(notices).zip(seqs) {
+        *failed_seq = seq;
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
                 Some(sender) => c
@@ -1996,6 +1999,7 @@ fn claim_head(
     m: &mut Mutation<'_, '_>,
     excluded: &[String],
     head: &Head,
+    failed_seq: &mut i64,
 ) -> std::result::Result<Option<DeliveryBatch>, HeadFailure> {
     let id = head.channel.as_str();
     let lane = head.lane.as_str();
@@ -2100,9 +2104,11 @@ fn claim_head(
             m.c.rows(LANE_PREFIX, &[&id, &lane, &MAX_BATCH])
                 .map_err(HeadFailure::Store)?;
         let mut messages: Vec<Message> = Vec::new();
-        let mut last: Option<i64> = None;
+        let mut seqs = Vec::new();
+        let head_seq = *failed_seq;
         for row in &lane_rows {
             let seq: i64 = col(row, 0).map_err(|_| HeadFailure::Record)?;
+            *failed_seq = seq;
             let state: String = col(row, 1).map_err(|_| HeadFailure::Record)?;
             let next_at: i64 = col(row, 2).map_err(|_| HeadFailure::Record)?;
             let data: Option<String> = col(row, 3).map_err(|_| HeadFailure::Record)?;
@@ -2116,9 +2122,9 @@ fn claim_head(
                 break;
             }
             messages.push(decode(&data).map_err(|_| HeadFailure::Record)?);
-            last = Some(seq);
+            seqs.push(seq);
         }
-        let Some(last) = last else {
+        let Some(&last) = seqs.last() else {
             let now = m.ctx.now;
             cancel_stale(&mut m.c, now, excluded).map_err(HeadFailure::Store)?;
             return Ok(None);
@@ -2130,7 +2136,8 @@ fn claim_head(
             unread,
             ch.registration.content(),
         );
-        enrich_payload(&mut m.c, &mut payload, &messages)?;
+        enrich_payload(&mut m.c, &mut payload, &messages, &seqs, failed_seq)?;
+        *failed_seq = head_seq;
         if m.admin_grants_only {
             let summary_mode = ch.registration.content() == board_core::DeliveryContent::Summary;
             scope_item_names_checked(&mut m.c, &mut payload, agent.id, summary_mode)?;
