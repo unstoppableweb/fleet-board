@@ -63,7 +63,8 @@ as Linear. The existing rail disclosures and board toolbar stay in place.
 
 The drawings use the 24 × 24 Lucide Static 0.468.0 set. The browser draws
 the paths from local code. The 59 alternatives to `kanban` load in one
-chunk on demand. See the [Lucide and Feather licenses](../../crates/board-ui/web/LICENSE-LUCIDE.md).
+chunk on demand. The built UI serves the
+[Lucide and Feather licenses](../../crates/board-ui/web/public/LICENSE-LUCIDE.txt).
 An unknown name uses `kanban`. A missing color uses one of nine presets
 chosen from the board ID, so renaming the board keeps its color.
 

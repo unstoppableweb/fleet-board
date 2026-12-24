@@ -210,6 +210,17 @@ for (const view of ["unified", "waiting"] as const) {
   });
 }
 
+test("boardd serves the drawing license notices", async ({ request }) => {
+  const { httpUrl } = readState();
+  const notice = await request.get(`${httpUrl}/LICENSE-LUCIDE.txt`);
+  expect(notice.ok()).toBe(true);
+  expect(notice.headers()["content-type"]).toContain("text/plain");
+  const text = await notice.text();
+  expect(text).toContain("Lucide Static 0.468.0");
+  expect(text).toContain("ISC License");
+  expect(text).toContain("The MIT License (MIT)");
+});
+
 // An access link to this daemon (its origin, or a host
 // it answers for on its port: `127.0.0.1`, `localhost`, `[::1]`; `token=` in
 // the fragment or the query) in anything an agent writes would sign whoever
