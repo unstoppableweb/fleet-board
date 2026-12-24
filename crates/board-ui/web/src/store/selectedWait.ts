@@ -1,5 +1,7 @@
 import type { ItemCard, ItemDetail, WaitEntry } from "../api/types";
 
+export const questionCount = (count: number): string => count === 1 ? "1 question" : `${count} questions`;
+
 export function withWait(card: ItemCard, wait: WaitEntry, details?: ItemDetail["active_waits"]): ItemCard {
   const full = details?.find((entry) => entry.wait_id === wait.wait_id);
   const first = card.wait_id === wait.wait_id;

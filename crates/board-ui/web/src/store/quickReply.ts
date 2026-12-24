@@ -19,8 +19,8 @@ export async function askQuestion(controller: ItemController, agent: string, que
   const wait = multi ? target && waitIdentity(target) : card?.wait_id;
   if (multi?.redirect) {
     const own = card?.waits?.filter((entry) => entry.asker?.id === multi.self);
-    if (target || own?.length !== 1 || waitIdentity(own[0]) !== multi.redirect) throw new Error("Cannot redirect. Check the question and recipient.");
-  } else if (multi && target && target.asker?.id !== multi.self) throw new Error("Someone else already asked this person.");
+    if (target || own?.length !== 1 || waitIdentity(own[0]) !== multi.redirect) throw new Error(questionChanged);
+  } else if (multi && target && target.asker?.id !== multi.self) throw new Error(questionChanged);
   else if (wait && wait !== expected) return wait;
   else if (multi && expected && !wait) throw new Error(questionChanged);
   return controller.setWaiting(agent, question, multi ? (multi.redirect ? true : undefined) : !!wait);

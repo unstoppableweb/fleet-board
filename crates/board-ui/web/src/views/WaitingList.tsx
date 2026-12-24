@@ -14,7 +14,7 @@ import { recipientIds, type Agent, type ItemCard, type WaitQuestion } from "../a
 import { listAgents } from "../store/agents";
 import { itemHash } from "../route";
 import { askedBy } from "../store/waiting";
-import { forRecipient } from "../store/selectedWait";
+import { forRecipient, questionCount } from "../store/selectedWait";
 import { ago } from "./Inbox";
 import { minuteNow } from "./clock";
 import type { MentionDirectory } from "./MentionField";
@@ -34,7 +34,6 @@ const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionG
   dropDraft = module.dropDraft;
   return module.default;
 }), "the questions");
-const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
 
 /** An open answer form: its group as it was when opened, and its item's last card (to keep the row when the wait goes). */
 interface OpenForm {

@@ -36,6 +36,7 @@ import type { Identity } from "../session";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { askedBy, countText, WAITING_PAGE } from "../store/waiting";
+import { questionCount } from "../store/selectedWait";
 import { boardsToDrop, nextAfter, PAGE_CAP, rowsOf, WaitingPages, type TriageRow } from "../store/triage";
 import { createWaitingState, reduceWaiting, waitingEventCard, type WaitingInput } from "../store/waitingReducer";
 import { Button } from "../ui/Button";
@@ -60,7 +61,6 @@ const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${
  * that came in by slug keeps it (its address read resolves it then).
  */
 const rowAddress = (card: ItemCard): { key: string; hash: string } => ({ key: `${card.board_id}#${card.number}`, hash: waitingItemHash(card.board_id, card.number) });
-const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
 const END_HISTORY_LIMIT = 8;
 
 interface OpenPane {

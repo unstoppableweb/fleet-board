@@ -14,7 +14,7 @@ import { MAX_WAITING_QUESTION, recipientIds, type Agent, type ItemCard, type Wai
 import { agentLabel } from "../store/agents";
 import type { ItemController } from "../store/itemController";
 import { askQuestion, blankAfterSave, editReplyDraft, quickReplyReadOnly, saveReplyDraft, sendQuickReply, waitIdentity, type BlankText, type ReplyDraft } from "../store/quickReply";
-import { withWait } from "../store/selectedWait";
+import { questionCount, withWait } from "../store/selectedWait";
 import type { Identity } from "../session";
 import { ago } from "./Inbox";
 import type { MentionDirectory } from "./MentionField";
@@ -40,8 +40,6 @@ const QuestionForm = lazyPanel<QuestionGroupFormProps>(() => import("./QuestionG
 // move or a session switch asks nothing; a reload or closing the tab warns while any is kept, also after
 // its section unmounted, as for thread replies and structured answers (`registerDraft(…, "unload")`).
 registerDraft("a reply", () => replyDrafts.size > 0, "unload");
-
-const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -165,10 +163,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
     void p.write("clear the question", setBusy, () => p.controller.clearWaiting(target));
   };
   const readOnly = (): boolean => p.readOnly === true || p.account !== "signed-in" || p.self === null;
-  const questions = (): WaitQuestion[] | undefined => {
-    const q = card()?.waiting_questions;
-    return q !== undefined && q.length > 0 ? q : undefined;
-  };
+  const questions = (): WaitQuestion[] | undefined => card()?.waiting_questions?.length ? card()?.waiting_questions : undefined;
   const mineToAnswer = (): boolean => !readOnly() && !!card();
   // The structured wait whose form is shown. It is held after the wait leaves the card,
   // so a viewer whose wait another tab answered (or the asker replaced or cleared) reads
@@ -307,7 +302,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
               fallback={
                 <Show when={p.account !== "signed-in"}>
                   <p class="muted" data-testid="waiting-sign-in">
-                    {redactText(p.account === "reconnecting" ? `Reconnecting… once this tab is signed in as @${on()?.name}, it can answer here.` : `Sign in as @${on()?.name} to answer.`)}
+                    {redactText(p.account === "reconnecting" ? "Reconnecting…" : `Sign in as @${on()?.name} to answer.`)}
                   </p>
                 </Show>
               }
