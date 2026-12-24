@@ -62,9 +62,10 @@ async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> 
         let h = Harness::start().await?;
         let board = "stamp-check";
         let item = create_item(&h, board).await?;
+        // Use new agents so each request tries to write a stamp.
+        let (reader_id, reader) = h.fixture_agent("reader").await?;
         let (_, claimant) = h.fixture_agent("claimant").await?;
-        h.fixture_membership("add_member", board, "test-agent")
-            .await?;
+        h.fixture_membership("add_member", board, "reader").await?;
         h.fixture_membership("add_member", board, "claimant")
             .await?;
 
@@ -81,14 +82,19 @@ async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> 
             END;",
         )?;
         drop(db);
-        let reader = h.sqlite.get_agent(&"test-agent".parse()?).await?;
         assert!(matches!(
-            h.sqlite.touch_agent(reader.id, Timestamp::now()).await,
+            h.sqlite
+                .touch_agent(reader_id.parse()?, Timestamp::now())
+                .await,
             Err(StoreError::Unavailable(_))
         ));
 
         let (list_status, list) = h
-            .tcp_rpc(json!({"method": "list_items", "params": {"board": board, "kind": "task"}}))
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method": "list_items", "params": {"board": board, "kind": "task"}}),
+            )
             .await?;
         let (claim_status, claim) = h
             .rpc_as(
@@ -114,13 +120,14 @@ async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> 
             claim["result"]["item"]["owner"]["name"] == "claimant",
             "The claim must assign the task"
         );
-        for name in ["test-agent", "claimant"] {
+        for name in ["reader", "claimant"] {
             assert!(
                 h.sqlite
                     .get_agent(&name.parse()?)
                     .await?
                     .last_seen_at
-                    .is_none()
+                    .is_none(),
+                "The request must leave the stamp empty for {name}"
             );
         }
         h.finish().await
