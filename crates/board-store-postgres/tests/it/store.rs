@@ -2802,7 +2802,7 @@ mod graph {
                 let events = store
                     .inbox_after(recipient, &before.inbox_cursor, 1)
                     .await?;
-                assert!(events.is_empty());
+                assert_eq!(events.len(), 0);
                 assert_eq!(shared.drain_ready(1), board_store::DrainStatus::Idle);
                 assert_eq!(private.drain_ready(1), board_store::DrainStatus::Idle);
             }
