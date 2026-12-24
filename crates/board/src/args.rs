@@ -43,6 +43,7 @@ pub(crate) struct Cli {
     pub board: Vec<BoardRef>,
     /// Retry key for a mutation (retained seven days).
     ///
+    /// An unconfirmed write without a key has retryable: false.
     /// For an unknown outcome, read the current state first. If you retry a
     /// keyed write, use the original key and arguments.
     #[arg(

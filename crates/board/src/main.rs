@@ -356,6 +356,9 @@ async fn main() -> ExitCode {
                     ApiError::new(code, format!("{context}: {message}"))
                 })
             };
+            if timeout_method.or(lost_method).is_some() {
+                value.retryable = client_error.is_some_and(unconfirmed_retryable);
+            }
             if admin_required {
                 value.message = message;
             }
@@ -453,6 +456,15 @@ fn error_exit_code(
     }
 }
 
+fn unconfirmed_retryable(error: &ClientError) -> bool {
+    match error {
+        ClientError::Timeout { retryable, .. } | ClientError::ResponseLost { retryable, .. } => {
+            *retryable
+        }
+        _ => false,
+    }
+}
+
 fn delivery_probe_error(error: &ClientError) -> ApiError {
     let (code, message, unknown) = match error {
         ClientError::Api(error) => return error.clone(),
@@ -487,7 +499,7 @@ fn delivery_probe_error(error: &ClientError) -> ApiError {
         code,
         output::safe_text(message),
         unknown.map(|method| json!({"outcome":"unknown","method":method})),
-        unknown.is_some(),
+        unconfirmed_retryable(error),
     )
 }
 
@@ -498,6 +510,7 @@ fn delivery_probe_errors_have_fixed_codes_and_exit_codes() {
         (
             ClientError::Timeout {
                 method: "test_delivery",
+                retryable: false,
                 timeout: Duration::from_secs(1),
                 log: PathBuf::new(),
             },

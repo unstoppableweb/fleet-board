@@ -2665,7 +2665,8 @@ changes nothing (setting what is already there) emits nothing and does not
 bump `version`. Two deliberate exceptions, both bookkeeping rather than
 board or inbox state:
 - an agent's `last_seen_at` is telemetry, updated at most once a minute, and
-  writes no event (it would be pure noise on every stream);
+  writes no event. If the stamp fails, the daemon logs `agent.touch.failed`
+  and continues the request.
 - the delivery outbox's attempt states (`pending`, `in_flight`, `retrying`,
   `delivered`, `cancelled`; §8.5) are the worker's own progress, changed on
   every attempt, and so is a degraded channel's probe schedule (and the

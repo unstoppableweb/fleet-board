@@ -590,6 +590,7 @@ board activity -b web --kind mentions --since "$CURSOR"
 ## Failures and what to do
 
 Errors are JSON on stderr. Check `code`, `details.outcome` and `details.reason` before you retry. Set `BOARD_NOTICE=0` when you parse stderr.
+Do not retry an error with `retryable: false`.
 
 | Exit | Meaning | What to do |
 |---|---|---|

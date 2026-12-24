@@ -1,8 +1,8 @@
 use super::{Harness, StatusCode, TestResult, Value, create_item, json, within};
-use board_core::{EventBody, ItemId, Seq};
+use board_core::{EventBody, ItemId, Seq, Timestamp};
 use board_store::{
     DrainStatus, EventFeed, EventFilter, FeedError, InboxFeed, ItemVisibility, Store,
-    VisibilityScope,
+    StoreError, VisibilityScope,
 };
 use board_store_sqlite::test_support::{self, CommitFault, Connection};
 use std::{sync::Arc, time::Duration};
@@ -57,12 +57,78 @@ async fn reopen(h: Harness) -> TestResult<(tempfile::TempDir, Connection)> {
 }
 
 #[tokio::test]
+async fn authenticated_lists_and_claims_continue_without_a_last_seen_stamp() -> TestResult {
+    within(async {
+        let h = Harness::start().await?;
+        let board = "stamp-check";
+        let item = create_item(&h, board).await?;
+        let (_, claimant) = h.fixture_agent("claimant").await?;
+        h.fixture_membership("add_member", board, "test-agent").await?;
+        h.fixture_membership("add_member", board, "claimant").await?;
+
+        let db = Connection::open(h.temp.path().join("board.db"))?;
+        db.busy_timeout(Duration::from_secs(1))?;
+        db.execute_batch(
+            "CREATE TABLE stamp_check (
+                agent TEXT REFERENCES agents(id) DEFERRABLE INITIALLY DEFERRED
+            );
+            CREATE TRIGGER check_stamp AFTER UPDATE OF last_seen_at ON agents
+            WHEN NEW.last_seen_at IS NOT OLD.last_seen_at
+            BEGIN
+                INSERT INTO stamp_check VALUES ('');
+            END;",
+        )?;
+        drop(db);
+        let reader = h.sqlite.get_agent(&"test-agent".parse()?).await?;
+        assert!(matches!(
+            h.sqlite.touch_agent(reader.id, Timestamp::now()).await,
+            Err(StoreError::Unavailable(_))
+        ));
+
+        let (list_status, list) = h
+            .tcp_rpc(json!({"method": "list_items", "params": {"board": board, "kind": "task"}}))
+            .await?;
+        let (claim_status, claim) = h
+            .rpc_as(
+                true,
+                Some(&claimant),
+                json!({
+                    "method": "claim_item",
+                    "params": {"item": item},
+                    "meta": {"idempotency_key": "claim-key"}
+                }),
+            )
+            .await?;
+        assert_eq!(
+            (list_status, claim_status),
+            (StatusCode::OK, StatusCode::OK),
+            "The list and keyed claim must succeed"
+        );
+        assert!(
+            list["result"]["items"][0]["id"].as_str() == Some(item.as_str()),
+            "The list must include the task"
+        );
+        assert!(
+            claim["result"]["item"]["owner"]["name"] == "claimant",
+            "The claim must assign the task"
+        );
+        for name in ["test-agent", "claimant"] {
+            assert!(h.sqlite.get_agent(&name.parse()?).await?.last_seen_at.is_none());
+        }
+        h.finish().await
+    })
+    .await
+}
+
+#[tokio::test]
 async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult {
     within(async {
         let h = Harness::start().await?;
         h.create_fixture_board("commit-check").await?;
         h.fixture_membership("add_member", "commit-check", "test-agent")
             .await?;
+        // Apply the commit test hook to the request writes.
+        h.board.authenticate(&h.token).await?;
         let mut feed = h.sqlite.feed();
         let mut inbox = h.sqlite.inbox_feed();
         let before = h.sqlite.head().await?;

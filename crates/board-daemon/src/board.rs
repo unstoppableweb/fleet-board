@@ -1311,10 +1311,9 @@ impl Board {
         let previous_seen = agent.last_seen_at;
         let now = Timestamp::now();
         if touch {
-            self.store
-                .touch_agent(agent.id, now)
-                .await
-                .map_err(map_store_error)?;
+            if self.store.touch_agent(agent.id, now).await.is_err() {
+                tracing::warn!("agent.touch.failed");
+            }
             agent.last_seen_at = Some(agent.last_seen_at.map_or(now, |seen| seen.max(now)));
         }
         if *revoked.borrow() {
