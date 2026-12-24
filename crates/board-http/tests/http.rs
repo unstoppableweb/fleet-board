@@ -1,5 +1,7 @@
 //! Real HTTP/1.1 transport tests over both listeners, with isolated databases.
 
+#[path = "http/sqlite_commit.rs"]
+mod sqlite_commit;
 #[path = "http/wiki_write.rs"]
 mod wiki_write;
 
