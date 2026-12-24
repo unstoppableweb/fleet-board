@@ -4739,6 +4739,8 @@ impl Store for SqliteStore {
             new.validate().map_err(db::invalid)?;
             let board = Board {
                 estimate_scale: board_core::EstimateScale::default(),
+                icon: new.icon,
+                color: new.color.map(board_core::Color::into_rgb),
                 id: BoardId::new(),
                 slug: new.slug,
                 name: new.name,
@@ -4764,13 +4766,7 @@ impl Store for SqliteStore {
                 None,
                 EventBody::BoardCreated {
                     board: board.summary(),
-                    fields: vec![
-                        "slug".into(),
-                        "name".into(),
-                        "description".into(),
-                        "instructions".into(),
-                        "move_policy".into(),
-                    ],
+                    fields: board.creation_fields(),
                     instructions_version: board.instructions_version,
                 },
             )?;
@@ -4839,6 +4835,8 @@ impl Store for SqliteStore {
             if changes_instructions
                 || changes_move_policy
                 || changes_estimate_scale
+                || patch.icon.is_some()
+                || patch.color.is_some()
                 || patch.slug.is_some()
                 || patch.name.is_some()
                 || patch.description.is_some()
@@ -4879,6 +4877,12 @@ impl Store for SqliteStore {
             if let Some(scale) = patch.estimate_scale {
                 p.estimate_scale = scale;
             }
+            if let Some(icon) = patch.icon {
+                p.icon = icon;
+            }
+            if let Some(color) = patch.color {
+                p.color = color.map(board_core::Color::into_rgb);
+            }
             if p != old {
                 let mut fields = Vec::new();
                 if p.slug != old.slug {
@@ -4908,6 +4912,14 @@ impl Store for SqliteStore {
                         from: old.estimate_scale,
                         to: p.estimate_scale,
                     });
+                }
+                if p.icon != old.icon {
+                    fields.push("icon".into());
+                    changes.push(BoardChange::Icon { from: old.icon, to: p.icon.clone() });
+                }
+                if p.color != old.color {
+                    fields.push("color".into());
+                    changes.push(BoardChange::Color { from: old.color, to: p.color.clone() });
                 }
                 p.version += 1;
                 p.updated_at = m.ctx.now;
@@ -5879,6 +5891,24 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn ask(
+        &self,
+        ctx: &WriteCtx,
+        id: ItemId,
+        waiting: SetWaiting,
+        replace: bool,
+        pre: Precondition,
+    ) -> Result<Written<board_store::WaitSet>> {
+        let mode = if replace {
+            WaitMode::Redirect
+        } else {
+            WaitMode::Multiple
+        };
+        self.write(ctx, move |mutation| {
+            set_waiting(mutation, id, waiting, mode, None, pre)
+        })
+        .await
+    }
     async fn set_waiting_single(
         &self,
         ctx: &WriteCtx,
@@ -5889,6 +5919,7 @@ impl Store for SqliteStore {
     ) -> Result<Written<ItemCard>> {
         self.write(ctx, move |m| {
             set_waiting(m, id, waiting, WaitMode::Single { replace }, None, pre)
+                .map(|result| result.item)
         })
         .await
     }
@@ -5902,6 +5933,7 @@ impl Store for SqliteStore {
     ) -> Result<Written<ItemCard>> {
         self.write(ctx, move |m| {
             set_waiting(m, id, waiting, WaitMode::Multiple, replace_wait, pre)
+                .map(|result| result.item)
         })
         .await
     }
@@ -9321,6 +9353,7 @@ fn check_wait_question_contexts(
 #[derive(Clone, Copy)]
 enum WaitMode {
     Single { replace: bool },
+    Redirect,
     Multiple,
 }
 
@@ -9342,7 +9375,7 @@ fn set_waiting(
     mode: WaitMode,
     replace_wait: Option<WaitId>,
     pre: Precondition,
-) -> Result<ItemCard> {
+) -> Result<board_store::WaitSet> {
     let waiting = waiting.validate()?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
@@ -9360,11 +9393,29 @@ fn set_waiting(
             check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
             current
         }
+        WaitMode::Redirect => {
+            let rows = crate::waits::active_for_item(m.conn, id)?;
+            let mine = rows.iter().filter(|row| row.asker_id == asker_id);
+            let count = mine.clone().count();
+            if count > 1 {
+                let choices = mine
+                    .map(|row| format!("{} ({})", row.data.agent, row.wait_id))
+                    .collect::<Vec<_>>();
+                return Err(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(count).map_err(db::invalid)?,
+                    hint: Some(format!("your waits: {}", choices.join(", "))),
+                }
+                .into());
+            }
+            check_wait_slot(rows.iter().find(|row| row.agent_id == waiting.agent))?;
+            rows.into_iter().find(|row| row.asker_id == asker_id)
+        }
         WaitMode::Single { replace } => {
             let mut rows = crate::waits::active_for_item(m.conn, id)?;
             check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(rows.len()).map_err(db::invalid)?,
                 }));
             }
@@ -9456,7 +9507,12 @@ fn set_waiting(
         },
         before,
     )?;
-    Ok(item.card)
+    Ok(board_store::WaitSet::new(
+        item.card,
+        existing
+            .as_ref()
+            .map(|old| (old.wait_id, old.question.as_str())),
+    ))
 }
 
 fn answer_wait(
@@ -9466,7 +9522,7 @@ fn answer_wait(
     pre: Precondition,
 ) -> Result<WaitAnswered> {
     let expected_wait = answer.wait.ok_or_else(|| {
-        StoreError::Invalid("wait is required: pass the wait_id from the item card".into())
+        StoreError::Invalid("wait is required: pass your active or eligible ended wait_id".into())
     })?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.mentions = db::item_mentions(m.conn, id)?;
@@ -9677,8 +9733,7 @@ fn reactivate_wait(
     if item.card.duplicate_of.is_some() {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
-    let hosted_board =
-        (m.admin_grants_only && !m.ctx.actor.is_local_admin()).then_some(item.card.board_id);
+    let hosted_board = m.admin_grants_only.then_some(item.card.board_id);
     let active = crate::waits::active_for_item(m.conn, id)?;
 
     let (stored_row, fallback_ended) = if let Some(wid) = expected {
@@ -9709,6 +9764,7 @@ fn reactivate_wait(
                 return Ok(item.card);
             }
             return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                hint: None,
                 count: u64::try_from(active.len()).map_err(db::invalid)?,
             }));
         }
@@ -9721,6 +9777,12 @@ fn reactivate_wait(
         }
     };
 
+    let fallback_ended =
+        fallback_ended.filter(|end| hosted_board.is_none_or(|board| end.origin == Some(board)));
+    let ended_by = stored_row
+        .as_ref()
+        .and_then(|row| row.ended_by)
+        .or_else(|| fallback_ended.as_ref().and_then(|end| end.ended_by));
     let (wait_id, snapshot, kind) = if let Some(row) = &stored_row {
         (row.wait_id, row.to_snapshot(), row.effective_clear_kind())
     } else if let Some(ended) = fallback_ended {
@@ -9729,12 +9791,16 @@ fn reactivate_wait(
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     };
     let asker_id = snapshot.asker.as_deref().map(|a| a.id);
-    if !kind.is_some_and(|kind| kind.allows_reactivation(&m.ctx.actor, asker_id)) {
+    if !kind.is_some_and(|kind| {
+        kind.allows_reactivation(&m.ctx.actor, asker_id, ended_by, expected.is_some())
+    }) {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
     check_wait_slot(match mode {
         WaitMode::Single { .. } => active.first(),
-        WaitMode::Multiple => active.iter().find(|row| row.agent_id == snapshot.agent.id),
+        WaitMode::Multiple | WaitMode::Redirect => {
+            active.iter().find(|row| row.agent_id == snapshot.agent.id)
+        }
     })?;
     if active.len() >= board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM {
         return Err(StoreError::Conflict(ConflictReason::TooManyWaits {
@@ -9817,6 +9883,9 @@ fn clear_waiting(
     clear: &board_store::ClearWaiting,
     pre: Precondition,
 ) -> Result<ItemCard> {
+    if clear.force && clear.wait.is_none() {
+        return Err(StoreError::Invalid("force requires wait".into()));
+    }
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(db::invalid)?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
@@ -9852,6 +9921,7 @@ fn clear_waiting(
             1 => matched.swap_remove(0),
             count => {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(count).map_err(db::invalid)?,
                 }));
             }
@@ -9868,6 +9938,7 @@ fn clear_waiting(
                 .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?,
             count => {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    hint: None,
                     count: u64::try_from(count).map_err(db::invalid)?,
                 }));
             }

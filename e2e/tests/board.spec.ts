@@ -20,6 +20,7 @@ import {
   rpc,
   uniqueSlug,
   upload,
+  waitForDrag,
 } from "../helpers";
 import { SEED } from "../rpc";
 
@@ -1125,6 +1126,7 @@ test("board roles: a member sees no instructions editor, and a drag the owner po
 
   // A keyboard drag of an unowned card: the same rollback, worded for no owner.
   const unownedCard = card(page, unownedRef);
+  await waitForDrag(unownedCard);
   await unownedCard.focus();
   await page.keyboard.press("Shift+Space");
   await expect(unownedCard).toHaveClass(/lifted/);

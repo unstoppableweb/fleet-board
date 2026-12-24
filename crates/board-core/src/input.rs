@@ -640,7 +640,7 @@ impl SetWaiting {
 /// A structured submission for the current wait.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnswerWait {
-    /// Expected active wait id from the task card; required by the store.
+    /// ID of the recipient's active or eligible ended wait; required by the store.
     /// Optional in the serialized shape for protocol compatibility.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<crate::WaitId>,
@@ -773,7 +773,7 @@ pub struct LabelQuery {
     pub applies_to: Option<LabelAppliesTo>,
 }
 
-mod double_option {
+pub(crate) mod double_option {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     #[expect(
@@ -781,7 +781,7 @@ mod double_option {
         clippy::ref_option,
         reason = "serde distinguishes absent, clear, and set patch values"
     )]
-    pub(super) fn serialize<T, S>(
+    pub(crate) fn serialize<T, S>(
         value: &Option<Option<T>>,
         serializer: S,
     ) -> Result<S::Ok, S::Error>
@@ -796,7 +796,7 @@ mod double_option {
         clippy::option_option,
         reason = "serde distinguishes absent, clear, and set patch values"
     )]
-    pub(super) fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+    pub(crate) fn deserialize<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
     where
         T: Deserialize<'de>,
         D: Deserializer<'de>,

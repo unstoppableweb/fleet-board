@@ -22,6 +22,8 @@ pub async fn item_patch_and_timestamps_contract(store: Arc<dyn Store>) -> Result
                 slug: BoardSlug::parse("patches")?,
                 name: "Patches".into(),
                 description: String::new(),
+                icon: None,
+                color: None,
                 task_statuses: None,
                 project_statuses: None,
                 instructions: board_core::Instructions::empty(),

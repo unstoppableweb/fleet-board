@@ -240,6 +240,8 @@ async fn build(store: &Arc<dyn Store>, settings: Settings) -> BenchResult<Fixtur
                     slug: BoardSlug::parse(&format!("bench-{b:02}"))?,
                     name: format!("bench {b}"),
                     description: String::new(),
+                    icon: None,
+                    color: None,
                     task_statuses: None,
                     project_statuses: None,
                     instructions: board_core::Instructions::empty(),

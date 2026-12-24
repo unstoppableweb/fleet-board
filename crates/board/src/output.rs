@@ -1,6 +1,7 @@
 //! Human output is intentionally terse; JSON output bypasses this module.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Write as _;
 
 use board_client::Client;
@@ -274,8 +275,39 @@ fn marks(
         .and_then(Value::as_u64)
         .filter(|count| *count > 0)
         .map_or_else(String::new, |count| format!(" blocked by {count}"));
-    let waiting = item
-        .get("waiting_on")
+    let waiting = if let Some(waits) = item["waits"].as_array() {
+        let mut summary = String::new();
+        for entry in waits {
+            let expired = if entry["target_expired"] == true {
+                " (expired)"
+            } else {
+                ""
+            };
+            let asker = entry.get("asker").map_or_else(String::new, |agent| {
+                format!(" (asked by @{})", text(agent, "name"))
+            });
+            let _ = write!(
+                summary,
+                " waiting on @{}{expired}{asker} [{}]: {}",
+                text(&entry["agent"], "name"),
+                text(entry, "wait_id"),
+                entry["question_count"].as_u64().map_or_else(
+                    || text(entry, "question_preview"),
+                    |count| format!("{count} structured question(s)")
+                )
+            );
+        }
+        summary
+    } else {
+        legacy_wait(item)
+    };
+    let estimate = estimate_label(item, board.map(|b| &b["board"]));
+    let due = due_label(item, today);
+    format!("{estimate}{due}{owner}{prs}{blocked}{waiting}")
+}
+
+fn legacy_wait(item: &Value) -> String {
+    item.get("waiting_on")
         .filter(|agent| agent.is_object())
         .map_or_else(String::new, |agent| {
             let expired = if agent["presence"]["state"].as_str() == Some("expired") {
@@ -301,10 +333,7 @@ fn marks(
                 " waiting on @{}{expired}{asker}: {question}",
                 text(agent, "name")
             )
-        });
-    let estimate = estimate_label(item, board.map(|b| &b["board"]));
-    let due = due_label(item, today);
-    format!("{estimate}{due}{owner}{prs}{blocked}{waiting}")
+        })
 }
 
 /// " est M" or " est 3": the item's estimate, labelled by its
@@ -370,6 +399,19 @@ fn item_field_lines(item: &Value) -> Vec<String> {
             )
         })
         .collect()
+}
+
+fn board_appearance(board: &Value) -> String {
+    let mut suffix = String::new();
+    for field in ["icon", "color"] {
+        if let Some(value) = board[field].as_str() {
+            suffix.push_str(" · ");
+            suffix.push_str(field);
+            suffix.push(' ');
+            suffix.push_str(&safe_text(value));
+        }
+    }
+    suffix
 }
 
 pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
@@ -528,6 +570,13 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
                 .filter(|card| card.is_object())
                 .unwrap_or(item);
             let board = board_info(client, card).await;
+            if let Some(old) = value.get("replaced_wait") {
+                println!(
+                    "Replaced wait {}: {}",
+                    text(old, "wait_id"),
+                    text(old, "question_preview")
+                );
+            }
             println!("{}", item_line(card, board.as_ref()));
             if verb == "show"
                 && let Some(total) = card["child_count"].as_u64().filter(|&total| total > 0)
@@ -536,7 +585,17 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
             {
                 println!("{done}/{total} sub-tasks");
             }
-            if matches!(verb, "show" | "waiting") {
+            if let Some(waits) = item["active_waits"].as_array() {
+                for wait in waits {
+                    let recipient = text(&wait["agent"], "name");
+                    println!("@{recipient} [{}]", text(wait, "wait_id"));
+                    if wait["questions"].is_array() {
+                        render_wait_questions(wait);
+                    } else {
+                        println!("{}", text(wait, "question"));
+                    }
+                }
+            } else if matches!(verb, "show" | "asked" | "restored") {
                 render_wait_questions(card);
             }
             if verb == "answered"
@@ -610,9 +669,10 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
         println!("nothing to claim");
     } else if verb == "view" {
         println!(
-            "{} — {}",
+            "{} — {}{}",
             text(&value["board"], "slug"),
-            text(&value["board"], "name")
+            text(&value["board"], "name"),
+            board_appearance(&value["board"])
         );
         if let Some(columns) = value["columns"].as_array() {
             for column in columns {
@@ -644,9 +704,10 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
         let board = &value["board"];
         if verb != "instructions" {
             println!(
-                "{} {}{}",
+                "{} {}{}{}",
                 text(board, "slug"),
                 text(board, "name"),
+                board_appearance(board),
                 if verb == "joined" { " — joined" } else { "" }
             );
         }
@@ -829,7 +890,12 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
                     delivery_suffix(&item["delivery"]),
                 );
             } else {
-                println!("{} {}", text(item, "slug"), text(item, "name"));
+                println!(
+                    "{} {}{}",
+                    text(item, "slug"),
+                    text(item, "name"),
+                    board_appearance(item)
+                );
             }
         }
         if let Some(next) = value["next"].as_str() {
@@ -978,6 +1044,7 @@ fn render_comment_thread_page(items: &[Value]) {
 fn render_wait_questions(item: &Value) {
     let Some(questions) = item
         .get("waiting_questions")
+        .or_else(|| item.get("questions"))
         .and_then(Value::as_array)
         .filter(|questions| !questions.is_empty())
     else {
@@ -1351,37 +1418,46 @@ fn board_update_detail(data: &Value) -> String {
         return format!("released alias {}", safe_text(alias));
     }
     // The structured changes this client knows, in event order.
-    let changes: Vec<String> = data["changes"]
+    let mut changes: Vec<_> = data["changes"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|change| {
-            let name = match change["field"].as_str()? {
+            let field = change["field"].as_str()?;
+            let name = match field {
                 "move_policy" => "move policy",
                 "estimate_scale" => "estimate scale",
+                "icon" => "icon",
+                "color" => "color",
                 _ => return None,
             };
-            Some(format!(
+            let detail = format!(
                 "{name} {} → {}",
-                text(change, "from"),
-                text(change, "to")
-            ))
+                change["from"]
+                    .as_str()
+                    .map_or_else(|| "none".into(), safe_text),
+                change["to"]
+                    .as_str()
+                    .map_or_else(|| "none".into(), safe_text)
+            );
+            Some((field, detail))
         })
         .collect();
-    if changes.is_empty() {
-        data["fields"]
-            .as_array()
-            .map_or_else(String::new, |fields| {
-                fields
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(safe_text)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            })
-    } else {
-        changes.join(", ")
+    for field in data["fields"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if !changes.iter().any(|(rendered, _)| *rendered == field) {
+            changes.push((field, safe_text(field)));
+        }
     }
+    changes
+        .into_iter()
+        .map(|(_, detail)| detail)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn item_update_detail(data: &Value) -> String {

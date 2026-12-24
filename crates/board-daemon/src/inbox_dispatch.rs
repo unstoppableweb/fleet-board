@@ -1,8 +1,9 @@
 //! Inbox request validation and backend-neutral dispatch.
 use crate::{Board, map_store_error};
 use board_core::{
-    ActorRef, AgentId, HIDDEN_BOARD_NOTICE_BODY, HIDDEN_NOTICE_BODY, InboxEvent, InboxEventBody,
-    MessageKind, MessageSummary, PageRequest, overflow_digest_counts,
+    ActorRef, AgentId, HIDDEN_BOARD_NOTICE_BODY, HIDDEN_BOARD_ONLY_NOTICE_BODY, HIDDEN_NOTICE_BODY,
+    InboxEvent, InboxEventBody, MessageKind, MessageSummary, PageRequest, Topic,
+    overflow_digest_counts, removal_notice_without_claims,
 };
 use board_protocol::{ApiError, RequestBody, inbox};
 use board_store::{InboxFilter, WriteCtx};
@@ -87,11 +88,12 @@ fn caller(ctx: &WriteCtx) -> Result<AgentId, ApiError> {
         .ok_or_else(|| ApiError::unauthorized("an agent token is required"))
 }
 
-fn names_item(message: &MessageSummary) -> bool {
+/// Whether `message` names an item or a board: its names follow the grants.
+fn names_scoped(message: &MessageSummary) -> bool {
     message
         .reference
         .as_ref()
-        .is_some_and(|reference| reference.item.is_some())
+        .is_some_and(|reference| reference.item.is_some() || reference.board.is_some())
 }
 
 /// Replaces the generated text of a notice with `body`, and drops the
@@ -115,6 +117,17 @@ fn cut_overflow_items(row: &mut Value) {
     };
     let counts = overflow_digest_counts(body).to_owned();
     row["body"] = Value::String(counts);
+}
+
+/// Cuts the claim lines from the body of a removal notice: a hosted read
+/// gives the number of the claims, whatever grants the reader holds.
+fn cut_removal_claims(row: &mut Value) {
+    if row.get("topic").and_then(Value::as_str) != Some(Topic::MemberRemoved.as_str()) {
+        return;
+    }
+    if let Some(body) = row.get("body").and_then(Value::as_str) {
+        row["body"] = removal_notice_without_claims(body).into();
+    }
 }
 
 /// The message objects of a `list_inbox`, `read_messages`, `inbox_hook` or
@@ -157,26 +170,31 @@ fn write_scoped(rows: Vec<&mut Value>, scoped: Vec<MessageSummary>) -> Result<()
         let Some(row) = row.as_object_mut() else {
             continue;
         };
-        let has_item = names_item(&message);
+        let named = names_scoped(&message);
+        let had_item = row.get("ref").and_then(|r| r.get("item")).is_some();
         row.remove("subject");
         if let Some(subject) = message.subject {
             row.insert("subject".into(), encode(&subject)?);
         }
         row.remove("ref");
-        let hidden = message.text_hidden || !has_item;
+        let hidden = message.text_hidden || !named;
         if let Some(reference) = message.reference {
             row.insert("ref".into(), encode(&reference)?);
         }
-        if hidden && message.kind != MessageKind::Direct {
-            // A notice about a readable task names a board that the caller
-            // cannot read; any other hidden notice is about an unreadable task.
-            let body = if has_item {
-                HIDDEN_BOARD_NOTICE_BODY
-            } else {
-                HIDDEN_NOTICE_BODY
-            };
-            hide_generated_text(row, body);
+        if !hidden || message.kind == MessageKind::Direct {
+            continue;
         }
+        // A notice about a readable task names a board that the caller
+        // cannot read; any other hidden notice is about an unreadable task
+        // or, with no task, an unreadable board.
+        let body = if named {
+            HIDDEN_BOARD_NOTICE_BODY
+        } else if had_item {
+            HIDDEN_NOTICE_BODY
+        } else {
+            HIDDEN_BOARD_ONLY_NOTICE_BODY
+        };
+        hide_generated_text(row, body);
     }
     Ok(())
 }
@@ -195,9 +213,10 @@ impl Board {
         STORED_INBOX.scope((), read).await
     }
 
-    /// Scopes the item names of hosted inbox messages by the caller's
-    /// current grants (`Store::scope_inbox_items`). A local caller's
-    /// messages and a message without an item reference stay as they are.
+    /// Scopes the item and board names of hosted inbox messages by the
+    /// caller's current grants (`Store::scope_inbox_items`). A local
+    /// caller's messages and a message that names no item and no board stay
+    /// as they are.
     pub async fn scope_inbox_summaries(
         &self,
         actor: &ActorRef,
@@ -206,7 +225,7 @@ impl Board {
         let Some(agent) = self.hosted_read_member(actor) else {
             return Ok(messages);
         };
-        if !messages.iter().any(names_item) {
+        if !messages.iter().any(names_scoped) {
             return Ok(messages);
         }
         #[cfg(feature = "test-support")]
@@ -255,7 +274,7 @@ impl Board {
         let mut messages = Vec::new();
         for (place, event) in events.iter().enumerate() {
             if let InboxEventBody::MessageReceived { message } = &event.body
-                && names_item(message)
+                && names_scoped(message)
             {
                 places.push(place);
                 messages.push(message.clone());
@@ -292,8 +311,11 @@ impl Board {
         let mut rows = message_rows(method, result);
         for row in &mut rows {
             cut_overflow_items(row);
+            cut_removal_claims(row);
         }
-        rows.retain(|row| row.pointer("/ref/item").is_some());
+        rows.retain(|row| {
+            row.pointer("/ref/item").is_some() || row.pointer("/ref/board").is_some()
+        });
         let messages = rows
             .iter()
             .map(|row| MessageSummary::deserialize(&**row))

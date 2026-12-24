@@ -383,6 +383,17 @@ impl Removal {
                     changed |= set_string(map, "name", DELETED_BOARD_NAME);
                     changed |= clear_string(map, "description");
                     changed |= clear_string(map, "instructions");
+                    changed |= map.remove("icon").is_some();
+                    changed |= map.remove("color").is_some();
+                }
+                if self.is_board(map.get("board").and_then(|board| board.get("id")))
+                    && let Some(Value::Array(changes)) = map.get_mut("changes")
+                {
+                    let before = changes.len();
+                    changes.retain(|change| {
+                        !matches!(change["field"].as_str(), Some("icon" | "color"))
+                    });
+                    changed |= changes.len() != before;
                 }
                 // An attachment of a deleted item or comment.
                 if map.contains_key("sha256")
@@ -1332,6 +1343,7 @@ fn scrub_item_object(map: &mut Map<String, Value>) -> bool {
     for key in [
         "waiting_question",
         "waiting_questions",
+        "replaced_wait",
         "waits",
         "active_waits",
         "mentions",

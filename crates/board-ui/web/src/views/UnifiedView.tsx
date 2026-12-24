@@ -1,3 +1,4 @@
+import { CARD_CONTROL } from "../dnd/targets";
 // The unified view (`#/unified`, owner request): every board's tasks that the
 // viewer can read (every board `list_boards` returns) in six status-category
 // columns, for viewing across boards. A lazy chunk (`lazyPanel` in `App.tsx`):
@@ -31,7 +32,7 @@ import { errorCode, errorReason, isApiError, wait, type ApiClient } from "../api
 import { allowsBoardSelfJoin, boardMembershipGuidance, hasQueryFeature, hasTitleSearch } from "../features";
 import type { ConnectionState } from "../api/sse";
 import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type Cursor, type EventEnvelope, type ItemCard, type ItemKind, type ItemQuery, type Rpc, type StatusCategory } from "../api/types";
-import { attachDnd } from "../dnd/dnd";
+import { attachLazyDnd } from "../dnd/lazy";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter, parsePrFilter } from "../pullRequests";
 import { hashQuery, itemHash, parseUnifiedRoute, withAttachment, withQuery, type ListedView, type UnifiedRoute } from "../route";
@@ -1125,13 +1126,13 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   let suppressClick = false;
   onMount(() => {
     if (!root) return;
-    const detach = attachDnd({
+    const detach = attachLazyDnd({
       root,
       row: rowHeight,
       ids: (category) => categoryByName.get(category as Category)?.ids() ?? [],
       statuses: () => UNIFIED_CATEGORIES,
       canDrag: (task) => {
-        if (listView()) return false;
+        if (pendingDrop() || listView()) return false;
         const entry = entryOf(task);
         return entry !== undefined && !entry.store.isPending(task) && entry.store.member !== false;
       },
@@ -1155,7 +1156,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
       },
     });
     const cardAt = (target: EventTarget | null): Openable | undefined => {
-      if (!(target instanceof Element) || target.closest("a, button, input, textarea, select")) return undefined;
+      if (!(target instanceof Element) || target.closest(CARD_CONTROL)) return undefined;
       const id = target.closest<HTMLElement>("[data-task]")?.dataset.task;
       return id === undefined ? undefined : opener.walk.card(id);
     };

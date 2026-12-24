@@ -210,6 +210,9 @@ pub mod feature {
     /// `update_board` honours `append_instructions` and
     /// `if_instructions_version`.
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
+    /// Optional board icon and color on creates, updates, reads and events.
+    pub const BOARD_APPEARANCE: &str = "board.appearance";
+
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
     pub const ATTACHMENT_PATHS: &str = "attachment.paths";
@@ -259,9 +262,9 @@ pub mod feature {
     pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
     /// Each task or project holds at most one active wait per recipient.
     /// Includes structured waits on projects, `ItemCard.waits`,
-    /// `ItemDetail.active_waits`, `WaitRead.waits`, `Topic::WaitRequested`,
-    /// `ItemSort::Waiting`, deliberate third-party clear with `force: true`,
-    /// and `AddCommentParams.clear_wait`.
+    /// `ItemDetail.active_waits`, `WaitRead.waits`, `get_wait` by ID,
+    /// `find_items` waiting sort and `AddCommentParams.clear_wait`.
+    /// `wait_requested` remains reserved. Force and redirect use `wait.guard`.
     pub const WAIT_MULTI: &str = "wait.multi";
     /// `list_comments` and `item_history` take `newest_first`: the page
     /// lists the newest items first, and its `next` token pages to older ones.
@@ -466,6 +469,7 @@ impl Manifest {
                 feature::ITEM_CREATOR_SUBSCRIPTION,
                 feature::ITEM_MOVE_BOARD,
                 feature::BOARD_INSTRUCTIONS_EDIT,
+                feature::BOARD_APPEARANCE,
                 feature::BOARD_UNIFIED_COLUMN,
                 feature::ITEM_TITLE_SEARCH,
                 feature::WAIT_QUESTIONS,
@@ -490,6 +494,7 @@ impl Manifest {
                 feature::QUERY_WAITING_ORDER,
                 feature::WAIT_IDENTITY,
                 feature::WAIT_GUARD,
+                feature::WAIT_MULTI,
                 feature::TASK_WAIT_MISSED,
                 feature::STATS,
                 feature::WAIT_REACTIVATE,

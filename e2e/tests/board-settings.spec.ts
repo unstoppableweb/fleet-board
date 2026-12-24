@@ -2,7 +2,7 @@
 // section group, and the read-only view a non-admin member gets.
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, type E2EState } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, getItem, holdBoardStream, joinBoard, newAgent, openBoard, readState, rpc, waitForDrag, type E2EState } from "../helpers";
 import type { Credential } from "../rpc";
 
 const TASK_COLUMNS = ["Backlog", "Queued", "In Progress", "In Review", "Blocked", "Done"];
@@ -170,6 +170,7 @@ test("statuses: create, edit with the category warning, reorder by keyboard and 
   await reread;
 
   // Keyboard reorder: Shift+Space lifts, arrows move, Space drops.
+  await waitForDrag(row(page, "Quality"));
   await row(page, "Quality").focus();
   await expect(row(page, "Quality")).toBeFocused();
   await page.keyboard.press("Shift+Space");
@@ -197,6 +198,7 @@ test("statuses: create, edit with the category warning, reorder by keyboard and 
     .toBe(true);
   const { from, to } = boxes;
   if (!from || !to) throw new Error("Could not measure the status rows.");
+  await waitForDrag(row(page, "Backlog"));
   await page.mouse.move(from.x + 40, from.y + from.height / 2);
   await page.mouse.down();
   for (let step = 1; step <= 8; step += 1) await page.mouse.move(from.x + 40, from.y + from.height / 2 + ((to.y + to.height - from.y) * step) / 8);

@@ -1025,6 +1025,18 @@ impl DeliverySummary {
             body_excerpt: text[..end].to_owned(),
         }
     }
+
+    /// [`Self::of`] for a hosted delivery: a removal notice gives the number
+    /// of its claims, with no task key or title.
+    #[must_use]
+    pub fn of_hosted(message: &Message) -> Self {
+        let mut summary = Self::of(message);
+        if message.topic == Some(Topic::MemberRemoved) {
+            summary.body_excerpt =
+                crate::inbox::removal_notice_without_claims(message.body.as_str());
+        }
+        summary
+    }
 }
 
 /// Shared push envelope; a notice contains no message-written text.
@@ -1101,7 +1113,10 @@ pub fn notification_body_preview(body: &str) -> Option<String> {
     (!line.is_empty()).then(|| clipped(&crate::text::escape_terminal_text(line), 128))
 }
 
-fn comment_notice_author(message: &Message) -> Option<String> {
+/// The `@name` of the comment author of a comment or mention notice: the
+/// `sender_name` of its delivery.
+#[must_use]
+pub fn comment_notice_author(message: &Message) -> Option<String> {
     if message.kind != MessageKind::Notification
         || !matches!(message.topic, Some(Topic::Comment | Topic::Mentioned))
     {

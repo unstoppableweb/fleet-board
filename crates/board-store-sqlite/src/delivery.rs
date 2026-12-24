@@ -464,12 +464,14 @@ fn read_message_record(
 /// on each pass and with no use of the names that the payload holds. Each
 /// message with an item gets the item's current reference and title when
 /// `member` holds a grant on the item's current board (an expired wait
-/// target's notice gets no title), and no names otherwise. The wait answerer
-/// also requires a grant on the source board. In summary mode,
+/// target's notice gets no title), and no names otherwise. The wait answerer,
+/// the status names and a comment author's name also require a grant on the
+/// source board. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
-/// the message names, and is left out otherwise. A notice whose text names
-/// a second board (`NAMES_TWO_BOARDS`) has no summary.
+/// the message names, and is left out otherwise; a removal notice needs no
+/// grant, and its summary gives the number of the claims. A notice whose
+/// text names a second board (`NAMES_TWO_BOARDS`) has no summary.
 /// The notice topics whose text can name a task or board other than the
 /// one in the message reference: a duplicate notice names its counterpart,
 /// a move notice its source and target boards, and an overflow digest the
@@ -493,6 +495,12 @@ fn scope_item_names_checked(
 ) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
         let wait_target = message.wait_target.take();
+        // The status names and a notice's author name are text of its task.
+        message.status_from = None;
+        message.status_to = None;
+        if message.sender.is_none() {
+            message.sender_name = Some("fleet-board".to_owned());
+        }
         let Some(reference) = &message.reference else {
             continue;
         };
@@ -506,18 +514,40 @@ fn scope_item_names_checked(
             if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
             }
-            // A source grant can exist only while its board exists.
-            if message.topic == Some(Topic::WaitingOn)
-                && message.item_title.is_some()
-                && let Some(source) = reference.board
-                && (source == board || db::is_board_member(conn, source, member)?)
-            {
-                message.wait_target = wait_target;
-                if message.wait_target.is_none()
-                    && let Some(notice) = read_message_record(conn, message.id)?
-                {
-                    message.wait_target = resolve_wait_target(conn, &notice)?;
+            // Text that the notice took from its task also needs a grant on
+            // the board that it stored. That grant can exist only while the
+            // board exists.
+            let Some(source) = reference.board else {
+                continue;
+            };
+            if source != board && !db::is_board_member(conn, source, member)? {
+                continue;
+            }
+            match message.topic {
+                Some(Topic::WaitingOn) if message.item_title.is_some() => {
+                    message.wait_target = wait_target;
+                    if message.wait_target.is_none()
+                        && let Some(notice) = read_message_record(conn, message.id)?
+                    {
+                        message.wait_target = resolve_wait_target(conn, &notice)?;
+                    }
                 }
+                Some(Topic::Status) => {
+                    if let Some(seq) = seq_of(message)
+                        && let Some((from, to)) = event_transition(conn, seq)?
+                    {
+                        message.status_from = Some(from);
+                        message.status_to = Some(to);
+                    }
+                }
+                Some(Topic::Comment | Topic::Mentioned) => {
+                    if let Some(notice) = read_message_record(conn, message.id)?
+                        && let Some(author) = board_core::comment_notice_author(&notice)
+                    {
+                        message.sender_name = Some(author);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -540,17 +570,24 @@ fn scope_item_names_checked(
         Some(board) => db::is_board_member(conn, board, member)?,
         None => true,
     };
-    if item_granted && board_granted {
+    // A removed member holds no grant on the board, and the hosted summary of
+    // a removal notice gives the board and the number of the claims only.
+    if newest.topic == Some(Topic::MemberRemoved) || (item_granted && board_granted) {
         payload.summary = read_message_record(conn, newest.id)?
-            .map(|source| board_core::DeliverySummary::of(&source));
+            .map(|source| board_core::DeliverySummary::of_hosted(&source));
     }
     Ok(())
 }
 
-/// Sets the item names of hosted inbox messages from the current state for
-/// `member`. A message that references an item keeps its item reference when
-/// `member` holds a grant on the item's current board; `ref.board` is then
-/// that board. A duplicate or move notice must also come from an event of a
+/// Sets the item and board names of hosted inbox messages from the current
+/// state for `member`. A message that names a board and no item keeps the
+/// board when `member` holds a grant on it. Otherwise it has no board
+/// reference, and a notice has no subject and no answers and has
+/// `text_hidden`. The removal notice stays as it is.
+///
+/// A message that references an item keeps its item reference when `member`
+/// holds a grant on the item's current board; `ref.board` is then that
+/// board. A duplicate or move notice must also come from an event of a
 /// kind that fits its topic, read at its `ref.seq`; a missing or ill-fitting
 /// event hides the notice. When the event names a task or board that
 /// `member` cannot read, the notice keeps its readable task and sets
@@ -573,6 +610,20 @@ pub(crate) fn scope_inbox_names(
             continue;
         };
         let Some(item) = reference.item else {
+            // A notice that names a board and no item follows the grant on
+            // that board. The removal notice keeps its board and subject,
+            // which the web shell shows; the board converts its text.
+            if message.topic != Some(Topic::MemberRemoved)
+                && let Some(board) = reference.board
+                && !db::is_board_member(conn, board, member)?
+            {
+                reference.board = None;
+                if message.kind != MessageKind::Direct {
+                    message.subject = None;
+                    message.answers = None;
+                    message.text_hidden = true;
+                }
+            }
             continue;
         };
         let current = item_readable(conn, &mut readable, item, member)?;

@@ -38,10 +38,11 @@ pub use lanes::{
 };
 mod hosted_notices;
 pub use hosted_notices::{
-    hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
-    hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
-    hosted_inbox_board_filter_contract, hosted_inbox_scope_contract, hosted_notice_scope_contract,
-    hosted_wait_delivery_retry_contract, wait_delivery_source_deletion_contract,
+    hosted_delivery_notice_text_contract, hosted_delivery_retry_scope_contract,
+    hosted_delivery_scope_contract, hosted_delivery_watch_contract,
+    hosted_duplicate_summary_contract, hosted_inbox_board_filter_contract,
+    hosted_inbox_scope_contract, hosted_notice_scope_contract, hosted_wait_delivery_retry_contract,
+    wait_delivery_source_deletion_contract,
 };
 mod delivery;
 pub use delivery::{
@@ -345,6 +346,8 @@ fn board_input(slug: &str, statuses: Option<Vec<NewStatus>>) -> CaseResult<NewBo
         slug: BoardSlug::parse(slug)?,
         name: slug.to_owned(),
         description: String::new(),
+        icon: None,
+        color: None,
         task_statuses: statuses,
         project_statuses: None,
         instructions: board_core::Instructions::empty(),
@@ -2774,6 +2777,225 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(matches!(direct, Err(StoreError::Internal(_))), "{direct:?}");
     let replay = update().await;
     assert!(matches!(replay, Err(StoreError::Internal(_))), "{replay:?}");
+    hosted_ended_access_writes(store.as_ref()).await
+}
+
+/// A member whose grant on a board ended writes nothing there: each owner
+/// change, comment, reply, wait answer and attachment is refused as a missing
+/// target and commits no event, also a take-over that names the owner that
+/// the member saw before. With the grant again such writes go through.
+async fn hosted_ended_access_writes(store: &dyn Store) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let owner = context_as(store, "ended-owner", 1).await?;
+    let member = context_as(store, "ended-member", 1).await?;
+    let id_of = |ctx: &WriteCtx| ctx.actor.id().ok_or(StoreError::Unauthorized);
+    let (owner_id, member_id) = (id_of(&owner)?, id_of(&member)?);
+    let lookup = board_core::AgentLookup::Id(member_id);
+    let made = store
+        .create_board(&owner, board_input("ended", None)?)
+        .await?;
+    let board = made.value.board.id;
+    store.join_board(&member, board).await?;
+    let mut new = item_input(board, None, "Owned task", Position::default(), None, None)?;
+    new.owner = Some(owner_id);
+    let item = store.create_item(&owner, new, None).await?.value.item.id;
+    let none = Precondition::default();
+    let note = CommentBody::parse("Note")?;
+    let comment = CommentKind::Comment;
+    let root = store
+        .add_comment(&owner, item, note.clone(), comment, None, none)
+        .await?
+        .value
+        .comment
+        .id;
+    let wait = board_core::SetWaiting {
+        agent: member_id,
+        question: board_core::WaitingQuestion::parse("Ready?")?,
+        questions: None,
+    };
+    store.set_waiting(&owner, item, wait, none).await?;
+    store
+        .remove_member(&owner, board, lookup.clone(), false)
+        .await?;
+    store.set_admin_grants_only(true);
+
+    // The member saw this owner while it held the grant.
+    let seen = Precondition {
+        if_owner: Some(Some(owner_id)),
+        ..none
+    };
+    let at = || Target::Item(ItemRef::Id(item), None);
+    let under = || Target::Item(ItemRef::Id(item), Some(root));
+    let on = || Target::Board(BoardRef::Id(board));
+    let assign = |owner| SetOwner {
+        owner,
+        steal: true,
+        message: None,
+    };
+    let claim = ClaimItem {
+        owner: member_id,
+        to_status: None,
+        message: None,
+        steal: true,
+        reopen: false,
+    };
+    let release = ReleaseItem {
+        steal: true,
+        ..ReleaseItem::default()
+    };
+    let next = |owner| ClaimNext {
+        board,
+        owner,
+        from: Vec::new(),
+        to_status: None,
+        project: None,
+        labels: Vec::new(),
+        min_priority: None,
+        message: None,
+        reopen: false,
+    };
+    let answer = board_core::AnswerWait {
+        wait: None,
+        answers: vec![board_core::WaitAnswer {
+            question_id: "q1".to_owned(),
+            selected: Vec::new(),
+            freeform: Some("Yes".to_owned()),
+        }],
+    };
+    let file = |comment, label: &str| {
+        attachments::attachment_input(item, comment, label, "note.bin", 1, 100, None)
+    };
+    let head = store.head().await?;
+    let refused = [
+        run(
+            member_id,
+            "set_owner",
+            at(),
+            store.set_owner(&member, item, assign(Some(member_id)), seen),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "set_owner",
+            at(),
+            store.set_owner(&member, item, assign(None), none),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "claim_item",
+            at(),
+            store.claim_item(&member, item, claim, seen),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "release_item",
+            at(),
+            store.release_item(&member, item, release, none),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "claim_next_task",
+            on(),
+            store.claim_next_task(&member, next(ClaimNextOwner::Unowned(member_id))),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "claim_next_owned_task",
+            on(),
+            store.claim_next_task(&member, next(ClaimNextOwner::Mine)),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "add_comment",
+            at(),
+            store.add_comment(&member, item, note.clone(), comment, None, none),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "add_comment",
+            under(),
+            store.add_comment(&member, item, note.clone(), comment, Some(root), none),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "answer_wait",
+            at(),
+            store.answer_wait(&member, item, answer, none),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "attachment.add",
+            at(),
+            store.add_attachment(&member, file(None, "ended-task")?),
+        )
+        .await
+        .map(drop),
+        run(
+            member_id,
+            "attachment.add",
+            under(),
+            store.add_attachment(&member, file(Some(root), "ended-note")?),
+        )
+        .await
+        .map(drop),
+    ];
+    for (index, result) in refused.iter().enumerate() {
+        assert!(
+            matches!(result, Err(StoreError::NotFound { .. })),
+            "write {index}: {result:?}"
+        );
+    }
+    assert_eq!(store.head().await?, head, "a refused write commits nothing");
+
+    store.set_admin_grants_only(false);
+    store.add_member(&owner, board, lookup, None).await?;
+    store.set_admin_grants_only(true);
+    run(
+        member_id,
+        "set_owner",
+        at(),
+        store.set_owner(&member, item, assign(Some(member_id)), seen),
+    )
+    .await?;
+    run(
+        member_id,
+        "add_comment",
+        under(),
+        store.add_comment(&member, item, note, comment, Some(root), none),
+    )
+    .await?;
+    run(
+        member_id,
+        "attachment.add",
+        at(),
+        store.add_attachment(&member, file(None, "ended-task")?),
+    )
+    .await?;
+    run(
+        member_id,
+        "attachment.add",
+        under(),
+        store.add_attachment(&member, file(Some(root), "ended-note")?),
+    )
+    .await?;
+    store.set_admin_grants_only(false);
     Ok(())
 }
 
@@ -3586,6 +3808,7 @@ where
     Box::pin(hosted_wait_delivery_retry_contract(factory().await)).await?;
     hosted_inbox_board_filter_contract(factory().await).await?;
     hosted_delivery_scope_contract(factory().await).await?;
+    hosted_delivery_notice_text_contract(factory().await).await?;
     hosted_delivery_watch_contract(factory().await).await?;
     hosted_duplicate_summary_contract(factory().await).await?;
     hosted_inbox_scope_contract(factory().await).await?;
@@ -4630,6 +4853,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_delivery_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_notice_text_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_notice_text_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

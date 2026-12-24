@@ -140,6 +140,21 @@ validated_string!(
 );
 
 impl Color {
+    /// Expands a short hex color to the six-digit form used for entity appearance.
+    #[must_use]
+    pub fn into_rgb(self) -> Self {
+        if self.0.len() != 4 {
+            return self;
+        }
+        let mut color = String::with_capacity(7);
+        color.push('#');
+        for digit in self.0.chars().skip(1) {
+            color.push(digit);
+            color.push(digit);
+        }
+        Self(color)
+    }
+
     /// Parses a CSS hex color.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {
         let color = raw.trim().to_ascii_lowercase();
