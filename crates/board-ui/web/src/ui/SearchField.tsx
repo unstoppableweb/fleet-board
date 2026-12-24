@@ -27,7 +27,7 @@ export interface SearchFieldProps {
   maxLength?: number;
   testid?: string;
   ref?: (el: HTMLInputElement) => void;
-  accept?: (value: string) => boolean;
+  normalize?: (value: string) => string;
   readOnly?: boolean;
 }
 
@@ -61,7 +61,8 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
         readOnly={props.readOnly}
         onInput={(e) => {
           const field = e.currentTarget;
-          if (props.accept?.(field.value) === false) field.value = "";
+          const value = props.normalize?.(field.value);
+          if (value !== undefined && value !== field.value) field.value = value;
           const limit = props.maxLength ?? 256;
           if (field.value.length > limit) {
             field.value = redactText(redactText(field.value).slice(0, limit));

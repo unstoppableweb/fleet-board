@@ -34,11 +34,6 @@ import { keyLabel, shortcutKey } from "./shortcuts";
 import "./button.css";
 import "./menu.css";
 
-function safeQuery(query: string, creating = false): string | undefined {
-  const shown = redactText(query);
-  return creating && shown !== query ? undefined : shown;
-}
-
 export interface MenuItem extends Filterable {
   /** Unique within the list. */
   id: string;
@@ -148,8 +143,19 @@ const rowRole = (item: MenuItem, mode: "menu" | "listbox"): "option" | "menuitem
 export function MenuList(props: MenuListProps): JSX.Element {
   const listId = uid("menu");
   const mode = (): "menu" | "listbox" => props.mode ?? "menu";
-  const [typed, setTyped] = createSignal("");
+  const [typed, writeTyped] = createSignal("");
+  const [filtered, setFiltered] = createSignal(false);
   let search: HTMLInputElement | undefined;
+  const normalize = (value: string): string => {
+    const next = redactText(value);
+    if (props.create) setFiltered((was) => next !== value || (was && next.includes("…")));
+    return next;
+  };
+  const setTyped = (value: string): void => {
+    const next = normalize(value);
+    if (search && search.value !== next) search.value = next;
+    writeTyped(next);
+  };
   const searching = (): boolean => search !== undefined && document.activeElement === search;
   const query = (): string => (mode() === "listbox" ? (props.query?.() ?? "") : typed());
 
@@ -183,7 +189,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const fetchRows = (q: string, mine: number): void => {
     const source = props.items;
     if (typeof source !== "function" || mine !== asking) return;
-    source(props.searchLabel ? (safeQuery(q) ?? "") : q).then(
+    source(props.searchLabel ? redactText(q) : q).then(
       (items) => mine === asking && setAsked({ state: "ready", items, answeredFor: q }),
       () => mine === asking && setAsked((prev) => ({ ...prev, state: "error" })),
     );
@@ -219,7 +225,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
   const shown = createMemo(() => matched().slice(0, cap()));
   const createRow = createMemo((): MenuItem | null => {
     const q = query().trim();
-    if (props.create === undefined || q === "" || safeQuery(q, true) === undefined || all().some((item) => item.label.toLowerCase() === q.toLowerCase())) return null;
+    if (props.create === undefined || q === "" || filtered() || redactText(q) !== q || all().some((item) => item.label.toLowerCase() === q.toLowerCase())) return null;
     return { id: CREATE_ID, label: props.create.label ? props.create.label(q) : redactText(`Create “${q}”`), icon: () => <PlusIcon /> };
   });
   const state = (): "loading" | "ready" | "error" => (typeof props.items === "function" ? asked().state : "ready");
@@ -421,7 +427,7 @@ export function MenuList(props: MenuListProps): JSX.Element {
     }
     if (item.id === CREATE_ID) {
       const q = query().trim();
-      if (safeQuery(q, true) === undefined) return false;
+      if (filtered() || redactText(q) !== q) return false;
       if (!props.stayOpen) handOff();
       props.create?.run(q);
       if (!props.stayOpen) props.onClose("select");
@@ -751,18 +757,15 @@ export function MenuList(props: MenuListProps): JSX.Element {
         }}>
           <SearchField label={label()} placeholder={label()} ref={(input) => (search = input)}
             readOnly={props.waiting}
-            accept={props.create && ((value) => safeQuery(value, true) !== undefined)}
-            value={redactText(typed())} onEnter={() => {
+            normalize={normalize}
+            value={typed()} onEnter={() => {
               if (typed().trim() && state() !== "error") pickCurrent(true);
-            }} onInput={(value) => {
-              if (search) search.value = redactText(value);
-              setTyped(value);
-            }} />
+            }} onInput={setTyped} />
         </div>}
       </Show>
       <Show when={!props.searchLabel && mode() === "menu" && typed() !== ""}>
         <div class="ui-menu-filter" aria-live="polite">
-          <span class="ui-menu-filter-label">Filter</span> {redactText(typed())}
+          <span class="ui-menu-filter-label">Filter</span> {typed()}
         </div>
       </Show>
       <Show when={state() === "error"}>

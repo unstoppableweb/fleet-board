@@ -2144,12 +2144,16 @@ test("property search sends a normalized query", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "property-query");
   const { item } = await createTask(state, board, "Find a project");
+  const { item: project } = await createProjectItem(state, board, "Plan");
+  const sample = ["bat", seededBody(0x893a)].join("_");
   const queries: boolean[] = [];
+  const edited: boolean[] = [];
   await page.route("**/api/v1/rpc", (route) => {
     const { method, params } = route.request().postDataJSON();
     if (method !== "find_items" || params.kind !== "project" || !params.title) return route.fallback();
-    queries.push(params.title.includes("token=…") && !params.title.includes(SECRET));
-    return route.fulfill({ json: { ok: true, result: { items: [] } } });
+    if (params.title.startsWith("Plan ")) queries.push(params.title.includes("token=…") && !params.title.includes(SECRET));
+    else if (params.title.endsWith("z")) edited.push(!params.title.includes(sample));
+    return route.fulfill({ json: { ok: true, result: { items: [project] } } });
   });
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/${item.number}`);
@@ -2161,6 +2165,20 @@ test("property search sends a normalized query", async ({ page }) => {
     node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
   }, `Plan ${state.httpUrl}/#token=${SECRET}`);
   await expect.poll(() => queries).toEqual([true]);
+  await field.evaluate((node: HTMLInputElement, text) => {
+    node.focus();
+    node.select();
+    node.setRangeText(text);
+    node.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertFromPaste" }));
+  }, `${sample} `);
+  expect((await field.inputValue()).includes("…")).toBe(true);
+  const option = page.getByTestId("project-option");
+  await field.press("ArrowDown");
+  await expect(option).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("Backspace");
+  await page.keyboard.press("z");
+  await expect.poll(() => edited).toEqual([true]);
 });
 
 test("label creation rejects pasted input that fails the query check", async ({ page }) => {
