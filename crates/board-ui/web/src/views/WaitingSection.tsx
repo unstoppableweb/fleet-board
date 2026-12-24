@@ -59,6 +59,7 @@ function askRefusal(error: unknown): string | undefined {
  */
 export type WaitingProps = {
   controller: ItemController;
+  retry: () => void;
   track: () => void;
   write: Write;
   beginWrite: () => () => void;
@@ -287,7 +288,7 @@ export function WaitingSection(props: { panel: WaitingProps; startAsking: boolea
               fallback={
                 <p class="waiting-text" data-testid="waiting-text">
                   {!count() ? redactText(row()?.waiting_question ?? "") : p.controller.settledWaits?.some((wait) => waitIdentity(wait) === key) ? <>
-                    The question could not be loaded. <Button size="sm" onClick={() => void p.controller.repull()}>Try again</Button>
+                    The question could not be loaded. <Button size="sm" onClick={() => p.controller.retryQuestions(p.retry)}>Try again</Button>
                   </> : questionCount(count())}
                 </p>
               }

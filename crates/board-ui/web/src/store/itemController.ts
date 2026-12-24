@@ -510,6 +510,8 @@ export class ItemController {
     if (this.disposed) return;
     const epoch = ++this.epoch;
     const first = !this.everLoaded;
+    const waits = this.store.card?.waits;
+    const read = this.latestRead;
     // Events wait for the read, then apply on top of it. Events held before
     // this read was sent are covered by it, so the buffer starts empty; the
     // recovery obligation of an earlier overflow stays until this read
@@ -560,6 +562,7 @@ export class ItemController {
       } else if (hadError) this.store.touch();
     } catch (error) {
       if (epoch !== this.epoch) return;
+      if (read === this.latestRead) this.settledWaits = waits;
       if (!first) this.endReloadPending();
       if (this.requiresGrant && errorCode(error) === "not_found") {
         this.markUnavailable(error);
@@ -1530,6 +1533,11 @@ export class ItemController {
       this.related.set(id, found);
     }
     return found;
+  }
+
+  retryQuestions(retryLoad: () => void): void {
+    if (this.loadError !== null) retryLoad();
+    else void this.repull();
   }
 
   /**

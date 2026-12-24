@@ -1280,6 +1280,36 @@ describe("ItemController", () => {
   const second = { wait_id: "w2", agent: asked.waiting_on, asker: asked.waiting_by, since: 100, question_preview: "Ship it?" };
   const two = { waiting_on: first.agent, wait_id: first.wait_id, waiting_question: first.question_preview, waits: [first, second] };
 
+  it("offers a retry when a failed load supersedes a read of the open questions", async () => {
+    const waits = [first, { ...second, question_count: 2 }];
+    const item = detail(7, "", { ...two, waits });
+    for (const initial of [false, true]) {
+      const failure = new Error("offline");
+      let offline = false;
+      const fake = fakeRpc({ ...waitReads, get_item: () => {
+        if (offline) throw failure;
+        return { item, cursor: cursor(7) };
+      } });
+      const controller = new ItemController(fake.rpc, itemId, boardId);
+      if (initial) controller.store.applyWritten(card(7, { ...two, waits }));
+      else await controller.load();
+      let observed: ItemCard["waits"];
+      controller.store.subscribe(() => { observed = controller.settledWaits; });
+      const pending = controller.repull();
+      offline = true;
+      await expect(controller.load()).rejects.toBe(failure);
+      expect(await pending).toBe(false);
+      expect.soft(observed, initial ? "first load" : "reload").toEqual(waits);
+      const reads = () => fake.calls.filter((call) => call.method === "get_item").length;
+      const before = reads();
+      offline = false;
+      controller.retryQuestions(() => void controller.load());
+      expect(reads()).toBe(before + 1);
+      await settle();
+      expect(controller.loadError).toBeNull();
+    }
+  });
+
   it("coalesces changes to waits without making the description stale", async () => {
     const fake = fakeRpc({ ...waitReads, get_item: () => ({ item: detail(7, "Text"), cursor: cursor(5) }) });
     const controller = new ItemController(fake.rpc, itemId, boardId);
