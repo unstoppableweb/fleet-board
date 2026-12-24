@@ -948,6 +948,50 @@ appearanceTest("appearance: checks the manifest again before writing", async ({ 
   expect(writes).toBe(1);
 });
 
+appearanceTest("appearance: the header and Apply wait for a save in progress", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  await openSettings(page, state, board);
+  const trigger = appearanceTrigger(page);
+  const picker = appearancePicker(page);
+  const save = page.getByTestId("general-save");
+  const header = page.getByRole("link", { name: "Change board icon and color" });
+  await trigger.click();
+  await picker.getByRole("button", { name: "Folder" }).click();
+  await picker.getByRole("button", { name: "Apply" }).click();
+
+  let releaseWrite!: () => void;
+  const hold = () => new Promise<void>((resolve) => { releaseWrite = resolve; });
+  let waiting = hold();
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method === "update_board") await waiting;
+    await route.fallback();
+  });
+  const saving = () => page.waitForRequest((request) => request.postDataJSON()?.method === "update_board");
+  try {
+    const firstWrite = saving();
+    await save.click();
+    await firstWrite;
+    await header.click();
+    await expect(picker).toHaveCount(0);
+    releaseWrite();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+
+    await page.getByTestId("general-name").fill("New name");
+    await trigger.click();
+    await picker.getByRole("button", { name: "Reset" }).click();
+    waiting = hold();
+    const secondWrite = saving();
+    // Submit without an outside pointer press, which would dismiss the picker.
+    await save.evaluate((el) => (el as HTMLButtonElement).form!.requestSubmit());
+    await secondWrite;
+    await expect(picker.getByRole("button", { name: "Apply" })).toBeDisabled();
+    releaseWrite();
+    await expect(picker.getByRole("button", { name: "Apply" })).toBeEnabled();
+  } finally {
+    releaseWrite();
+  }
+});
+
 appearanceTest("appearance: a racing write keeps the draft until the admin chooses", async ({ page, appearanceBoard: board }) => {
   const state = readState();
   await openSettings(page, state, board);
@@ -959,11 +1003,14 @@ appearanceTest("appearance: a racing write keeps the draft until the admin choos
     await picker.getByRole("button", { name: "Apply" }).click();
   };
   let overwrite: string | undefined;
+  let reads = 0;
   await page.route("**/api/v1/rpc", async (route) => {
-    if (route.request().postDataJSON()?.method === "update_board" && overwrite) {
+    const method = route.request().postDataJSON()?.method;
+    if (method === "get_board") reads += 1;
+    if (method === "update_board" && overwrite) {
       const icon = overwrite;
       overwrite = undefined;
-      await rpc(state, "update_board", { board, icon });
+      await rpc(state, "update_board", { board, icon, color: "#13579b" });
     }
     await route.fallback();
   });
@@ -971,7 +1018,12 @@ appearanceTest("appearance: a racing write keeps the draft until the admin choos
   const conflict = page.getByText("The board icon or color changed.", { exact: true });
   await draft("Folder");
   overwrite = "gem";
+  const before = reads;
+  const refused = page.waitForResponse((response) =>
+    response.status() === 409 && response.request().postDataJSON()?.method === "update_board");
   await save.click();
+  expect((await (await refused).json()).error.details).toEqual({ reason: "board_appearance_mismatch" });
+  await expect.poll(() => reads).toBeGreaterThan(before);
   await expect(conflict).toBeVisible();
   expect((await rpc(state, "get_board", { board })).board.icon).toBe("gem");
   await page.getByRole("button", { name: "Use current" }).click();
@@ -986,7 +1038,7 @@ appearanceTest("appearance: a racing write keeps the draft until the admin choos
   await page.getByRole("button", { name: "Save mine" }).click();
   await expect(conflict).toHaveCount(0);
   await expect(page.getByTestId("general-saved")).toBeVisible();
-  expect((await rpc(state, "get_board", { board })).board.icon).toBe("folder");
+  expect((await rpc(state, "get_board", { board })).board).toMatchObject({ icon: "folder", color: "#13579b" });
 });
 
 appearanceTest("appearance: invalid hex cannot be applied and only known icon names can be sent", async ({ page, appearanceBoard: board }) => {

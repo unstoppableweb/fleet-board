@@ -3407,13 +3407,7 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
         ),
         (
             "board_appearance_mismatch",
-            ConflictReason::BoardAppearanceMismatch {
-                current_version: 7,
-                current: board_core::appearance::BoardAppearance {
-                    icon: Some("rocket".to_owned()),
-                    color: None,
-                },
-            },
+            ConflictReason::BoardAppearanceMismatch,
         ),
         (
             "status_mismatch",

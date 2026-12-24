@@ -3,7 +3,6 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentRef;
-use crate::appearance::BoardAppearance;
 use crate::id::{AgentId, BoardId, StatusId, TaskId, WaitId};
 use crate::item::ItemId;
 use crate::status::StatusCategory;
@@ -27,12 +26,7 @@ pub enum ConflictReason {
     },
     /// The icon or color changed since the caller read the board.
     #[error("the board icon or color changed")]
-    BoardAppearanceMismatch {
-        /// Version at which this appearance was observed.
-        current_version: u64,
-        /// Appearance held in the write transaction.
-        current: BoardAppearance,
-    },
+    BoardAppearanceMismatch,
     /// An optimistic status check did not match.
     #[error("status mismatch: the item is in {current_status}")]
     StatusMismatch {

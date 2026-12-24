@@ -109,10 +109,6 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
     "board_appearance_mismatch": {
       "code": "conflict",
       "details": {
-        "current": {
-          "icon": "rocket"
-        },
-        "current_version": 7,
         "reason": "board_appearance_mismatch"
       },
       "message": "the board icon or color changed",

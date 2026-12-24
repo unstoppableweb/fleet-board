@@ -1640,11 +1640,9 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(winner.events.len(), 1);
     assert!(matches!(
         refusal,
-        Err(StoreError::Conflict(ConflictReason::BoardAppearanceMismatch {
-            current_version, current
-        })) if current_version == winner.value.board.version
-            && current.icon == winner.value.board.icon
-            && current.color == winner.value.board.color
+        Err(StoreError::Conflict(
+            ConflictReason::BoardAppearanceMismatch
+        ))
     ));
 
     assert_eq!(

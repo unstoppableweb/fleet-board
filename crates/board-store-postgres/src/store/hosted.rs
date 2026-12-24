@@ -138,7 +138,7 @@ pub(crate) fn error(c: &mut Conn<'_, '_>, member: AgentId, error: StoreError) ->
         StoreError::Conflict(
             ConflictReason::VersionMismatch { .. }
             | ConflictReason::InstructionsVersionMismatch { .. }
-            | ConflictReason::BoardAppearanceMismatch { .. }
+            | ConflictReason::BoardAppearanceMismatch
             | ConflictReason::StatusMismatch { .. }
             | ConflictReason::AlreadyOwned { .. }
             | ConflictReason::OwnerMismatch { .. }

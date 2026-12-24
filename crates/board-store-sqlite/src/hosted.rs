@@ -511,7 +511,7 @@ impl<'a> HostedGate<'a> {
             StoreError::Conflict(
                 ConflictReason::VersionMismatch { .. }
                 | ConflictReason::InstructionsVersionMismatch { .. }
-                | ConflictReason::BoardAppearanceMismatch { .. }
+                | ConflictReason::BoardAppearanceMismatch
                 | ConflictReason::StatusMismatch { .. }
                 | ConflictReason::AlreadyOwned { .. }
                 | ConflictReason::OwnerMismatch { .. }
@@ -594,7 +594,7 @@ impl<'a> HostedGate<'a> {
             StoreError::Conflict(
                 ConflictReason::VersionMismatch { .. }
                 | ConflictReason::InstructionsVersionMismatch { .. }
-                | ConflictReason::BoardAppearanceMismatch { .. }
+                | ConflictReason::BoardAppearanceMismatch
                 | ConflictReason::StatusMismatch { .. }
                 | ConflictReason::AlreadyOwned { .. }
                 | ConflictReason::OwnerMismatch { .. }

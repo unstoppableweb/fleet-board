@@ -552,13 +552,7 @@ impl BoardPatch {
             && (expected.icon != board.icon
                 || expected.color.clone().map(Color::into_rgb) != board.color)
         {
-            return Err(ConflictReason::BoardAppearanceMismatch {
-                current_version: board.version,
-                current: BoardAppearance {
-                    icon: board.icon.clone(),
-                    color: board.color.clone(),
-                },
-            });
+            return Err(ConflictReason::BoardAppearanceMismatch);
         }
         Ok(())
     }

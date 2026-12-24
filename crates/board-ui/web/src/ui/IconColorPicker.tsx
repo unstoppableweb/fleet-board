@@ -15,6 +15,8 @@ interface Props {
   value: Appearance;
   anchor: HTMLElement;
   fallback: string;
+  busy: boolean;
+  onReady(): void;
   onApply(initial: Appearance, value: Appearance): void;
   onCancel(): void;
 }
@@ -57,6 +59,7 @@ const arrows: Record<string, [number, number]> = {
 };
 
 export default function IconColorPicker(props: Props): JSX.Element {
+  props.onReady();
   const initial = props.value;
   const [icon, setIcon] = createSignal(initial.icon);
   const [search, setSearch] = createSignal("");
@@ -184,7 +187,7 @@ export default function IconColorPicker(props: Props): JSX.Element {
       <Button size="sm" variant="ghost" onClick={() => { setIcon(undefined); selectColor(); }}>Reset</Button>
       <span class="spacer" />
       <Button size="sm" onClick={props.onCancel}>Cancel</Button>
-      <Button size="sm" variant="primary" onClick={apply}>Apply</Button>
+      <Button size="sm" variant="primary" disabled={props.busy} onClick={apply}>Apply</Button>
     </div>
   </Popover>;
 

@@ -453,8 +453,9 @@ messages and enforces ownership.
   With `board.appearance_guard`, `update_board { if_appearance }` compares the
   expected icon and color in the write transaction. An absent member of the
   expected pair means that the corresponding field has no stored value.
-  A mismatch returns `conflict/board_appearance_mismatch` with `current` and
-  `current_version`. The patch, including any other settings, writes nothing.
+  A mismatch returns `conflict/board_appearance_mismatch`. The patch,
+  including any other settings, writes nothing. The editor reads the board
+  again before offering the current appearance.
   Colors accept `#rgb` and `#rrggbb`. Appearance writes and their guards
   use the expanded form.
   An effective update writes one `board_updated` event with the changed fields
