@@ -39,7 +39,9 @@
 }
 
 .appearance-colors > .ui-button[data-variant] {
-  background-image: radial-gradient(circle, var(--swatch-color, var(--bg-muted)) 9px,
+  --swatch-color: var(--bg-muted);
+
+  background-image: radial-gradient(circle, var(--swatch-color) 9px,
     var(--swatch-edge, transparent) 9px 10px, transparent 10px 11px,
     var(--swatch-ring, transparent) 11px 12px, transparent 12px);
 }
