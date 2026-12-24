@@ -2484,12 +2484,14 @@ mod graph {
     use std::{error::Error, future::Future, sync::Arc, time::Duration};
 
     use board_core::{
-        ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
-        Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
+        ActivityScope, ActorRef, AgentLookup, AgentPatch, AnswerWait, BoardId, BoardRef,
+        CommentKind, ConflictReason, DeliveryChannelRegistration, DeliveryContent, Event,
+        EventBody, EventKind, ItemId, ItemRef, MessageBody, MessageRef, PageRequest, SetWaiting,
+        Timestamp, WaitState,
         input::{ItemPatch, MarkDuplicate, Precondition},
     };
     use board_store::{
-        Store, StoreError, WriteCtx,
+        ChannelExclusion, DeliveryOutcome, SendMessage, Store, StoreError, WriteCtx,
         write_scope::{Target, run},
     };
     use board_store_postgres::{conformance_store, store_tests::capturing_store};
@@ -2527,11 +2529,32 @@ mod graph {
     }
 
     #[test]
-    fn delete_redacts_all_history_and_keyed_result_batches() -> TestResult {
+    fn delete_redacts_history_with_batched_scans() -> TestResult {
         let workspace = workspace()?;
         let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
         runtime()?.block_on(async {
             let owner = agent(&store, "history-owner", 41).await?;
+            let recipient = id(&owner)?;
+            store
+                .update_agent(
+                    &WriteCtx {
+                        actor: ActorRef::LocalAdmin,
+                        ..owner.clone()
+                    },
+                    recipient,
+                    AgentPatch {
+                        delivery_channels: Some(vec![DeliveryChannelRegistration::Exec {
+                            argv: vec!["relay".to_owned()],
+                            cwd: None,
+                            timeout_secs: 30,
+                            env: vec![],
+                            content: DeliveryContent::Notice,
+                            escalate_to: None,
+                        }]),
+                        ..AgentPatch::default()
+                    },
+                )
+                .await?;
             let board = board(&store, &owner, "history-batches").await?;
             let item = task(&store, &owner, board, "original").await?;
             let before = store.get_item(item).await?.cursor;
@@ -2543,12 +2566,53 @@ mod graph {
                     .update_item(&ctx, item, patch.clone(), Precondition::default())
                     .await?;
                 writes.push((ctx, patch));
+                store
+                    .send_message(
+                        &owner,
+                        SendMessage {
+                            recipients: vec![recipient],
+                            subject: None,
+                            body: MessageBody::parse("Check this item")?,
+                            reference: Some(MessageRef {
+                                board: Some(board),
+                                item: Some(item),
+                                ..MessageRef::default()
+                            }),
+                            urgent: false,
+                        },
+                    )
+                    .await?;
+                let now = Timestamp(owner.now.0 + 60_000 + i64::from(index) * 1_000);
+                let batch = store
+                    .claim_delivery(now, &ChannelExclusion::default())
+                    .await?
+                    .ok_or("expected a frozen delivery batch")?;
+                store
+                    .finish_delivery(&batch, DeliveryOutcome::Delivered, now)
+                    .await?;
             }
-            let recording = capture.start("SELECT agent,key,result FROM");
+            let recording = capture.start("");
             store
                 .delete_item(&owner, item, false, false, Precondition::default())
                 .await?;
-            assert!(recording.take()?.len() > 1);
+            let statements = recording.take()?;
+            let count = |prefix: &str| {
+                statements
+                    .iter()
+                    .filter(|sql| sql.starts_with(prefix))
+                    .count()
+            };
+            // Four rows per page. A full page needs a final read to find the end.
+            assert_eq!(
+                [
+                    count("SELECT seq,item_id,data,board_id FROM"),
+                    count("SELECT recipient,seq,data FROM"),
+                    count("SELECT seq,batch_data FROM"),
+                    count("SELECT agent,key,result FROM"),
+                ],
+                [7, 4, 3, 3],
+                "scan counts for events, inbox events, deliveries, and keyed results"
+            );
             let events = store
                 .events_after(&before, &board_store::EventFilter::default(), 32)
                 .await?;
@@ -2556,7 +2620,7 @@ mod graph {
             for event in events {
                 if let EventBody::ItemUpdated { item, .. } = &event.body {
                     assert!(event.redacted);
-                    assert_eq!(item.title.as_str(), "(deleted item)");
+                    assert!(matches!(item.title.as_str(), "(deleted item)"));
                     count += 1;
                 }
             }
@@ -2566,7 +2630,7 @@ mod graph {
                     .update_item(&ctx, item, patch, Precondition::default())
                     .await?;
                 assert!(replay.replayed);
-                assert_eq!(replay.value.item.title.as_str(), "(deleted item)");
+                assert!(matches!(replay.value.item.title.as_str(), "(deleted item)"));
             }
             Ok(())
         })
