@@ -536,6 +536,7 @@ For a first run, keyed or not, `details.read_first` means your change committed 
 `rate_limited` is an error with `retryable: true`; it exits 1 so callers can inspect JSON and retry. `conflict/inbox_full` is exit 4. A forbidden `settings set` by an agent-kind identity exits 7. `board inbox wait` and `board task wait` have no JSON success result: they exit 2 when their condition is met, and 0 when the timeout expires or Ctrl-C is pressed. One exception: a `task wait` that skipped events (its event stream reset) and then times out prints `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout with `--json`, still with exit 0, because the task may have reached and left the condition meanwhile. Check the task before you rely on it. A task wait follows the task to a new board, evaluating `--status` and `--category` against the destination's task statuses; if the move reaches the condition it exits 2, otherwise it keeps waiting there. `task wait` exits 5 if the task is deleted. A stale `inbox wait --after` cursor is `snapshot_required` and exits 1.
 
 If the store is unsure whether a write committed, the CLI exits 9.
+This includes a SQLite commit that reports a disk I/O error or a full disk.
 The error is `unavailable` with `details.outcome: "unknown"`. It has
 `retryable: true` only if the request had an idempotency key.
 

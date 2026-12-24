@@ -3086,10 +3086,10 @@ the writer raises `started` before a batch with a delete or a purge
 commits (such a job runs alone, §6), sets `committed` to that `started`
 value when the commit succeeds, and then sets `finished`. After a failed
 commit, the SQLite writer runs `ROLLBACK` before it sets `finished` and
-settles the read watches. If the transaction stays open, the counters
-and watches treat the batch as committed. The write still returns the
-commit error. A confirmed rollback advances `started` and `finished`
-but does not change `committed`. Readers use `committed_since(noted)`
+settles the read watches. An unknown outcome advances `committed` and ends
+the affected watches without an exception for an event number. A confirmed
+rollback advances `started` and `finished` and leaves `committed` as it was.
+Readers use `committed_since(noted)`
 with the `finished` value they noted before the read. A reader that waits
 registers for `Store::redaction_settled` before it checks these counters.
 The writer wakes all readers after it sets `finished`. Each
@@ -4363,6 +4363,14 @@ One database file `$BOARD_HOME/board.db`.
   as a copy already delivered (§5 "Comment deletes"). A backend test pauses
   the writer to queue an edit and a delete into one window and checks the cut
   (`a_comment_delete_never_shares_a_writer_batch_with_an_edit`).
+- A failed `COMMIT` reports `WriteOutcomeUnknown` to each job if
+  `ROLLBACK` leaves the transaction open, or if `COMMIT` reports
+  `SQLITE_IOERR` or `SQLITE_FULL`. If the transaction stays open, the writer
+  exits and closes the connection. No more jobs run on that connection.
+  Other commit failures with a confirmed rollback are retryable
+  `unavailable`. In both cases the writer sends no live events or inbox
+  notices for the batch. With an unknown outcome, durable reads and replay
+  can show any events and inbox notices the database stored.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).

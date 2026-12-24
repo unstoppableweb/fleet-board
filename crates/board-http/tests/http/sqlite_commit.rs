@@ -1,0 +1,193 @@
+use super::{Harness, StatusCode, TestResult, Value, create_item, json, within};
+use board_core::{ItemId, Seq};
+use board_store::{DrainStatus, ItemVisibility, Store, VisibilityScope};
+use board_store_sqlite::test_support::{self, CommitFault, Connection};
+use std::{sync::Arc, time::Duration};
+
+fn error_fields(
+    reply: &(StatusCode, Value),
+) -> (StatusCode, Option<&str>, Option<&str>, Option<bool>) {
+    let (status, value) = reply;
+    let error = &value["error"];
+    (
+        *status,
+        error["code"].as_str(),
+        error["details"]["outcome"].as_str(),
+        error["retryable"].as_bool(),
+    )
+}
+
+async fn reopen(h: Harness) -> TestResult<(tempfile::TempDir, Connection)> {
+    let Harness {
+        temp,
+        board,
+        sqlite,
+        server,
+        ..
+    } = h;
+    board.request_shutdown();
+    server.await??;
+    drop(board);
+    Arc::try_unwrap(sqlite)
+        .map_err(|_| "store has another owner")?
+        .close()
+        .await?;
+    let db = Connection::open(temp.path().join("board.db"))?;
+    Ok((temp, db))
+}
+
+#[tokio::test]
+async fn sqlite_commit_closes_a_writer_with_an_open_transaction() -> TestResult {
+    within(async {
+        let h = Harness::start().await?;
+        h.create_fixture_board("commit-check").await?;
+        h.fixture_membership("add_member", "commit-check", "test-agent")
+            .await?;
+        let mut feed = h.sqlite.feed();
+        let mut inbox = h.sqlite.inbox_feed();
+        let before = h.sqlite.head().await?;
+        let create = json!({
+            "method": "create_item",
+            "params": {"board": "commit-check", "kind": "task", "title": "Task"}
+        });
+        let mut keyed = create.clone();
+        keyed["meta"] = json!({"idempotency_key": "write-key"});
+        test_support::set_commit_fault(&h.sqlite, CommitFault::OpenTransaction);
+        let (release, reached) = test_support::hold_next_batch(&h.sqlite);
+        let (unkeyed, keyed, queued) =
+            tokio::join!(h.tcp_rpc(create.clone()), h.tcp_rpc(keyed), async {
+                tokio::task::spawn_blocking(move || reached.recv_timeout(Duration::from_secs(3)))
+                    .await??;
+                while test_support::queued_jobs(&h.sqlite) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                release.send(())?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+            });
+        queued?;
+        let unkeyed = unkeyed?;
+        let keyed = keyed?;
+        let followup = h.tcp_rpc(create).await?;
+        let db = Connection::open(h.temp.path().join("board.db"))?;
+        db.busy_timeout(Duration::from_millis(200))?;
+        let lock = db.execute_batch("BEGIN IMMEDIATE; ROLLBACK").is_ok();
+        drop(db);
+        assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
+        assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
+        let (_temp, db) = reopen(h).await?;
+        let (items, seq, keys): (i64, i64, i64) = db.query_row(
+            "SELECT (SELECT COUNT(*) FROM items), (SELECT MAX(seq) FROM events),
+                    (SELECT COUNT(*) FROM idempotency)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!((items, seq, keys), (0, i64::try_from(before.seq.0)?, 0));
+        assert_eq!(
+            (
+                error_fields(&unkeyed),
+                error_fields(&keyed),
+                error_fields(&followup),
+                lock
+            ),
+            (
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    Some("unknown"),
+                    Some(false)
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    Some("unknown"),
+                    Some(true)
+                ),
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Some("unavailable"),
+                    None,
+                    Some(true)
+                ),
+                true,
+            ),
+        );
+        Ok(())
+    })
+    .await
+}
+
+async fn check_delete(fault: Option<CommitFault>, stored: bool) -> TestResult {
+    let h = Harness::start().await?;
+    let id = create_item(&h, "commit-check").await?;
+    let agent = h.sqlite.get_agent(&"test-agent".parse()?).await?.id;
+    let scope = VisibilityScope::hosted(
+        agent,
+        vec![],
+        ItemVisibility::Items(vec![id.parse::<ItemId>()?]),
+    );
+    let watch = h.sqlite.watch_visibility(scope).await?;
+    assert!(watch.is_open());
+    let noted = h.sqlite.redaction_generation().finished;
+    let before = h.sqlite.head().await?;
+    let mut feed = h.sqlite.feed();
+    let mut inbox = h.sqlite.inbox_feed();
+    if let Some(fault) = fault {
+        test_support::set_commit_fault(&h.sqlite, fault);
+    } else {
+        test_support::fail_next_revoking_commit(&h.sqlite);
+    }
+    let reply = h
+        .rpc(json!({"method": "delete_item", "params": {"item": id}}))
+        .await?;
+    assert_eq!(feed.drain_ready(1), DrainStatus::Idle);
+    assert_eq!(inbox.drain_ready(1), DrainStatus::Idle);
+    let watch_open = watch.is_open();
+    let open_for_event = watch.is_open_for(Some(Seq(before.seq.0 + 1)));
+    let redacted = h.sqlite.redaction_generation().committed_since(noted);
+    let (_temp, db) = reopen(h).await?;
+    let (items, events): (i64, i64) = db.query_row(
+        "SELECT (SELECT COUNT(*) FROM items), (SELECT COUNT(*) FROM events WHERE seq > ?)",
+        [i64::try_from(before.seq.0)?],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let unknown = fault.is_some();
+    assert_eq!(
+        (
+            error_fields(&reply),
+            watch_open,
+            open_for_event,
+            redacted,
+            items,
+            events,
+        ),
+        (
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Some("unavailable"),
+                unknown.then_some("unknown"),
+                Some(!unknown)
+            ),
+            !unknown,
+            !unknown,
+            unknown,
+            i64::from(!stored),
+            i64::from(stored),
+        ),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_commit_reports_io_as_unknown_even_with_a_durable_event() -> TestResult {
+    within(check_delete(Some(CommitFault::IoAfterCommit), true)).await
+}
+
+#[tokio::test]
+async fn sqlite_commit_reports_full_as_unknown() -> TestResult {
+    within(check_delete(Some(CommitFault::Full), false)).await
+}
+
+#[tokio::test]
+async fn sqlite_commit_keeps_watches_open_after_a_confirmed_rollback() -> TestResult {
+    within(check_delete(None, false)).await
+}

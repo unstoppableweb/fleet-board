@@ -106,6 +106,8 @@ struct CommitProbeSlot(
         Mutex<Vec<board_core::ItemRef>>,
     )>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
+    Arc<Mutex<Option<test_support::CommitFault>>>,
+    Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
 /// Tells the test that the writer reached the hold, and waits for its release.
@@ -1230,6 +1232,8 @@ fn writer_loop(
         .take()
         .or_else(|| next_job(conn, &mut receiver, &mut truncate, &mut compaction))
     {
+        #[cfg(feature = "test-support")]
+        CommitProbeSlot::hold(&commit_probe.7);
         let start = Instant::now();
         let alone = first.alone;
         let mut batch = vec![first];
@@ -1454,17 +1458,37 @@ fn writer_loop(
                 }
             }
         }
-        let committed = if (fence.is_some() || redacting) && commit_probe.fails_commit() {
+        #[cfg(feature = "test-support")]
+        let fault = commit_probe
+            .6
+            .lock()
+            .ok()
+            .and_then(|mut fault| fault.take());
+        #[cfg(feature = "test-support")]
+        let injected = fault.map(|fault| fault.commit(conn));
+        #[cfg(not(feature = "test-support"))]
+        let injected = None;
+        let committed = if let Some(result) = injected {
+            result
+        } else if (fence.is_some() || redacting) && commit_probe.fails_commit() {
             Err(rusqlite::Error::InvalidQuery)
         } else {
             conn.execute_batch("COMMIT")
         };
-        let may_have_committed = if committed.is_err() {
+        let mut transaction_open = false;
+        if committed.is_err() {
             let _ = conn.execute_batch("ROLLBACK");
-            !conn.is_autocommit()
-        } else {
-            true
-        };
+            transaction_open = !conn.is_autocommit();
+        }
+        // Treat disk errors at COMMIT as unknown in either connection state.
+        let unknown = transaction_open
+            || committed.as_ref().is_err_and(|error| {
+                matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::SystemIoFailure | rusqlite::ErrorCode::DiskFull)
+                )
+            });
+        let may_have_committed = committed.is_ok() || unknown;
         // The counters before the watches settle: a reader that a settled
         // watch wakes sees the outcome of this batch's redaction.
         if redacting {
@@ -1497,9 +1521,16 @@ fn writer_loop(
             commit_probe.hold_after_revoking_commit();
         }
         for (watch, marked, seqs) in pending {
-            watch.finish_end(marked, may_have_committed, &seqs);
+            // An uncertain event number can be used by a new write.
+            let seqs = if unknown { &[None][..] } else { &seqs };
+            watch.finish_end(marked, may_have_committed, seqs);
         }
         drop(fence);
+        if redacting && may_have_committed && !transaction_open {
+            // The marker waits for a new compaction before a WAL truncate.
+            truncate.vacuum_marker = false;
+            compaction.mark();
+        }
         match committed {
             Ok(()) => {
                 if let Some(now) = prune_at {
@@ -1507,15 +1538,6 @@ fn writer_loop(
                 }
                 for event in pruned {
                     let _ = inbox_feed.send(event);
-                }
-                let checkpoint = replies
-                    .iter()
-                    .any(|(_, result)| result.as_ref().is_ok_and(|outcome| outcome.checkpoint));
-                if checkpoint {
-                    // Before the replies: the marker now waits for a new
-                    // compaction, not for the next truncate.
-                    truncate.vacuum_marker = false;
-                    compaction.mark();
                 }
                 compaction.hooks.batches.fetch_add(1, Ordering::Relaxed);
                 commit_probe.observe(
@@ -1543,15 +1565,24 @@ fn writer_loop(
                     }
                     let _ = reply.send(result);
                 }
-                if checkpoint {
+                if redacting {
                     truncate.run(conn);
                 } else {
                     truncate.retry_due(conn);
                 }
             }
             Err(error) => {
+                let error = if unknown {
+                    StoreError::WriteOutcomeUnknown
+                } else {
+                    StoreError::Unavailable(error.to_string())
+                };
                 for (reply, _) in replies {
-                    let _ = reply.send(Err(StoreError::Unavailable(error.to_string())));
+                    let _ = reply.send(Err(error.clone()));
+                }
+                if transaction_open {
+                    // Exit the writer and drop its connection before any more work.
+                    break;
                 }
             }
         }
@@ -2161,6 +2192,60 @@ pub mod test_support {
     }
 
     pub use crate::CommitProbe;
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum CommitFault {
+        OpenTransaction,
+        IoAfterCommit,
+        Full,
+    }
+
+    impl CommitFault {
+        pub(super) fn commit(self, conn: &mut Connection) -> rusqlite::Result<()> {
+            use rusqlite::ffi;
+            use rusqlite::hooks::TransactionOperation;
+
+            let code = match self {
+                Self::OpenTransaction => {
+                    conn.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Rollback,
+                        } => Authorization::Deny,
+                        _ => Authorization::Allow,
+                    }))?;
+                    ffi::SQLITE_BUSY
+                }
+                Self::IoAfterCommit => {
+                    conn.execute_batch("COMMIT")?;
+                    ffi::SQLITE_IOERR_FSYNC
+                }
+                Self::Full => ffi::SQLITE_FULL,
+            };
+            Err(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+        }
+    }
+
+    pub fn set_commit_fault(store: &crate::SqliteStore, fault: CommitFault) {
+        if let Ok(mut slot) = store.commit_probe.6.lock() {
+            *slot = Some(fault);
+        }
+    }
+
+    pub fn hold_next_batch(store: &crate::SqliteStore) -> crate::RevokingCommitHold {
+        let (reached, at_hold) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = store.commit_probe.7.lock() {
+            *slot = Some((reached, wait));
+        }
+        (release, at_hold)
+    }
+
+    pub fn queued_jobs(store: &crate::SqliteStore) -> usize {
+        store
+            .sender
+            .as_ref()
+            .map_or(0, |sender| sender.max_capacity() - sender.capacity())
+    }
 
     pub async fn latest_watch(
         store: &crate::SqliteStore,
