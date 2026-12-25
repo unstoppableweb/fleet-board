@@ -53,8 +53,6 @@ const LABEL: Record<PropertyMenuProps["kind"], string> = {
 
 const SEARCH: Partial<Record<PropertyMenuProps["kind"], string>> = {
   status: "Search statuses",
-  priority: "Search priorities",
-  estimate: "Search estimates",
   owner: "Search agents",
   labels: "Search labels",
   project: "Search projects",
@@ -389,7 +387,7 @@ export default function PropertyMenu(p: PropertyMenuProps): JSX.Element {
       placement="bottom-start"
       items={items()}
       label={LABEL[p.kind]}
-      searchLabel={p.searchable || p.kind === "priority" ? SEARCH[p.kind] : undefined}
+      searchLabel={p.searchable ? SEARCH[p.kind] : undefined}
       autoFocus={p.kind === "project" || p.kind === "parent" ? "first" : "checked"}
       returnFocus={p.returnFocus}
       onSelect={select}
