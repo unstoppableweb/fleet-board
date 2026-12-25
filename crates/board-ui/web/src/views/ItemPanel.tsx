@@ -41,7 +41,6 @@ import type { Identity } from "../session";
 import { lazyPanel } from "./lazy";
 import { estimateLabel, estimatesOn, scalePoints } from "../estimate";
 import { dismissPending, onItemAction, restoreItemFocus, type ItemAction, type ItemActionCommand, type ItemActionRequest } from "./itemActions";
-import { TaskReference } from "./TaskReference";
 import { SectionHeading, SectionRemove } from "./addForm";
 import { capped } from "./capped";
 import { panelItemRefs } from "../relations";
@@ -1050,6 +1049,7 @@ const SubTasksSection = lazyPanel(() => import("./SubTasks").then((m) => m.defau
 // With its popover: the menu kit's chunk loads with it, not with the task. Pointing at or
 // focusing the due button preloads it, so the picker opens at once.
 const LazyDuePopover = lazyPanel(() => import("./DuePicker").then((m) => m.DuePopover), "the date picker");
+const TaskReference = lazyPanel(() => import("./TaskReference").then((m) => m.TaskReference), "the parent reference", undefined, () => null);
 const DUE_KEY = "Shift+d";
 /** The inline title editor, loaded the first time Rename is used. */
 const LazyTitleEditor = lazyPanel(() => Promise.all([import("./TitleEditor"), tokenTableSettled()]).then(([m]) => m.default), "the title editor");
@@ -1142,6 +1142,7 @@ const LEVEL_LABEL: Record<SubscriptionLevel, string> = {
 };
 
 const BellIcon = (): JSX.Element => navIcon("M4.25 11V7a3.75 3.75 0 0 1 7.5 0v4L13 12H3ZM7 14h2");
+const EditIcon = (): JSX.Element => navIcon("m3 11 7.5-7.5 2 2L5 13H3ZM9.5 4.5l2 2");
 const CalendarIcon = (): JSX.Element => navIcon("M3 4h10v9H3zM3 7h10M5.5 2.5v3m5-3v3");
 const TagIcon = (): JSX.Element => navIcon("M2.5 2.5h5l6 6-5 5-6-6ZM5 5h.1");
 const ProjectIcon = (): JSX.Element => navIcon("m8 2 5.5 3v6L8 14l-5.5-3V5ZM2.5 5 8 8l5.5-3M8 8v6");
@@ -1573,8 +1574,8 @@ function Fields(p: { move: (trigger: HTMLElement) => void; canMove: () => boolea
                   status={controller.statusName(item().status_id)} testid="item-parent" />}
               </Show>
               <Show when={!writeBlocked()}>
-                <IconButton class="row-action" size="sm" label="Change parent" icon={EditIcon} testid="parent-edit"
-                  aria-haspopup="menu" aria-expanded={menu()?.kind === "parent"} disabled={frozen()}
+                <IconButton class="row-action" size="sm" label="Change parent" icon={EditIcon}
+                  aria-haspopup="menu" aria-expanded={menu()?.kind === "parent"} disabled={disabled()}
                   onClick={(e) => openMenu("parent", e.currentTarget as HTMLElement)} />
               </Show>
             </div>

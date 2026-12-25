@@ -15,7 +15,7 @@ import { useLayer } from "./layers";
 import { keyLabel, shortcutKey } from "./shortcuts";
 import "./tooltip.css";
 
-export function Tooltip(props: { label: string; shortcut?: string; children: JSX.Element }): JSX.Element {
+export function Tooltip(props: { label: string; shortcut?: string; testid?: string; dismissFromPage?: boolean; children: JSX.Element }): JSX.Element {
   const id = uid("tooltip");
   const descId = `${id}-description`;
   // A child of the layer the control sits in: the pointer can rest on the tooltip, and a
@@ -55,6 +55,11 @@ export function Tooltip(props: { label: string; shortcut?: string; children: JSX
     e.stopPropagation();
     hide();
   };
+  createEffect(() => {
+    if (!props.dismissFromPage || !shown()) return;
+    document.addEventListener("keydown", onKey, true);
+    onCleanup(() => document.removeEventListener("keydown", onKey, true));
+  });
   const el = resolved();
   const shortcutText = (): string => (props.shortcut === undefined ? "" : keyLabel(shortcutKey(props.shortcut)));
   // What the tooltip adds to the control's name: its text unless that is the name, and the shortcut.
@@ -88,6 +93,7 @@ export function Tooltip(props: { label: string; shortcut?: string; children: JSX
             ref={tip}
             id={id}
             role="tooltip"
+            data-testid={props.testid}
             class="ui-tooltip"
             data-ui-layer={layer}
             data-placed={pos() === null ? undefined : "true"}

@@ -57,12 +57,6 @@
   max-width: 320px;
 }
 
-.page-crumbs > a:first-child {
-  display: flex;
-  align-items: center;
-  gap: var(--space-tight);
-}
-
 .page-crumbs > a:first-child > span {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -78,12 +72,6 @@
 
 .page-crumb-sep {
   color: var(--fg-tertiary);
-}
-
-.page-nav {
-  display: flex;
-  align-items: center;
-  gap: var(--space-tight);
 }
 
 .page-pos {

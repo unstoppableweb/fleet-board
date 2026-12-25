@@ -24,7 +24,7 @@ import { cycleDependency, dependencyRef, errorCode, type ItemController } from "
 import { pickedTaskRef } from "../relations";
 import { allBoards } from "./BoardPicker";
 import { redactText } from "../safeLinks";
-import { ItemPicker, looksLikeRef } from "./ItemPicker";
+import { ItemPicker, looksLikeRef } from "./DuplicateEditor";
 import { capped } from "./capped";
 import { addForm, SectionAdd, SectionHeading, SectionRemove } from "./addForm";
 import "./panelStyles";

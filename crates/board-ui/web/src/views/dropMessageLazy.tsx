@@ -8,18 +8,17 @@ function LoadingDropMessage(props: PromptProps): JSX.Element {
   let cancel!: HTMLButtonElement;
   createEffect(() => { if (!props.hidden) cancel.focus(); });
   return (
-    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
-      <div class="dialog" role="dialog" aria-modal={!props.hidden || undefined}
-        aria-label="Move card" data-testid="drop-message" onKeyDown={(event) => {
-          if (event.key === "Tab") event.preventDefault();
-          if (event.key === "Escape") {
-            event.preventDefault();
-            props.cancel();
-          }
-        }}>
-        <p role="status">Loading move message…</p>
-        <button ref={cancel} type="button" class="tool" data-testid="drop-message-cancel" onClick={() => props.cancel()}>Cancel</button>
-      </div>
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}
+      role="dialog" aria-modal={!props.hidden || undefined} aria-label="Loading move message"
+      data-testid="drop-message" onKeyDown={(event) => {
+        if (event.key === "Tab") event.preventDefault();
+        if (event.key === "Escape") {
+          event.preventDefault();
+          props.cancel();
+        }
+      }}>
+      <button ref={cancel} type="button" class="tool"
+        data-testid="drop-message-cancel" onClick={() => props.cancel()}>Cancel move</button>
     </div>
   );
 }
