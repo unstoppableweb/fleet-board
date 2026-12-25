@@ -50,7 +50,7 @@ export default {
   overrides: [
     {
       // Where tokens are defined: the roles and scales, and the legacy layer.
-      files: [resolve(styles, "tokens.css"), resolve(styles, "legacy.css")],
+      files: [resolve(styles, "tokens.css"), resolve(styles, "catalogue-tokens.css"), resolve(styles, "legacy.css")],
       rules: {
         "color-no-hex": null,
         "color-named": null,
