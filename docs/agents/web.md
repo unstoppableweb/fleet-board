@@ -163,7 +163,7 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
-- **Task content ≤ 167,153 B**: what a typical task open loads (the first load,
+- **Task content ≤ 167,446 B**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: Playwright opens a task with a
   description, a comment, an attachment and a relation, gzips every script
@@ -178,8 +178,8 @@ everywhere; it fails above a checked limit:
   build hash in each name. Give only `entityDrawings.js` a separate 3,393 B
   cap (3,293 B measured plus 100 B of room, at most 4,000 B). Require the
   configured icon to load that chunk and the default icon to skip it.
-  Count all other files against the 167,153 B
-  content cap (167,053 B measured, plus 100 B of room).
+  Count all other files against the 167,446 B
+  content cap (167,346 B measured, plus 100 B of room).
   This includes the drag code that the board requests on mount.
   The script also prints the task panel's static
   closure (the first load plus `src/views/ItemPanel.tsx` and every chunk and
@@ -195,15 +195,16 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 380,560 B** (about 371.6 KB) covers all JS and CSS in
+- **Total at most 381,199 B** (about 372.3 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The hosted inbox recovery build measures 380,460 B, with 100 B of room in the
-  cap. The board identity build measured 376,698 B and used a cap of
+  The hosted inbox and board check build measures 381,099 B, with 100 B of
+  room in the cap. The hosted inbox recovery build measured 380,460 B.
+  The board identity build measured 376,698 B and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with
   deferred drag and the move-message dialog, with 100 B of room in each.
@@ -3370,11 +3371,16 @@ whose manifest lacks the `inbox` feature gets no inbox button.
 - **Board access**: the server refuses board reads and writes after a hosted
   grant ends. For daemons that list `board_access_ended`, the tab opens
   scoped views when the first inbox read succeeds, fails, or reaches five
-  seconds. The inbox shows an error and Retry on failure or timeout.
-  The first cursor prompts a board list check if an error or timeout
-  opened the scoped views.
-  If a check omits a board the tab displayed, the tab uses the access-end
-  path. Every hosted access-end path clears the
+  seconds. The inbox shows an error and Retry on failure or timeout. It
+  retries the hosted read automatically, with a delay from one to 30 seconds.
+  The Waiting on me feed starts with the hosted session.
+  Before it uses a cursor, the tab checks the boards from its views and
+  selectors. This includes the first cursor if the tab already displayed
+  boards, including on a daemon without `board_access_ended`.
+  If the list omits a board, the tab checks it by ID. A confirmed missing
+  board starts the access-end path. If the check fails or takes more than
+  five seconds, the connection screen replaces scoped views during retries.
+  Every hosted access-end path clears the
   page and shows the notice. For an automatic reload, the tab records its
   reload time and a pending notice in session storage. The next session
   check consumes the flag and displays the notice.

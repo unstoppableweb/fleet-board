@@ -4,7 +4,7 @@
 // per session, shared by the board picker and every board view.
 import { createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import { BOARD_ACCESS_ENDED, hostedRpc, reloadOnAccessEnd } from "../accessEnd";
+import { BOARD_ACCESS_ENDED, hostedRpc, reloadOnAccessEnd, shownBoards } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import type { BoardId, InboxEventEnvelope, Rpc } from "../api/types";
 import { InboxController } from "../store/inboxController";
@@ -35,27 +35,21 @@ export interface InboxUi {
 /** Starts the session's inbox: first page and count, then the private stream. Disposed with its owner. */
 export function createInbox(client: ApiClient, onUnauthorized: () => void, presence: PresenceUi | null = null): InboxUi {
   const shown = hostedRpc === client.rpc ? new Set<BoardId>() : undefined;
-  let checkBoardList = false;
+  if (shown) shownBoards.set(client.rpc, shown);
+  // Undefined is startup. False suspends views during access check retries.
+  const [gate, setGate] = createSignal<boolean | undefined>(client.manifest?.events.includes(BOARD_ACCESS_ENDED) ? undefined : true);
+  const ready = () => gate() === true;
   const controller = new InboxController(client.rpc, {
     sent: () => client.sent,
-    compareBoards: shown && ((signal, active) => checkBoardList && shown.size ? import("./BoardPicker").then(
+    compareBoards: shown && ((signal, active) => shown.size ? import("./BoardPicker").then(
       ({ compareBoardAccess }) => compareBoardAccess(client, shown, signal, active),
     ) : undefined),
+    onListFailure: (checkingAccess) => setGate((open) => !checkingAccess && open !== false),
   });
   const [tick, setTick] = createSignal(0, { equals: false });
   const [open, setOpen] = createSignal(false);
   const [stream, setStream] = createSignal<ConnectionState>("connecting");
-  const [ready, setReady] = createSignal(!client.manifest?.events.includes(BOARD_ACCESS_ENDED));
-  const startup = shown && setTimeout(() => {
-    if (!controller.store.cursor) controller.failList();
-  }, 5_000);
-  const unsubscribe = controller.store.subscribe(() => {
-    setTick(0);
-    if (shown && controller.pageFailed && !ready()) {
-      checkBoardList = true;
-      setReady(true);
-    }
-  });
+  const unsubscribe = controller.store.subscribe(() => setTick(0));
   client.onUnread = (count, request) => controller.unreadFromHeader(count, request);
   const fail = (error: unknown): void => {
     if (isApiError(error) && error.code === "unauthorized") onUnauthorized();
@@ -71,8 +65,6 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   };
   let events: EventStream<InboxEventEnvelope> | null = null;
   const offReloaded = controller.onReloaded((cursor) => {
-    checkBoardList = true;
-    clearTimeout(startup);
     events?.close();
     events = new EventStream<InboxEventEnvelope>({
       token: client.token,
@@ -107,11 +99,11 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
         unauthorized: onUnauthorized,
       },
     });
-    setReady(true);
+    setGate(true);
   });
   void controller.load().catch(fail);
   onCleanup(() => {
-    clearTimeout(startup);
+    if (shown) shownBoards.delete(client.rpc);
     inbox.favorites?.dispose();
     offReloaded();
     unsubscribe();

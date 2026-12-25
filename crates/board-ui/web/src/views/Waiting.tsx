@@ -6,6 +6,7 @@
 // wait (`store/waiting.ts`). Questions are agent-written: text, never HTML.
 // The item panel's "Waiting on" section is `WaitingSection.tsx`.
 import { createSignal, onCleanup, Show, type JSX } from "solid-js";
+import { hostedRpc } from "../accessEnd";
 import { isApiError, type ApiClient } from "../api/client";
 import { WAITING_FEATURE, type EventEnvelope, type Manifest } from "../api/types";
 import { waitingEntry, type Identity } from "../session";
@@ -46,7 +47,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
     onCleanup(inbox.controller.onReloaded(() => void feed.load()));
     onCleanup(inbox.onReset(() => feed.reset()));
   }
-  if (!inbox || inbox.ready()) void feed.load();
+  if (!inbox || inbox.ready() || client.rpc === hostedRpc) void feed.load();
   onCleanup(() => feed.dispose());
   const ordered = waitingEntry("signed-in", client.manifest?.features ?? null, true) === "live";
   return { feed, ordered, tick, applyBoardEvent: (event) => feed.applyBoardEvent(event) };
@@ -73,12 +74,14 @@ export function WaitingEntry(props: { current?: boolean; waiting: WaitingUi | nu
     waiting.tick();
     return waiting.feed;
   };
+  const hosted = waiting.feed.rpc === hostedRpc;
   const count = (): string => countText(feed());
-  const name = (): string => (count() === "" ? "Waiting on me" : `Waiting on me, ${count()}`);
+  const failed = (): boolean => hosted && feed().error !== null;
+  const name = (): string => failed() ? "Waiting on me, could not load" : count() ? `Waiting on me, ${count()}` : "Waiting on me";
   const label = () => (
     <>
       <WaitingIcon />Waiting on me
-      <Show when={feed().items.length > 0}>
+      <Show when={count() && !failed()} fallback={failed() && <span class="muted">Error</span>}>
         <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
       </Show>
     </>
