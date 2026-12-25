@@ -644,7 +644,8 @@ board task wait web/phase-6/client --status Done
 Hosted agents can use `board task wait` and `board watch` on boards they can
 read. After a move, `board task wait` follows the returned cursor through
 short pages. If a page requests a new snapshot, the wait marks a gap.
-Use `board inbox watch` for notifications you receive.
+Use `board inbox watch` for notifications you receive. The command skips
+browser access-end signals in all output modes.
 
 ## Retry after an unknown outcome
 

@@ -1307,6 +1307,7 @@ pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseRes
 #[doc(hidden)]
 pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let s = store.as_ref();
+    grant_end_signals_follow_hosted_membership(s).await?;
     let owner = context_as(s, "inbox-scope-owner", 1).await?;
     let reader = context_as(s, "inbox-scope-reader", 1).await?;
     let reader_id = id_of(&reader)?;
@@ -1516,6 +1517,174 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     hosted_inbox_moved_board_scope(s, moving).await?;
     hosted_inbox_recorded_board_scope(s, recorded).await?;
     hosted_inbox_quoted_task_scope(s, reader_id, quoted).await
+}
+
+async fn grant_end_signals_follow_hosted_membership(s: &dyn Store) -> CaseResult {
+    let owner = &context_as(s, "grant-signal-owner", 1).await?;
+    let reader = &context_as(s, "grant-signal-reader", 1).await?;
+    let id = id_of(reader)?;
+    let owner_id = id_of(owner)?;
+    let local = board(s, owner, "local-grant").await?;
+    let hosted = board(s, owner, "hosted-grant").await?;
+    let deleted = board(s, owner, "deleted-grants").await?;
+    for board in [local, hosted, deleted] {
+        grant(s, board, id).await?;
+    }
+    let start = s.inbox_head(id).await?;
+    let owner_start = s.inbox_head(owner_id).await?;
+    s.leave_board(reader, local).await?;
+    s.delete_board(&admin(), local).await?;
+    assert_eq!(s.inbox_head(id).await?, start, "local grant removal");
+    assert_eq!(
+        s.inbox_head(owner_id).await?,
+        owner_start,
+        "local board deletion"
+    );
+
+    s.set_admin_grants_only(true);
+    let lookup = AgentLookup::Id(id);
+    let scope = || Target::AdminBoard(BoardRef::Id(hosted));
+    s.set_member_role(&admin(), hosted, lookup.clone(), BoardRole::Admin)
+        .await?;
+    let start = s.inbox_head(id).await?;
+    s.set_member_role(&admin(), hosted, lookup.clone(), BoardRole::Member)
+        .await?;
+    s.get_board_for_member(hosted, id).await?;
+    let events = s.inbox_after(id, &start, 10).await?;
+    assert_eq!(events.len(), 1);
+    assert!(
+        matches!(&events[0].body, InboxEventBody::MessageReceived { message }
+        if message.topic == Some(Topic::RoleChanged))
+    );
+    s.set_member_role(&admin(), hosted, lookup.clone(), BoardRole::Admin)
+        .await?;
+
+    let start = s.inbox_head(id).await?;
+    let counts = s.inbox_counts(id).await?;
+    let rows = || s.list_inbox(id, InboxFilter::default(), PageRequest::first());
+    let before = rows().await?.items;
+    let remove = || s.remove_member(reader, hosted, lookup.clone(), false);
+    run(id, "remove_member", scope(), remove()).await?;
+    assert!(run(id, "remove_member", scope(), remove()).await.is_err());
+    let former = BoardRef::Slug(BoardSlug::parse("hosted-grant")?);
+    assert!(matches!(
+        s.get_board_scoped(&former, id).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    let events = s.inbox_after(id, &start, 10).await?;
+    assert_eq!(events.len(), 1, "self-removal appends one signal");
+    assert_eq!(events[0].body.kind(), "board_access_ended");
+    assert_eq!(s.inbox_counts(id).await?, counts);
+    assert!(rows().await?.items == before, "inbox contents match");
+
+    grant(s, hosted, id).await?;
+    let start = s.inbox_head(id).await?;
+    for _ in 0..2 {
+        s.remove_member(&admin(), hosted, lookup.clone(), false)
+            .await?;
+    }
+    let events = s.inbox_after(id, &start, 10).await?;
+    assert_eq!(
+        events.len(),
+        1,
+        "removal by an administrator appends one notice"
+    );
+    assert!(
+        matches!(&events[0].body, InboxEventBody::MessageReceived { message }
+        if message.topic == Some(Topic::MemberRemoved))
+    );
+
+    grant(s, hosted, id).await?;
+    s.set_member_role(&admin(), hosted, lookup.clone(), BoardRole::Admin)
+        .await?;
+    let mut settings = s.get_settings().await?.value;
+    settings.inbox.notify_self = true;
+    s.set_settings(&admin(), (&settings).into()).await?;
+    let start = s.inbox_head(id).await?;
+    run(id, "remove_member", scope(), remove()).await?;
+    let events = s.inbox_after(id, &start, 10).await?;
+    assert_eq!(events.len(), 1, "self-notification appends one notice");
+    assert!(
+        matches!(&events[0].body, InboxEventBody::MessageReceived { message }
+        if message.topic == Some(Topic::MemberRemoved))
+    );
+    settings.inbox.notify_self = false;
+    s.set_settings(&admin(), (&settings).into()).await?;
+
+    let mut delete = owner.clone();
+    delete.idempotency = Some(crate::Idempotency {
+        key: board_core::IdempotencyKey::parse("delete-grants")?,
+        method: "delete_board".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([7; 32]),
+    });
+    let start = s.inbox_head(id).await?;
+    let owner_start = s.inbox_head(owner_id).await?;
+    let counts = s.inbox_counts(id).await?;
+    // Deletion redacts message text. Compare row IDs and read states.
+    let row_state = || async {
+        let page = rows().await?;
+        Ok::<_, StoreError>(
+            page.items
+                .into_iter()
+                .map(|row| (row.id, row.read_at))
+                .collect::<Vec<_>>(),
+        )
+    };
+    let before = row_state().await?;
+    let delete_scope = || Target::AdminBoard(BoardRef::Id(deleted));
+    let write = run(
+        owner_id,
+        "delete_board",
+        delete_scope(),
+        s.delete_board(&delete, deleted),
+    )
+    .await?;
+    let retry = run(
+        owner_id,
+        "delete_board",
+        delete_scope(),
+        s.lookup_scoped_idempotency(&delete),
+    )
+    .await?;
+    assert!(retry.is_some_and(|entry| entry.cursor == write.cursor));
+    let former = BoardRef::Slug(BoardSlug::parse("deleted-grants")?);
+    assert!(matches!(
+        s.get_board_scoped(&former, id).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    for (agent, cursor) in [(id, start), (owner_id, owner_start)] {
+        let events = s.inbox_after(agent, &cursor, 10).await?;
+        assert_eq!(events.len(), 1, "deletion appends one signal per member");
+        assert_eq!(events[0].body.kind(), "board_access_ended");
+    }
+    assert_eq!(s.inbox_counts(id).await?, counts);
+    assert!(
+        row_state().await? == before,
+        "inbox rows and read states match"
+    );
+    s.set_admin_grants_only(false);
+    Ok(())
+}
+
+/// A failed commit preserves the grant and the private cursor.
+pub async fn rolled_back_board_deletion_preserves_grants_and_private_cursors(
+    s: &dyn Store,
+    fail_commit: impl FnOnce(),
+) -> CaseResult {
+    let owner = context_as(s, "rollback-owner", 1).await?;
+    let id = id_of(&owner)?;
+    let board = board(s, &owner, "rollback-board").await?;
+    s.set_admin_grants_only(true);
+    let start = s.inbox_head(id).await?;
+    let counts = s.inbox_counts(id).await?;
+    let mut feed = s.inbox_feed();
+    fail_commit();
+    assert!(s.delete_board(&admin(), board).await.is_err());
+    s.get_board_for_member(board, id).await?;
+    assert_eq!(s.inbox_head(id).await?, start);
+    assert_eq!(s.inbox_counts(id).await?, counts);
+    assert_eq!(feed.drain_ready(1), crate::DrainStatus::Idle);
+    Ok(())
 }
 
 /// A reader with twelve open claims on a board leaves it, with a summary

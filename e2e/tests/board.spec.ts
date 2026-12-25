@@ -1016,6 +1016,177 @@ test("hosted search reads and writes its field in memory", async ({ page }) => {
   await expect(page).toHaveURL(boardUrl(state, board));
 });
 
+test("private access signals clear both tabs and reload each tab one time", async ({ page, browser }) => {
+  const state = readState();
+  const former = await createBoard(state, "former-board");
+  const other = await createBoard(state, "open-board");
+  const visitor = await newAgent(state, "shared-visitor", "human");
+  for (const board of [former, other]) await joinBoard(state, board, visitor);
+  await admin(state, "set_member_role", { board: former, agent: visitor.agent.id, role: "admin" });
+  const second = await browser.newContext();
+  const otherTab = await second.newPage();
+  let endAccess!: () => void;
+  const ended = new Promise<void>((resolve) => { endAccess = resolve; });
+  let releaseCursor!: () => void;
+  const cursorGate = new Promise<void>((resolve) => { releaseCursor = resolve; });
+  let cursorRequested = false;
+  let firstLoadFailed = false;
+  let cursorReleased = false;
+  let earlyScopedReads = 0;
+  let deleted = false;
+  let closing = false;
+  const counters = [0, 0];
+  const started = [false, false];
+  const resumed = [false, false];
+  try {
+    for (const [index, tab] of [page, otherTab].entries()) {
+      let head: string;
+      let signal: string;
+      await authorize(tab, state, visitor);
+      await tab.addInitScript(() => { Math.random = () => 0.9; });
+      await tab.route("**/api/v1/hello", async (route) => {
+        const response = await route.fetch();
+        const json = await response.json();
+        json.manifest.features.push("board.join_requires_grant");
+        json.manifest.events.push("board_access_ended");
+        await route.fulfill({ response, json });
+      });
+      // Model the hosted private stream and its snapshot cursor.
+      await tab.route("**/api/v1/inbox/events*", async (route) => {
+        started[index] = true;
+        await ended;
+        if (closing) return;
+        const after = route.request().headers()["last-event-id"];
+        if (after === signal && counters[index] === 2) resumed[index] = true;
+        const body = after === head
+          ? `id: ${signal}\nevent: board_access_ended\ndata: ${JSON.stringify({ cursor: signal, seq: Number(signal.split(".")[1]), at: 1, kind: "board_access_ended", data: {} })}\n\n`
+          : ": ready\n\n";
+        await route.fulfill({ contentType: "text/event-stream", body });
+      });
+      await tab.route("**/api/v1/rpc", async (route) => {
+        const { method, params } = route.request().postDataJSON();
+        if (index === 1 && !cursorReleased &&
+            ["find_items", "list_boards"].includes(method)) earlyScopedReads++;
+        if (method === "inbox_after") {
+          await ended;
+          return route.fulfill({ json: { ok: true, result: { events: [], cursor: signal } } });
+        }
+        if (method !== "list_inbox" || !params.unread_only) return route.fallback();
+        if (index === 1 && !cursorReleased) {
+          if (!firstLoadFailed) {
+            firstLoadFailed = true;
+            return route.fulfill({ status: 503, json: { ok: false, error: { code: "unavailable", message: "Try again" } } });
+          }
+          cursorRequested = true;
+          await cursorGate;
+          if (closing) return;
+        }
+        const response = await route.fetch();
+        const json = await response.json();
+        if (deleted) {
+          json.result.cursor = signal;
+        } else {
+          head = json.result.cursor;
+          const [store, seq] = head.split(".");
+          signal = `${store}.${Number(seq) + 1}.00000001`;
+        }
+        await route.fulfill({ response, json });
+      });
+    }
+    await page.goto(boardUrl(state, former));
+    await otherTab.goto(`${state.httpUrl}/#/`);
+    const picker = (board: string) => otherTab.locator(`.picker [data-slug="${board}"]`);
+    const formerRail = (tab: Page) => tab.locator(`[data-testid="nav-board"][data-slug="${former}"]`);
+    await expect.poll(() => cursorRequested).toBe(true);
+    await expect(otherTab.getByTestId("connecting")).toHaveText("Connecting…");
+    expect(earlyScopedReads).toBe(0);
+    cursorReleased = true;
+    releaseCursor();
+    await expect(picker(other)).toBeVisible();
+    await expect(picker(former)).toBeVisible();
+    await expect(formerRail(page)).toBeVisible();
+    await expect.poll(() => started.every(Boolean)).toBe(true);
+    for (const [index, tab] of [page, otherTab].entries()) {
+      tab.on("request", (request) => {
+        if (request.isNavigationRequest() && request.frame() === tab.mainFrame()) counters[index]++;
+      });
+    }
+    await rpc(state, "delete_board", { board: former }, visitor);
+    deleted = true;
+    const reloaded = Promise.all([page.waitForEvent("load"), otherTab.waitForEvent("load")]);
+    endAccess();
+    await expect(otherTab.getByRole("alert")).toBeVisible();
+    await expect(picker(other)).toHaveCount(0);
+    await expect(picker(former)).toHaveCount(0);
+    expect(counters[1]).toBe(0);
+    await expect.poll(() => counters).toEqual([1, 1]);
+    await reloaded;
+    for (const tab of [page, otherTab]) {
+      await expect(tab.getByRole("alert")).toHaveText("A board is no longer available to you. Reload the page to continue.");
+      await expect(tab.getByTestId("left-nav")).toHaveCount(0);
+    }
+    await Promise.all([page.reload(), otherTab.reload()]);
+    await expect(page.getByTestId("board-unavailable")).toBeVisible();
+    await expect(page.locator(`[data-testid="nav-board"][data-slug="${other}"]`)).toBeVisible();
+    await expect(formerRail(page)).toHaveCount(0);
+    await expect(picker(other)).toBeVisible();
+    await expect(picker(former)).toHaveCount(0);
+    await expect.poll(() => resumed.every(Boolean)).toBe(true);
+    expect(counters).toEqual([2, 2]);
+  } finally {
+    closing = true;
+    endAccess();
+    releaseCursor();
+    await second.close();
+  }
+});
+
+test("a repeated hosted inbox reset shows the notice and limits reloads", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "inbox-reset");
+  await authorize(page, state);
+  await page.clock.install();
+  await page.addInitScript(() => { Math.random = () => 0.25; });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    json.manifest.events.push("board_access_ended");
+    await route.fulfill({ response, json });
+  });
+  let sendReset!: () => void;
+  const reset = new Promise<void>((resolve) => { sendReset = resolve; });
+  let streams = 0;
+  await page.route("**/api/v1/inbox/events*", async (route) => {
+    streams++;
+    await reset;
+    await route.fulfill({ contentType: "text/event-stream", body: 'event: reset\ndata: {"reason":"snapshot_required"}\n\n' });
+  });
+  try {
+    await page.goto(boardUrl(state, board));
+    await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
+    await expect.poll(() => streams).toBe(1);
+    let navigations = 0;
+    page.on("request", (request) => {
+      if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+    });
+    const reloaded = page.waitForEvent("load");
+    sendReset();
+    await expect.poll(() => navigations).toBe(1);
+    await reloaded;
+    const notice = page.getByRole("alert");
+    await expect(notice).toHaveText("A board is no longer available to you. Reload the page to continue.");
+    expect(streams).toBe(1);
+    await page.reload();
+    await expect.poll(() => streams).toBe(2);
+    await expect(notice).toBeVisible();
+    await page.clock.runFor(3_001);
+    expect(navigations).toBe(2);
+  } finally {
+    sendReset();
+  }
+});
+
 test("an access-end reload keeps the history positions and shows the notice", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "access-end");

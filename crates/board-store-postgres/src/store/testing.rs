@@ -485,6 +485,22 @@ pub fn hosted_inbox_scope_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::hosted_inbox_scope_contract)
 }
 
+pub fn rolled_back_board_deletion_preserves_grants_and_private_cursors(
+    new: NewFixture<'_>,
+) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async {
+        conformance::rolled_back_board_deletion_preserves_grants_and_private_cursors(
+            &store,
+            || {
+                store.fail_next_commit_as_rollback();
+            },
+        )
+        .await?;
+        Ok(())
+    })
+}
+
 /// The write clock decides whether a recipient is expired: a recipient whose
 /// `expires_at` is the write time is refused, one tick before it is not.
 /// The shared contract runs against the wall clock; this pins the store's

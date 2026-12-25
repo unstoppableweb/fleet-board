@@ -46,7 +46,7 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
     onCleanup(inbox.controller.onReloaded(() => void feed.load()));
     onCleanup(inbox.onReset(() => feed.reset()));
   }
-  void feed.load();
+  if (!inbox || inbox.ready()) void feed.load();
   onCleanup(() => feed.dispose());
   const ordered = waitingEntry("signed-in", client.manifest?.features ?? null, true) === "live";
   return { feed, ordered, tick, applyBoardEvent: (event) => feed.applyBoardEvent(event) };

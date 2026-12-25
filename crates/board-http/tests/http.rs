@@ -907,6 +907,13 @@ async fn hello_mutations_conflicts_and_idempotent_results() -> TestResult {
     assert_eq!(hello.protocol, 4);
     assert!(hello.manifest.has_method("claim_next_task"));
     assert!(hello.manifest.has_method("claim_next_owned_task"));
+    assert!(
+        !hello
+            .manifest
+            .events
+            .iter()
+            .any(|kind| kind == "board_access_ended")
+    );
     let (status, _) = h
         .rpc(json!({"method":"create_board","params":{"slug":"web"}}))
         .await?;
@@ -10071,6 +10078,39 @@ async fn hosted_inbox_sse_idle_stream_ends_after_a_grant_end() -> TestResult {
         h.finish().await?;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_closes_at_board_deletion_and_replays_the_access_signal() -> TestResult {
+    let (h, _, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let (_, before) = h.rpc_as(true, Some(&token), list).await?;
+    let cursor = &before["result"]["cursor"];
+    let mut idle = open_inbox_stream(&h, &token, Some(cursor)).await?;
+    h.fixture_rpc("delete_board", json!({"board":"granted"}))
+        .await?;
+    assert_inbox_stream_ends(&mut idle).await?;
+    let mut replay = open_inbox_stream(&h, &token, Some(cursor)).await?;
+    let event = next_message(&mut replay, &mut SseParser::new()).await?;
+    let data: Value = serde_json::from_str(&event.data)?;
+    assert_eq!(event.event.as_deref(), Some("board_access_ended"));
+    assert_eq!(event.id.as_deref(), data["cursor"].as_str());
+    assert!(
+        data["data"] == json!({}),
+        "access signal has an empty payload"
+    );
+    let response = h.uds(get("/api/v1/hello")?).await?;
+    let hello: Welcome = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(hello.protocol, 4);
+    assert!(
+        hello
+            .manifest
+            .events
+            .iter()
+            .any(|kind| kind == "board_access_ended")
+    );
+    drop(replay);
+    h.finish().await
 }
 
 /// A move between two boards that the caller does not read ends nothing; a
