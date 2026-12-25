@@ -79,6 +79,8 @@ struct Job {
     /// before it commit, publish and return first, so no buffered outcome
     /// with text that the job removes leaves after its commit.
     alone: bool,
+    #[cfg(feature = "test-support")]
+    rollback_probe: Option<test_support::RollbackProbe>,
 }
 
 /// Called on the writer thread after each committed batch, with the values
@@ -1059,6 +1061,10 @@ impl SqliteStore {
         let store_id = self.store_id;
         let writer_clock = self.writer_clock.clone();
         let scope = board_store::write_scope::capture();
+        #[cfg(feature = "test-support")]
+        let rollback_probe = test_support::RollbackProbe::for_write(&ctx);
+        #[cfg(feature = "test-support")]
+        let alone = alone || rollback_probe.is_some();
         let (reply, receive) = oneshot::channel();
         let work = Box::new(move |conn: &Connection, admin_grants_only| {
             let now_at_write = ctx.now.max(writer_clock.now());
@@ -1177,12 +1183,17 @@ impl SqliteStore {
                 now,
                 reply,
                 alone,
+                #[cfg(feature = "test-support")]
+                rollback_probe,
             })
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        let result = receive
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+        let Ok(result) = receive.await else {
+            // A panic can drop a reply before the writer signals.
+            let _ = self.writer_stop.clone().wait_for(|stopped| *stopped).await;
+            return Err(StoreError::Unavailable("writer closed".into()));
+        };
+        let result = result?;
         let seq = result.seq();
         board_store::commit_note::record_at(result.generation, result.checkpoint, seq);
         Ok(Written {
@@ -1212,6 +1223,35 @@ impl Drop for SqliteStore {
     }
 }
 
+struct StopOnPanic<'a>(&'a tokio::sync::watch::Sender<bool>);
+
+impl Drop for StopOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            signal_writer_stop(self.0);
+        }
+    }
+}
+
+fn signal_writer_stop(stopped: &tokio::sync::watch::Sender<bool>) {
+    if !*stopped.borrow() {
+        tracing::error!(
+            action = "Restart the daemon to resume writes",
+            "sqlite.writer.stopped"
+        );
+        stopped.send_replace(true);
+    }
+}
+
+fn rollback_stops_writer(conn: &Connection, stopped: &tokio::sync::watch::Sender<bool>) -> bool {
+    let _ = conn.execute_batch("ROLLBACK");
+    if conn.is_autocommit() {
+        return false;
+    }
+    signal_writer_stop(stopped);
+    true
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The writer thread owns each of its parts; a struct would only rename them."
@@ -1229,6 +1269,7 @@ fn writer_loop(
     mut compaction: Compaction,
     stopped: &tokio::sync::watch::Sender<bool>,
 ) {
+    let _stop_on_panic = StopOnPanic(stopped);
     let mut last_pruned = None;
     // A job that must run alone and arrived while a batch was collecting:
     // it starts the next batch.
@@ -1239,6 +1280,11 @@ fn writer_loop(
     {
         #[cfg(feature = "test-support")]
         CommitProbeSlot::hold(&commit_probe.7);
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = first.rollback_probe {
+            probe.install(conn);
+            last_pruned = None;
+        }
         let start = Instant::now();
         let alone = first.alone;
         let mut batch = vec![first];
@@ -1279,7 +1325,9 @@ fn writer_loop(
                 [now.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
             )
         {
-            let _ = conn.execute_batch("ROLLBACK");
+            if rollback_stops_writer(conn, stopped) {
+                break;
+            }
             for job in batch {
                 let _ = job
                     .reply
@@ -1295,7 +1343,9 @@ fn writer_loop(
         let pruned = match pruning {
             Ok(events) => events,
             Err(error) => {
-                let _ = conn.execute_batch("ROLLBACK");
+                if rollback_stops_writer(conn, stopped) {
+                    break;
+                }
                 for job in batch {
                     let _ = job.reply.send(Err(error.clone()));
                 }
@@ -1329,7 +1379,9 @@ fn writer_loop(
             replies.push((job.reply, result));
         }
         if let Some(error) = fatal {
-            let _ = conn.execute_batch("ROLLBACK");
+            if rollback_stops_writer(conn, stopped) {
+                break;
+            }
             for (reply, _) in replies {
                 let _ = reply.send(Err(StoreError::Unavailable(error.clone())));
             }
@@ -1595,11 +1647,7 @@ fn writer_loop(
                     StoreError::Unavailable(error.to_string())
                 };
                 if transaction_open {
-                    tracing::error!(
-                        action = "Restart the daemon to resume writes",
-                        "sqlite.writer.stopped"
-                    );
-                    stopped.send_replace(true);
+                    signal_writer_stop(stopped);
                 }
                 for (reply, _) in replies {
                     let _ = reply.send(Err(error.clone()));
@@ -2256,13 +2304,83 @@ pub mod test_support {
         }
     }
 
+    #[derive(Clone, Copy)]
+    pub(super) enum RollbackProbe {
+        KeyPrune,
+        InboxPrune,
+        Savepoint,
+    }
+
+    impl RollbackProbe {
+        pub(super) fn for_write(ctx: &board_store::WriteCtx) -> Option<Self> {
+            if ctx.actor.name() != "writer" {
+                return None;
+            }
+            match std::env::var("BOARD_TEST_SQLITE_COMMIT_MODE").as_deref() {
+                Ok("key-prune") => Some(Self::KeyPrune),
+                Ok("inbox-prune") => Some(Self::InboxPrune),
+                Ok("savepoint") => Some(Self::Savepoint),
+                _ => None,
+            }
+        }
+
+        pub(super) fn install(self, conn: &mut Connection) {
+            use rusqlite::hooks::TransactionOperation;
+
+            let installed =
+                conn.authorizer(Some(move |ctx: AuthContext<'_>| match (self, ctx.action) {
+                    (
+                        _,
+                        AuthAction::Transaction {
+                            operation: TransactionOperation::Rollback,
+                        },
+                    )
+                    | (
+                        Self::KeyPrune,
+                        AuthAction::Delete {
+                            table_name: "idempotency",
+                        },
+                    )
+                    | (
+                        Self::InboxPrune,
+                        AuthAction::Read {
+                            table_name: "settings",
+                            ..
+                        },
+                    )
+                    | (
+                        Self::Savepoint,
+                        AuthAction::Savepoint {
+                            operation: TransactionOperation::Release,
+                            savepoint_name: "job",
+                        },
+                    ) => Authorization::Deny,
+                    _ => Authorization::Allow,
+                }));
+            assert!(installed.is_ok(), "install the writer probe");
+        }
+    }
+
     pub(super) fn startup_commit_probe() -> crate::CommitProbeSlot {
         let probe = crate::CommitProbeSlot::default();
-        if std::env::var_os("BOARD_TEST_SQLITE_COMMIT_MODE").as_deref()
-            == Some(std::ffi::OsStr::new("open"))
-            && let Ok(mut slot) = probe.6.lock()
-        {
-            *slot = Some(CommitFault::OpenItemTransaction);
+        match std::env::var("BOARD_TEST_SQLITE_COMMIT_MODE").as_deref() {
+            Ok("open") => {
+                if let Ok(mut slot) = probe.6.lock() {
+                    *slot = Some(CommitFault::OpenItemTransaction);
+                }
+            }
+            Ok("panic") => {
+                if let Ok(mut slot) = probe.0.lock() {
+                    *slot = Some(Arc::new(|_, events| {
+                        if events.iter().any(|event| {
+                            matches!(event.body, board_core::EventBody::ItemCreated { .. })
+                        }) {
+                            panic!("end the writer thread");
+                        }
+                    }));
+                }
+            }
+            _ => {}
         }
         probe
     }

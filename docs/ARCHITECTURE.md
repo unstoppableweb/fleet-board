@@ -4394,6 +4394,8 @@ One database file `$BOARD_HOME/board.db`.
   `unavailable`. For an unknown outcome, the writer requests replay on both
   feeds before it replies. Subscribers read from their last cursors to get
   any events and inbox notices that the database stored.
+- The same stop applies if a rollback during pruning or savepoint cleanup
+  leaves the transaction open, or if the writer panics.
 - **Reads** run on a small pool of read-only connections (default 5) via
   `spawn_blocking`; each snapshot read is one read transaction (consistent
   with the cursor it returns).
