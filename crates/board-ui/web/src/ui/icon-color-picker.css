@@ -1,4 +1,6 @@
 .appearance-picker.ui-popover {
+  /* The discard dialog can open while the picker is dirty. */
+  z-index: var(--z-index-drawer);
   display: flex;
   flex-direction: column;
   width: 360px;
@@ -7,16 +9,8 @@
 }
 
 .appearance-scroll {
-  min-height: 0;
   overflow: auto;
   padding: var(--space-tight);
-}
-
-.appearance-scroll > fieldset {
-  min-inline-size: 0;
-  padding: 0;
-  margin: 0;
-  border: 0;
 }
 
 .appearance-choices {
@@ -58,8 +52,7 @@
   --swatch-edge: light-dark(transparent, var(--line-swatch));
 }
 
-.appearance-colors + .muted,
-.appearance-custom + .muted {
+:is(.appearance-colors, .appearance-custom) + .muted {
   margin-top: var(--space-inline);
 }
 
@@ -77,17 +70,12 @@
 }
 
 .appearance-plane {
-  --picker-white: var(--fg-primary);
-  --picker-black: var(--bg-base);
-  --picker-hue: var(--bg-muted);
+  --picker-plane: var(--bg-muted);
 
   height: 92px;
   border: 0;
   border-radius: var(--radius-row);
-  background:
-    linear-gradient(transparent, var(--picker-black)),
-    linear-gradient(90deg, var(--picker-white), transparent),
-    var(--picker-hue);
+  background: var(--picker-plane);
   cursor: crosshair;
   touch-action: none;
 }

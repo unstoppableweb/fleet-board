@@ -908,12 +908,11 @@ export function BoardView(props: {
   };
   const appearance = props.client.manifest?.features.includes("board.appearance_guard");
   const [openAppearance, setOpenAppearance] = createSignal<(opener: HTMLElement) => void>();
-  const heading = () => {
-    const current = board();
-    return (
-      <span class="entity-label">
-        {current && <a class="entity-label"
-          href={appearance && admin() ? openAppearance() && section() !== null ? location.hash : settingsHash(current.slug, "appearance") : undefined}
+  const heading = (
+    <span class="entity-label">
+      <Show when={board()}>{(current) => (
+        <a class="entity-label"
+          href={appearance && admin() ? settingsHash(current().slug, (openAppearance() && section()) ?? "appearance") : undefined}
           aria-label={appearance && admin() ? "Change board icon and color" : undefined}
           onClick={(event) => {
             const open = openAppearance();
@@ -921,12 +920,12 @@ export function BoardView(props: {
             event.preventDefault();
             open(event.currentTarget);
           }}>
-          <EntityIcon icon={current.icon} color={current.color} size={20} fallback={current.id} />
-        </a>}
-        <span>{boardName()}</span>
-      </span>
-    );
-  };
+          <EntityIcon icon={current().icon} color={current().color} size={20} fallback={current().id} />
+        </a>
+      )}</Show>
+      <span>{boardName()}</span>
+    </span>
+  );
 
   return (
     <div class="app">
@@ -936,7 +935,7 @@ export function BoardView(props: {
         drawer={drawer}
         itemExit={itemExit}
         pageOpen={pageOpen}
-        title={heading()}
+        title={heading}
         titleTooltip={boardName()}
         afterTitle={
           <Show when={board()}>

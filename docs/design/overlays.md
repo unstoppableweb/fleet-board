@@ -81,8 +81,10 @@ Name it with `aria-label` or `aria-labelledby`.
 The board icon and color picker opens with focus in Search icons. Each
 group of choices has one tab stop. Arrow keys move between its choices.
 Escape closes the custom color area first and the picker on the next
-press. On a phone, the picker fills the available width. Its color and
-icon choices have 44 px targets, and its actions stay visible below the
+press. An outside press keeps an unapplied picker draft open so navigation can
+ask before discarding it. The confirmation is above the picker. On a phone,
+the picker fills the available width. Color and icon choices have 44 px
+targets, and the actions stay visible below the
 scroll area. At 360 × 640 px, Custom color stays open and the top of the
 icon grid remains visible.
 

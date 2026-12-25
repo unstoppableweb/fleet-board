@@ -685,6 +685,7 @@ export class BoardStore {
     const membershipNewer = seq >= this.memberSeq;
     const roleNewer = role !== undefined && seq >= this.roleSeq;
     if (!membershipNewer && !roleNewer) return;
+    const carried = this.membershipCarried;
     this.membershipCarried = false;
     const nextMember = membershipNewer ? member : this.currentMember;
     let nextRole = this.currentRole;
@@ -699,7 +700,7 @@ export class BoardStore {
     }
     if (membershipNewer) this.memberSeq = seq;
     if (!this.roles || nextMember !== true) nextRole = null;
-    if (this.currentMember === nextMember && this.currentRole === nextRole) return;
+    if (!carried && this.currentMember === nextMember && this.currentRole === nextRole) return;
     this.batch(() => {
       this.currentMember = nextMember;
       this.currentRole = nextRole;

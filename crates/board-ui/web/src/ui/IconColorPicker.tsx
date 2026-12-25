@@ -1,5 +1,4 @@
-import { createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
-import { registerDraft } from "../navGuard";
+import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import { Button } from "./Button";
 import { EntityIcon } from "./EntityIcon";
 import drawings from "./entityDrawings";
@@ -16,6 +15,7 @@ interface Props {
   anchor: HTMLElement;
   fallback: string;
   busy: boolean;
+  trackDraft(place: string, dirty: () => boolean): void;
   onReady(): void;
   onApply(initial: Appearance, value: Appearance): void;
   onCancel(): void;
@@ -25,8 +25,8 @@ const { presets } = EntityIcon.choices;
 const iconNames = ["kanban", ...EntityIcon.choices.iconNames];
 EntityIcon.choices.setDrawings(drawings);
 
-const label = (name: string) => name[0]!.toUpperCase() + name.slice(1).replaceAll("-", " ");
-const colorNames = ["Gray", "Red", "Orange", "Yellow", "Green", "Teal", "Blue", "Indigo", "Pink"];
+const words = (name: string) => name.replaceAll("-", " ");
+const colorNames = "Gray Red Orange Yellow Green Teal Blue Indigo Pink".split(" ");
 const groups = ["Work", "Technology", "Nature", "Symbols"];
 const fallbackColor = "#3976cb";
 type HSV = [hue: number, saturation: number, brightness: number];
@@ -38,11 +38,14 @@ function parseHex(text: string): string | undefined {
 }
 
 function toHSV(hex: string): HSV {
-  const [r, g, b] = [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16) / 255) as HSV;
+  const rgb = Number.parseInt(hex.slice(1), 16);
+  const r = rgb >> 16;
+  const g = (rgb >> 8) & 255;
+  const b = rgb & 255;
   const v = Math.max(r, g, b);
   const d = v - Math.min(r, g, b);
   const h = d === 0 ? 0 : v === r ? (g - b) / d : v === g ? (b - r) / d + 2 : (r - g) / d + 4;
-  return [Math.round(h * 60 + 360) % 360, v === 0 ? 0 : d / v, v];
+  return [Math.round(h * 60 + 360) % 360, v ? d / v : 0, v / 255];
 }
 
 function toHex([h, s, v]: HSV): string {
@@ -74,8 +77,8 @@ export default function IconColorPicker(props: Props): JSX.Element {
 
   const selectColor = (text?: string) => {
     setHex(text);
-    const value = color();
-    if (value || text === undefined) setHSV(toHSV(value ?? fallbackColor));
+    const value = text === undefined ? fallbackColor : color();
+    if (value) setHSV(toHSV(value));
   };
   const selectHSV = (value: HSV) => {
     setHSV(value);
@@ -90,10 +93,10 @@ export default function IconColorPicker(props: Props): JSX.Element {
     props.onApply(initial, { icon: icon(), color: color() });
   };
   const matches = createMemo(() => {
-    const query = search().trim().toLowerCase().replaceAll("-", " ");
+    const query = words(search().trim().toLowerCase());
     return groups.map((name, index) => ({
       name,
-      icons: iconNames.slice(index * 15, (index + 1) * 15).filter((icon) => icon.replaceAll("-", " ").includes(query)),
+      icons: iconNames.slice(index * 15, (index + 1) * 15).filter((icon) => words(icon).includes(query)),
     })).filter((group) => group.icons.length);
   });
 
@@ -109,12 +112,11 @@ export default function IconColorPicker(props: Props): JSX.Element {
       event.preventDefault();
       const grid = event.currentTarget;
       const columns = getComputedStyle(grid).gridTemplateColumns.split(" ").length;
-      const buttons = Array.from(grid.children) as HTMLButtonElement[];
-      const next = buttons.indexOf(event.target as HTMLButtonElement) + delta[0] + delta[1] * columns;
-      buttons[next]?.focus();
+      const next = [...grid.children].indexOf(event.target as Element) + delta[0] + delta[1] * columns;
+      (grid.children[next] as HTMLElement | undefined)?.focus();
     }}>
       <For each={values}>{(value, index) => {
-        const name = swatches ? colorNames[index()] : label(value);
+        const name = swatches ? colorNames[index()] : words(value[0]!.toUpperCase() + value.slice(1));
         return <button type="button" class="ui-button ui-icon-button" data-variant="ghost"
           aria-label={name} title={name} aria-pressed={selected() === value}
           tabIndex={index() === 0 ? 0 : -1}
@@ -130,12 +132,14 @@ export default function IconColorPicker(props: Props): JSX.Element {
     </div>;
   };
 
-  onCleanup(registerDraft("Board icon and color", () => icon() !== initial.icon || color() !== initial.color || badHex()));
+  const dirty = () => icon() !== initial.icon || color() !== initial.color || badHex();
+  props.trackDraft("Board icon and color", dirty);
 
   return <Popover
     open anchor={() => props.anchor} opener={props.anchor} role="dialog" label="Board icon and color"
     class="appearance-picker"
     onClose={(reason) => {
+      if (reason === "outside" && dirty()) return;
       if (reason === "escape" && custom()) {
         setCustom(false);
         customToggle?.focus();
@@ -143,45 +147,41 @@ export default function IconColorPicker(props: Props): JSX.Element {
     }}
   >
     <div class="appearance-scroll">
-      <fieldset>
-        <label><span class="sr-only">Search icons</span>
-          <input class="editor" type="search" placeholder="Search icons…" onInput={(event) => setSearch(event.currentTarget.value)} />
-        </label>
-        {choices("Preset colors", presets, true)}
-        <Show when={custom()}>
-          <div class="appearance-custom">
-            <button
-              type="button" class="appearance-plane" aria-label="Saturation and brightness"
-              aria-description="Use arrow keys to adjust."
-              style={{
-                "--picker-hue": `hsl(${hsv()[0]} 100% 50%)`,
-                "--picker-white": "#fff",
-                "--picker-black": "#000",
-              }}
-              onPointerDown={pickPoint}
-              onPointerMove={(event) => { if (event.buttons === 1) pickPoint(event); }}
-              onKeyDown={(event) => {
-                const delta = arrows[event.key];
-                if (!delta) return;
-                event.preventDefault();
-                const [h, s, v] = hsv();
-                selectHSV([h, clamp(s + delta[0] / 100), clamp(v - delta[1] / 100)]);
-              }}
-            />
-            <label>Hue <input type="range" min="0" max="359" value={hsv()[0]}
-              onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
-            <label>Hex
-              <input class="editor" value={hex() ?? fallbackColor} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
-                onInput={(event) => selectColor(event.currentTarget.value)} />
-            </label>
-            <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
-          </div>
-        </Show>
-        <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{(group) => <>
-          <div class="muted">{group.name}</div>
-          {choices(group.name, group.icons)}
-        </>}</For>
-      </fieldset>
+      <label><span class="sr-only">Search icons</span>
+        <input class="editor" type="search" placeholder="Search icons…" onInput={(event) => setSearch(event.currentTarget.value)} />
+      </label>
+      {choices("Preset colors", presets, true)}
+      <Show when={custom()}>
+        <div class="appearance-custom">
+          <button
+            type="button" class="appearance-plane" aria-label="Saturation and brightness"
+            aria-description="Use arrow keys to adjust."
+            style={{
+              "--picker-plane": `linear-gradient(transparent,#000),linear-gradient(90deg,#fff,transparent),hsl(${hsv()[0]} 100% 50%)`,
+            }}
+            onPointerDown={pickPoint}
+            onPointerMove={(event) => { if (event.buttons === 1) pickPoint(event); }}
+            onKeyDown={(event) => {
+              const delta = arrows[event.key];
+              if (!delta) return;
+              event.preventDefault();
+              const [h, s, v] = hsv();
+              selectHSV([h, clamp(s + delta[0] / 100), clamp(v - delta[1] / 100)]);
+            }}
+          />
+          <label>Hue <input type="range" min="0" max="359" value={hsv()[0]}
+            onInput={(event) => selectHSV([event.currentTarget.valueAsNumber, hsv()[1], hsv()[2]])} /></label>
+          <label>Hex
+            <input class="editor" value={hex() ?? fallbackColor} aria-invalid={invalid()} aria-describedby={invalid() ? "appearance-invalid" : undefined}
+              onInput={(event) => selectColor(event.currentTarget.value)} />
+          </label>
+          <Show when={invalid()}><p id="appearance-invalid" class="notice error" role="alert">Enter a color like #3976cb.</p></Show>
+        </div>
+      </Show>
+      <For each={matches()} fallback={<p role="status">No matching icons.</p>}>{(group) => <>
+        <div class="muted">{group.name}</div>
+        {choices(group.name, group.icons)}
+      </>}</For>
     </div>
     <div class="editor-actions">
       <Button size="sm" variant="ghost" onClick={() => { setIcon(undefined); selectColor(); }}>Reset</Button>

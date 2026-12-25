@@ -837,6 +837,86 @@ appearanceTest("appearance: hosted access loss reloads and discards both drafts"
   expect(writes).toBe(0);
 });
 
+appearanceTest("appearance: recovery keeps the picker and waits for the role", async ({ page, appearanceBoard: board }) => {
+  const state = readState();
+  const stream = await holdBoardStream(page);
+  let recover = false;
+  let failRole = true;
+  let releaseSnapshot!: () => void;
+  const snapshot = new Promise<void>((resolve) => { releaseSnapshot = resolve; });
+  let releaseRole!: () => void;
+  const role = new Promise<void>((resolve) => { releaseRole = resolve; });
+  let writes = 0;
+  await page.route("**/api/v1/rpc", async (route) => {
+    const method = route.request().postDataJSON()?.method;
+    if (recover && method === "get_board_view") {
+      await snapshot;
+      const response = await route.fetch();
+      const json = await response.json();
+      delete json.result.viewer_role;
+      return route.fulfill({ response, json });
+    }
+    if (recover && method === "list_members") {
+      await role;
+      if (failRole) return route.fulfill({
+        status: 503,
+        json: { ok: false, error: { code: "unavailable", message: "busy", retryable: true } },
+      });
+    }
+    if (method === "update_board") writes++;
+    return route.fallback();
+  });
+  try {
+    await authorize(page, state);
+    await page.goto(`${state.httpUrl}/#/b/${board}/settings`);
+    const picker = appearancePicker(page);
+    const trigger = appearanceTrigger(page);
+    const save = page.getByTestId("general-save");
+    await trigger.click();
+    await picker.getByRole("button", { name: "Folder", exact: true }).click();
+    await picker.getByRole("button", { name: "Apply" }).click();
+    await trigger.click();
+    await picker.getByRole("searchbox").fill("fold");
+    await picker.getByRole("button", { name: "Custom color" }).click();
+    const hex = picker.getByRole("textbox", { name: "Hex" });
+    await hex.fill("#AbC");
+    const apply = picker.getByRole("button", { name: "Apply" });
+    recover = true;
+    const reloading = page.waitForRequest((request) => request.postDataJSON()?.method === "get_board_view");
+    stream.end();
+    await reloading;
+    await expect(hex).toHaveValue("#AbC");
+    await expect(hex).toBeFocused();
+    await expect(picker.getByRole("searchbox")).toHaveValue("fold");
+    await expect(apply).toBeDisabled();
+    await expect(save).toBeDisabled();
+    const checking = page.waitForRequest((request) => request.postDataJSON()?.method === "list_members");
+    releaseSnapshot();
+    await checking;
+    await expect(apply).toBeDisabled();
+    await expect(save).toBeDisabled();
+    await save.evaluate((el) => (el as HTMLButtonElement).form!.requestSubmit());
+    expect(writes).toBe(0);
+    releaseRole();
+    await expect(page.getByTestId("settings-role-error")).toBeVisible();
+    await expect(apply).toBeDisabled();
+    await expect(hex).toHaveValue("#AbC");
+    failRole = false;
+    await page.getByTestId("settings-role-retry").click();
+    await expect(apply).toBeEnabled();
+    await expect(hex).toHaveValue("#AbC");
+    await apply.click();
+    await expect(trigger).toBeFocused();
+    await save.click();
+    await expect(page.getByTestId("general-saved")).toBeVisible();
+    expect((await rpc(state, "get_board", { board })).board).toMatchObject({ icon: "folder", color: "#aabbcc" });
+  } finally {
+    releaseSnapshot();
+    releaseRole();
+    stream.end();
+  }
+});
+
 appearanceTest("appearance: a role change during the feature check prevents the write", async ({ page, appearanceBoard: board }) => {
   const state = readState();
   const viewer = await newAgent(state, "picker-admin", "human");
@@ -867,7 +947,7 @@ appearanceTest("appearance: a role change during the feature check prevents the 
   releaseCheck();
   await checked;
   await rpc(state, "set_member_role", { board, agent: viewer.agent.name, role: "admin" });
-  await expect(page.getByTestId("general-save")).toBeEnabled();
+  await expect(page.getByTestId("general-save")).toBeDisabled();
   expect(writes).toBe(0);
 });
 
@@ -939,7 +1019,7 @@ appearanceTest("appearance: checks the manifest again before writing", async ({ 
   await appearancePicker(page).getByRole("button", { name: "Apply" }).click();
   hide = true;
   await page.getByTestId("general-save").click();
-  await expect(page.getByRole("alert").filter({ hasText: "Could not save the board icon and color." })).toBeVisible();
+  await expect(page.getByRole("alert").filter({ hasText: "Board appearance editing is unavailable." })).toBeVisible();
   expect(writes).toBe(0);
   hide = false;
   await page.getByTestId("general-save").click();
