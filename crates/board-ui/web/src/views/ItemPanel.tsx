@@ -242,15 +242,14 @@ function rereadAgents(rpc: Rpc): Promise<Agent[] | undefined> {
 }
 
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
-  const { rpc, boardId, slug, number, tap, onReload, labelCatalog, labelsTick, onUnauthorized, addressBoard: addr, crossBoardDependencies: crossBoard } = props;
   const [joinRefused, setJoinRefused] = createSignal(false);
   const requiresGrant = !allowsBoardSelfJoin(props.features);
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
-  const ref = `${boardId}#${number}`;
+  const ref = `${props.boardId}#${props.number}`;
   const boardBlocked = (): boolean => !!props.hidden || !!props.boardUnavailable;
   const hidden = (): boolean => boardBlocked() || (track(), controller.revalidating);
   const readOnly = (): boolean => props.member() === false;
-  const controller = new ItemController(rpc, ref, boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden, readOnly });
+  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden, readOnly });
   createEffect(() => {
     if (boardBlocked()) controller.suspendForRevalidation();
   });
@@ -841,16 +840,16 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 <Show when={showDeps()}>
                   <Dependencies
                     action={action} controller={controller} track={track} write={write} frozen={writeFrozen}
-                    slug={slug} addressBoard={addr} boardId={boardId} number={number}
+                    slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} number={props.number}
                     boardName={(id) => boardSlug(id, "name")}
-                    crossBoard={crossBoard} titleSearch={titleSearch} rpc={rpc}
+                    crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc}
                     readOnly={readOnly}
                   />
                 </Show>
               );
               const relations = (
                 <Show when={showRelations()}>
-                  <RelationsSection action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={slug} addressBoard={addr} boardId={boardId} boardSlug={boardSlug} number={number} crossBoard={crossBoard} titleSearch={titleSearch} rpc={rpc} readOnly={readOnly} />
+                  <RelationsSection action={action} controller={controller} track={track} write={write} frozen={writeFrozen} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} titleSearch={titleSearch} rpc={props.rpc} readOnly={readOnly} />
                 </Show>
               );
               const description = <Description controller={controller} track={track} write={write} frozen={writeFrozen} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
@@ -876,18 +875,18 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                       startAdding={addingSubTask()}
                       counts={subTaskCounts}
                       parent={c}
-                      boardId={boardId}
-                      slug={slug}
+                      boardId={props.boardId}
+                      slug={props.slug}
                       boardSlug={boardSlug}
                       controller={controller}
                       track={track}
-                      rpc={rpc}
+                      rpc={props.rpc}
                       self={props.self}
-                      labelCatalog={labelCatalog}
-                      labelsTick={labelsTick}
+                      labelCatalog={props.labelCatalog}
+                      labelsTick={props.labelsTick}
                       agents={props.agents}
-                      tap={tap}
-                      onReload={onReload}
+                      tap={props.tap}
+                      onReload={props.onReload}
                       href={(num) => itemHash(addressBoard(), "task", num)}
                       frozen={writeFrozen}
                       blocked={blocked}
@@ -958,10 +957,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               readOnly={readOnly()}
               join={selfJoinAllowed() ? props.join : undefined}
               joining={props.joining()}
-              rpc={rpc}
+              rpc={props.rpc}
               features={props.features}
               card={c}
-              boardId={boardId}
+              boardId={props.boardId}
               itemRef={itemRef}
               status={() => {
                 track();
@@ -969,7 +968,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 return current === null ? undefined : controller.statusInfo(current.status_id);
               }}
               label={(id) => {
-                labelsTick();
+                props.labelsTick();
                 return props.label(id);
               }}
               agents={props.agents}
@@ -991,7 +990,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                 if (!panel?.isConnected || blocked()) return;
                 (moveOpener?.isConnected && !moveOpener.matches(":disabled") ? moveOpener : panel).focus();
               }}
-              onUnauthorized={onUnauthorized}
+              onUnauthorized={props.onUnauthorized}
             />
           </Portal>
         )}

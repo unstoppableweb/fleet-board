@@ -104,14 +104,12 @@ export function ColumnRow(p: {
   disabled?: boolean;
   readOnly?: boolean;
 }): JSX.Element {
-  let el!: HTMLLIElement;
-  createRenderEffect(() => {
+  return <li ref={(el) => createRenderEffect(() => {
     for (const [key, value] of Object.entries(p.data)) {
       if (value === undefined) el.removeAttribute(`data-${key}`);
       else el.setAttribute(`data-${key}`, String(value));
     }
-  });
-  return <li ref={el} class={p.class ? `column-row ${p.class}` : "column-row"} data-testid={p.testid}>
+  })} class={p.class ? `column-row ${p.class}` : "column-row"} data-testid={p.testid}>
     {p.children}
     <Show when={p.remove}>
       {(remove) => <SectionRemove label={remove().label} testid={remove().testid} onClick={remove().click}
