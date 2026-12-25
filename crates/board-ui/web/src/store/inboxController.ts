@@ -23,6 +23,7 @@ export interface InboxOptions {
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  compareBoards?: (signal: AbortSignal, active: () => boolean) => Promise<void> | undefined;
 }
 
 type InboxMethod = "list_inbox" | "inbox_counts" | "read_messages" | "mark_read" | "get_agent" | "get_item" | "get_board";
@@ -59,7 +60,7 @@ export class InboxController {
   private ownSent = 0;
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
 
-  constructor(private readonly rpc: Rpc, options: InboxOptions = {}) {
+  constructor(private readonly rpc: Rpc, private readonly options: InboxOptions = {}) {
     this.pageSize = options.pageSize ?? 50;
     this.sent = options.sent ?? (() => this.ownSent);
     this.confirmDelay = options.confirmDelay ?? 250;
@@ -87,6 +88,11 @@ export class InboxController {
 
   get pageFailed(): boolean {
     return this.pageError;
+  }
+
+  failList(): void {
+    this.pageError = true;
+    this.store.changed();
   }
 
   /** Called with the list's cursor after every (re)load: (re)open the private stream from it. */
@@ -127,6 +133,9 @@ export class InboxController {
     try {
       const page = await this.call("list_inbox", { unread_only: true, limit: this.pageSize });
       if (epoch !== this.epoch) return;
+      const comparison = this.options.compareBoards?.(this.signal, () => epoch === this.epoch);
+      if (comparison) await comparison;
+      if (epoch !== this.epoch) return;
       this.phase = page.next ? "unread" : "all";
       this.next = page.next;
       this.pageError = false;
@@ -142,6 +151,7 @@ export class InboxController {
       if (epoch !== this.epoch || this.disposed) return;
       this.loading = false;
       if (errorCode(error) === "unauthorized") throw error;
+      if (this.options.compareBoards && !this.store.cursor) this.failList();
       this.reloadFailures += 1;
       const delay = Math.min(MAX_BACKOFF_MS, RELOAD_BACKOFF_MS * 2 ** (this.reloadFailures - 1));
       this.reloadTimer = this.setTimer(() => {
@@ -196,6 +206,7 @@ export class InboxController {
 
   /** Reads the next page: unread messages first, then every message, newest first. */
   async loadMore(): Promise<void> {
+    if (this.options.compareBoards && this.pageError && !this.store.cursor) return this.load().catch(() => undefined);
     if (this.disposed || this.paging || this.loading || this.phase === "done") return;
     const epoch = this.epoch;
     const phase = this.phase;

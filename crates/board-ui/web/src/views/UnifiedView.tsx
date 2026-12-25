@@ -603,6 +603,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     const added: Entry[] = [];
     for (const summary of boards) {
       if (byId.get(summary.id) !== undefined) continue;
+      props.inbox?.observeBoard?.(summary.id);
       const order = byId.size;
       const entry = byId.open(summary.id, () => {
         const entry = makeEntry(summary, order);
