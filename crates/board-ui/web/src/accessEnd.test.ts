@@ -23,6 +23,7 @@ describe("reload after access ends", () => {
   afterEach(() => {
     setHostedRpc();
     vi.unstubAllGlobals();
+    vi.restoreAllMocks();
     vi.useRealTimers();
   });
 
@@ -70,5 +71,27 @@ describe("reload after access ends", () => {
     vi.setSystemTime(160_000);
     reloadOnAccessEnd(rpc);
     expect(reload).toHaveBeenCalledTimes(2);
+  });
+
+  it("clears the page before the delayed reload and limits it to one per minute", () => {
+    setHostedRpc(rpc, true);
+    vi.spyOn(Math, "random").mockReturnValue(0.75);
+    reloadOnAccessEnd(rpc);
+    expect(closePage).toHaveBeenCalledWith(ACCESS_END_NOTICE);
+    expect(sessionStorage.boardAccessEnd).toBe("100000");
+    expect(sessionStorage.boardAccessEndPending).toBe("1");
+    vi.advanceTimersByTime(2_249);
+    expect(reload).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(1);
+    expect(reload).toHaveBeenCalledTimes(1);
+    expect(showAccessEndAfterHello(true)).toBe(true);
+
+    vi.setSystemTime(159_999);
+    reloadOnAccessEnd(rpc);
+    expect(closePage).toHaveBeenCalledTimes(3);
+    expect(closePage).toHaveBeenLastCalledWith(ACCESS_END_NOTICE);
+    expect(sessionStorage.boardAccessEndPending).toBeUndefined();
+    vi.advanceTimersByTime(3_000);
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });

@@ -406,6 +406,8 @@ Kinds include board_created, board_updated, board_deleted, member_joined, member
 
 ## Inbox and settings
 
+`board inbox watch --json` skips browser access-end signals.
+
 Inbox list and `message_received` stream envelopes carry body-free summaries:
 
 ```json

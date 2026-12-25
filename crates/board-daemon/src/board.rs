@@ -1209,6 +1209,7 @@ impl Board {
             manifest
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
+            manifest.events.push("board_access_ended".to_owned());
         }
         if !self.store.supports_activity_filters() {
             manifest

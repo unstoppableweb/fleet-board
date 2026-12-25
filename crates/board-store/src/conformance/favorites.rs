@@ -315,11 +315,17 @@ pub async fn board_delete_favorites_contract(store: Arc<dyn Store>) -> CaseResul
     .await?;
     for (agent, before, count) in recipients {
         let events = store.inbox_after(agent, &before, 10).await?;
-        assert_eq!(events.len(), count, "board delete events for {agent}");
-        for event in events {
-            assert_eq!(event.recipient, agent);
-            assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
-        }
+        assert_eq!(events.len(), count + 1, "board delete events for {agent}");
+        assert!(events.iter().all(|event| event.recipient == agent));
+        assert!(
+            events[..count]
+                .iter()
+                .all(|event| matches!(event.body, InboxEventBody::FavoritesChanged {}))
+        );
+        assert!(matches!(
+            events[count].body,
+            InboxEventBody::BoardAccessEnded {}
+        ));
     }
     Ok(())
 }

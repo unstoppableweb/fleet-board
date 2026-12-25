@@ -2830,6 +2830,17 @@ activity and is never reused:
   `reason`: `expired` (retention) or `superseded` (an overflow digest
   replaced by a newer one).
 
+- `board_access_ended` has `data: {}`. The hosted manifest lists it. The
+  store appends it in the grant transaction for a self-removal with
+  `notify_self` off and for each grant a board deletion ends. Other removals
+  use `member_removed`. This event creates no message or delivery.
+  The web tab clears the page on access end. All hosted access-end paths
+  share a one-minute guard on automatic reloads. An automatic reload
+  records a pending notice for the next session check. If the manifest lists
+  this event, the tab waits
+  a random delay of up to three seconds before an automatic reload. It reads
+  its private cursor before it opens scoped views.
+
 Each agent reads only its own rows: `GET /api/v1/inbox/events` (SSE,
 authenticated as that agent; subscribe-before-replay exactly like the board
 stream) and `inbox_after`.
@@ -6837,17 +6848,17 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   `entityDrawings.js`, with a separate 3,393 B limit (3,293 B measured
   plus 100 B of room, at most 4,000 B). It counts toward the total.
   Playwright checks that a default board does not request it. Other scripts and
-  stylesheets, including the first load, stay within 166,658 B together
-  (166,598 B measured for the shared right column, plus 60 B of room). The task
+  stylesheets, including the first load, stay within 166,875 B together
+  (166,775 B measured, plus 100 B of room). The task
   open includes the drag code that the board requests on mount.
   Two more budgets guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 380,045 B (about 371.1 KB)
+  and the total JS and CSS stays at or below 380,182 B (about 371.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The shared right column measures 379,945 B, with 100 B of room in the
+  The access-end signal build measures 380,082 B, with 100 B of room in the
   cap. Main measures 376,698 B with board identity and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with

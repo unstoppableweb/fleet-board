@@ -383,6 +383,8 @@ pub enum MessageRemovalReason {
     reason = "MessageReceived is the common inbox event"
 )]
 pub enum InboxEventBody {
+    /// A board grant ended for the recipient.
+    BoardAccessEnded {},
     /// A batch exhausted retries or was permanently refused.
     DeliveryFailed {
         /// Channel id.
@@ -438,7 +440,8 @@ pub enum InboxEventBody {
 }
 
 /// The kinds that this build decodes; any other is `Unknown`.
-const INBOX_KINDS: [&str; 7] = [
+const INBOX_KINDS: [&str; 8] = [
+    "board_access_ended",
     "favorites_changed",
     "message_received",
     "messages_read",
@@ -474,6 +477,7 @@ impl InboxEventBody {
     /// The stable wire kind for this private event.
     pub const fn kind(&self) -> &'static str {
         match self {
+            Self::BoardAccessEnded {} => "board_access_ended",
             Self::DeliveryFailed { .. } => "delivery_failed",
             Self::DeliveryMaybeStarted { .. } => "delivery_maybe_started",
             Self::FavoritesChanged {} => "favorites_changed",

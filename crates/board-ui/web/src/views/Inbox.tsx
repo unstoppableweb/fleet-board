@@ -4,7 +4,7 @@
 // per session, shared by the board picker and every board view.
 import { createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
-import { hostedRpc, reloadOnAccessEnd } from "../accessEnd";
+import { BOARD_ACCESS_ENDED, hostedRpc, reloadOnAccessEnd } from "../accessEnd";
 import { EventStream, type ConnectionState } from "../api/sse";
 import type { InboxEventEnvelope, Rpc } from "../api/types";
 import { InboxController } from "../store/inboxController";
@@ -24,6 +24,7 @@ export interface InboxUi {
   open: Accessor<boolean>;
   setOpen(open: boolean): void;
   stream: Accessor<ConnectionState>;
+  ready: Accessor<boolean>;
   /** Subscribes to the private stream's events (after the inbox applied each); returns the unsubscribe. */
   onEvent(fn: (event: InboxEventEnvelope) => void): () => void;
   /** Subscribes to private stream resets; returns the unsubscribe. */
@@ -36,6 +37,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   const [tick, setTick] = createSignal(0, { equals: false });
   const [open, setOpen] = createSignal(false);
   const [stream, setStream] = createSignal<ConnectionState>("connecting");
+  const [ready, setReady] = createSignal(!client.manifest?.events.includes(BOARD_ACCESS_ENDED));
   const unsubscribe = controller.store.subscribe(() => setTick(0));
   client.onUnread = (count, request) => controller.unreadFromHeader(count, request);
   const fail = (error: unknown): void => {
@@ -62,6 +64,10 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
       presence: presence !== null,
       handlers: {
         event: (envelope) => {
+          if (envelope.kind === BOARD_ACCESS_ENDED) {
+            if (envelope.seq > controller.store.seq) reloadOnAccessEnd(client.rpc);
+            return;
+          }
           const topic = hostedRpc === client.rpc && envelope.kind === "message_received" && inboxEventMessage(envelope.data)?.topic;
           if (topic === "member_removed") return reloadOnAccessEnd(client.rpc);
           if (topic === "overflow") {
@@ -82,6 +88,8 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
         unauthorized: onUnauthorized,
       },
     });
+    // The first inbox cursor must precede the first scoped view read.
+    setReady(true);
   });
   void controller.load().catch(fail);
   onCleanup(() => {
@@ -100,7 +108,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     resetListeners.add(fn);
     return () => resetListeners.delete(fn);
   };
-  const inbox: InboxUi = { rpc: client.rpc, onUnauthorized, controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
+  const inbox: InboxUi = { rpc: client.rpc, onUnauthorized, controller, tick: () => void tick(), open, setOpen, stream, ready, onEvent, onReset };
   return inbox;
 }
 
