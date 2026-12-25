@@ -195,15 +195,16 @@ Two growth guards follow:
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
   The drawing chunk also keeps its 3,393 B cap and counts in the total.
-- **Total at most 380,182 B** (about 371.3 KB) covers all JS and CSS in
+- **Total at most 382,563 B** (about 373.6 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15).
-  The access-end signal build measures 380,082 B, with 100 B of room in the
-  cap. The previous cap was 380,045 B for the shared right column. With
+  The measured total is 382,463 B, with 100 B of room in the cap.
+  Before this, the access-end signal build measured 380,082 B with a
+  cap of 380,182 B. The shared right column used a cap of 380,045 B. With
   board identity, main measured 376,698 B and used a cap of
   376,798 B. Before board identity, main measured 371,832 B.
   Earlier caps used 371,867 B with multiple waits and 370,395 B with
