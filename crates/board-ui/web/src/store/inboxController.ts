@@ -1,7 +1,7 @@
 // Drives an InboxStore: the first `list_inbox` page and `inbox_counts`, the
 // private stream's events, paging (unread messages first, then the rest),
 // reads, "mark all read", count corrections. Framework-agnostic and unit-tested.
-import { errorCode, isApiError } from "../api/client";
+import { errorCode } from "../api/client";
 import {
   cursorStoreId,
   type Cursor,
@@ -37,7 +37,7 @@ export class InboxController {
   private readonly pageSize: number;
   private readonly sent: () => number;
   private readonly confirmDelay: number;
-  private readonly now: () => number;
+  readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private epoch = 0;
@@ -55,7 +55,8 @@ export class InboxController {
   private confirmTimer: unknown = null;
   /** `sent()` when the last event was applied: a count from a request sent before it is stale. */
   private eventMark = 0;
-  private readonly bodies = new Map<MessageId, Message>();
+  // Read by the lazy Inbox panel and cleared here as soon as access changes.
+  readonly bodies = new Map<MessageId, Message>();
   /** Requests sent by this controller, the request clock when no `sent` is given. */
   private ownSent = 0;
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
@@ -75,6 +76,11 @@ export class InboxController {
 
   get accessEpoch(): number {
     return this.accessGeneration;
+  }
+
+  /** Identifies the snapshot a read-state write applies to. */
+  get snapshotEpoch(): number {
+    return this.epoch;
   }
 
   /** Whether older messages remain to be paged in. */
@@ -243,42 +249,6 @@ export class InboxController {
     if (epoch === this.epoch && phase === "unread" && this.phase === "all") void this.loadMore();
   }
 
-  /** The full message, once `open` has read it. */
-  message(id: MessageId): Message | undefined {
-    if (!this.store.isRemoved(id)) return this.bodies.get(id);
-  }
-
-  /** Opens a message: `read_messages` returns it whole and marks it read. */
-  async open(id: MessageId): Promise<Message | undefined> {
-    if (this.disposed) return undefined;
-    const accessEpoch = this.accessEpoch;
-    const result = await this.call("read_messages", { ids: [id] }).catch((error: unknown) => {
-      if (accessEpoch === this.accessEpoch && isMissingOrDenied(error) && this.bodies.delete(id)) this.store.changed();
-      throw error;
-    });
-    if (this.disposed || accessEpoch !== this.accessEpoch) return undefined;
-    const message = result.messages.find((m) => m.id === id);
-    if (message && !this.store.isRemoved(id)) this.bodies.set(id, message);
-    else this.bodies.delete(id);
-    // `inbox_cursor` is present only when the read changed something: an
-    // already read message is not counted down again.
-    if (result.inbox_cursor !== undefined) {
-      const newly = result.messages.filter((m) => !this.store.isRead(m.id)).map((m) => m.id);
-      this.store.markRead(newly, message?.read_at ?? this.now());
-    }
-    this.store.changed();
-    return message;
-  }
-
-  /** "Mark all read": `mark_read { all: true }`. */
-  async markAllRead(): Promise<void> {
-    if (this.disposed) return;
-    const epoch = this.epoch;
-    const result = await this.call("mark_read", { all: true });
-    if (epoch !== this.epoch) return;
-    this.store.markRead(result.ids, this.now());
-  }
-
   call<M extends InboxMethod>(method: M, params: ParamsOf<M>, signal = this.signal): Promise<ResultOf<M>> {
     this.ownSent += 1;
     return this.rpc(method, params, signal);
@@ -307,8 +277,4 @@ export class InboxController {
       // The next event or response header corrects the count.
     }
   }
-}
-
-function isMissingOrDenied(error: unknown): boolean {
-  return isApiError(error) && (error.code === "forbidden" || error.code === "not_found" || error.code === "unauthorized");
 }

@@ -53,7 +53,7 @@ function InboxSubject(props: { message: MessageSummary; activeBoard?: string }):
 /** The inbox panel; same placement as the board's instructions panel. */
 export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null; activeBoard?: string }): JSX.Element {
   const controller = props.inbox.controller;
-  const { senderName } = inboxDetails(controller);
+  const { senderName, markAllRead } = inboxDetails(controller);
   const store = controller.store;
   const [selected, setSelected] = createSignal<string | null>(null);
   const [now, setNow] = createSignal(Date.now());
@@ -110,7 +110,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
     if (busy()) return;
     setBusy(true);
     setFailure(null);
-    controller.markAllRead().then(
+    markAllRead().then(
       () => setBusy(false),
       () => {
         setBusy(false);
@@ -223,20 +223,21 @@ function MessageView(props: {
   back: () => void;
 }): JSX.Element {
   const controller = props.inbox.controller;
+  const details = inboxDetails(controller);
   const accessEpoch = createMemo(() => {
     props.inbox.tick();
     return controller.accessEpoch;
   });
   const [opened, { refetch }] = createResource(accessEpoch, async (epoch) => {
     try {
-      return await controller.open(props.id) ? epoch : false;
+      return await details.open(props.id) ? epoch : false;
     } catch {
       return false;
     }
   });
   const full = (): Message | undefined => {
     props.inbox.tick();
-    return controller.message(props.id);
+    return details.message(props.id);
   };
   const summary = () => full() ?? controller.store.get(props.id);
   const request = new AbortController();
@@ -248,7 +249,7 @@ function MessageView(props: {
   });
   const [link] = createResource(linkSource, async (source) => ({
     source,
-    target: await inboxDetails(controller).refLink(source.ref, request.signal),
+    target: await details.refLink(source.ref, request.signal),
   }));
   const target = () => {
     const source = linkSource();
