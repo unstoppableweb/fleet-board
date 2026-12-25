@@ -25,7 +25,10 @@ use board_core::{
 use board_daemon::{AttachmentLimits, Board, DaemonMeta, attachments::UploadRequest};
 use board_protocol::{ApiError, ErrorCode, Request};
 use board_store::Store;
-use board_store_sqlite::SqliteStore;
+use board_store_sqlite::{
+    SqliteStore,
+    test_support::{self, CommitFault},
+};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tokio::{
@@ -4589,6 +4592,56 @@ fn armed_hook(gate: &Arc<Gate>, armed: &Arc<AtomicBool>) -> board_daemon::attach
             }
         })
     })
+}
+
+/// The writer stops just after a delete commits. The answer about that
+/// delete keeps its warning, and a read-first answer stays not retryable.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_stop_keeps_the_answers_about_a_committed_delete() -> TestResult {
+    for read_first in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+        let controlled = ControlledBlobStore::plain(local);
+        let failing = Arc::clone(&controlled.failing_deletes);
+        let commit = Arc::new(Gate::default());
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook = armed_hook(&commit, &armed);
+        let (_home, board, actor, item, sqlite) =
+            Box::pin(setup_parts(Arc::new(controlled), None, Some(hook))).await?;
+        let comment = erase_case_comment(&board, &actor, item).await?;
+        let request = if read_first {
+            board_daemon::test_support::fail_next_ledger_read(&board);
+            json!({"method":"delete_comment","params":{"comment":comment},
+                "meta":{"idempotency_key":"stopped-writer"}})
+        } else {
+            erase_case_upload(&board, &actor, item, &comment, b"file of a failed erase").await?;
+            failing.store(1, Ordering::Release);
+            json!({"method":"delete_item","params":{"item":item}})
+        };
+        armed.store(true, Ordering::Release);
+        let release = ReleaseGate(&commit);
+        let pending = tokio::spawn({
+            let (board, actor) = (Arc::clone(&board), actor.clone());
+            async move { dispatch(&board, &actor, request).await }
+        });
+        timeout(Duration::from_secs(10), commit.entered.notified()).await?;
+        test_support::set_commit_fault(&sqlite, CommitFault::OpenTransaction);
+        let next = json!({"method":"create_board","params":{"slug":"next"}});
+        assert!(dispatch(&board, &actor, next).await.is_err());
+        drop(release);
+        let answer = timeout(Duration::from_secs(10), pending).await??;
+        let error = answer.err().ok_or("expected an error")?;
+        assert!(!error.retryable, "read first: {read_first}");
+        if read_first {
+            let expected = board_daemon::board::stored_result_gone();
+            assert_eq!(error.message, expected.message);
+        } else {
+            assert!(error.message.starts_with("the item is deleted, but "));
+            let warning = "do not repeat the delete without an idempotency key";
+            assert!(error.message.contains(warning));
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

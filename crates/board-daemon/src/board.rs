@@ -6562,8 +6562,17 @@ pub fn map_store_error(error: StoreError) -> ApiError {
     }
 }
 
+/// Reports a stopped store. An answer about a committed delete and a
+/// read-first answer keep their text and retry flag.
 pub(crate) fn write_error(store: &dyn Store, ctx: &WriteCtx, mut error: ApiError) -> ApiError {
-    if error.code == board_protocol::ErrorCode::Unavailable
+    let keep = error
+        .details
+        .as_ref()
+        .is_some_and(|d| d["read_first"] == true)
+        || error.message.contains(" is deleted, but ")
+        || error.message.contains(" delete did not finish ");
+    if !keep
+        && error.code == board_protocol::ErrorCode::Unavailable
         && store.writer_stop().is_some_and(|stop| *stop.borrow())
     {
         error.message = "the board store stopped, the board restarts".into();
